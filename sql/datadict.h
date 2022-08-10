@@ -77,6 +77,17 @@ enum extra2_index_flags
   EXTRA2_IGNORED_KEY
 };
 
+#define FRM_HEADER_SIZE 64
+#define FRM_FORMINFO_SIZE 288
+#define FRM_MAX_SIZE (1024*1024)
+/*
+  Maximum size of the extra2 segment: build_frm_image() stores the key-info
+  offset frm.length= FRM_HEADER_SIZE + extra2 size + 4 (forminfo offset)
+  in a 2-byte field.
+*/
+#define FRM_EXTRA2_MAX_SIZE (UINT_MAX16 - FRM_HEADER_SIZE - 4)
+
+
 /*
   Read the length of an extra2 value at *pos and advance *pos past the length
   bytes. Return 0 if the length is malformed or the value does not fit before
@@ -103,23 +114,21 @@ inline size_t extra2_read_len(const uchar **pos, const uchar *end)
 /*
   write the length as
   if (  0 < length <= 255)      one byte
-  if (256 < length <= 65535)    zero byte, then two bytes, low-endian
+  if (256 <= length <= FRM_EXTRA2_MAX_SIZE)
+                                zero byte, then two bytes, little-endian
 */
-inline
-uchar *extra2_write_len(uchar *pos, size_t len)
+inline uchar *
+extra2_write_len(uchar *pos, size_t len)
 {
   DBUG_ASSERT(len);
   if (len <= 255)
     *pos++= (uchar)len;
   else
   {
-    /*
-      At the moment we support options_len up to 64K.
-      We can easily extend it in the future, if the need arises.
-    */
-    DBUG_ASSERT(len <= 65535);
-    int2store(pos + 1, len);
-    pos+= 3;
+    DBUG_ASSERT(len <= FRM_EXTRA2_MAX_SIZE);
+    *pos++= 0;
+    int2store(pos, len);
+    pos+= 2;
   }
   return pos;
 }
