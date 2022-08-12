@@ -82,4 +82,12 @@ flush tables;
 show create table t1;
 ERROR HY000: Incorrect information in file: './test/t1.frm'
 drop table t1;
+#
+# MDEV-20865 extra2 segment leaves no room for the forminfo offset
+#
+create table t1 (a int) engine=myisam;
+flush tables;
+show create table t1;
+ERROR HY000: Incorrect information in file: './test/t1.frm'
+drop table t1;
 # End of 13.3 tests

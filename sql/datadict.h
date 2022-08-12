@@ -88,6 +88,11 @@ enum extra2_index_flags
 #define FRM_EXTRA2_MAX_SIZE (UINT_MAX16 - FRM_HEADER_SIZE - 4)
 
 
+/* Size of a length-prefixed extra2 value: 1 or 3 bytes of length, then data */
+inline size_t extra2_str_size(size_t len)
+{ return (len > 255 ? 3 : 1) + len; }
+
+
 /*
   Read the length of an extra2 value at *pos and advance *pos past the length
   bytes. Return 0 if the length is malformed or the value does not fit before
@@ -160,7 +165,7 @@ uchar *
 extra2_write_field_properties(uchar *pos, List<Create_field> &create_fields);
 
 
-struct extra2_fields
+struct Extra2_info
 {
   LEX_CUSTRING version;
   LEX_CUSTRING options;
@@ -172,8 +177,57 @@ struct extra2_fields
   LEX_CUSTRING field_data_type_info;
   LEX_CUSTRING without_overlaps;
   LEX_CUSTRING index_flags;
+
+  /* Segment size from the frm header, set by read() */
+  size_t read_size;
+  /* Segment size written by write() */
+  size_t write_size;
+
+  Extra2_info()
+  {
+    reset();
+  }
   void reset()
-  { bzero((void*)this, sizeof(*this)); }
+  {
+    bzero((void*)this, sizeof(*this));
+  }
+
+  template <class S>
+  size_t store_size(const S &f) const
+  {
+    if (f.length == 0)
+      return 0;
+    // read() bounds a value only by the 2-byte segment size
+    DBUG_ASSERT(f.length <= UINT_MAX16);
+    // 1 byte is for type
+    return 1 + extra2_str_size(f.length);
+  }
+  size_t store_size() const
+  {
+    return
+      store_size(version) +
+      store_size(options) +
+      store_size(engine) +
+      store_size(gis) +
+      store_size(field_flags) +
+      store_size(system_period) +
+      store_size(application_period) +
+      store_size(field_data_type_info) +
+      store_size(without_overlaps) +
+      store_size(index_flags);
+  }
+
+  bool read_once(LEX_CUSTRING *section, const uchar *pos, size_t len)
+  {
+    if (section->str)
+      return true;
+
+    *section= { pos, len };
+    return false;
+  }
+
+  bool read(const uchar *frm_image, size_t frm_size);
+  uchar *write(uchar *frm_image);
 };
 
 
