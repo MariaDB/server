@@ -245,6 +245,21 @@ drop table t1;
 --list_files $MARIADB_DATADIR/test t*
 
 --echo #
+--echo # MDEV-20865 RENAME TABLE of a table with corrupt extra2
+--echo #
+create table t1 (a int) engine=myisam;
+flush tables;
+copy_file $MARIADB_DATADIR/test/t1.frm $MARIADB_DATADIR/test/t1.frm.orig;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm version
+--replace_result $MARIADB_DATADIR . \\ /
+--error ER_NOT_FORM_FILE
+rename table t1 to t2;
+--list_files $MARIADB_DATADIR/test t*
+remove_file $MARIADB_DATADIR/test/t1.frm;
+move_file $MARIADB_DATADIR/test/t1.frm.orig $MARIADB_DATADIR/test/t1.frm;
+drop table t1;
+
+--echo #
 --echo # MDEV-20865 DROP TABLE of a partitioned table with a malformed
 --echo #            long-form extra2 length
 --echo #

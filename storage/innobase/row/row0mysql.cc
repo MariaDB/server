@@ -2568,6 +2568,59 @@ row_delete_constraint(
   return err;
 }
 
+/** Rename the FOREIGN KEY constraints of a table in SYS_FOREIGN and
+SYS_FOREIGN_COLS. The constraints of old_name become the constraints of
+new_name, and the constraints that refer to old_name refer to new_name.
+The dictionary cache is not changed.
+@param old_name  table name
+@param new_name  new table name
+@param trx       data dictionary transaction, holding dict_sys.latch
+@return error code or DB_SUCCESS */
+dberr_t
+row_rename_constraints(const char *old_name, const char *new_name, trx_t *trx)
+{
+	ut_ad(trx->state == TRX_STATE_ACTIVE);
+	ut_ad(trx->dict_operation_lock_mode);
+
+	pars_info_t* info = pars_info_create();
+
+	pars_info_add_str_literal(info, "new_name", new_name);
+	pars_info_add_str_literal(info, "old_name", old_name);
+
+	dberr_t err = que_eval_sql(
+		info,
+		"PROCEDURE RENAME_CONSTRAINT_IDS () IS\n"
+		"old CHAR; new CHAR; found INT; p INT;\n"
+		"BEGIN\n"
+		"found := 1;\n"
+		"WHILE found = 1 LOOP\n"
+		"  SELECT ID INTO old FROM SYS_FOREIGN\n"
+		"  WHERE FOR_NAME = :old_name\n"
+		"  AND TO_BINARY(FOR_NAME)=TO_BINARY(:old_name)\n"
+		"  LOCK IN SHARE MODE;\n"
+		"  IF (SQL % NOTFOUND) THEN\n"
+		"    found := 0;\n"
+		"  ELSE\n"
+		"    p := INSTR(old, '\377');\n"
+		"    IF p = 0 THEN p := INSTR(old, '/'); END IF;\n"
+		"    new:=CONCAT(:new_name,'\377',\n"
+		"                SUBSTR(old,p,LENGTH(old)-1));\n"
+		"    UPDATE SYS_FOREIGN\n"
+		"    SET ID=new, FOR_NAME=:new_name WHERE ID=old;\n"
+		"    UPDATE SYS_FOREIGN_COLS\n"
+		"    SET ID=new WHERE ID=old;\n"
+		"  END IF;\n"
+		"END LOOP;\n"
+		"UPDATE SYS_FOREIGN SET REF_NAME = :new_name\n"
+		"WHERE REF_NAME = :old_name\n"
+		"AND TO_BINARY(REF_NAME)=TO_BINARY(:old_name);\n"
+		"END;\n", trx);
+	if (err == DB_DUPLICATE_KEY) {
+		err = DB_FOREIGN_DUPLICATE_KEY;
+	}
+	return err;
+}
+
 /*********************************************************************//**
 Renames a table for MySQL.
 @return error code or DB_SUCCESS */
@@ -2689,42 +2742,7 @@ row_rename_table_for_mysql(
 	} else if (/* fk == RENAME_IGNORE_FK || */ !new_is_tmp
 		   || table_name_t::is_create_or_replace(new_name)) {
 		/* Rename all constraints. */
-		info = pars_info_create();
-
-		pars_info_add_str_literal(info, "new_name", new_name);
-		pars_info_add_str_literal(info, "old_name", old_name);
-
-		err = que_eval_sql(
-			info,
-			"PROCEDURE RENAME_CONSTRAINT_IDS () IS\n"
-			"old CHAR; new CHAR; found INT; p INT;\n"
-			"BEGIN\n"
-			"found := 1;\n"
-			"WHILE found = 1 LOOP\n"
-			"  SELECT ID INTO old FROM SYS_FOREIGN\n"
-			"  WHERE FOR_NAME = :old_name\n"
-			"  AND TO_BINARY(FOR_NAME)=TO_BINARY(:old_name)\n"
-			"  LOCK IN SHARE MODE;\n"
-			"  IF (SQL % NOTFOUND) THEN\n"
-			"    found := 0;\n"
-			"  ELSE\n"
-			"    p := INSTR(old, '\377');\n"
-			"    IF p = 0 THEN p := INSTR(old, '/'); END IF;\n"
-			"    new:=CONCAT(:new_name,'\377',\n"
-			"                SUBSTR(old,p,LENGTH(old)-1));\n"
-			"    UPDATE SYS_FOREIGN\n"
-			"    SET ID=new, FOR_NAME=:new_name WHERE ID=old;\n"
-			"    UPDATE SYS_FOREIGN_COLS\n"
-			"    SET ID=new WHERE ID=old;\n"
-			"  END IF;\n"
-			"END LOOP;\n"
-			"UPDATE SYS_FOREIGN SET REF_NAME = :new_name\n"
-			"WHERE REF_NAME = :old_name\n"
-			"AND TO_BINARY(REF_NAME)=TO_BINARY(:old_name);\n"
-			"END;\n", trx);
-		if (err == DB_DUPLICATE_KEY) {
-			err = DB_FOREIGN_DUPLICATE_KEY;
-		}
+		err = row_rename_constraints(old_name, new_name, trx);
 	} else if (n_constraints_to_drop > 0) {
 		/* Drop some constraints of tmp tables. */
 		for (auto i = n_constraints_to_drop; i--; ) {

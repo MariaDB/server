@@ -1058,12 +1058,19 @@ TABLE_SHARE *mrn_create_tmp_table_share(TABLE_LIST *table_list, const char *path
     *error = ER_CANT_OPEN_FILE;
     DBUG_RETURN(NULL);
   }
-  share->tmp_table = NO_TMP_TABLE; // TODO: is this right?
   share->path.str = (char *) path;
   share->path.length = strlen(share->path.str);
   share->normalized_path.str = mrn_my_strdup(path, MYF(MY_WME));
   share->normalized_path.length = strlen(share->normalized_path.str);
-  if (open_table_def(thd, share, GTS_TABLE))
+  /*
+    Opened as a temporary table, so that the tables of its reference hints
+    are not opened. Freed as allocated: TABLE_SHARE::destroy() destroys the
+    mutexes of a share that is not temporary only.
+  */
+  share->tmp_table = INTERNAL_TMP_TABLE;
+  bool failed = open_table_def(thd, share, GTS_TABLE);
+  share->tmp_table = NO_TMP_TABLE;
+  if (failed)
   {
     *error = ER_CANT_OPEN_FILE;
     mrn_free_tmp_table_share(share);

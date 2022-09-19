@@ -3199,6 +3199,51 @@ err:
   DBUG_RETURN(TRUE);
 }
 
+bool MDL_context::upgrade_shared_locks(MDL_request_list *mdl_requests,
+                                       enum_mdl_type new_type,
+                                       double lock_wait_timeout)
+{
+  MDL_request_list::Iterator it(*mdl_requests);
+  MDL_request **sort_buf, **p_req;
+  MDL_savepoint mdl_svp= mdl_savepoint();
+  ssize_t req_count= static_cast<ssize_t>(mdl_requests->elements());
+
+  if (req_count == 0)
+    return false;
+
+  /* Sort requests according to MDL_key. */
+  // TODO: maybe refactor acquire_locks() and upgrade_shared_locks() for
+  // persistent sort_buf?
+  if (! (sort_buf= (MDL_request **)my_malloc(key_memory_MDL_context_acquire_locks,
+                                             req_count * sizeof(MDL_request*),
+                                             MYF(MY_WME))))
+    return true;
+
+  for (p_req= sort_buf; p_req < sort_buf + req_count; p_req++)
+    *p_req= it++;
+
+  my_qsort(sort_buf, req_count, sizeof(MDL_request*),
+           mdl_request_ptr_cmp);
+
+  for (p_req= sort_buf; p_req < sort_buf + req_count; p_req++)
+  {
+    if (upgrade_shared_lock((*p_req)->ticket, new_type, lock_wait_timeout))
+      goto err;
+  }
+  my_free(sort_buf);
+  return false;
+
+err:
+  /*
+    Nothing is released here: upgrade_shared_lock() merges the new ticket
+    into the original one, so the locks upgraded so far keep the new type
+    and rollback_to_savepoint() finds nothing to release.
+  */
+  rollback_to_savepoint(mdl_svp);
+  my_free(sort_buf);
+  return true;
+}
+
 
 /**
   Upgrade a shared metadata lock.
@@ -3885,14 +3930,16 @@ void MDL_context::set_transaction_duration_for_all_locks()
 
   /*
     In the most common case when this function is called list
-    of explicit locks is bigger than two other lists (in fact,
-    list of statement locks is always empty). So we start by
+    of explicit locks is bigger than two other lists. So we start by
     swapping list of explicit and transactional locks and then
     move contents of new list of explicit locks to list of
     locks with transactional duration.
-  */
 
-  DBUG_ASSERT(m_tickets[MDL_STATEMENT].is_empty());
+    The statement locks keep their duration: a DDL statement that makes
+    the connection leave LOCK TABLES (DROP TABLE of the last locked table,
+    for one) may hold statement locks on the tables related to its table
+    by foreign keys, and they are released when it ends.
+  */
 
   m_tickets[MDL_TRANSACTION].swap(m_tickets[MDL_EXPLICIT]);
 
