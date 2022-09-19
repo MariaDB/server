@@ -1,3 +1,9 @@
+drop table if exists t1,t2;
+create table t2 (
+a int unique, c int unique);
+create table t3 (
+a int unique, c int unique, d int unique,
+r int references t3(d), index (c, d));
 create table t1 (
 a int not null references t2,
 b int not null constraint t2_c references t2 (c),
@@ -11,7 +17,11 @@ foreign key (a,b) references t3 (c,d) on delete set default,
 foreign key (a,b) references t3 (c,d) on update set null);
 create index a on t1 (a);
 create unique index b on t1 (a,b);
-drop table t1;
+drop tables t2;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+drop tables t3;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (2)
+drop tables t1, t2, t3;
 # End of 4.1 tests
 #
 # Bug#44987 DELETE IGNORE and FK constraint
@@ -133,6 +143,1343 @@ DROP TABLE t1, p;
 CREATE DATABASE x;
 USE x;
 CREATE TABLE t (i INT, j INT, CONSTRAINT fk2 FOREIGN KEY(i) REFERENCES p (i)) ENGINE=InnoDB;
-ERROR HY000: Can't create table `x`.`t` (errno: 150 "Foreign key constraint is incorrectly formed")
+ERROR 42S02: Table 'x.p' doesn't exist
 DROP DATABASE x;
 USE test;
+#
+# MDEV-16417 Store Foreign Key metadata outside of InnoDB
+#
+call mtr.add_suppression("has or is referenced in foreign key");
+set default_storage_engine= innodb;
+# Check create table
+create or replace table t1 (id int primary key);
+create or replace table t2 (id int primary key, foreign key (id) references t1(id));
+select * from t1, t2;
+id	id
+check tables t1, t2;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 foreign keys
+test.t2	check	status	OK
+flush tables t1, t2;
+check tables t1, t2;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 foreign keys
+test.t2	check	status	OK
+drop table t2, t1;
+create table t1 (id int primary key);
+create table t2 (id int references t1(id)) select id from t1;
+check tables t1, t2;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 foreign keys
+test.t2	check	status	OK
+flush tables;
+check tables t1, t2;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 foreign keys
+test.t2	check	status	OK
+drop table t2, t1;
+create database Test_MariaDB;
+create table Test_MariaDB.T1(id int primary key);
+create table t2(id int primary key, f1 int references Test_MariaDB.T1(id));
+select * from Test_MariaDB.T1;
+id
+check table Test_MariaDB.T1;
+Table	Op	Msg_type	Msg_text
+Test_MariaDB.T1	check	Note	Found 1 referenced keys
+Test_MariaDB.T1	check	status	OK
+drop table t2;
+check table Test_MariaDB.T1;
+Table	Op	Msg_type	Msg_text
+Test_MariaDB.T1	check	status	OK
+flush tables;
+check table Test_MariaDB.T1;
+Table	Op	Msg_type	Msg_text
+Test_MariaDB.T1	check	status	OK
+drop table Test_MariaDB.T1;
+drop database Test_MariaDB;
+# Check rename column, lock tables
+create or replace table t1 (id int primary key);
+create or replace table t2 (id int primary key);
+create or replace table t3 (id int primary key);
+create or replace table ch1 (
+id int, id2 int,
+foreign key (id) references t1 (id),
+foreign key (id2) references t2 (id),
+foreign key (id) references t3 (id));
+select * from t1, t2, t3;
+id	id	id
+connect con1, localhost, root;
+lock tables t3 read;
+connection default;
+set @saved_lock_wait_timeout= @@lock_wait_timeout;
+set lock_wait_timeout= 1;
+alter table ch1 change id2 xid2 int;
+alter table ch1 change id xid int;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+set lock_wait_timeout= @saved_lock_wait_timeout;
+connection con1;
+unlock tables;
+disconnect con1;
+connection default;
+alter table ch1 change id xid int;
+select * from ch1;
+xid	xid2
+check tables t1, t2, t3;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 referenced keys
+test.t2	check	status	OK
+test.t3	check	Note	Found 1 referenced keys
+test.t3	check	status	OK
+flush tables t1, t2, t3;
+check tables t1, t2, t3;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 referenced keys
+test.t2	check	status	OK
+test.t3	check	Note	Found 1 referenced keys
+test.t3	check	status	OK
+drop tables ch1, t2, t1, t3;
+# Rename column on referenced table
+create or replace table t1 (id int primary key);
+create or replace table t2 (id int references t1, id2 int references t1(id));
+select * from t2;
+id	id2
+alter table t1 change id xid int;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` int(11) DEFAULT NULL,
+  `id2` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  KEY `id2` (`id2`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `t1` (`xid`),
+  CONSTRAINT `2` FOREIGN KEY (`id2`) REFERENCES `t1` (`xid`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+select * from t1;
+xid
+check table t2;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 2 foreign keys
+test.t2	check	status	OK
+flush table t2;
+check table t2;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 2 foreign keys
+test.t2	check	status	OK
+alter table t1 rename column xid to yid;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` int(11) DEFAULT NULL,
+  `id2` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  KEY `id2` (`id2`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `t1` (`yid`),
+  CONSTRAINT `2` FOREIGN KEY (`id2`) REFERENCES `t1` (`yid`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+select * from t1;
+yid
+check table t2;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 2 foreign keys
+test.t2	check	status	OK
+flush table t2;
+check table t2;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 2 foreign keys
+test.t2	check	status	OK
+drop tables t2, t1;
+# Check rename table
+create or replace table t1 (id int primary key);
+create or replace table t2 (id int references t1);
+select * from t2, t1;
+id	id
+rename table t2 to t3;
+create table t2 (x int);
+check table t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+flush tables t1;
+check table t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+drop tables t3, t1, t2;
+create or replace table t1 (id int primary key);
+create or replace table t2 (id int primary key);
+create or replace table t3 (id int primary key);
+select * from t1, t2, t3;
+id	id	id
+create or replace table t4 (
+id int primary key, id2 int references t4(id),
+foreign key (id) references t1 (id),
+foreign key (id2) references t2 (id),
+foreign key (id) references t3 (id));
+select * from t4;
+id	id2
+rename table t4 to xt4;
+check tables t1, t2, t3;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 referenced keys
+test.t2	check	status	OK
+test.t3	check	Note	Found 1 referenced keys
+test.t3	check	status	OK
+flush tables t1, t2, t3;
+check tables t1, t2, t3;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 referenced keys
+test.t2	check	status	OK
+test.t3	check	Note	Found 1 referenced keys
+test.t3	check	status	OK
+alter table xt4 rename to yt4, algorithm=inplace;
+select * from t1, t2, t3;
+id	id	id
+check tables t1, t2, t3;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 referenced keys
+test.t2	check	status	OK
+test.t3	check	Note	Found 1 referenced keys
+test.t3	check	status	OK
+flush tables t1, t2, t3;
+check tables t1, t2, t3;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 referenced keys
+test.t2	check	status	OK
+test.t3	check	Note	Found 1 referenced keys
+test.t3	check	status	OK
+alter table yt4 rename to zt4, algorithm=copy;
+select * from t1, t2, t3;
+id	id	id
+show create table zt4;
+Table	Create Table
+zt4	CREATE TABLE `zt4` (
+  `id` int(11) NOT NULL,
+  `id2` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `id2` (`id2`),
+  CONSTRAINT `1` FOREIGN KEY (`id2`) REFERENCES `zt4` (`id`),
+  CONSTRAINT `2` FOREIGN KEY (`id`) REFERENCES `t1` (`id`),
+  CONSTRAINT `3` FOREIGN KEY (`id2`) REFERENCES `t2` (`id`),
+  CONSTRAINT `4` FOREIGN KEY (`id`) REFERENCES `t3` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check tables t1, t2, t3, zt4;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 referenced keys
+test.t2	check	status	OK
+test.t3	check	Note	Found 1 referenced keys
+test.t3	check	status	OK
+test.zt4	check	Note	Found 3 foreign keys
+test.zt4	check	Note	Found 1 self-references
+test.zt4	check	status	OK
+flush tables t1, t2, t3;
+check tables t1, t2, t3;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+test.t2	check	Note	Found 1 referenced keys
+test.t2	check	status	OK
+test.t3	check	Note	Found 1 referenced keys
+test.t3	check	status	OK
+drop tables zt4, t2, t1, t3;
+# Rename of referenced table
+create or replace table t1 (id int primary key);
+create or replace table t2 (id int references t1);
+select * from t2;
+id
+rename table t1 to xt1;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `xt1` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+select * from xt1;
+id
+check tables t2, xt1;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 1 foreign keys
+test.t2	check	status	OK
+test.xt1	check	Note	Found 1 referenced keys
+test.xt1	check	status	OK
+flush tables t2, xt1;
+check tables t2, xt1;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 1 foreign keys
+test.t2	check	status	OK
+test.xt1	check	Note	Found 1 referenced keys
+test.xt1	check	status	OK
+alter table xt1 rename to yt1, algorithm=inplace;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `yt1` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+select * from yt1;
+id
+check tables t2, yt1;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 1 foreign keys
+test.t2	check	status	OK
+test.yt1	check	Note	Found 1 referenced keys
+test.yt1	check	status	OK
+flush tables t2, yt1;
+check tables t2, yt1;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 1 foreign keys
+test.t2	check	status	OK
+test.yt1	check	Note	Found 1 referenced keys
+test.yt1	check	status	OK
+alter table yt1 rename to t1, algorithm=copy;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `t1` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+select * from t1;
+id
+check tables t2, t1;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 1 foreign keys
+test.t2	check	status	OK
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+flush tables t2, t1;
+check tables t2, t1;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 1 foreign keys
+test.t2	check	status	OK
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	status	OK
+drop tables t2, t1;
+# Check drop table
+create or replace table t1 (id int primary key);
+create or replace table ch1 (id int, foreign key (id) references t1 (id));
+select * from t1;
+id
+select * from ch1;
+id
+drop table t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+drop tables ch1, t1;
+# Check drop database
+create or replace table t1 (id int primary key);
+select * from t1;
+id
+create or replace database test2;
+create or replace database test3;
+create or replace database test4;
+use test2;
+create or replace table ch1 (
+id int, id2 int,
+foreign key (id) references test.t1 (id));
+select * from ch1;
+id	id2
+use test3;
+create or replace table par2 (
+id int primary key);
+use test4;
+create or replace table par3 (
+id int primary key);
+create or replace table ch3 (
+id int, id2 int,
+foreign key (id) references par3 (id));
+select * from par3;
+id
+select * from ch3;
+id	id2
+use test;
+create or replace table ch2 (
+id int, id2 int,
+foreign key (id) references test3.par2 (id));
+drop database test2;
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+flush tables t1;
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+drop tables t1;
+drop database test3;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+drop table ch2;
+drop database test3;
+drop database test4;
+# Check add foreign key
+create or replace table t1(fld1 int not null primary key);
+create or replace table t2(fld1 int not null, fld2 int as (fld1) virtual);
+insert into t1 values(1);
+insert into t2 values(1, default);
+set foreign_key_checks= 0;
+alter table t2 add index(fld2), add foreign key (fld1) references t1(fld1)
+on update cascade, algorithm=inplace;
+set foreign_key_checks= 1;
+update t1 set fld1= 2;
+select fld2 from t2;
+fld2
+2
+select * from t2;
+fld1	fld2
+2	2
+drop table t2, t1;
+# Check drop column, drop foreign key
+create or replace table t1 (id int primary key, a int);
+create or replace table t2 (id int, a int, foreign key fk (id) references t1 (id));
+alter table t1 drop id;
+ERROR HY000: Missing index for constraint 't2.fk' in the referenced table 't1'
+alter table t2 drop id;
+ERROR 42000: Incorrect foreign key definition for 'id': foreign field not found
+alter table t2 drop foreign key fk, drop index fk;
+drop tables t1, t2;
+# Check drop index
+create or replace table t1 (id int primary key, a int unique key, b int unique key) engine innodb;
+create or replace table t2 (id int, a int, foreign key fk (id) references t1 (id)) engine innodb;
+drop index fk on t2;
+ERROR HY000: Missing index for constraint 'fk' in the foreign table 't2'
+drop index `primary` on t1;
+ERROR HY000: Missing index for constraint 't2.fk' in the referenced table 't1'
+create or replace table t2 (
+id int primary key, a int unique, b int unique, foreign key fk (b) references t1 (b)) engine innodb;
+drop index `primary` on t1;
+drop index `a` on t1;
+drop index `b` on t1;
+ERROR HY000: Missing index for constraint 't2.fk' in the referenced table 't1'
+drop index `primary` on t2;
+drop index `a` on t2;
+drop index `b` on t2;
+ERROR HY000: Missing index for constraint 'fk' in the foreign table 't2'
+drop tables t2, t1;
+# Check multiple foreign keys having one index and
+# multiple foreign keys referencing one index.
+create table t1 (
+id int primary key,
+a int unique key,
+b int unique key) engine innodb;
+create table t2 (
+id int primary key, a int unique, b int,
+foreign key fk1 (b) references t1 (id),
+foreign key fk2 (b) references t1 (b),
+foreign key fk3 (b) references t1 (b)) engine innodb;
+drop index `primary` on t2;
+drop index `a` on t2;
+drop index `fk3` on t2;
+ERROR HY000: Missing index for constraint 'fk1' in the foreign table 't2'
+alter table t2 drop foreign key fk3;
+drop index `fk3` on t2;
+ERROR HY000: Missing index for constraint 'fk1' in the foreign table 't2'
+alter table t2 drop foreign key fk1;
+drop index `fk3` on t2;
+ERROR HY000: Missing index for constraint 'fk2' in the foreign table 't2'
+drop index `b` on t1;
+ERROR HY000: Missing index for constraint 't2.fk2' in the referenced table 't1'
+alter table t2 drop foreign key fk2;
+drop index `fk3` on t2;
+drop index `b` on t1;
+drop tables t2, t1;
+# Check dropping the FK index when a new index usable by the FK is added
+create table t1 (id int primary key) engine innodb;
+create table t2 (id int, foreign key fk (id) references t1 (id)) engine innodb;
+alter table t2 drop index fk;
+ERROR HY000: Missing index for constraint 'fk' in the foreign table 't2'
+alter table t2 drop index fk, add index i1 (id), add unique i2 (id);
+alter table t2 drop index i1;
+alter table t2 drop index i2;
+ERROR HY000: Missing index for constraint 'fk' in the foreign table 't2'
+alter table t2 drop index i2, add index i1 (id), add unique i2 (id);
+alter table t2 drop index i2;
+alter table t2 drop index i1;
+ERROR HY000: Missing index for constraint 'fk' in the foreign table 't2'
+# Check drop index and drop FK
+alter table t2 drop index i1, drop foreign key fk;
+drop tables t2, t1;
+create table t1 (a int, b int, key (a, b)) engine innodb;
+create table t2 (id int, a int, b int) engine innodb;
+alter table t2 add foreign key fk (a, b) references t1 (a, b),
+add unique i1 (a), add primary key (id);
+alter table t2 drop index fk;
+ERROR HY000: Missing index for constraint 'fk' in the foreign table 't2'
+alter table t2 drop index i1;
+alter table t2 drop primary key;
+alter table t2 drop index fk, drop foreign key fk;
+drop tables t2, t1;
+# Check no parent index, check printing referenced index
+create table t1 (id int primary key, b int unique) engine innodb;
+create table t2 (
+a int, b int, c int,
+index idx1 (b),
+foreign key fk (a) references t1 (id),
+foreign key fk2 (b) references t1 (b),
+foreign key self (c) references t2 (b)) engine innodb;
+alter table t1 drop primary key;
+ERROR HY000: Missing index for constraint 't2.fk' in the referenced table 't1'
+set foreign_key_checks= 0;
+alter table t1 drop primary key;
+set foreign_key_checks= 1;
+select constraint_name from information_schema.referential_constraints
+where constraint_schema is null;
+constraint_name
+select constraint_name, unique_constraint_name, table_name, referenced_table_name
+from information_schema.referential_constraints where constraint_schema = "test";
+constraint_name	unique_constraint_name	table_name	referenced_table_name
+fk	NULL	t2	t1
+fk2	b	t2	t1
+self	idx1	t2	t2
+Warnings:
+Warning	1822	Missing index for constraint 't2.fk' in the referenced table 't1'
+alter table t1 modify id char(1);
+ERROR HY000: Missing index for constraint 't2.fk' in the referenced table 't1'
+alter table t1 add index (id);
+alter table t1 modify id char(1);
+ERROR HY000: Cannot change column 'id': used in a foreign key constraint 'fk' of table 'test.t2'
+set foreign_key_checks= 0;
+alter table t1 drop index id;
+set foreign_key_checks= 1;
+alter table t2 drop foreign key fk, drop key fk;
+drop tables t2, t1;
+# Check self-references
+create or replace table t1 (id int primary key, id2 int references t1 (id));
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 self-references
+test.t1	check	status	OK
+flush tables t1;
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 self-references
+test.t1	check	status	OK
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int(11) NOT NULL,
+  `id2` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `id2` (`id2`),
+  CONSTRAINT `1` FOREIGN KEY (`id2`) REFERENCES `t1` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+insert into t1 values (1, 2);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`t1`, CONSTRAINT `1` FOREIGN KEY (`id2`) REFERENCES `t1` (`id`))
+insert into t1 values (1, 1);
+alter table t1 change id2 id3 int;
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 self-references
+test.t1	check	status	OK
+flush tables t1;
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 self-references
+test.t1	check	status	OK
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int(11) NOT NULL,
+  `id3` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `id2` (`id3`),
+  CONSTRAINT `1` FOREIGN KEY (`id3`) REFERENCES `t1` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+alter table t1 add foreign key (id3) references t1 (id);
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 2 self-references
+test.t1	check	status	OK
+flush tables t1;
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 2 self-references
+test.t1	check	status	OK
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int(11) NOT NULL,
+  `id3` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `id3` (`id3`),
+  CONSTRAINT `1` FOREIGN KEY (`id3`) REFERENCES `t1` (`id`),
+  CONSTRAINT `2` FOREIGN KEY (`id3`) REFERENCES `t1` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+alter table t1 change id id4 int;
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id4` int(11) NOT NULL,
+  `id3` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id4`),
+  KEY `id3` (`id3`),
+  CONSTRAINT `1` FOREIGN KEY (`id3`) REFERENCES `t1` (`id4`),
+  CONSTRAINT `2` FOREIGN KEY (`id3`) REFERENCES `t1` (`id4`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 2 self-references
+test.t1	check	status	OK
+flush tables t1;
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 2 self-references
+test.t1	check	status	OK
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id4` int(11) NOT NULL,
+  `id3` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id4`),
+  KEY `id3` (`id3`),
+  CONSTRAINT `1` FOREIGN KEY (`id3`) REFERENCES `t1` (`id4`),
+  CONSTRAINT `2` FOREIGN KEY (`id3`) REFERENCES `t1` (`id4`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+alter table t1 drop foreign key `1`;
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 self-references
+test.t1	check	status	OK
+flush tables t1;
+check tables t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 self-references
+test.t1	check	status	OK
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id4` int(11) NOT NULL,
+  `id3` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id4`),
+  KEY `id3` (`id3`),
+  CONSTRAINT `2` FOREIGN KEY (`id3`) REFERENCES `t1` (`id4`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+rename table t1 to t2;
+check tables t2;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 1 self-references
+test.t2	check	status	OK
+flush tables t2;
+check tables t2;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 1 self-references
+test.t2	check	status	OK
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id4` int(11) NOT NULL,
+  `id3` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id4`),
+  KEY `id3` (`id3`),
+  CONSTRAINT `2` FOREIGN KEY (`id3`) REFERENCES `t2` (`id4`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+delete from t2;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`t2`, CONSTRAINT `2` FOREIGN KEY (`id3`) REFERENCES `t2` (`id4`))
+drop table t2;
+set default_storage_engine= default;
+# Prohibit wrong references and fix field name case
+create table t1 (A int unique key, x timestamp references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'x': foreign-referenced fields type mismatch
+create table t1 (A int unique key, x int references t1(b));
+ERROR HY000: Missing index for constraint 't1.1' in the referenced table 't1'
+create table t1 (A int unique key, x int references t1(a));
+alter table t1 add foreign key(x) references t1(b);
+ERROR HY000: Missing index for constraint 't1.2' in the referenced table 't1'
+alter table t1 add foreign key(x) references t1(a);
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `A` int(11) DEFAULT NULL,
+  `x` int(11) DEFAULT NULL,
+  UNIQUE KEY `A` (`A`),
+  KEY `x` (`x`),
+  CONSTRAINT `1` FOREIGN KEY (`x`) REFERENCES `t1` (`A`),
+  CONSTRAINT `2` FOREIGN KEY (`x`) REFERENCES `t1` (`A`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+create table t2 (AA int, x int references t1(ax));
+ERROR 42000: Incorrect foreign key definition for 'ax': referenced field not found
+create table t2 (AA int, x timestamp references t1(a));
+ERROR 42000: Incorrect foreign key definition for 'x': foreign-referenced fields type mismatch
+create table t2 (AA int, x int references t1(a));
+alter table t2 add foreign key(aa) references t1(b);
+ERROR 42000: Incorrect foreign key definition for 'b': referenced field not found
+alter table t2 add foreign key(aa) references t1(a);
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `AA` int(11) DEFAULT NULL,
+  `x` int(11) DEFAULT NULL,
+  KEY `x` (`x`),
+  KEY `AA` (`AA`),
+  CONSTRAINT `1` FOREIGN KEY (`x`) REFERENCES `t1` (`A`),
+  CONSTRAINT `2` FOREIGN KEY (`AA`) REFERENCES `t1` (`A`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+drop tables t2, t1;
+# Foreign keys and partitioning
+create table t1 (x int primary key) partition by hash(x) partitions 3;
+create table t2 (y int references t1(x));
+ERROR HY000: Partitioned tables do not support FOREIGN KEY
+create table t2 (y int);
+alter table t2 add foreign key (y) references t1 (x);
+ERROR HY000: Partitioned tables do not support FOREIGN KEY
+drop tables t2, t1;
+create table t1 (x int primary key);
+create table t2 (y int references t1(x)) partition by hash(x) partitions 3;
+ERROR HY000: Partitioned tables do not support FOREIGN KEY
+create table t2 (y int) partition by hash(y) partitions 3;
+alter table t2 add foreign key (y) references t1 (x);
+ERROR HY000: Partitioned tables do not support FOREIGN KEY
+create or replace table t2 (y int references t1(x));
+alter table t1 partition by hash(x) partitions 3;
+ERROR HY000: Partitioned tables do not support FOREIGN KEY
+alter table t2 partition by hash(y) partitions 3;
+ERROR HY000: Partitioned tables do not support FOREIGN KEY
+drop tables t2, t1;
+create table t1 (a varchar(255) character set utf8mb4 unique) engine innodb;
+create or replace table t2 (
+a varchar(5) references t1(a)) engine innodb;
+create or replace table t2 (
+a char(5) references t1(a)) engine innodb;
+# Different character set is not allowed
+create or replace table t2 (
+a char(5) character set utf8mb3 references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': foreign-referenced fields type mismatch
+# Different collation is not allowed
+create or replace table t2 (
+a char(5) collate latin1_german2_ci references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': foreign-referenced fields type mismatch
+# Binary and non-binary are prohibited
+create or replace  table t2 (
+a varbinary(255) references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': foreign-referenced fields type mismatch
+drop tables if exists t2, t1;
+# Foreign-referenced types compatibility
+# BLOB or TEXT are prefix indexes, they can not be used in FK
+create table t1 (a blob(255) unique) engine innodb;
+create or replace table t2 (
+a text(5) references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': foreign key by blob or geometry is not supported
+create or replace table t2 (
+a blob(255) references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': foreign key by blob or geometry is not supported
+create or replace table t2 (
+a binary(255) references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': referenced key by blob or geometry is not supported
+drop tables if exists t2, t1;
+Warnings:
+Note	1051	Unknown table 'test.t2'
+# GEOMETRY types are prohibited
+create table t1 (a point unique) engine innodb;
+create or replace table t2 (
+a point references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': foreign key by blob or geometry is not supported
+create or replace table t2 (
+a blob(255) references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': foreign key by blob or geometry is not supported
+create or replace table t2 (
+a binary(255) references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': referenced key by blob or geometry is not supported
+drop tables if exists t2, t1;
+Warnings:
+Note	1051	Unknown table 'test.t2'
+create table t1 (a int(10) unique) engine innodb;
+# Storage length is different (4 vs 1)
+create or replace table t2 (
+a tinyint references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': foreign-referenced fields type mismatch
+# DECIMAL is different type (DATA_FIXBINARY)
+create or replace table t2 (
+a decimal(10) references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': foreign-referenced fields type mismatch
+# Different signs are not allowed
+create or replace table t2 (
+a int unsigned references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'a': foreign-referenced fields type mismatch
+drop tables if exists t2, t1;
+Warnings:
+Note	1051	Unknown table 'test.t2'
+# DATE and YEAR are DATA_INT types
+create table t1 (a mediumint unique) engine innodb;
+create or replace table t2 (
+a date references t1(a)) engine innodb;
+drop tables if exists t2, t1;
+create table t1 (a tinyint unsigned unique) engine innodb;
+create or replace table t2 (
+a year references t1(a)) engine innodb;
+drop tables if exists t2, t1;
+# This is all compatible binary types in terms of InnoDB
+create table t1 (a binary(10) unique) engine innodb;
+create or replace table t2 (
+a varbinary(5) references t1(a)) engine innodb;
+create or replace table t2 (
+a decimal(7) references t1(a)) engine innodb;
+create or replace table t2 (
+a uuid references t1(a)) engine innodb;
+create or replace table t2 (
+a inet6 references t1(a)) engine innodb;
+create or replace table t2 (
+a timestamp references t1(a)) engine innodb;
+create or replace table t2 (
+a datetime references t1(a)) engine innodb;
+create or replace table t2 (
+a time references t1(a)) engine innodb;
+drop tables if exists t2, t1;
+# All the above for self-refs
+create table t1 (
+a varchar(254) unique,
+b varchar(6) references t1(a),
+c char(6) references t1(a)) engine innodb;
+# Different collation is not allowed
+create or replace table t1 (
+a varchar(254) unique,
+b char(6) collate latin1_german2_ci references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'b': foreign-referenced fields type mismatch
+# Binary and non-binary are prohibited
+create or replace table t1 (
+a varchar(254) unique,
+b varbinary(254) references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'b': foreign-referenced fields type mismatch
+# BLOB or TEXT are prefix indexes, they can not be used in FK
+create or replace table t1 (
+a blob(254) unique,
+b varbinary(6) references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'b': referenced key by blob or geometry is not supported
+# GEOMETRY types are prohibited
+create or replace table t1 (
+a point unique,
+b binary(6) references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'b': referenced key by blob or geometry is not supported
+# Storage length is different (4 vs 1)
+create or replace table t1 (
+a int unique,
+b tinyint references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'b': foreign-referenced fields type mismatch
+# DECIMAL is different type (DATA_FIXBINARY)
+create or replace table t1 (
+a int unique,
+b decimal(10) references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'b': foreign-referenced fields type mismatch
+# Different signs are not allowed
+create or replace table t1 (
+a int unique,
+b int unsigned references t1(a)) engine innodb;
+ERROR 42000: Incorrect foreign key definition for 'b': foreign-referenced fields type mismatch
+# DATE and YEAR are DATA_INT types
+create or replace table t1 (
+a mediumint unique,
+b date references t1(a)) engine innodb;
+create or replace table t1 (
+a tinyint unsigned unique,
+b year references t1(a)) engine innodb;
+drop table if exists t1;
+# This is all compatible binary types in terms of InnoDB
+create or replace table t1 (
+a binary(10) unique,
+b varbinary(5) references t1(a),
+c decimal(7) references t1(a),
+d uuid references t1(a),
+e inet6 references t1(a),
+f timestamp references t1(a),
+g datetime references t1(a),
+h time references t1(a)) engine innodb;
+drop tables if exists t2, t1;
+Warnings:
+Note	1051	Unknown table 'test.t2'
+# DROP FOREIGN KEY removes the hint of the altered table only
+create table p (id int primary key) engine innodb;
+create table c1 (id int, foreign key (id) references p (id)) engine innodb;
+create table c2 (id int, foreign key (id) references p (id)) engine innodb;
+alter table c2 drop foreign key `1`;
+drop table c2;
+flush tables;
+drop table p;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+drop table c1, p;
+# ADD FOREIGN KEY IF NOT EXISTS without a name compares all columns
+create table p (x int, y int, z int, unique (x, y), unique (x, z)) engine innodb;
+create table c (a int, b int, c int, foreign key (a, b) references p (x, y)) engine innodb;
+alter table c add foreign key if not exists (a, c) references p (x, z);
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `a` int(11) DEFAULT NULL,
+  `b` int(11) DEFAULT NULL,
+  `c` int(11) DEFAULT NULL,
+  KEY `a` (`a`,`b`),
+  KEY `a_2` (`a`,`c`),
+  CONSTRAINT `1` FOREIGN KEY (`a`, `b`) REFERENCES `p` (`x`, `y`),
+  CONSTRAINT `2` FOREIGN KEY (`a`, `c`) REFERENCES `p` (`x`, `z`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+alter table c add foreign key if not exists (a, b) references p (x, y);
+Warnings:
+Note	1061	Duplicate key name 'a'
+# A different referential action makes a different foreign key
+alter table c add foreign key if not exists (a, b) references p (x, y) on delete cascade;
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `a` int(11) DEFAULT NULL,
+  `b` int(11) DEFAULT NULL,
+  `c` int(11) DEFAULT NULL,
+  KEY `a_2` (`a`,`c`),
+  KEY `a` (`a`,`b`),
+  CONSTRAINT `1` FOREIGN KEY (`a`, `b`) REFERENCES `p` (`x`, `y`),
+  CONSTRAINT `2` FOREIGN KEY (`a`, `c`) REFERENCES `p` (`x`, `z`),
+  CONSTRAINT `3` FOREIGN KEY (`a`, `b`) REFERENCES `p` (`x`, `y`) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+drop table c, p;
+# RENAME TABLE of several tables
+create table p (id int primary key) engine innodb;
+create table c (id int, foreign key (id) references p (id)) engine innodb;
+create table p_new (id int primary key) engine innodb;
+rename table p to p_old, p_new to p;
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `p_old` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+flush tables;
+check table p_old, p, c;
+Table	Op	Msg_type	Msg_text
+test.p_old	check	Note	Found 1 referenced keys
+test.p_old	check	status	OK
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+drop table p_old;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+drop table p;
+# A failed RENAME TABLE restores the foreign keys
+create table x (a int);
+rename table p_old to p2, c to x;
+ERROR 42S01: Table 'x' already exists
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `p_old` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+flush tables;
+check table p_old, c;
+Table	Op	Msg_type	Msg_text
+test.p_old	check	Note	Found 1 referenced keys
+test.p_old	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+drop table x, c, p_old;
+# The referenced table is moved to another database
+create database test2;
+create table p (id int primary key) engine innodb;
+create table c (id int, foreign key (id) references p (id)) engine innodb;
+rename table p to test2.p;
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `test2`.`p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check table test2.p, c;
+Table	Op	Msg_type	Msg_text
+test2.p	check	Note	Found 1 referenced keys
+test2.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+alter table test2.p rename to test.p;
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+alter table c rename to test2.c;
+flush tables;
+check table p, test2.c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test2.c	check	Note	Found 1 foreign keys
+test2.c	check	status	OK
+drop table p;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+drop table test2.c, p;
+drop database test2;
+# The constraint name does not depend on the table name
+create table p (id int primary key) engine innodb;
+create table c (id int, constraint c_ibfk_1 foreign key (id) references p (id)) engine innodb;
+rename table c to d;
+show create table d;
+Table	Create Table
+d	CREATE TABLE `d` (
+  `id` int(11) DEFAULT NULL,
+  KEY `c_ibfk_1` (`id`),
+  CONSTRAINT `c_ibfk_1` FOREIGN KEY (`id`) REFERENCES `p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+alter table d rename to e;
+show create table e;
+Table	Create Table
+e	CREATE TABLE `e` (
+  `id` int(11) DEFAULT NULL,
+  KEY `c_ibfk_1` (`id`),
+  CONSTRAINT `c_ibfk_1` FOREIGN KEY (`id`) REFERENCES `p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check table p, e;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.e	check	Note	Found 1 foreign keys
+test.e	check	status	OK
+alter table e drop foreign key c_ibfk_1;
+check table p;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+drop table p;
+drop table e;
+# Foreign key columns swap their names
+create table p (x int, y int, unique (x, y)) engine innodb;
+create table c (a int, b int, foreign key (a, b) references p (x, y)) engine innodb;
+alter table c change a b int, change b a int;
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `b` int(11) DEFAULT NULL,
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`b`,`a`),
+  CONSTRAINT `1` FOREIGN KEY (`b`, `a`) REFERENCES `p` (`x`, `y`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check table p, c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+alter table p change x y int, change y x int;
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `b` int(11) DEFAULT NULL,
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`b`,`a`),
+  CONSTRAINT `1` FOREIGN KEY (`b`, `a`) REFERENCES `p` (`y`, `x`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+flush tables;
+check table p, c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+drop table c, p;
+create table t1 (a int, b int, unique (b), foreign key (a) references t1 (b)) engine innodb;
+alter table t1 change a b int, change b a int;
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `b` int(11) DEFAULT NULL,
+  `a` int(11) DEFAULT NULL,
+  UNIQUE KEY `b` (`a`),
+  KEY `a` (`b`),
+  CONSTRAINT `1` FOREIGN KEY (`b`) REFERENCES `t1` (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check table t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 self-references
+test.t1	check	status	OK
+drop table t1;
+# ALGORITHM=COPY checks the referenced side of a self-reference
+create table t1 (a int, b int, unique (b), foreign key (a) references t1 (b)) engine innodb;
+alter table t1 change b c int, algorithm=copy;
+ERROR 0A000: ALGORITHM=COPY is not supported. Reason: Columns participating in a foreign key are renamed. Try ALGORITHM=INPLACE
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) DEFAULT NULL,
+  `b` int(11) DEFAULT NULL,
+  UNIQUE KEY `b` (`b`),
+  KEY `a` (`a`),
+  CONSTRAINT `1` FOREIGN KEY (`a`) REFERENCES `t1` (`b`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check table t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 self-references
+test.t1	check	status	OK
+alter table t1 modify b bigint, algorithm=copy;
+ERROR HY000: Cannot change column 'b': used in a foreign key constraint '1' of table 'test.t1'
+set foreign_key_checks= 0;
+alter table t1 modify b bigint, algorithm=copy;
+ERROR HY000: Cannot change column 'b': used in a foreign key constraint '1' of table 'test.t1'
+alter table t1 drop b, algorithm=copy;
+ERROR HY000: Cannot drop column 'b': needed in a foreign key constraint '1' of table `test`.`t1`
+set foreign_key_checks= 1;
+check table t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 self-references
+test.t1	check	status	OK
+drop table t1;
+create table t1 (id int, pid int, key (id), foreign key (pid) references t1 (id)) engine innodb;
+insert into t1 values (1, null), (1, null), (2, 1);
+alter ignore table t1 add unique (id), algorithm=copy;
+ERROR HY000: Cannot delete rows from table which is parent in a foreign key constraint '1' of table 't1'
+select * from t1 order by id, pid;
+id	pid
+1	NULL
+1	NULL
+2	1
+# ... but not without foreign_key_checks
+set foreign_key_checks= 0;
+alter ignore table t1 add unique (id), algorithm=copy;
+set foreign_key_checks= 1;
+select * from t1 order by id, pid;
+id	pid
+1	NULL
+2	1
+drop table t1;
+# A failed ALTER TABLE restores the referenced table
+create table p (id int primary key) engine innodb;
+create table pp (x int primary key) engine innodb partition by hash (x) partitions 2;
+create table c (id int, y int, key (id), key (y), foreign key (id) references p (id)) engine innodb;
+set foreign_key_checks= 0;
+alter table c change id xid int, add foreign key (y) references pp (x), algorithm=inplace;
+ERROR HY000: Partitioned tables do not support FOREIGN KEY
+set foreign_key_checks= 1;
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `id` int(11) DEFAULT NULL,
+  `y` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  KEY `y` (`y`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check table p, c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+flush tables;
+check table p, c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+drop table p;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+drop table c, p, pp;
+# A temporary table leaves no hint in the referenced table
+create table p (id int primary key) engine myisam;
+create temporary table t (id int references p (id)) engine myisam;
+check table p;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+drop temporary table t;
+flush tables;
+check table p;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+drop table p;
+# ALTER TABLE ... RENAME with ALGORITHM=COPY keeps the self-reference
+create table t1 (id int primary key, pid int, foreign key (pid) references t1 (id)) engine innodb;
+alter table t1 rename to t2, algorithm=copy;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` int(11) NOT NULL,
+  `pid` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `pid` (`pid`),
+  CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `t2` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check table t2;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 1 self-references
+test.t2	check	status	OK
+create database test2;
+alter table t2 rename to test2.t2, algorithm=copy;
+show create table test2.t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` int(11) NOT NULL,
+  `pid` int(11) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `pid` (`pid`),
+  CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `t2` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+flush tables;
+check table test2.t2;
+Table	Op	Msg_type	Msg_text
+test2.t2	check	Note	Found 1 self-references
+test2.t2	check	status	OK
+drop database test2;
+# A foreign key column cannot be renamed with ALGORITHM=COPY
+create table p (id int primary key) engine innodb;
+create table c (a int, foreign key (a) references p (id)) engine innodb;
+alter table c change a b int, algorithm=copy;
+ERROR 0A000: ALGORITHM=COPY is not supported. Reason: Columns participating in a foreign key are renamed. Try ALGORITHM=INPLACE
+alter table p rename column id to pid, algorithm=copy;
+ERROR 0A000: ALGORITHM=COPY is not supported. Reason: Columns participating in a foreign key are renamed. Try ALGORITHM=INPLACE
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`),
+  CONSTRAINT `1` FOREIGN KEY (`a`) REFERENCES `p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check table p, c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+alter table c rename column a to b;
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `b` int(11) DEFAULT NULL,
+  KEY `a` (`b`),
+  CONSTRAINT `1` FOREIGN KEY (`b`) REFERENCES `p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+flush tables;
+check table p, c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+drop table c, p;
+# CREATE TABLE ... LIKE keeps the foreign keys of the source share intact
+create table p (id int primary key) engine innodb;
+create table c (id int, key (id), foreign key (id) references p (id)) engine innodb;
+create table t3 like c;
+flush tables;
+check table p;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 2 referenced keys
+test.p	check	status	OK
+rename table p to p2;
+flush tables;
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `p2` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+show create table t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `p2` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+drop table t3, c, p2;
+# ... also when the source is the referenced table
+create table c (id int primary key, pid int, foreign key (pid) references c (id)) engine innodb;
+create table t3 like c;
+drop table c;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+drop table t3, c;
+create table c (id int primary key) engine innodb;
+create table t (id int, foreign key (id) references c (id)) engine innodb;
+create or replace table t like c;
+drop table c;
+drop table t;
+# ... and the referenced index is checked for the new table
+create table p (id int, key (id)) engine innodb;
+create table c (id int, key (id), foreign key (id) references p (id)) engine innodb;
+set foreign_key_checks= 0;
+alter table p drop key id;
+set foreign_key_checks= 1;
+create table t3 like c;
+ERROR HY000: Missing index for constraint 't3.1' in the referenced table 'p'
+set foreign_key_checks= 0;
+drop table c, p;
+set foreign_key_checks= 1;
+# Atomic CREATE OR REPLACE of a foreign table
+create table t1 (id int primary key) engine innodb;
+create table t3 (id int primary key) engine innodb;
+create table t2 (id int, foreign key (id) references t1 (id)) engine innodb;
+create or replace table t2 (id int, foreign key (id) references t3 (id)) engine innodb;
+flush tables;
+drop table t1;
+create table t1 (id int primary key) engine innodb;
+create or replace table t2 (id int, foreign key (id) references t1 (id)) engine innodb;
+flush tables;
+drop table t3;
+# Failed replace keeps the hints of the old table
+insert into t1 values (1);
+create or replace table t2 (id int primary key, foreign key (id) references t1 (id))
+engine innodb select 1 as id union all select 1;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+drop table t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+flush tables;
+drop table t1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+# CREATE OR REPLACE ... SELECT without foreign keys
+create or replace table t2 (id int) engine innodb select 1 as id;
+drop table t1;
+drop table t2;
+# RENAME TABLE of a foreign table when the referenced table is missing
+set foreign_key_checks= 0;
+create table t2 (id int, foreign key (id) references t1 (id)) engine innodb;
+set foreign_key_checks= 1;
+rename table t2 to t3;
+show create table t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `t1` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+alter table t3 rename to t2;
+flush tables;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `t1` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+insert into t2 values (1);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`t2`, CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `t1` (`id`))
+# The referenced table is dropped under foreign_key_checks=0
+create table p (id int primary key) engine innodb;
+create table c (id int, foreign key (id) references p (id)) engine innodb;
+set foreign_key_checks= 0;
+drop table p;
+set foreign_key_checks= 1;
+rename table c to d, t2 to t3;
+show create table d;
+Table	Create Table
+d	CREATE TABLE `d` (
+  `id` int(11) DEFAULT NULL,
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+drop table d, t3;

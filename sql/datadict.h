@@ -57,6 +57,7 @@ enum extra2_frm_value_type
   EXTRA2_APPLICATION_TIME_PERIOD=3,
   EXTRA2_PERIOD_FOR_SYSTEM_TIME=4,
   EXTRA2_INDEX_FLAGS=5,
+  EXTRA2_FOREIGN_KEY_INFO=6,
 
 #define EXTRA2_ENGINE_IMPORTANT 128
 
@@ -177,6 +178,7 @@ struct Extra2_values
   LEX_CUSTRING application_period;
   LEX_CUSTRING field_data_type_info;
   LEX_CUSTRING without_overlaps;
+  LEX_CUSTRING foreign_key_info;
   LEX_CUSTRING index_flags;
 
   /* Segment size from the frm header, set by read() */
@@ -235,6 +237,7 @@ struct Extra2_info: public Extra2_values
       store_size(application_period) +
       store_size(field_data_type_info) +
       store_size(without_overlaps) +
+      store_size(foreign_key_info) +
       store_size(index_flags);
     for (size_t i= 0; i < unknown.elements(); i++)
       size+= store_size(unknown.at(i).value);
@@ -257,6 +260,9 @@ struct Extra2_info: public Extra2_values
 #endif
 };
 
+class Table_name;
+bool fk_install_shadow_frm(THD *thd, Table_name old_name, Table_name new_name);
+void fk_drop_shadow_frm(THD *thd, Table_name table);
 
 /*
   Take extra care when using dd_frm_type() - it only checks the .frm file,
