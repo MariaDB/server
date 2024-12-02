@@ -25,6 +25,7 @@
 #include "my_decimal.h"                         /* my_decimal */
 #include "mysql_com.h"                     /* SERVER_VERSION_LENGTH */
 #include "my_counter.h"
+#include "my_atomic_wrapper.h"
 #include "mysql/psi/mysql_file.h"          /* MYSQL_FILE */
 #include "mysql/psi/mysql_socket.h"        /* MYSQL_SOCKET */
 #include "sql_list.h"                      /* I_List */
@@ -178,6 +179,18 @@ extern char *opt_logname, *opt_slow_logname, *opt_bin_logname,
             *opt_relay_logname;
 extern char *opt_binlog_index_name;
 extern my_bool opt_binlog_legacy_event_pos;
+
+extern ulonglong log_error_file_buffer_size;
+extern uint log_error_file_rotations;
+extern ulonglong log_error_file_rotate_size;
+/*
+  Buffered error log writer, set when log_error_file_buffer_size > 0.
+  Read and changed under LOCK_error_log, except in the fatal signal
+  handler, which takes it without the lock.
+*/
+extern Atomic_relaxed<LOGGER_HANDLE*> error_logger;
+extern void free_error_log_buffer();
+extern void close_error_logger();
 
 /* System Versioning begin */
 enum vers_system_time_t

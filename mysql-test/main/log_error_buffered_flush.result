@@ -1,0 +1,12 @@
+call mtr.add_suppression("Access denied for user");
+SET @old_log_warnings= @@global.log_warnings;
+SET GLOBAL log_warnings= 2;
+connection default;
+FLUSH ERROR LOGS;
+connection default;
+SET GLOBAL log_warnings= @old_log_warnings;
+FOUND 1 /Access denied for user 'user_before_flush'/ in mysqld.1.err.old
+NOT FOUND /Access denied for user 'user_after_flush'/ in mysqld.1.err.old
+NOT FOUND /Access denied for user 'user_before_flush'/ in mysqld.1.err
+FOUND 1 /Access denied for user 'user_after_flush'/ in mysqld.1.err
+# restart
