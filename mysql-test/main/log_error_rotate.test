@@ -1,0 +1,66 @@
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-33763 Buffered error logging for Server error log
+--echo #
+
+# The test uses its own error log, so that the rotation does not change
+# the error log of mtr
+--let $log= $MYSQLTEST_VARDIR/tmp/log_error_rotate.err
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_rotate.err*
+--let $restart_noprint= 2
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=1024 --log-error-file-rotate-size=4096 --log-error-file-rotations=2 --log-warnings=2
+--source include/restart_mysqld.inc
+
+SELECT @@global.log_error_file_buffer_size, @@global.log_error_file_rotate_size, @@global.log_error_file_rotations;
+
+--disable_query_log
+--disable_result_log
+--let $i= 0
+while ($i < 120)
+{
+  --error ER_ACCESS_DENIED_ERROR
+  --connect (con_bad_$i,localhost,no_such_user_$i,wrong_password,test)
+  --inc $i
+  # The file that FLUSH ERROR LOGS opens again is rotated like the others
+  if ($i == 60)
+  {
+    FLUSH ERROR LOGS;
+  }
+}
+--enable_result_log
+--enable_query_log
+--connection default
+
+--echo # Shutdown writes the buffered messages
+--source include/shutdown_mysqld.inc
+
+--echo # The rotation keeps the newest messages, each once and in order
+--let LOG_FILE= $log
+--perl
+my $log= $ENV{LOG_FILE};
+my @seen;
+for my $f ("$log.2", "$log.1", $log) {
+  open(my $fh, '<', $f) or next;
+  while (<$fh>) {
+    push @seen, $1 if /Access denied for user 'no_such_user_(\d+)'/;
+  }
+  close($fh);
+}
+my $in_order= @seen > 0 ? 1 : 0;
+for my $k (1 .. $#seen) {
+  $in_order= 0 if $seen[$k] != $seen[$k - 1] + 1;
+}
+print "rotated files: .1 ", (-f "$log.1" ? 1 : 0), ", .2 ",
+      (-f "$log.2" ? 1 : 0), ", .3 ", (-f "$log.3" ? 1 : 0), "\n";
+print "the last message is no_such_user_119: ",
+      (@seen && $seen[-1] == 119 ? 1 : 0), "\n";
+print "messages are in order, with no gap and no duplicate: $in_order\n";
+print "more messages than one file holds: ", (@seen > 60 ? 1 : 0), "\n";
+EOF
+
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_rotate.err*
+--let $restart_parameters=
+--source include/start_mysqld.inc
+
+--echo # End of 13.3 tests

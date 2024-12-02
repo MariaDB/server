@@ -1,0 +1,2 @@
+--log-error-file-buffer-size=1024
+--log-warnings=11

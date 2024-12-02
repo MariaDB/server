@@ -166,6 +166,14 @@ extern "C" sig_handler handle_fatal_signal(int sig)
   */
 #endif
 
+  /*
+    Write the buffered error log messages before the crash report, and
+    make later messages go to stderr directly. The handle is not freed:
+    another thread can still be using it.
+  */
+  if (LOGGER_HANDLE *log= error_logger.exchange(nullptr))
+    logger_write_buffer_on_crash(log);
+
   if (segfaulted)
   {
     my_safe_printf_stderr("Fatal " SIGNAL_FMT " while backtracing\n", sig);

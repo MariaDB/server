@@ -1,0 +1,84 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-33763 Buffered error logging for Server error log
+--echo #
+
+# A crash report is written to the current error log after the error log
+# was rotated with buffered error logging. Buffered messages are written
+# to the error log before the crash report. The test uses its own error
+# log, so that the rotation does not change the error log of mtr.
+--let $log= $MYSQLTEST_VARDIR/tmp/log_error_rotate_crash.err
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_rotate_crash.err*
+--let $restart_noprint= 2
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=1024 --log-error-file-rotate-size=4096 --log-error-file-rotations=2 --log-warnings=2
+--source include/restart_mysqld.inc
+
+# Write enough messages to rotate the error log
+--disable_query_log
+--disable_result_log
+--let $i= 0
+while ($i < 120)
+{
+  --error ER_ACCESS_DENIED_ERROR
+  --connect (con_bad_$i,localhost,no_such_user_$i,wrong_password,test)
+  --inc $i
+}
+--enable_result_log
+--enable_query_log
+--connection default
+
+--file_exists $log.1
+
+--let PID_FILE= `SELECT @@pid_file`
+# Without a handler of SIGABRT, for example with --debug, the buffered
+# messages are lost
+--let HCHK= $MYSQLTEST_VARDIR/tmp/has_handler.inc
+--perl
+open(my $fh, '<', $ENV{PID_FILE}) or die; my $pid= <$fh>; close($fh); chomp $pid;
+open(my $st, '<', "/proc/$pid/status") or die; my ($cgt)= map { /^SigCgt:\s*(\S+)/ ? $1 : () } <$st>; close($st);
+open(my $o, '>', $ENV{HCHK}) or die; print $o "--let \$has_handler= ", ((hex($cgt) >> 5) & 1), "\n"; close($o);
+EOF
+--source $HCHK
+--remove_file $HCHK
+if (!$has_handler)
+{
+  --remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_rotate_crash.err*
+  --let $restart_parameters=
+  --source include/restart_mysqld.inc
+  --skip Needs a build with the fatal signal handler installed
+}
+--let $_expect_file_name= `select regexp_replace(@@tmpdir, '^.*/','')`
+--let $_expect_file_name= $MYSQLTEST_VARDIR/tmp/$_expect_file_name.expect
+--write_line wait $_expect_file_name
+
+--echo # Crash the server with SIGABRT
+--perl
+open(my $fh, '<', $ENV{PID_FILE}) or die "Cannot open $ENV{PID_FILE}: $!";
+my $pid= <$fh>;
+close($fh);
+chomp($pid);
+kill('ABRT', $pid);
+EOF
+--source include/wait_until_disconnected.inc
+
+--let SEARCH_FILE= $log
+--let SEARCH_PATTERN= \[Warning\] Access denied for user 'no_such_user_119'
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN= got signal 6
+--source include/search_pattern_in_file.inc
+--let LOG_FILE= $log
+--perl
+open(my $fh, '<', $ENV{LOG_FILE}) or die; my @l= <$fh>; close($fh);
+my ($last)= grep { $l[$_] =~ /no_such_user_119'/ } 0 .. $#l;
+my ($crash)= grep { $l[$_] =~ /got signal 6/ } 0 .. $#l;
+print "the buffered messages are before the crash report: ",
+      (defined $last && defined $crash && $last < $crash ? 1 : 0), "\n";
+EOF
+
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_rotate_crash.err*
+--let $restart_parameters=
+--source include/start_mysqld.inc
+
+--echo # End of 13.3 tests

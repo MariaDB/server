@@ -800,6 +800,17 @@ extern FILE *my_fopen(const char *FileName,int Flags,myf MyFlags);
 extern FILE *my_fdopen(File Filedes,const char *name, int Flags,myf MyFlags);
 extern FILE *my_freopen(const char *path, const char *mode, FILE *stream);
 extern int my_fclose(FILE *fd,myf MyFlags);
+
+/*
+  File logger functions for the server error log (mysys/file_logger.c).
+  They are not part of the logger service for plugins.
+*/
+struct logger_handle_st;
+extern void logger_set_std_streams(struct logger_handle_st *log,
+                                   FILE *out, FILE *err);
+extern int logger_reopen(struct logger_handle_st *log);
+extern void logger_write_buffer_on_crash(struct logger_handle_st *log);
+
 extern int my_vfprintf(FILE *stream, const char* format, va_list args)
   ATTRIBUTE_FORMAT(printf, 2, 0);
 extern const char* my_strerror(char *buf, size_t len, int nr);
