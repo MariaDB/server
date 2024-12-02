@@ -1,0 +1,11 @@
+call mtr.add_suppression("Access denied for user");
+call mtr.add_suppression("got signal 6");
+call mtr.add_suppression("Attempting backtrace");
+SET @old_log_warnings= @@global.log_warnings;
+SET GLOBAL log_warnings= 2;
+connection default;
+SET GLOBAL log_warnings= @old_log_warnings;
+# Crash the server with SIGABRT
+FOUND 1 /\[Warning\] Access denied for user 'no_such_user_119'/ in mysqld.1.err
+FOUND 1 /got signal 6/ in mysqld.1.err
+# restart

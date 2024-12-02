@@ -1,0 +1,63 @@
+#
+# FLUSH ERROR LOGS with buffered error logging: buffered messages are
+# written to the old error log file, later messages to the new file.
+#
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+call mtr.add_suppression("Access denied for user");
+
+SET @old_log_warnings= @@global.log_warnings;
+SET GLOBAL log_warnings= 2;
+
+--let $log= $MYSQLTEST_VARDIR/log/mysqld.1.err
+
+--disable_query_log
+--disable_result_log
+--error ER_ACCESS_DENIED_ERROR
+--connect (con_before,localhost,user_before_flush,wrong_password,test)
+--enable_result_log
+--enable_query_log
+--connection default
+
+--move_file $log $log.old
+FLUSH ERROR LOGS;
+
+--disable_query_log
+--disable_result_log
+--error ER_ACCESS_DENIED_ERROR
+--connect (con_after,localhost,user_after_flush,wrong_password,test)
+--enable_result_log
+--enable_query_log
+--connection default
+
+SET GLOBAL log_warnings= @old_log_warnings;
+
+# Shutdown writes the buffered messages
+--source include/shutdown_mysqld.inc
+
+--let SEARCH_FILE= $log.old
+--let SEARCH_PATTERN= Access denied for user 'user_before_flush'
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN= Access denied for user 'user_after_flush'
+--source include/search_pattern_in_file.inc
+
+--let SEARCH_FILE= $log
+--let SEARCH_PATTERN= Access denied for user 'user_before_flush'
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN= Access denied for user 'user_after_flush'
+--source include/search_pattern_in_file.inc
+
+# Put the two files together again for the error log check of mtr
+--let LOG_FILE= $log
+--perl
+my $log= $ENV{LOG_FILE};
+open(my $old, '>>', "$log.old") or die "Cannot open $log.old: $!";
+open(my $new, '<', $log) or die "Cannot open $log: $!";
+print $old $_ while <$new>;
+close($new);
+close($old);
+rename("$log.old", $log) or die "Cannot rename $log.old: $!";
+EOF
+
+--source include/start_mysqld.inc

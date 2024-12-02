@@ -465,6 +465,11 @@ void clear_opt_noacl()
   }
 }
 
+READ_ONLY_SYSVAR ulonglong log_error_file_buffer_size=0;
+READ_ONLY_SYSVAR uint log_error_file_rotations=0;
+READ_ONLY_SYSVAR ulonglong log_error_file_rotate_size=0;
+Atomic_relaxed<LOGGER_HANDLE*> error_logger{nullptr};
+
 my_bool opt_skip_slave_start = 0; ///< If set, slave is not autostarted
 my_bool opt_reckless_slave = 0;
 READ_ONLY_SYSVAR my_bool opt_enable_named_pipe= 0;
@@ -1453,9 +1458,10 @@ void Buffered_log::print()
   case WARNING_LEVEL:
     sql_print_warning("Buffered warning: %s", m_message.c_ptr_safe());
     break;
+  case DEBUG_LEVEL:
   case INFORMATION_LEVEL:
     /*
-      Messages printed as "information" still end up in the mysqld *error* log,
+      Messages printed as "information" or "debug" still end up in the mysqld *error* log,
       but with a [Note] tag instead of an [ERROR] tag.
       While this is probably fine for a human reading the log,
       it is upsetting existing automated scripts used to parse logs,
@@ -2236,6 +2242,9 @@ static void clean_up(bool print_message, bool use_dummy_thd)
   free_error_messages();
   /* Tell main we are ready */
   logger.cleanup_end();
+#ifndef EMBEDDED_LIBRARY
+  close_error_logger();
+#endif
   sys_var_end();
   free_charsets();
   free_list(opt_plugin_load_list_ptr);
@@ -2341,6 +2350,7 @@ static void clean_up_mutexes()
   mysql_mutex_destroy(&LOCK_slave_deadlock_handler);
   mysql_cond_destroy(&COND_slave_deadlock_handler);
 #ifndef EMBEDDED_LIBRARY
+  free_error_log_buffer();
   mysql_mutex_destroy(&LOCK_error_log);
 #endif
   DBUG_VOID_RETURN;
@@ -5300,6 +5310,30 @@ static int init_server_components()
   /* set up the hook before initializing plugins which may use it */
   error_handler_hook= my_message_sql;
   proc_info_hook= set_thd_stage_info;
+
+#ifndef EMBEDDED_LIBRARY
+  /*
+    The buffered writer has its own descriptor of the error log file.
+    stdout and stderr stay open on the same file for direct writes, and
+    are reopened on the new file after each rotation.
+  */
+  if (opt_error_log && log_error_file_buffer_size)
+  {
+    if (LOGGER_HANDLE *log= logger_open(log_error_file,
+                                        log_error_file_rotate_size,
+                                        log_error_file_rotations,
+                                        (size_t) MY_MIN(log_error_file_buffer_size,
+                                                        SIZE_T_MAX)))
+    {
+      logger_set_std_streams(log, stdout, stderr);
+      error_logger= log;
+    }
+    else
+      sql_print_warning("Could not open the error log '%s' for buffered "
+                        "writing (errno: %d). Writing without buffer.",
+                        log_error_file, errno);
+  }
+#endif
 
   /* Set up hook to handle disk full */
   my_sleep_for_space= mariadb_sleep_for_space;
