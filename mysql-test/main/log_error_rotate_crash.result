@@ -1,0 +1,9 @@
+#
+# MDEV-33763 Buffered error logging for Server error log
+#
+connection default;
+# Crash the server with SIGABRT
+FOUND 1 /\[Warning\] Access denied for user 'no_such_user_119'/ in log_error_rotate_crash.err
+FOUND 1 /got signal 6/ in log_error_rotate_crash.err
+the buffered messages are before the crash report: 1
+# End of 13.3 tests
