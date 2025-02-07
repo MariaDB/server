@@ -12449,3 +12449,7 @@ ER_CANT_SET_IN_SUBSTATEMENT
         eng "Cannot set %s within a trigger or stored program"
 ER_REQUIRES_BINLOG_ENGINE
         eng "Using %s requires using binlog_storage_engine"
+ER_TABLE_IN_USE
+        eng "Table %sQ.%sQ is in use."
+ER_GTT_ORPHAN_INSTANCE_DROPPED
+        eng "Orphan global temporary table instance %sQ.%sQ dropped"

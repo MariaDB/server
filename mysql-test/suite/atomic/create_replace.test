@@ -14,10 +14,9 @@ if ($crash_points == "")
 
 let $show_table_t2=1; # All tests are using t2
 
-let $statement_count=4;
+let $statement_count=3;
 let $statements='CREATE OR REPLACE TABLE t2 (new int)',
                 'CREATE OR REPLACE TABLE t2 LIKE const_table',
-                'CREATE OR REPLACE TABLE t2 SELECT * from const_table',
-                'CREATE OR REPLACE TABLE t2 (fail int primary key) select 1 as fail from const_table';
+                'CREATE OR REPLACE TABLE t2 SELECT * from const_table';
 
 --source create_table.inc

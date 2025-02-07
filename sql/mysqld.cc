@@ -2174,6 +2174,7 @@ static void clean_up(bool print_message, bool use_dummy_thd)
   tdc_start_shutdown(use_dummy_thd);
 #ifdef HAVE_REPLICATION
   semi_sync_master_deinit();
+  delete repl_semisync_master;
 #endif
   plugin_shutdown();
   udf_free();

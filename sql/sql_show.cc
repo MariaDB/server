@@ -63,6 +63,7 @@
 #include "debug_sync.h"
 #include "keycaches.h"
 #include "ha_sequence.h"
+#include "temporary_tables.h"   // open_gtt_in_locked_tables_mode()
 #ifdef WITH_PARTITION_STORAGE_ENGINE
 #include "ha_partition.h"
 #endif
@@ -1199,6 +1200,35 @@ public:
 
 */
 
+/**
+  Check if SHOW CREATE TABLE needs an empty open tables state
+
+  Under LOCK TABLES a global temporary table (GTT) definition is never
+  part of the locked tables, as LOCK TABLES only uses the GTT instance.
+  If there is no GTT instance, the definition is shown. Open it with an
+  empty open tables state, like INFORMATION_SCHEMA does, so that it is
+  closed at end of statement.
+
+  All other tables and views are opened in the normal way, so that
+  open_tables() checks that they are locked.
+
+  @return -1  Error
+  @return  0  Use the current open tables state
+  @return  1  Table is a GTT definition that is not locked
+*/
+
+int show_create_needs_own_tables_state(THD *thd, TABLE_LIST *table_list)
+{
+  if (thd->locked_tables_mode != LTM_LOCK_TABLES ||
+      thd->find_tmp_table_share(table_list, TMP_TABLE_LOCAL_OR_GLOBAL) ||
+      find_locked_table(thd->open_tables, table_list->db.str,
+                        table_list->table_name.str))
+    return 0;
+  /* A missing table is reported later by open_tables() */
+  return open_gtt_in_locked_tables_mode(thd, table_list, false);
+}
+
+
 bool
 mysqld_show_create_get_fields(THD *thd, TABLE_LIST *table_list,
                               List<Item> *field_list, String *buffer)
@@ -1230,7 +1260,8 @@ mysqld_show_create_get_fields(THD *thd, TABLE_LIST *table_list,
   {
     /*
       Temporary tables should be opened for SHOW CREATE TABLE, but not
-      for SHOW CREATE VIEW.
+      for SHOW CREATE VIEW. For a global temporary table, show the
+      instance used by this connection if there is one.
     */
     if (thd->open_temporary_tables(table_list))
       goto exit;
@@ -1362,7 +1393,9 @@ mysqld_show_create(THD *thd, TABLE_LIST *table_list)
   char buff[2048];
   String buffer(buff, sizeof(buff), &my_charset_utf8mb4_general_ci);
   List<Item> field_list;
-  bool error= TRUE;
+  Open_tables_backup open_tables_backup;
+  bool error= TRUE, own_tables_state= false;
+  int res;
   DBUG_ENTER("mysqld_show_create");
   DBUG_PRINT("enter",("db: %s  table: %s",table_list->db.str,
                       table_list->table_name.str));
@@ -1375,6 +1408,19 @@ mysqld_show_create(THD *thd, TABLE_LIST *table_list)
 
   TABLE_LIST archive;
 
+  if ((res= show_create_needs_own_tables_state(thd, table_list)) < 0)
+    goto exit;
+
+  if ((own_tables_state= res > 0))
+  {
+    /*
+      res > 0 only for a GTT definition under LOCK TABLES when this
+      connection has no instance of it. The definition can't be locked,
+      so open it with an empty open tables state. Everything else is
+      opened normally and open_tables() checks the locks.
+    */
+    thd->reset_n_backup_open_tables_state(&open_tables_backup);
+  }
   if (mysqld_show_create_get_fields(thd, table_list, &field_list, &buffer))
     goto exit;
 
@@ -1420,6 +1466,8 @@ mysqld_show_create(THD *thd, TABLE_LIST *table_list)
 
 exit:
   close_thread_tables(thd);
+  if (own_tables_state)
+    thd->restore_backup_open_tables_state(&open_tables_backup);
   /* Release any metadata locks taken during SHOW CREATE. */
   thd->mdl_context.rollback_to_savepoint(mdl_savepoint);
   DBUG_RETURN(error);
@@ -2173,6 +2221,15 @@ end_options:
                         hton->table_options);
   append_directory(thd, packet, &DATA_clex_str,  create_info.data_file_name);
   append_directory(thd, packet, &INDEX_clex_str, create_info.index_file_name);
+
+  if (table->s->is_gtt())
+  {
+    LEX_CSTRING on_commit= table->s->on_commit_delete()
+                     ? LEX_CSTRING{STRING_WITH_LEN(" ON COMMIT DELETE ROWS")}
+                     : LEX_CSTRING{STRING_WITH_LEN(" ON COMMIT PRESERVE ROWS")};
+
+    packet->append(on_commit);
+  }
 }
 
 static void append_period(THD *thd, String *packet, const LEX_CSTRING &start,
@@ -2276,8 +2333,12 @@ int show_create_table_ex(THD *thd, TABLE_LIST *table_list, const char *force_db,
         !create_info_arg->or_replace_slave_generated()) ||
        create_info_arg->table_was_deleted))
     packet->append(STRING_WITH_LEN("OR REPLACE "));
-  if (share->tmp_table)
+
+  if (share->is_gtt())
+    packet->append(STRING_WITH_LEN("GLOBAL TEMPORARY "));
+  else if (share->tmp_table)
     packet->append(STRING_WITH_LEN("TEMPORARY "));
+
   packet->append(STRING_WITH_LEN("TABLE "));
   if (create_info_arg && create_info_arg->if_not_exists())
     packet->append(STRING_WITH_LEN("IF NOT EXISTS "));
@@ -5076,9 +5137,12 @@ static void get_table_engine_for_i_s(THD *thd, char *buf, TABLE_LIST *tl,
   if (thd->get_stmt_da()->sql_errno() == ER_UNKNOWN_STORAGE_ENGINE)
   {
     char path[FN_REFLEN];
+    Table_type type;
     build_table_filename(path, sizeof(path) - 1,
                          db->str, table->str, reg_ext, 0);
-    if (dd_frm_type(thd, path, &engine_name, NULL) == TABLE_TYPE_NORMAL)
+
+    type= dd_frm_type(thd, path, &engine_name, NULL);
+    if (type == TABLE_TYPE_NORMAL || type == TABLE_TYPE_GLOBAL_TEMPORARY)
       tl->option= engine_name.str;
   }
 }
@@ -5327,19 +5391,24 @@ static int fill_schema_table_names(THD *thd, TABLE_LIST *tables,
   {
     CHARSET_INFO *cs= system_charset_info;
     handlerton *hton;
-    bool is_sequence;
+    Table_type type;
+    LEX_CSTRING table_type;
 
-    if (ha_table_exists(thd, db_name, table_name, NULL, &hton, &is_sequence, 0))
+    if ((type= ha_table_exists(thd, db_name, table_name, NULL, &hton, 0)))
     {
-      if (hton == view_pseudo_hton)
-        table->field[3]->store(STRING_WITH_LEN("VIEW"), cs);
-      else if (is_sequence)
-        table->field[3]->store(STRING_WITH_LEN("SEQUENCE"), cs);
+      if (type == TABLE_TYPE_VIEW)
+        table_type= { STRING_WITH_LEN("VIEW") };
+      else if (type == TABLE_TYPE_SEQUENCE)
+        table_type= { STRING_WITH_LEN("SEQUENCE") };
+      else if (type == TABLE_TYPE_GLOBAL_TEMPORARY)
+        table_type= { STRING_WITH_LEN("GLOBAL TEMPORARY") };
       else
-        table->field[3]->store(STRING_WITH_LEN("BASE TABLE"), cs);
+        table_type= { STRING_WITH_LEN("BASE TABLE") };
     }
     else
-      table->field[3]->store(STRING_WITH_LEN("ERROR"), cs);
+      table_type= { STRING_WITH_LEN("ERROR") };
+
+    table->field[3]->store(table_type.str, table_type.length, cs);
 
     if (unlikely(thd->is_error()) &&
         hide_object_error(thd->get_stmt_da()->sql_errno()))
@@ -5872,6 +5941,17 @@ int get_all_tables(THD *thd, TABLE_LIST *tables, COND *cond)
           continue;
       }
 
+      /*
+        A GTT instance is shown in I_S.TABLES and SHOW TABLE STATUS like
+        a local temporary table, with Temporary='Y', so that one can see
+        the rows and space it uses. Both the instance and the GTT
+        definition, which is shown with the tables of the database
+        below, have the table type GLOBAL TEMPORARY.
+        SHOW TABLES shows only the GTT definition.
+      */
+      if (share_temp->is_gtt() && schema_table_idx == SCH_TABLE_NAMES)
+        continue;
+
       TABLE *tmp_tbl= share_temp->all_tmp_tables.front();
       if (schema_table_idx == SCH_TABLE_NAMES)
       {
@@ -6221,6 +6301,8 @@ static int get_schema_tables_record(THD *thd, TABLE_LIST *tables,
       table->field[3]->store(STRING_WITH_LEN("TEMPORARY SEQUENCE"), cs);
     else if (share->table_type == TABLE_TYPE_SEQUENCE)
       table->field[3]->store(STRING_WITH_LEN("SEQUENCE"), cs);
+    else if (share->is_gtt())                   // Definition or instance
+      table->field[3]->store(STRING_WITH_LEN("GLOBAL TEMPORARY"), cs);
     else if (share->tmp_table)
       table->field[3]->store(STRING_WITH_LEN("TEMPORARY"), cs);
     else

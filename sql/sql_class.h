@@ -164,6 +164,10 @@ enum enum_binlog_row_image {
   BINLOG_ROW_IMAGE_FULL_NODUP= 3
 };
 
+enum enum_tmp_table_type
+{
+  TMP_TABLE_LOCAL, TMP_TABLE_GLOBAL, TMP_TABLE_LOCAL_OR_GLOBAL
+};
 
 /* Bits for different SQL modes modes (including ANSI mode) */
 #define MODE_REAL_AS_FLOAT              (1ULL << 0)
@@ -1820,8 +1824,16 @@ enum cf_flags_t : uint {
 */
   CF_WSREP_BASIC_DML = 1U << 26,
 #endif /* WITH_WSREP */
-
+/**
+   ALTER TABLE, CREATE/DROP INDEX, etc
+*/
+  CF_ALTER_TABLE = 1U << 27,
+/**
+   If Global temporary table is used, this statement will open a parent handle.
+*/
+  CF_USE_PARENT_GTT_SHARE = (1U << 28)
 };
+
 
 static inline constexpr cf_flags_t operator|(cf_flags_t a, cf_flags_t b)
 {
@@ -2240,7 +2252,21 @@ public:
     for this share.
   */
   All_share_tables_list all_tmp_tables;
+  /*
+    For a GTT instance: number of TABLE_LIST elements in the list being
+    opened by open_tables() that use this instance and hold an MDL
+    ticket on the GTT definition. See release_gtt_mdl_locks().
+  */
+  uint gtt_mdl_count;
 };
+
+/* Return the TMP_TABLE_SHARE of an opened temporary table */
+
+static inline TMP_TABLE_SHARE *tmp_table_share(TABLE *table)
+{
+  DBUG_ASSERT(table->s->tmp_table);
+  return static_cast<TMP_TABLE_SHARE *>(table->s);
+}
 
 /**
   Helper class which specifies which members of TMP_TABLE_SHARE are
@@ -2260,7 +2286,22 @@ struct All_tmp_table_shares
 };
 
 /* Also used in rpl_rli.h. */
-typedef I_P_List <TMP_TABLE_SHARE, All_tmp_table_shares> All_tmp_tables_list;
+struct All_tmp_tables_list: I_P_List <TMP_TABLE_SHARE, All_tmp_table_shares,
+                                      I_P_List_null_counter,
+                                      I_P_List_fast_push_back<TMP_TABLE_SHARE>>
+{
+  bool committed;
+  uint gtt_instance_count= 0;
+  /* Number of GTT instances with ON COMMIT DELETE ROWS */
+  uint gtt_on_commit_delete_count= 0;
+  inline void empty()
+  {
+    I_P_List::empty();
+    committed= false;
+    gtt_instance_count= 0;
+    gtt_on_commit_delete_count= 0;
+  }
+};
 
 /**
   Class that holds information about tables which were opened and locked
@@ -3774,7 +3815,7 @@ public:
   bool binlog_write_annotated_row(bool use_trans_cache);
   void binlog_prepare_for_row_logging();
   bool binlog_write_table_maps();
-  uint count_tables_without_rollback();
+  uint count_tables_without_rollback(const TABLE *skip_table);
 
   void set_server_id(uint32 sid) { variables.server_id = sid; }
 
@@ -6235,32 +6276,98 @@ public:
 
   TABLE *find_temporary_table(const Lex_ident_db &db,
                               const Lex_ident_table &table_name,
-                              Temporary_table_state state= TMP_TABLE_IN_USE);
+                              Temporary_table_state state= TMP_TABLE_IN_USE,
+                              enum_tmp_table_type find_kind=
+                                TMP_TABLE_LOCAL_OR_GLOBAL);
   TABLE *find_temporary_table(const TABLE_LIST *tl,
-                              Temporary_table_state state= TMP_TABLE_IN_USE);
+                              Temporary_table_state state= TMP_TABLE_IN_USE,
+                              enum_tmp_table_type find_kind=
+                                TMP_TABLE_LOCAL_OR_GLOBAL);
 
-  TMP_TABLE_SHARE *find_tmp_table_share_w_base_key(const char *key,
-                                                   uint key_length);
   TMP_TABLE_SHARE *find_tmp_table_share(const Lex_ident_db &db,
-                                        const Lex_ident_table &table_name);
-  TMP_TABLE_SHARE *find_tmp_table_share(const TABLE_LIST *tl);
-  TMP_TABLE_SHARE *find_tmp_table_share(const char *key, size_t key_length);
+                                        const Lex_ident_table &table_name,
+                                        enum_tmp_table_type find_kind);
+  TMP_TABLE_SHARE *find_tmp_table_share(const TABLE_LIST *tl,
+                                        enum_tmp_table_type find_kind);
+  TMP_TABLE_SHARE *find_tmp_table_share(const char *key, size_t key_length,
+                                        enum_tmp_table_type find_kind,
+                                        bool use_base_name= false);
 
-  bool open_temporary_table(TABLE_LIST *tl);
+  bool use_gtt_definition(const TABLE_LIST *table,
+                          bool prepare_uses_definition= true) const;
+
+  bool open_temporary_table_impl(TABLE_LIST *tl, TABLE **table,
+                                 enum_tmp_table_type find_kind);
+  bool open_temporary_table(TABLE_LIST *tl,
+                            enum_tmp_table_type find_kind=
+                              TMP_TABLE_LOCAL_OR_GLOBAL);
   bool check_and_open_tmp_table(TABLE_LIST *tl);
-  bool open_temporary_tables(TABLE_LIST *tl);
+  bool open_temporary_tables(TABLE_LIST *tl,
+                             enum_tmp_table_type find_kind=
+                               TMP_TABLE_LOCAL_OR_GLOBAL);
+  /*
+    Open or create the GTT instance of the connection. The GTT
+    transaction participant is registered later by open_tables() or
+    the caller, see register_gtt_participant_if_needed().
+  */
+  bool open_gtt_instance(TABLE_SHARE *source, TABLE_LIST *out_table);
+  TABLE *create_gtt_instance(TABLE_SHARE *source);
 
   bool close_temporary_tables();
   bool rename_temporary_table(TABLE *table, const LEX_CSTRING *db,
                               const LEX_CSTRING *table_name);
+  bool drop_tmp_table_share(TABLE *table, TMP_TABLE_SHARE *share,
+                            bool delete_table);
+  int drop_gtt_instance(TMP_TABLE_SHARE *share);
+  int drop_gtt_instance(const Lex_ident_db &db,
+                        const Lex_ident_table &table_name);
   bool drop_temporary_table(TABLE *table, bool *is_trans, bool delete_table);
   bool rm_temporary_table(handlerton *hton, const char *path);
   void mark_tmp_tables_as_free_for_reuse();
   void mark_tmp_table_as_free_for_reuse(TABLE *table);
+  inline void mark_tmp_table_as_free_for_reuse(TABLE_LIST *table)
+  {
+    mark_tmp_table_as_free_for_reuse(table->table);
+    table->table= NULL;
+  }
 
   TMP_TABLE_SHARE* save_tmp_table_share(TABLE *table);
   void restore_tmp_table_share(TMP_TABLE_SHARE *share);
   void close_unused_temporary_table_instances(const TABLE_LIST *tl);
+  int mark_gtt_committed();
+
+  /*
+    Drop the ON COMMIT DELETE ROWS GTT instances if the transaction was
+    committed. A replica has no GTT instances.
+  */
+  inline int drop_committed_gtt_instances()
+  {
+    if (temporary_tables && temporary_tables->committed)
+      return drop_gtt_delete_rows_instances();
+    return 0;
+  }
+
+  void drop_gtt_instances_in_db(const Lex_ident_db &db);
+  /*
+    The replica applier never has GTT instances. Its temporary_tables
+    is only set while the relay log's list of temporary tables is
+    locked, and that list has no GTT instances.
+  */
+  inline bool has_gtt_instances() const
+  {
+    DBUG_ASSERT(!(rgi_slave && temporary_tables &&
+                  temporary_tables->gtt_instance_count));
+    return temporary_tables &&
+           temporary_tables->gtt_instance_count;
+  }
+
+  /* True if the connection has an ON COMMIT DELETE ROWS GTT instance */
+  inline bool has_gtt_on_commit_delete_instances() const
+  {
+    return temporary_tables && temporary_tables->gtt_on_commit_delete_count;
+  }
+
+  void register_gtt_participant_if_needed();
 
 private:
   /* Whether a lock has been acquired? */
@@ -6273,10 +6380,14 @@ private:
                                           const Lex_ident_db &db,
                                           const Lex_ident_table &table_name);
   TABLE *find_temporary_table(const char *key, uint key_length,
-                              Temporary_table_state state);
+                              Temporary_table_state state,
+                              enum_tmp_table_type find_kind=
+                                TMP_TABLE_LOCAL_OR_GLOBAL);
   TABLE *open_temporary_table(TMP_TABLE_SHARE *share,
                               const Lex_ident_table &alias);
-  bool find_and_use_tmp_table(const TABLE_LIST *tl, TABLE **out_table);
+  bool find_and_use_tmp_table(const TABLE_LIST *tl, TABLE **out_table,
+                              enum_tmp_table_type find_kind=
+                                TMP_TABLE_LOCAL_OR_GLOBAL);
   bool use_temporary_table(TABLE *table, TABLE **out_table);
   void close_temporary_table(TABLE *table);
   bool log_events_and_free_tmp_shares();
@@ -6284,17 +6395,12 @@ private:
   void free_temporary_table(TABLE *table);
   bool lock_temporary_tables();
   void unlock_temporary_tables();
+  int drop_gtt_delete_rows_instances();
 
   inline uint tmpkeyval(TMP_TABLE_SHARE *share)
   {
     return uint4korr(share->table_cache_key.str +
                      share->table_cache_key.length - 4);
-  }
-
-  inline TMP_TABLE_SHARE *tmp_table_share(TABLE *table)
-  {
-    DBUG_ASSERT(table->s->tmp_table);
-    return static_cast<TMP_TABLE_SHARE *>(table->s);
   }
 
 public:
@@ -8149,6 +8255,7 @@ public:
   bool check_simple_select() const override;
   void reset_for_next_ps_execution() override;
 };
+
 
 /* Bits in server_command_flags */
 /**

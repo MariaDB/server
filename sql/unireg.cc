@@ -424,6 +424,9 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
   if (keys)
     extra2_size+= 1 + extra2_str_size(keys);
 
+  if (create_info->is_gtt())
+    extra2_size+= 1 + extra2_str_size(9);
+
   for (i= 0; i < keys; i++)
     if (key_info[i].algorithm == HA_KEY_ALG_LONG_HASH)
       e_unique_hash_extra_parts++;
@@ -540,9 +543,17 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
   if (has_extra2_field_flags_)
     pos= extra2_write_field_properties(pos, create_fields);
 
-
   if (keys)
     pos= extra2_write_index_properties(pos, key_info, keys);
+
+  if (create_info->is_gtt())
+  {
+    *pos++= EXTRA2_GTT;
+    *pos++= 9;
+    *pos++= (uchar) create_info->gtt_options;
+    int8store(pos, create_info->auto_increment_value);
+    pos+= 8;
+  }
 
   int4store(pos, filepos); // end of the extra2 segment
   pos+= 4;

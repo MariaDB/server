@@ -32,6 +32,7 @@
 #include "sql_admin.h"
 #include "sql_statistics.h"
 #include "wsrep_mysqld.h"
+#include "sql_show.h"                        // append_identifier
 #ifdef WITH_WSREP
 #include "wsrep_trans_observer.h"
 #endif
@@ -350,6 +351,9 @@ static bool open_only_one_table(THD* thd, TABLE_LIST* table,
   SELECT_LEX *select= lex->first_select_lex();
   TABLE_LIST *save_next_global, *save_next_local;
   bool open_error;
+  Diagnostics_area *da= 0;
+  Warning_info *tmp_wi= 0;
+
   save_next_global= table->next_global;
   table->next_global= 0;
   save_next_local= table->next_local;
@@ -401,6 +405,7 @@ static bool open_only_one_table(THD* thd, TABLE_LIST* table,
       lex->sql_command == SQLCOM_ANALYZE ||
       lex->sql_command == SQLCOM_OPTIMIZE)
     thd->prepare_derived_at_open= TRUE;
+
   if (!thd->locked_tables_mode && repair_table_use_frm)
   {
     /*
@@ -412,28 +417,24 @@ static bool open_only_one_table(THD* thd, TABLE_LIST* table,
       because it's already known that the table is badly damaged.
     */
 
-    Diagnostics_area *da= thd->get_stmt_da();
-    Warning_info tmp_wi(thd->query_id, false, true);
-
-    da->push_warning_info(&tmp_wi);
-
-    open_error= (thd->open_temporary_tables(table) ||
-                 open_and_lock_tables(thd, table, TRUE, 0));
-
-    da->pop_warning_info();
+    da= thd->get_stmt_da();
+    tmp_wi= new Warning_info(thd->query_id, false, true);
+    da->push_warning_info(tmp_wi);
   }
-  else
+  /*
+    It's assumed that even if it is REPAIR TABLE USE_FRM, the table
+    can be opened if we're under LOCK TABLES (otherwise LOCK TABLES
+    would fail). Thus, the only errors we could have from
+    open_and_lock_tables() are logical ones, like incorrect locking
+    mode. It does make sense for the user to see such errors if not
+    disabled by the above code.
+  */
+  open_error= (thd->open_temporary_tables(table) ||
+               open_and_lock_tables(thd, table, TRUE, 0));
+  if (da)
   {
-    /*
-      It's assumed that even if it is REPAIR TABLE USE_FRM, the table
-      can be opened if we're under LOCK TABLES (otherwise LOCK TABLES
-      would fail). Thus, the only errors we could have from
-      open_and_lock_tables() are logical ones, like incorrect locking
-      mode. It does make sense for the user to see such errors.
-    */
-
-    open_error= (thd->open_temporary_tables(table) ||
-                 open_and_lock_tables(thd, table, TRUE, 0));
+    da->pop_warning_info();
+    delete tmp_wi;
   }
 
 #ifndef DBUG_OFF
@@ -534,6 +535,101 @@ void fill_check_table_metadata_fields(THD *thd, List<Item>* fields)
 
 
 /*
+  Append " (name, ...)" or " ALL" for ANALYZE ... PERSISTENT FOR
+*/
+
+static void append_persistent_name_list(THD *thd, String *query,
+                                        List<LEX_STRING> *names)
+{
+  LEX_STRING *name;
+  bool first= true;
+
+  if (!names)
+  {
+    query->append(STRING_WITH_LEN(" ALL"));
+    return;
+  }
+  query->append(STRING_WITH_LEN(" ("));
+  List_iterator<LEX_STRING> it(*names);
+  while ((name= it++))
+  {
+    if (!first)
+      query->append(',');
+    first= false;
+    append_identifier(thd, query, name->str, name->length);
+  }
+  query->append(')');
+}
+
+
+/*
+  Write an ANALYZE, OPTIMIZE or REPAIR statement to the binary log
+  with only the tables that should be logged
+
+  @param tables  The tables to log as "`db`.`table`," list
+
+  Temporary tables, local or global, and tables that could not be
+  opened are never written to the binary log for admin statements.
+  If the statement also had other tables, we log a new statement with
+  only these. This is only needed for ANALYZE TABLE, OPTIMIZE TABLE
+  and REPAIR TABLE with a table list. ALTER TABLE ... PARTITION has
+  only one table and can't be used with temporary tables.
+
+  @return 0 ok
+  @return 1 error
+*/
+
+static bool write_admin_bin_log_with_tables(THD *thd, String *tables)
+{
+  LEX *lex= thd->lex;
+  HA_CHECK_OPT *check_opt= &lex->check_opt;
+  StringBuffer<STRING_BUFFER_USUAL_SIZE*2> query(thd->charset());
+
+  switch (lex->sql_command) {
+  case SQLCOM_ANALYZE:
+    query.append(STRING_WITH_LEN("ANALYZE TABLE "));
+    break;
+  case SQLCOM_OPTIMIZE:
+    query.append(STRING_WITH_LEN("OPTIMIZE TABLE "));
+    break;
+  case SQLCOM_REPAIR:
+    query.append(STRING_WITH_LEN("REPAIR TABLE "));
+    break;
+  default:
+    DBUG_ASSERT(0);
+    return 1;
+  }
+  /* Remove the last ',' */
+  query.append(tables->ptr(), tables->length() - 1);
+
+  if (lex->sql_command == SQLCOM_ANALYZE && lex->with_persistent_for_clause)
+  {
+    /*
+      The PERSISTENT FOR clause is stored in LEX and not per table, so
+      it is enough to write it once.
+    */
+    query.append(STRING_WITH_LEN(" PERSISTENT FOR COLUMNS"));
+    append_persistent_name_list(thd, &query, lex->column_list);
+    query.append(STRING_WITH_LEN(" INDEXES"));
+    append_persistent_name_list(thd, &query, lex->index_list);
+  }
+  if (lex->sql_command == SQLCOM_REPAIR)
+  {
+    if (check_opt->flags & T_QUICK)
+      query.append(STRING_WITH_LEN(" QUICK"));
+    if (check_opt->flags & T_EXTEND)
+      query.append(STRING_WITH_LEN(" EXTENDED"));
+    if (check_opt->sql_flags & TT_USEFRM)
+      query.append(STRING_WITH_LEN(" USE_FRM"));
+    if (check_opt->sql_flags & TT_FORCE)
+      query.append(STRING_WITH_LEN(" FORCE"));
+  }
+  query.append(generated_by_server);
+  return write_bin_log(thd, true, query.ptr(), query.length()) != 0;
+}
+
+
+/*
   RETURN VALUES
     FALSE Message sent to net (admin operation went ok)
     TRUE  Message should be sent by caller 
@@ -560,8 +656,9 @@ static bool mysql_admin_table(THD* thd, TABLE_LIST* tables,
   LEX *lex= thd->lex;
   bool need_repair_or_alter= 0;
   wait_for_commit* suspended_wfc;
-  bool is_table_modified= false;
+  bool is_table_modified= false, has_not_to_be_logged_tables= false;
   LEX_CUSTRING tabledef_version;
+  StringBuffer<STRING_BUFFER_USUAL_SIZE> logged_tables(thd->charset());
   DBUG_ENTER("mysql_admin_table");
   DBUG_PRINT("enter", ("extra_open_options: %u", extra_open_options));
 
@@ -612,11 +709,13 @@ static bool mysql_admin_table(THD* thd, TABLE_LIST* tables,
     uchar tabledef_version_buff[MY_UUID_SIZE];
     const char *db= table->db.str;
     bool fatal_error=0;
-    bool open_error= 0, recreate_used= 0;
+    bool open_error= 0, recreate_used= 0, not_to_be_logged= 1;
     bool require_data_conversion= 0, require_alter_table= 0;
     bool collect_eis=  FALSE;
     bool open_for_modify= org_open_for_modify;
     Recreate_info recreate_info;
+    TMP_TABLE_SHARE *tmp_share;
+    bool gtt_definition;
     int compl_result_code, result_code;
 
     compl_result_code= result_code= HA_ADMIN_FAILED;
@@ -647,6 +746,41 @@ static bool mysql_admin_table(THD* thd, TABLE_LIST* tables,
       goto send_result;
     }
 
+    /*
+      A GTT without an instance in this connection has no data. Don't
+      create an instance just to run the command on an empty table.
+      This also avoids opening the GTT on a replica, where an instance
+      can't be created.
+      A local temporary table or a GTT instance with the same name is
+      opened as usual below.
+      The table is not written to the binary log, see not_to_be_logged.
+    */
+    tmp_share= thd->find_tmp_table_share(table, TMP_TABLE_LOCAL_OR_GLOBAL);
+    gtt_definition= (!tmp_share &&
+                     ha_table_exists(thd, &table->db, &table->table_name) ==
+                     TABLE_TYPE_GLOBAL_TEMPORARY);
+
+    /*
+      CACHE INDEX and LOAD INDEX INTO CACHE are not supported for GTTs.
+      The key cache would only be assigned to the GTT instance, and the
+      assignment is lost when the instance is dropped at commit or
+      TRUNCATE. The index of a GTT instance is also already in the key
+      cache, as the rows were just inserted.
+    */
+    if ((lex->sql_command == SQLCOM_ASSIGN_TO_KEYCACHE ||
+         lex->sql_command == SQLCOM_PRELOAD_KEYS) &&
+        (gtt_definition || (tmp_share && tmp_share->is_gtt_instance())))
+    {
+      result_code= HA_ADMIN_NOT_FOR_GTT;
+      goto send_result;
+    }
+
+    if (gtt_definition)
+    {
+      result_code= HA_ADMIN_NO_GTT_INSTANCE;
+      goto send_result;
+    }
+
     /* open only one table from local list of command */
     while (1)
     {
@@ -661,6 +795,14 @@ static bool mysql_admin_table(THD* thd, TABLE_LIST* tables,
       */
       if (unlikely(open_error))
         table->table= NULL;
+
+      /*
+        Tables that could not be opened and temporary tables, local or
+        GTT instances, are not written to the binary log. A table that
+        could not be opened was not changed.
+        Views are logged (REPAIR VIEW), see is_temporary_table.
+      */
+      not_to_be_logged= !table->table || is_temporary_table(table);
 
       /*
         Under locked tables, we know that the table can be opened,
@@ -788,6 +930,17 @@ static bool mysql_admin_table(THD* thd, TABLE_LIST* tables,
     {
       DBUG_PRINT("admin", ("calling view_operator_func"));
       result_code= (*view_operator_func)(thd, table, check_opt);
+      goto send_result;
+    }
+
+    /*
+      A GTT instance is handled like a local temporary table. A GTT
+      without an instance was handled above, so the GTT definition
+      should not be opened here.
+    */
+    if (table->table->s->is_gtt_definition())
+    {
+      result_code= HA_ADMIN_NOT_IMPLEMENTED;
       goto send_result;
     }
 
@@ -1259,6 +1412,20 @@ send_result_message:
                       system_charset_info);
       break;
 
+    case HA_ADMIN_NO_GTT_INSTANCE:
+      protocol->store(&msg_status, system_charset_info);
+      protocol->store(STRING_WITH_LEN("Global temporary table without "
+                                      "an instance"),
+                      system_charset_info);
+      break;
+
+    case HA_ADMIN_NOT_FOR_GTT:
+      protocol->store(STRING_WITH_LEN("note"), system_charset_info);
+      protocol->store(STRING_WITH_LEN("Not supported for global temporary "
+                                      "tables"),
+                      system_charset_info);
+      break;
+
     case HA_ADMIN_CORRUPT:
       protocol->store(&error_clex_str, system_charset_info);
       protocol->store(STRING_WITH_LEN("Corrupt"), system_charset_info);
@@ -1327,7 +1494,9 @@ send_result_message:
           result_code= table->table->file->ha_analyze(thd, check_opt);
           if (result_code == HA_ADMIN_ALREADY_DONE)
             result_code= HA_ADMIN_OK;
-          else if (result_code)  // analyze failed
+          else if (result_code == HA_ADMIN_NOT_IMPLEMENTED)
+            table->table->file->print_error(HA_ERR_WRONG_COMMAND, MYF(0));
+          else if (result_code)
             table->table->file->print_error(result_code, MYF(0));
           alter_info->flags= save_flags;
         }
@@ -1359,8 +1528,38 @@ send_result_message:
             protocol->prepare_for_resend();
             protocol->store(&table_name, system_charset_info);
             protocol->store(operator_name, system_charset_info);
+
+            /*
+              Send the other conditions from the recreate, like
+              warnings, for this table. The error was sent above.
+            */
+            Diagnostics_area::Sql_condition_iterator it=
+              thd->get_stmt_da()->sql_conditions();
+            const Sql_condition *cond;
+            while ((cond= it++))
+            {
+              const char *msg;
+              if (cond->get_level() == Sql_condition::WARN_LEVEL_ERROR)
+                continue;
+              msg= cond->get_message_text();
+              protocol->store(warning_level_names[cond->get_level()].str,
+                              warning_level_names[cond->get_level()].length,
+                              system_charset_info);
+              protocol->store(msg, strlen(msg), system_charset_info);
+              if (protocol->write())
+                goto err;
+              protocol->prepare_for_resend();
+              protocol->store(&table_name, system_charset_info);
+              protocol->store(operator_name, system_charset_info);
+            }
           }
           thd->clear_error();
+          /*
+            Remove the conditions from the recreate, so that they are
+            not sent again for the next table or as warnings for the
+            statement.
+          */
+          thd->get_stmt_da()->clear_warning_info(thd->query_id);
         }
         /* Make sure this table instance is not reused after the operation. */
         if (table->table)
@@ -1472,7 +1671,18 @@ send_result_message:
     {
       if (trans_commit_stmt(thd))
         goto err;
-      is_table_modified= true;
+      if (!not_to_be_logged)
+        is_table_modified= true;
+    }
+    if (not_to_be_logged)
+      has_not_to_be_logged_tables= true;
+    else if (is_cmd_replicated)
+    {
+      /* Used for logging if some tables should not be logged */
+      append_identifier(thd, &logged_tables, &table->db);
+      logged_tables.append('.');
+      append_identifier(thd, &logged_tables, &table->table_name);
+      logged_tables.append(',');
     }
     thd->tmp_table_binlog_handled= 1;
     close_thread_tables(thd);
@@ -1526,8 +1736,13 @@ send_result_message:
   DBUG_EXECUTE_IF("inject_analyze_table_sleep", my_sleep(500000););
   if (is_table_modified && is_cmd_replicated && !thd->lex->no_write_to_binlog)
   {
+    bool res;
     thd->get_stmt_da()->set_overwrite_status(true);
-    bool res= write_bin_log(thd, true, thd->query(), thd->query_length());
+    /* See not_to_be_logged */
+    if (has_not_to_be_logged_tables)
+      res= write_admin_bin_log_with_tables(thd, &logged_tables);
+    else
+      res= write_bin_log(thd, true, thd->query(), thd->query_length());
     thd->get_stmt_da()->set_overwrite_status(false);
     if (res)
       goto err;

@@ -30,12 +30,8 @@ drop table fed;
 #
 create table t1 (c int);
 create temporary table t2 (c int) connection='mysql://root@127.0.0.1:MASTER_PORT/test/t1' engine=federated;
-insert into t2 values (),();
-select * from t1;
-c
-NULL
-NULL
-drop tables t1, t2;
+ERROR HY000: Table storage engine 'FEDERATED' does not support the create option 'TEMPORARY'
+drop tables t1;
 # End of 10.11 tests
 #
 # MDEV-41211 Federated multi_delete skips some records

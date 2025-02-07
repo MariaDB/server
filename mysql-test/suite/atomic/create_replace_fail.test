@@ -1,0 +1,35 @@
+--source include/have_log_bin.inc
+
+# Testing of atomic CREATE OR REPLACE TABLE with binary logging which fails
+# becasue of duplicate key error
+
+if ($engines == "")
+{
+  let $engines='myisam';
+}
+
+if ($crash_points == "")
+{
+  # Here we only have crashpoints that are hit by a failed create...select
+
+  let $crash_points='ddl_log_create_before_create_frm', 'ddl_log_create_before_create_table', 'ddl_log_create_after_create_table', 'ddl_log_create_before_binlog', 'ddl_log_create_before_drop_open_table';
+}
+
+# We are using t2 here as t2 is a default t2 is created by create_table.inc
+let $show_table_t2=1;
+
+let $statement_count=2;
+let $statements= 'CREATE OR REPLACE TABLE t2 (fail int primary key) SELECT 1 as fail from const_table',
+                 'CREATE OR REPLACE GLOBAL TEMPORARY TABLE t2 (fail int primary key) SELECT 1 as fail from const_table';
+
+--source create_table.inc
+
+let $show_table_t1=0;
+let $show_table_t2=1;
+
+let $start_query=create or replace global temporary table t2 (a int) on commit preserve rows as SELECT * from (values (1),(2)) as foo(a);
+let $end_query=drop table if exists t1;
+let $statement_count=1;
+let $statements= 'CREATE OR REPLACE GLOBAL TEMPORARY TABLE t2 (fail int primary key) SELECT 1 as fail from const_table';
+
+--source create_table.inc

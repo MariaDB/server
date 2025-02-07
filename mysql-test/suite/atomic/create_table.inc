@@ -31,7 +31,7 @@ if ($log_bin == 1)
 }
 # Speed up wait_until_connected_again.inc
 let NO_WSREP=1;
-let $save_binlog_format=`select @@binlog_format`;
+let $save_binlog_format=`select @@global.binlog_format`;
 
 let $engine_count=`select FIND_IN_SET("end", concat("$engines",",end"))-1`;
 let $crash_count=`select FIND_IN_SET("end", concat("$crash_points",",end"))-1`;
@@ -87,6 +87,10 @@ while ($e < $engine_count)
 
       --eval set @@default_storage_engine=$default_engine
       create or replace table t2 select seq as old from seq_1_to_2;
+      if ($start_query)
+      {
+         --eval $start_query;
+      }
       flush tables;
 
       if ($e == 1)
@@ -181,6 +185,11 @@ while ($e < $engine_count)
 }
 --disable_warnings
 drop table if exists t1,t2,const_table;
+
+if ($end_query)
+{
+  eval $end_query;
+}
 --enable_warnings
 eval set @@global.binlog_format=$save_binlog_format;
 

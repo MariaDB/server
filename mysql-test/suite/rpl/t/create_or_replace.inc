@@ -77,6 +77,7 @@ create temporary table t9 (a int);
 --error ER_DUP_ENTRY
 create or replace temporary table t9 (a int primary key) select a from t2;
 
+drop temporary table if exists t9;
 drop table t1;
 
 --echo binlog from server 1

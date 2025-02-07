@@ -82,3 +82,42 @@ set @@debug_dbug= '+d,ha_end_bulk_insert_fail';
 create or replace table t2 (y int) engine innodb select * from t1;
 set @@debug_dbug= @old_dbug;
 drop table t1;
+
+--echo #
+--echo # Test failed create replace select
+--echo #
+
+reset master;
+set @save_create_tmp_table_binlog_formats=@@create_tmp_table_binlog_formats;
+set @save_drop_before_create_or_replace=@@drop_before_create_or_replace;
+set @save_binlog_format=@@binlog_format;
+
+set @@binlog_format="statement";
+set @@create_tmp_table_binlog_formats=statement;
+set @@drop_before_create_or_replace=1;
+
+create table t1 (a int);
+insert into t1 values (1),(2),(2);
+create or replace table t2 (a int);
+insert into t1 values (1);
+SET @@debug_dbug="+d,simulate_fail_in_create_table_from_items1";
+--error ER_INTERNAL_ERROR
+create or replace table t2 (a int) select * from t1;
+select * from t2;
+SET @@debug_dbug=@old_debug;
+SET @@debug_dbug="+d,simulate_fail_in_create_table_from_items2";
+--error ER_INTERNAL_ERROR
+create or replace table t2 (a int) select * from t1;
+SET @@debug_dbug=@old_debug;
+--error ER_NO_SUCH_TABLE
+select * from t2;
+drop table t1;
+
+set @@create_tmp_table_binlog_formats=@save_create_tmp_table_binlog_formats;
+set @@drop_before_create_or_replace=@save_drop_before_create_or_replace;
+set @@binlog_format=@save_binlog_format;
+--source include/show_binlog_events.inc
+
+--echo #
+--echo # End of 13.3 test
+--echo #

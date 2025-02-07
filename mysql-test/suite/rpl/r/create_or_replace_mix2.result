@@ -89,6 +89,9 @@ ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
 create temporary table t9 (a int);
 create or replace temporary table t9 (a int primary key) select a from t2;
 ERROR 23000: Duplicate entry '2' for key 'PRIMARY'
+drop temporary table if exists t9;
+Warnings:
+Note	1051	Unknown table 'test.t9'
 drop table t1;
 binlog from server 1
 include/show_binlog_events.inc

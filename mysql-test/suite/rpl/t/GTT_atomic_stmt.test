@@ -1,0 +1,7 @@
+#
+# Test atomic CREATE OR REPLACE involving GTT tables with statement
+# based replication
+#
+
+--source include/have_binlog_format_statement.inc
+--source GTT_atomic.inc

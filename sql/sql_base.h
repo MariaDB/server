@@ -134,6 +134,9 @@ TABLE *open_ltable(THD *thd, TABLE_LIST *table_list, thr_lock_type update,
 /* Don't use statistics tables */
 #define MYSQL_OPEN_IGNORE_ENGINE_STATS          0x40000
 
+/* Open the definition of a GTT, not the instance of the connection */
+#define MYSQL_OPEN_GTT_DEFINITION               0x80000
+
 /** Please refer to the internals manual. */
 #define MYSQL_OPEN_REOPEN  (MYSQL_OPEN_IGNORE_FLUSH |\
                             MYSQL_OPEN_IGNORE_GLOBAL_READ_LOCK |\
@@ -622,6 +625,10 @@ public:
     return (bool) (m_has_protection_against_grl & MDL_BIT(mdl_type));
   }
 
+  /* A GTT instance was opened with an MDL lock on its definition */
+  void set_has_gtt_mdl_locks() { m_has_gtt_mdl_locks= true; }
+  bool has_gtt_mdl_locks() const { return m_has_gtt_mdl_locks; }
+
 private:
   /* THD for which tables are opened. */
   THD *m_thd;
@@ -647,6 +654,8 @@ private:
     and we can't safely do back-off (and release them).
   */
   bool m_has_locks;
+  /* See set_has_gtt_mdl_locks() */
+  bool m_has_gtt_mdl_locks;
   /**
     Indicates that in the process of opening tables we have acquired
     protection against global read lock.
@@ -669,10 +678,7 @@ public:
 
 inline bool is_temporary_table(TABLE_LIST *tl)
 {
-  if (tl->view || tl->schema_table)
-    return FALSE;
-
-  if (!tl->table)
+  if (!tl->table || tl->view || tl->schema_table)
     return FALSE;
 
   /*

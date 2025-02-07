@@ -87,6 +87,8 @@ struct extra2_fields
   LEX_CUSTRING field_data_type_info;
   LEX_CUSTRING without_overlaps;
   LEX_CUSTRING index_flags;
+  uint gtt_options;
+  ulonglong gtt_auto_increment_value;
   void reset()
   { bzero((void*)this, sizeof(*this)); }
 };
@@ -784,6 +786,27 @@ enum open_frm_error open_table_def(THD *thd, TABLE_SHARE *share, uint flags)
     init_from_binary_frm_image would call my_error() itself.
   */
   error_given= true;
+  if (share->error == OPEN_FRM_OK && share->is_gtt())
+  {
+    /*
+      A GTT definition keeps its .frm image for the lifetime of the
+      share. The GTT instances are created from it, see
+      THD::create_gtt_instance().
+    */
+    LEX_CUSTRING *image;
+    if (!(image= (LEX_CUSTRING*) alloc_root(&share->mem_root,
+                                            sizeof(*image))) ||
+        !(image->str= (uchar*) memdup_root(&share->mem_root, buf, frmlen)))
+    {
+      my_error(ER_OUTOFMEMORY, MYF(ME_FATAL), frmlen);
+      share->error= OPEN_FRM_ERROR_ALREADY_ISSUED;
+    }
+    else
+    {
+      image->length= frmlen;
+      share->frm_image= image;
+    }
+  }
   my_free(buf);
 
   goto err_not_open;
@@ -793,7 +816,7 @@ err:
 
 err_not_open:
   /* Mark that table was created earlier and thus should have been logged */
-  share->table_creation_was_logged= 1;
+  share->table_creation_was_logged= !share->is_gtt() ? 1 : 2;
 
   if (unlikely(share->error && !error_given))
   {
@@ -1725,6 +1748,16 @@ bool read_extra2(const uchar *frm_image, size_t len, extra2_fields *fields)
         case EXTRA2_INDEX_FLAGS:
           fail= read_extra2_section_once(extra2, length, &fields->index_flags);
           break;
+        case EXTRA2_GTT:
+          if (length != 9)
+            DBUG_RETURN(true);
+          fields->gtt_options= extra2[0];
+          fields->gtt_auto_increment_value= uint8korr(extra2 + 1);
+          if (!(fields->gtt_options & GTT_TABLE) ||
+              (fields->gtt_options &
+               ~(uint) (GTT_TABLE | GTT_ON_COMMIT_DELETE_ROWS)))
+            DBUG_RETURN(true);
+          break;
         default:
           /* abort frm parsing if it's an unknown but important extra2 value */
           if (type >= EXTRA2_ENGINE_IMPORTANT)
@@ -2001,10 +2034,23 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
   if (legacy_db_type > DB_TYPE_UNKNOWN && 
       legacy_db_type < DB_TYPE_FIRST_DYNAMIC)
     se_plugin= ha_lock_engine(NULL, ha_checktype(thd, legacy_db_type));
+  share->mysql_version= uint4korr(frm_image+51);
   share->db_create_options= db_create_options= uint2korr(frm_image+30);
   share->db_options_in_use= share->db_create_options;
-  share->mysql_version= uint4korr(frm_image+51);
-  share->table_type= TABLE_TYPE_NORMAL;
+  if (share->mysql_version >= 110400)
+  {
+    /* gtt options uses bits 3 & 4 at position 59.  Rest of bits are free */
+    share->gtt_options= (frm_image[59] >> 3) & 3;
+  }
+  /*
+    The GTT options in EXTRA2_GTT replace the ones in byte 59, which is
+    only used by older GTT versions
+  */
+  if (extra2.gtt_options)
+    share->gtt_options= extra2.gtt_options;
+  share->gtt_auto_increment_value= extra2.gtt_auto_increment_value;
+  share->table_type= (share->gtt_options ?
+                      TABLE_TYPE_GLOBAL_TEMPORARY : TABLE_TYPE_NORMAL);
   share->null_field_first= 0;
   if (!frm_image[32])				// New frm file in 3.23
   {
@@ -3920,7 +3966,7 @@ ret:
     DBUG_RETURN(HA_ERR_GENERIC);
   }
   /* Treat the table as normal table from binary logging point of view */
-  table_creation_was_logged= 1;
+  table_creation_was_logged= !is_gtt() ? 1 : 2;
   DBUG_RETURN(0);
 }
 
@@ -3944,6 +3990,16 @@ bool TABLE_SHARE::write_par_image(const uchar *par, size_t len)
 
 bool TABLE_SHARE::read_frm_image(const uchar **frm, size_t *len)
 {
+  /*
+    The .frm image of a GTT definition is kept in frm_image for the
+    lifetime of the share and is used to create the GTT instances, see
+    open_table_def(). It is allocated on the mem_root of the share, so
+    it must not be handed over to the caller, who frees it with
+    free_frm_image(). Only the Archive and S3 engines call this
+    function, and never for a GTT definition.
+  */
+  DBUG_ASSERT(!is_gtt() || tmp_table != NO_TMP_TABLE);
+
   if (IF_PARTITIONING(partition_info_str, 0))   // cannot discover a partition
   {
     DBUG_ASSERT(db_type()->discover_table == 0);
@@ -4547,6 +4603,9 @@ enum open_frm_error open_table_from_share(THD *thd, TABLE_SHARE *share,
   outparam->s= share;
   outparam->db_stat= db_stat;
   outparam->status= STATUS_NO_RECORD;
+
+  if (prgflag & OPEN_NO_CACHE)
+    outparam->internal_set_needs_reopen(true);
 
   if (share->incompatible_version &&
       !(ha_open_flags & (HA_OPEN_FOR_ALTER | HA_OPEN_FOR_REPAIR |
@@ -5458,9 +5517,11 @@ void prepare_frm_header(THD *thd, uint reclength, uchar *fileinfo,
   tmp= MYSQL_VERSION_ID;          // Store to avoid warning from int4store
   int4store(fileinfo+51, tmp);
   int4store(fileinfo+55, create_info->extra_size);
+  /* We store gtt_options as we had in the GTT preview */
+  fileinfo[59]= create_info->gtt_options << 3;
   /*
-    59-60 is unused since 10.2.4
-    61 for default_part_db_type
+    60 is unused since 10.2.4
+    61 was used for default_part_db_type
   */
   int2store(fileinfo+62, create_info->key_block_size);
   DBUG_VOID_RETURN;
