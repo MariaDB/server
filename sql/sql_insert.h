@@ -44,6 +44,7 @@ int check_duplic_insert_without_overlaps(THD *thd, TABLE *table,
 int write_record(THD *thd, TABLE *table, COPY_INFO *info,
                  select_result *returning= NULL);
 void kill_delayed_threads(void);
+bool delayed_needs_normal_insert(THD *thd, TABLE_LIST *tables);
 bool binlog_create_table(THD *thd, TABLE *table, bool replace);
 bool binlog_drop_table(THD *thd, TABLE *table);
 

@@ -1,0 +1,1770 @@
+#
+# Global temporary tables (MDEV-35915): LOCK TABLES, instance reuse,
+# metadata locking and definition changes.
+#
+# These tests describe the behaviour after fixing LOCK TABLES for GTT
+# - A GTT instance is handled like a local temporary table: LOCK TABLES
+#   never locks it and it can be used under LOCK TABLES even when it is
+#   not listed.
+# - An instance holds no metadata lock on the definition once it is
+#   created.
+# - DDL on the definition under LOCK TABLES gives ER_TABLE_NOT_LOCKED.
+# - A changed or dropped definition is seen by a session the next time
+#   its instance is created (after TRUNCATE or commit).
+#
+# The tests in this file does not relate to replication and should not
+# be included from the rpl or binlog suites.
+
+--source include/have_innodb.inc
+--source include/not_embedded.inc
+--disable_service_connection
+--source include/count_sessions.inc
+
+set lock_wait_timeout= 5;
+
+--connect (con1,localhost,root,,)
+set lock_wait_timeout= 5;
+--connection default
+
+--echo #
+--echo # LOCK TABLES of a GTT holds no metadata lock on the definition
+--echo #
+
+create global temporary table t (x int) on commit preserve rows;
+lock tables t write;
+insert t values (1);
+--connection con1
+set statement lock_wait_timeout= 1 for select * from t;
+lock tables t write;
+insert t values (2);
+select * from t;
+unlock tables;
+truncate table t;
+alter table t add y int;
+show create table t;
+--connection default
+--echo # The instance still has the old definition
+select * from t;
+unlock tables;
+select * from t;
+truncate t;
+--echo # The new instance uses the new definition
+select * from t;
+truncate t;
+--connection con1
+truncate t;
+--connection default
+drop table t;
+
+--echo #
+--echo # A GTT that is not listed in LOCK TABLES can be used
+--echo #
+
+create table t1 (a int);
+insert t1 values (1), (2);
+create global temporary table t (x int) on commit preserve rows;
+create global temporary table t2 (x int) on commit preserve rows;
+insert t2 values (10);
+create table t3 (a int);
+
+--echo # No instance of t exists yet, an instance of t2 exists
+lock tables t1 write;
+insert t values (1);
+insert t select a from t1;
+update t set x= x + 10 where x = 2;
+select * from t order by x;
+select * from t2;
+insert t2 select x from t;
+select * from t1 join t on t1.a = t.x order by a;
+delete from t where x = 1;
+select * from t order by x;
+select * from t2 order by x;
+--echo # A table that is not a GTT still needs a lock
+--error ER_TABLE_NOT_LOCKED
+select * from t3;
+unlock tables;
+drop table t3;
+
+--echo # Aliases do not matter for GTT instances
+lock tables t as a write, t1 read;
+select * from t order by x;
+select * from t as b order by x;
+select * from t as a join t as b using (x) order by x;
+unlock tables;
+
+--echo # A GTT locked for READ can still be written to
+lock tables t read;
+insert t values (100);
+select * from t order by x;
+unlock tables;
+
+truncate t;
+truncate t2;
+drop table t, t2, t1;
+
+--echo #
+--echo # DDL on a GTT definition under LOCK TABLES
+--echo #
+
+create global temporary table t (x int) on commit preserve rows;
+create table liker (y int);
+lock tables t write, liker read;
+insert t values (1);
+--error ER_TABLE_NOT_LOCKED
+alter table t add y int;
+--error ER_LOCK_OR_ACTIVE_TRANSACTION
+rename table t to t_new;
+--error ER_TABLE_NOT_LOCKED
+drop table t;
+--error ER_TABLE_NOT_LOCKED
+create or replace global temporary table t (y int);
+--error ER_TABLE_NOT_LOCKED
+create or replace table t (y int);
+--error ER_TABLE_NOT_LOCKED
+create or replace table t like liker;
+--error ER_TABLE_NOT_LOCKED
+create global temporary table t_new (y int);
+--echo # FLUSH TABLE ignores GTTs
+flush table t;
+select * from t;
+--echo # DROP TEMPORARY TABLE drops only the instance
+drop temporary table t;
+select * from t;
+insert t values (1);
+--echo # TRUNCATE only affects the instance and is allowed
+truncate t;
+select * from t;
+insert t values (2);
+select * from t;
+unlock tables;
+
+--echo # TRUNCATE of a GTT that is not listed, with and without an instance
+lock tables liker read;
+truncate t;
+select * from t;
+insert t values (3);
+truncate t;
+select * from t;
+truncate t;
+unlock tables;
+drop table t, liker;
+
+--echo #
+--echo # One GTT used several times in a statement before an instance exists
+--echo #
+
+create global temporary table t (x int) on commit preserve rows;
+create view v as select * from t;
+
+--connection con1
+insert t select 1 from dual where (select count(*) from t) = 0;
+select * from t;
+truncate t;
+select (select count(*) from t) as c from t as a join t as b;
+insert t values (1), (2);
+truncate t;
+with c as (select * from t) select * from c as a join c as b;
+truncate t;
+select * from t union all select * from t;
+truncate t;
+select * from v join t using (x);
+truncate t;
+insert t select * from t;
+select * from t;
+truncate t;
+
+--echo # The same under LOCK TABLES, where t is not listed
+create table t1 (a int);
+lock tables t1 read;
+select * from t as a join t as b;
+insert t values (1);
+insert t select x + 1 from t;
+select * from t as a join t as b order by a.x, b.x;
+unlock tables;
+truncate t;
+drop table t1;
+--connection default
+drop view v;
+drop table t;
+
+--echo #
+--echo # Creating an instance in a transaction does not keep a metadata
+--echo # lock on the definition
+--echo #
+
+create global temporary table t (x int) on commit preserve rows;
+--connection con1
+begin;
+insert t values (1);
+--connection default
+set statement lock_wait_timeout= 1 for alter table t add y int;
+--connection con1
+--echo # The instance still has the old definition
+select * from t;
+commit;
+select * from t;
+truncate t;
+select * from t;
+insert t values (1, 2);
+select * from t;
+truncate t;
+--connection default
+drop table t;
+
+create global temporary table t (x int) on commit delete rows;
+--connection con1
+begin;
+insert t values (1);
+--connection default
+set statement lock_wait_timeout= 1 for alter table t add y int;
+--connection con1
+select * from t;
+commit;
+--echo # Commit dropped the instance, the next one uses the new definition
+select * from t;
+--connection default
+drop table t;
+
+--echo #
+--echo # ON COMMIT DELETE ROWS under LOCK TABLES
+--echo #
+
+create table t1 (a int);
+create global temporary table t (x int) on commit delete rows;
+
+--echo # autocommit=1: every statement commits and drops the instance
+lock tables t write;
+insert t values (1);
+select * from t;
+unlock tables;
+
+lock tables t1 write;
+insert t values (1);
+select * from t;
+unlock tables;
+
+--echo # autocommit=0
+set autocommit= 0;
+lock tables t write;
+insert t values (1);
+select * from t;
+commit;
+select * from t;
+insert t values (2);
+select * from t;
+rollback;
+select * from t;
+unlock tables;
+
+lock tables t1 write;
+insert t values (3);
+select * from t;
+commit;
+select * from t;
+insert t values (4);
+select * from t;
+commit;
+unlock tables;
+set autocommit= 1;
+
+--echo # A prepared statement is re-executed on a new instance
+prepare s from 'insert t values (5)';
+prepare s2 from 'select * from t';
+lock tables t1 write;
+execute s;
+execute s2;
+set autocommit= 0;
+execute s;
+execute s;
+execute s2;
+commit;
+execute s2;
+set autocommit= 1;
+unlock tables;
+deallocate prepare s;
+deallocate prepare s2;
+drop table t, t1;
+
+--echo #
+--echo # A view over a GTT under LOCK TABLES
+--echo #
+
+create global temporary table t (x int) on commit preserve rows;
+create view v as select * from t;
+lock tables v write;
+insert v values (1);
+select * from v;
+select * from t;
+unlock tables;
+lock tables v read;
+select * from v;
+--echo # Writing to the GTT instance is allowed even with a READ lock
+insert t values (2);
+select * from v order by x;
+unlock tables;
+truncate t;
+drop view v;
+drop table t;
+
+--echo #
+--echo # HANDLER on a GTT holds no metadata lock on the definition
+--echo #
+
+create global temporary table t (x int) on commit preserve rows;
+insert t values (1), (2);
+handler t open;
+handler t read first;
+--connection con1
+set statement lock_wait_timeout= 1 for alter table t add y int;
+--connection default
+handler t read next;
+handler t close;
+select * from t order by x;
+truncate t;
+select * from t;
+truncate t;
+drop table t;
+
+--echo #
+--echo # Privileges for GTTs
+--echo # The access that creates the instance is checked against the
+--echo # grants on the definition. An existing instance allows SELECT,
+--echo # INSERT, UPDATE, DELETE, LOCK TABLES and TRUNCATE without any
+--echo # privileges, like a local temporary table.
+--echo #
+
+create database gtt_db;
+create global temporary table gtt_db.t (x int) on commit preserve rows;
+create table gtt_db.t1 (a int);
+create user gtt_user@localhost;
+grant lock tables on gtt_db.* to gtt_user@localhost;
+grant select on gtt_db.t1 to gtt_user@localhost;
+
+--echo # No privilege on the GTT
+--connect (con2,localhost,gtt_user,,gtt_db)
+--error ER_TABLEACCESS_DENIED_ERROR
+lock tables t read;
+--error ER_TABLEACCESS_DENIED_ERROR
+select * from t;
+--error ER_TABLEACCESS_DENIED_ERROR
+insert t values (1);
+lock tables t1 read;
+--error ER_TABLEACCESS_DENIED_ERROR
+select * from t;
+--error ER_TABLEACCESS_DENIED_ERROR
+insert t values (1);
+unlock tables;
+--disconnect con2
+
+--echo # Only SELECT on the GTT
+--connection default
+grant select on gtt_db.t to gtt_user@localhost;
+--connect (con2,localhost,gtt_user,,gtt_db)
+--echo # No instance: INSERT is checked against the definition
+--error ER_TABLEACCESS_DENIED_ERROR
+insert t values (1);
+--echo # SELECT creates the instance, after which all DML is allowed
+select * from t;
+insert t values (1);
+update t set x= x + 1;
+insert t values (5);
+delete from t where x = 5;
+select * from t;
+lock tables t write;
+insert t values (3);
+select * from t order by x;
+unlock tables;
+truncate t;
+--echo # TRUNCATE dropped the instance
+--error ER_TABLEACCESS_DENIED_ERROR
+insert t values (1);
+lock tables t1 read;
+select * from t;
+insert t values (6);
+delete from t;
+insert t values (7);
+select * from t;
+truncate t;
+unlock tables;
+--disconnect con2
+
+--echo # Only INSERT on the GTT
+--connection default
+revoke select on gtt_db.t from gtt_user@localhost;
+grant insert on gtt_db.t to gtt_user@localhost;
+--connect (con2,localhost,gtt_user,,gtt_db)
+--echo # No instance: SELECT and LOCK TABLES need SELECT on the definition
+--error ER_TABLEACCESS_DENIED_ERROR
+select * from t;
+--error ER_TABLEACCESS_DENIED_ERROR
+lock tables t write;
+--echo # INSERT creates the instance, after which all DML is allowed
+insert t values (1);
+select * from t;
+update t set x= x + 1;
+delete from t where x = 5;
+select * from t;
+lock tables t write;
+insert t values (7);
+select * from t order by x;
+truncate t;
+insert t values (8);
+select * from t;
+unlock tables;
+truncate t;
+lock tables t1 read;
+insert t values (9);
+select * from t;
+truncate t;
+unlock tables;
+--disconnect con2
+
+--connection default
+drop user gtt_user@localhost;
+drop database gtt_db;
+
+--disconnect con1
+--connection default
+--source include/wait_until_count_sessions.inc
+
+#
+# Global temporary tables (MDEV-35915): statements using several GTTs,
+# the same and different ones, with and without existing instances.
+# Meant to be appended to global_temporary_table_lock.test.
+#
+
+--source include/have_innodb.inc
+--source include/not_embedded.inc
+--disable_service_connection
+
+--source include/count_sessions.inc
+set lock_wait_timeout= 5;
+--connect (con1,localhost,root,,)
+set lock_wait_timeout= 5;
+--connection default
+
+create table t0 (a int);
+insert t0 values (1), (2);
+create global temporary table t1 (x int) on commit preserve rows;
+create global temporary table t2 (y int) on commit preserve rows;
+
+--echo #
+--echo # Two different GTTs in one statement
+--echo #
+
+--connection con1
+--echo # Neither has an instance
+select * from t1 join t2;
+insert t1 values (1), (2);
+--echo # t1 has an instance, t2 does not
+truncate t2;
+insert t2 select x from t1;
+select * from t1 join t2 on x = y order by x;
+--echo # Both have instances, each used twice
+select * from t1 as a join t2 as b join t1 as c join t2 as d
+  on a.x = b.y and b.y = c.x and c.x = d.y order by a.x;
+--echo # GTTs, a base table and a local temporary table together
+create temporary table tmp (z int);
+insert tmp values (1);
+select * from t0 join t1 on a = x join t2 on x = y join tmp on y = z;
+drop temporary table tmp;
+--echo # Multi-table UPDATE and DELETE
+update t1 join t2 on x = y set x= x + 10, y= y + 20;
+select * from t1 order by x;
+select * from t2 order by y;
+delete t1, t2 from t1 join t2 on x + 10 = y;
+select * from t1;
+select * from t2;
+truncate t1;
+truncate t2;
+--echo # Neither has an instance, each used twice, with subqueries
+insert t1 select a from t0 where a not in (select y from t2)
+  and a not in (select x from t1);
+insert t2 select x from t1 where x in (select x from t1);
+select (select count(*) from t1) as c1, (select count(*) from t2) as c2,
+  t1.x from t1 join t2 on x = y order by x;
+truncate t1;
+truncate t2;
+
+--echo # No metadata lock is kept on any of the definitions
+begin;
+select * from t1 join t2 join t1 as a join t2 as b;
+insert t1 values (1);
+insert t2 select x from t1;
+--connection default
+set statement lock_wait_timeout= 1 for alter table t1 add x2 int;
+set statement lock_wait_timeout= 1 for alter table t2 add y2 int;
+--connection con1
+select * from t1 join t2;
+commit;
+truncate t1;
+truncate t2;
+select * from t1 join t2;
+truncate t1;
+truncate t2;
+
+--echo #
+--echo # Several GTTs under LOCK TABLES
+--echo #
+
+--echo # Listed several times with aliases, no instances yet. LOCK TABLES
+--echo # takes the metadata locks for all tables at once.
+lock tables t1 write, t1 as a read, t2 write, t2 as b write, t0 read;
+--connection default
+set statement lock_wait_timeout= 1 for alter table t1 drop x2;
+set statement lock_wait_timeout= 1 for alter table t2 drop y2;
+--connection con1
+--echo # The instances were created by LOCK TABLES with the old definitions
+insert t1 (x) values (1), (2);
+insert t2 (y) select x from t1 as a;
+select * from t1 join t2 as b on x = y join t0 on a = x order by x;
+unlock tables;
+truncate t1;
+truncate t2;
+select * from t1 join t2;
+truncate t1;
+truncate t2;
+
+--echo # Neither GTT is listed, neither has an instance
+lock tables t0 read;
+select * from t1 join t2 join t1 as a join t2 as b;
+insert t1 select a from t0;
+insert t2 select x from t1 join t0 on a = x;
+select * from t1 join t2 on x = y order by x;
+unlock tables;
+truncate t1;
+truncate t2;
+
+--echo # One GTT listed, the other not
+lock tables t1 write, t0 read;
+insert t1 select a from t0;
+insert t2 select x from t1;
+select * from t1 join t2 on x = y join t1 as c on c.x = y order by t1.x;
+truncate t2;
+select * from t2;
+unlock tables;
+truncate t1;
+truncate t2;
+drop table t0, t1, t2;
+
+--disconnect con1
+--connection default
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # Verify rules for creating global temporary tables in combination
+--echo # with local temporary tables
+--echo #
+#
+# How GTT works with temporary tables
+# A temporary table and a gtt instance cannot exists at the same time
+# CREATE TEMPORARY TABLE xxx will fail if:
+# - Temporary table xxx already exist
+# - An instance of an GTT table with name xxx exists
+# - If either of the above cases is true in, the statement will fail
+#   and the conflicting tables are untouched
+# CREATE TEMPORARY TABLE IF NOT EXIST will fail without an error in
+# the same cases. No tables are touched
+# CREATE TEMPORARY TABLE xxx will shadow an existing GTT table definition.
+# CREATE OR REPLACE TEMPORARY TABLE XXX will replace any existing temporary
+# tables and GTT tables
+# CREATE OR REPLACE GLOBAL TEMPORARY xxx will delete all existing local
+# GTT instances of xxx. Any local temporary tables xxx should be untouched
+#
+
+create or replace global temporary table t1 (a int) on commit preserve rows;
+insert into t1 values(1);
+select * from t1;
+--error ER_TABLE_EXISTS_ERROR
+create temporary table t1 (b int);
+select * from t1;
+create temporary table if not exists t1 (b int);
+select * from t1;
+create or replace temporary table t1 (b int);
+insert into t1 values(2);
+select * from t1;
+drop table t1;
+# insert into GTT
+insert into t1 values(3);
+select * from t1;
+create or replace temporary table t1 (c int);
+insert into t1 values (4);
+create or replace global temporary table t1 (d int) on commit preserve rows;
+# Read from local
+select * from t1;
+drop table t1;
+# Insert and read from GTT
+insert into t1 values(5);
+select * from t1;
+drop table t1;
+
+--echo #
+--echo # Edge cases for CREATE TEMPORARY TABLE with a GTT instance
+--echo #
+
+create table t2 (x int);
+insert into t2 values (10);
+create global temporary table t1 (a int) on commit preserve rows;
+
+--echo # CREATE OR REPLACE ... LIKE replaces the instance
+insert into t1 values(1);
+create or replace temporary table t1 like t2;
+select * from t1;
+drop temporary table t1;
+
+--echo # CREATE OR REPLACE ... SELECT replaces the instance
+insert into t1 values(1);
+create or replace temporary table t1 select * from t2;
+select * from t1;
+drop temporary table t1;
+
+--echo # CREATE ... SELECT fails, IF NOT EXISTS gives a note
+--echo # The instance is untouched in both cases
+insert into t1 values(1);
+--error ER_TABLE_EXISTS_ERROR
+create temporary table t1 select * from t2;
+create temporary table if not exists t1 select * from t2;
+select * from t1;
+
+--echo # The instance cannot be replaced while it is a source
+--error ER_TABLE_IN_USE
+create or replace temporary table t1 select * from t1;
+--error ER_TABLE_IN_USE
+create or replace table t1 select * from t1;
+select * from t1;
+
+--echo # CREATE OR REPLACE TEMPORARY under LOCK TABLES
+lock tables t2 read;
+create or replace temporary table t1 (b int);
+insert into t1 values (2);
+select * from t1;
+unlock tables;
+drop temporary table t1;
+drop table t1;
+
+--echo # ON COMMIT DELETE ROWS: the instance exists until commit
+create global temporary table t1 (a int) on commit delete rows;
+begin;
+insert into t1 values(1);
+--error ER_TABLE_EXISTS_ERROR
+create temporary table t1 (b int);
+select * from t1;
+commit;
+create temporary table t1 (b int);
+insert into t1 values (2);
+select * from t1;
+drop temporary table t1;
+drop table t1, t2;
+
+--echo #
+--echo # DROP TEMPORARY TABLE on a GTT drops only the session's instance
+--echo #
+
+--source include/count_sessions.inc
+create global temporary table t1 (a int) on commit preserve rows;
+--echo # No instance: unknown table, IF EXISTS gives a note
+--error ER_BAD_TABLE_ERROR
+drop temporary table t1;
+drop temporary table if exists t1;
+--echo # The instance is dropped, the definition is kept
+insert into t1 values (1);
+drop temporary table t1;
+select * from t1;
+show create table t1;
+insert into t1 values (2);
+drop temporary table if exists t1;
+select * from t1;
+
+--echo # Other connections keep their instances
+insert into t1 values (3);
+connect (con1,localhost,root,,);
+insert into t1 values (4);
+connection default;
+drop temporary table t1;
+select * from t1;
+connection con1;
+select * from t1;
+drop temporary table t1;
+disconnect con1;
+connection default;
+
+--echo # A GTT instance and a local temporary table in one statement
+create temporary table t2 (b int);
+insert into t1 values (5);
+drop temporary table t1, t2;
+select * from t1;
+--error ER_NO_SUCH_TABLE
+select * from t2;
+
+--echo # A local temporary table that shadows a GTT definition
+truncate table t1;
+create temporary table t1 (b int);
+insert into t1 values (6);
+drop temporary table t1;
+select * from t1;
+show create table t1;
+
+--echo # DROP TEMPORARY of a base table is still an error
+create table t3 (c int);
+--error ER_BAD_TABLE_ERROR
+drop temporary table t3;
+drop table t3;
+
+--echo # DROP TEMPORARY under LOCK TABLES
+lock tables t1 read;
+insert into t1 values (7);
+drop temporary table t1;
+select * from t1;
+unlock tables;
+drop table t1;
+
+--echo # ON COMMIT DELETE ROWS inside a transaction
+create global temporary table t1 (a int) engine=innodb
+  on commit delete rows;
+begin;
+insert into t1 values (1);
+drop temporary table t1;
+select * from t1;
+insert into t1 values (2);
+select * from t1;
+commit;
+select * from t1;
+drop table t1;
+
+--echo # Default ON COMMIT DELETE ROWS without a transaction:
+--echo # the autocommit of the INSERT drops the instance
+
+create global temporary table t1 (a int) engine=innodb;
+insert into t1 values (1);
+select * from t1;
+--error ER_BAD_TABLE_ERROR
+drop temporary table t1;
+drop temporary table if exists t1;
+select * from t1;
+drop table t1;
+
+--echo # Default engine and default ON COMMIT, without a transaction
+create global temporary table t1 (a int);
+insert into t1 values (1);
+select * from t1;
+--error ER_BAD_TABLE_ERROR
+drop temporary table t1;
+drop temporary table if exists t1;
+select * from t1;
+drop table t1;
+
+--echo # ROLLBACK does not bring back a dropped instance
+--echo # SELECT creates a new empty one
+
+create global temporary table t1 (a int) engine=innodb
+  on commit preserve rows;
+insert into t1 values (1);
+begin;
+insert into t1 values (2);
+drop temporary table t1;
+rollback;
+select * from t1;
+drop temporary table t1;
+drop table t1;
+
+--echo # DROP TEMPORARY SEQUENCE on a GTT instance
+create global temporary table t1 (a int) on commit preserve rows;
+insert into t1 values (1);
+--error ER_UNKNOWN_SEQUENCES
+drop temporary sequence t1;
+drop temporary sequence if exists t1;
+--echo # The instance is kept
+select * from t1;
+drop temporary table t1;
+
+--echo # DROP TEMPORARY in a stored function, instance not in use
+delimiter $$;
+create function f1() returns int
+begin
+  drop temporary table t1;
+  return 1;
+end;
+$$
+delimiter ;$$
+insert into t1 values (2);
+--disable_ps2_protocol
+select f1();
+--enable_ps2_protocol
+select * from t1;
+
+--echo # DROP TEMPORARY in a stored function, instance used by the caller
+insert into t1 values (3);
+--error ER_CANT_REOPEN_TABLE
+select a, f1() from t1;
+--echo # The instance is kept
+select * from t1;
+drop function f1;
+
+--echo # Same, with a local temporary table that is dropped first
+delimiter $$;
+create function f1() returns int
+begin
+  drop temporary table t2, t1;
+  return 1;
+end;
+$$
+delimiter ;$$
+create temporary table t2 (b int);
+--error ER_CANT_REOPEN_TABLE
+select a, f1() from t1;
+select * from t1;
+--error ER_NO_SUCH_TABLE
+select * from t2;
+drop function f1;
+drop temporary table t1;
+drop table t1;
+
+--echo # End of 13.3 tests
+
+#
+# Cleanup
+#
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # TRUNCATE of a GTT without an instance does nothing
+--echo #
+
+--source include/count_sessions.inc
+create global temporary table d (a int) engine=innodb on commit delete rows;
+create global temporary table p (a int) on commit preserve rows;
+create global temporary table m (a int);
+create table b (x int);
+create view v as select * from b;
+
+--echo # Without LOCK TABLES
+truncate d;
+truncate p;
+truncate m;
+insert p values (1);
+truncate p;
+select * from p;
+truncate p;
+
+--echo # Not listed in LOCK TABLES
+lock tables b read;
+truncate d;
+truncate p;
+truncate m;
+insert d values (1);
+truncate d;
+select * from d;
+insert p values (1);
+truncate p;
+truncate p;
+select * from p;
+insert m values (1);
+truncate m;
+select * from m;
+unlock tables;
+
+--echo # Listed in LOCK TABLES
+lock tables d write, p write, m read;
+truncate d;
+truncate p;
+truncate m;
+insert d values (1);
+truncate d;
+select * from d;
+insert p values (1);
+truncate p;
+truncate p;
+select * from p;
+unlock tables;
+
+--echo # Listed with an alias
+lock tables d as d1 write, p as p1 read;
+truncate d;
+truncate p;
+unlock tables;
+
+--echo # In a transaction and with autocommit=0
+begin;
+insert d values (1);
+insert p values (1);
+truncate d;
+select * from d;
+select * from p;
+commit;
+set autocommit=0;
+insert d values (2);
+truncate d;
+select * from d;
+truncate p;
+select * from p;
+set autocommit=1;
+
+--echo # The instance of another connection keeps its data
+connect (con1,localhost,root,,);
+insert p values (2);
+connection default;
+truncate p;
+connection con1;
+select * from p;
+disconnect con1;
+connection default;
+
+--echo # Errors are unchanged for other objects
+--error ER_NO_SUCH_TABLE
+truncate no_such_table;
+--error ER_NO_SUCH_TABLE
+truncate v;
+lock tables b read;
+--error ER_TABLE_NOT_LOCKED
+truncate no_such_table;
+unlock tables;
+
+drop view v;
+drop table d, p, m, b;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # TRUNCATE of a GTT needs the DELETE or the DROP privilege
+--echo #
+
+--source include/count_sessions.inc
+create global temporary table p (a int) on commit preserve rows;
+create global temporary table d (a int) on commit delete rows;
+create table b (a int);
+create user u@localhost;
+grant select, insert on test.p to u@localhost;
+grant select, insert on test.d to u@localhost;
+grant select, insert, delete on test.b to u@localhost;
+grant lock tables on test.* to u@localhost;
+
+connect (con1,localhost,u,,test);
+--echo # No instance and no DELETE privilege
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate p;
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate d;
+--echo # An instance needs no privileges, like a local temporary table
+insert p values (1);
+truncate p;
+select * from p;
+--echo # The commit of TRUNCATE drops an ON COMMIT DELETE ROWS instance
+insert d values (1);
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate d;
+--echo # A base table still needs DROP
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate b;
+
+connection default;
+grant delete on test.p to u@localhost;
+grant delete on test.d to u@localhost;
+connection con1;
+truncate p;
+truncate d;
+insert d values (1);
+truncate d;
+select * from d;
+lock tables b read;
+truncate p;
+truncate d;
+unlock tables;
+--echo # DELETE does not allow dropping the GTT definition
+--error ER_TABLEACCESS_DENIED_ERROR
+drop table p;
+--error ER_TABLEACCESS_DENIED_ERROR
+drop table d;
+disconnect con1;
+
+connection default;
+--echo # DELETE on the database level
+revoke delete on test.p from u@localhost;
+revoke delete on test.d from u@localhost;
+grant delete on test.* to u@localhost;
+connect (con1,localhost,u,,test);
+truncate p;
+truncate d;
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate b;
+--error ER_TABLEACCESS_DENIED_ERROR
+drop table p;
+disconnect con1;
+
+connection default;
+--echo # DROP without DELETE is also enough
+revoke delete on test.* from u@localhost;
+grant drop on test.p to u@localhost;
+connect (con1,localhost,u,,test);
+truncate p;
+insert p values (1);
+truncate p;
+--echo # The error for no privilege names DROP, as for other tables
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate d;
+disconnect con1;
+
+connection default;
+drop user u@localhost;
+drop table p, d, b;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # ANALYZE, CHECK, REPAIR and OPTIMIZE use the GTT instance.
+--echo # A GTT without an instance is skipped.
+--echo #
+
+--source include/count_sessions.inc
+create table b (x int);
+
+let $i= 0;
+while ($i < 3)
+{
+  inc $i;
+  let $engine= `select elt($i, 'myisam', 'aria', 'innodb')`;
+  --echo # Engine $engine
+  eval create global temporary table p (a int, key(a)) engine=$engine
+    on commit preserve rows;
+  eval create global temporary table d (a int, key(a)) engine=$engine
+    on commit delete rows;
+  eval create global temporary table m (a int, key(a)) engine=$engine;
+  eval create temporary table l (a int, key(a)) engine=$engine;
+  --echo # No instance: nothing is done and no instance is created
+  analyze table p, d, m;
+  check table p, d, m;
+  repair table p, d, m;
+  optimize table p, d, m;
+  create temporary table p (b int);
+  drop temporary table p;
+  --echo # An empty instance, the same as for a local temporary table
+  insert p values (0);
+  delete from p;
+  analyze table p, l;
+  check table p, l;
+  repair table p, l;
+  optimize table p, l;
+  --echo # With data, and a base table in the list
+  insert p values (1),(2),(3);
+  insert l values (1),(2),(3);
+  analyze table b, p, l;
+  check table p, l;
+  repair table p, l;
+  optimize table p, l;
+  select * from p;
+  --echo # The instance is still a GTT instance
+  show create table p;
+  --error ER_TABLE_EXISTS_ERROR
+  create temporary table p (b int);
+  --echo # Under LOCK TABLES, not listed
+  lock tables b read;
+  analyze table p, d, l;
+  check table p, d, l;
+  repair table p, d, l;
+  optimize table p, d, l;
+  select * from p;
+  unlock tables;
+  --echo # Under LOCK TABLES, listed
+  lock tables p read, d write, b read;
+  analyze table p, d;
+  check table p, d;
+  repair table p, d;
+  optimize table p, d;
+  select * from p;
+  unlock tables;
+  drop temporary table l;
+  drop table p, d, m;
+}
+
+--echo # The implicit commit of the command drops an ON COMMIT DELETE ROWS
+--echo # instance, also in a transaction and with autocommit=0
+create global temporary table p (a int, key(a)) engine=innodb
+  on commit preserve rows;
+create global temporary table d (a int, key(a)) engine=innodb
+  on commit delete rows;
+begin;
+insert d values (1);
+insert p values (1);
+analyze table d, p;
+select * from d;
+select * from p;
+commit;
+set autocommit=0;
+insert d values (2);
+optimize table d;
+select * from d;
+insert d values (3);
+repair table d;
+select * from d;
+commit;
+set autocommit=1;
+drop table p, d;
+
+--echo # The instance is used even if the definition was changed
+create global temporary table p (a int, key(a)) on commit preserve rows;
+insert p values (1);
+connect (con1,localhost,root,,test);
+alter table p add column c int;
+disconnect con1;
+connection default;
+analyze table p;
+optimize table p;
+show create table p;
+select * from p;
+--echo # TRUNCATE uses the new definition
+truncate p;
+show create table p;
+
+--echo # No engine-independent statistics for a GTT instance
+insert p values (1, 1), (2, 2);
+analyze table p persistent for all;
+select count(*) from mysql.table_stats
+  where db_name = 'test' and table_name = 'p';
+select count(*) from mysql.column_stats
+  where db_name = 'test' and table_name = 'p';
+
+--echo # Prepared statements and stored procedures
+truncate p;
+prepare s from 'analyze table p';
+execute s;
+insert p values (3, 3);
+execute s;
+deallocate prepare s;
+delimiter $$;
+create procedure pr()
+begin
+  repair table p;
+  optimize table p;
+end;
+$$
+delimiter ;$$
+call pr();
+truncate p;
+call pr();
+select * from p;
+drop procedure pr;
+
+--echo # A GTT without an instance is skipped in pseudo_slave_mode too
+drop temporary table p;
+set pseudo_slave_mode=1;
+analyze table p;
+repair table p;
+set pseudo_slave_mode=0;
+--echo # pseudo_slave_mode doesn't affect a GTT instance
+insert p values (4, 4);
+set pseudo_slave_mode=1;
+select * from p;
+analyze table p;
+set pseudo_slave_mode=0;
+drop temporary table if exists p;
+drop table p, b;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # SHOW COLUMNS, SHOW INDEX and DESCRIBE show the GTT instance of
+--echo # the connection if it has one, else the GTT definition.
+--echo # INFORMATION_SCHEMA always shows the definition.
+--echo #
+
+--source include/count_sessions.inc
+create table base_1 (x int);
+create global temporary table tmp_gtt_preserve (a int, key ka(a))
+  on commit preserve rows;
+create global temporary table tmp_gtt_delete (a int, key ka(a)) engine=innodb
+  on commit delete rows;
+
+--echo # No instance
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+describe tmp_gtt_preserve;
+show fields from tmp_gtt_preserve like 'a';
+show keys from tmp_gtt_preserve where key_name = 'ka';
+
+--echo # An instance, then the definition is changed by another connection
+insert tmp_gtt_preserve values (1);
+connect (con1,localhost,root,,test);
+alter table tmp_gtt_preserve add column ver2 int, add key key_ver2(ver2);
+show columns from tmp_gtt_preserve;
+connection default;
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+describe tmp_gtt_preserve;
+desc tmp_gtt_preserve ver2;
+show full columns from tmp_gtt_preserve;
+select column_name from information_schema.columns
+  where table_schema = 'test' and table_name = 'tmp_gtt_preserve'
+  order by column_name;
+select index_name from information_schema.statistics
+  where table_schema = 'test' and table_name = 'tmp_gtt_preserve'
+  order by index_name;
+
+--echo # Under LOCK TABLES, not listed
+lock tables base_1 read;
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+describe tmp_gtt_preserve;
+unlock tables;
+
+--echo # Under LOCK TABLES, listed
+lock tables tmp_gtt_preserve read;
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+unlock tables;
+
+--echo # After TRUNCATE there is no instance: the new definition is shown
+truncate tmp_gtt_preserve;
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+lock tables base_1 read;
+describe tmp_gtt_preserve;
+unlock tables;
+
+--echo # ON COMMIT DELETE ROWS: the instance exists until commit
+begin;
+insert tmp_gtt_delete values (1);
+connection con1;
+alter table tmp_gtt_delete add column ver2 int;
+connection default;
+show columns from tmp_gtt_delete;
+show index from tmp_gtt_delete;
+commit;
+show columns from tmp_gtt_delete;
+disconnect con1;
+connection default;
+
+--echo # A local temporary table that shadows a GTT definition with the
+--echo # same name
+create temporary table tmp_gtt_preserve (z int);
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+drop temporary table tmp_gtt_preserve;
+show columns from tmp_gtt_preserve;
+
+drop table tmp_gtt_preserve, tmp_gtt_delete, base_1;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # FLUSH TABLE ignores the data of GTTs. WITH READ LOCK and
+--echo # FOR EXPORT only protect the GTT definition against DDL.
+--echo #
+
+--source include/count_sessions.inc
+create table base_1 (x int);
+create global temporary table tmp_gtt_preserve_innodb (a int) engine=innodb
+  on commit preserve rows;
+create global temporary table tmp_gtt_preserve_myisam (a int) engine=myisam
+  on commit preserve rows;
+create global temporary table tmp_gtt_delete (a int) engine=innodb
+  on commit delete rows;
+
+--echo # FLUSH TABLE keeps the data of the instances
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+insert tmp_gtt_preserve_innodb values (1);
+insert tmp_gtt_preserve_myisam values (1);
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+flush tables;
+select * from tmp_gtt_preserve_innodb;
+select * from tmp_gtt_preserve_myisam;
+
+--echo # Under LOCK TABLES, not listed and listed
+lock tables base_1 read;
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+unlock tables;
+lock tables tmp_gtt_preserve_innodb write, tmp_gtt_preserve_myisam read;
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam;
+select * from tmp_gtt_preserve_innodb;
+select * from tmp_gtt_preserve_myisam;
+unlock tables;
+
+--echo # FLUSH commits, which empties ON COMMIT DELETE ROWS
+begin;
+insert tmp_gtt_delete values (1);
+flush table tmp_gtt_delete;
+select * from tmp_gtt_delete;
+commit;
+
+--echo # FLUSH TABLES ... WITH READ LOCK
+flush tables tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam,
+  tmp_gtt_delete with read lock;
+--echo # The instances of this connection can be changed
+insert tmp_gtt_preserve_innodb values (2);
+insert tmp_gtt_preserve_myisam values (2);
+insert tmp_gtt_delete values (2);
+select * from tmp_gtt_preserve_innodb;
+select * from tmp_gtt_preserve_myisam;
+select * from tmp_gtt_delete;
+connect (con1,localhost,root,,test);
+set lock_wait_timeout= 1;
+--echo # Other connections can create and change their own instances
+insert tmp_gtt_preserve_innodb values (10);
+insert tmp_gtt_preserve_myisam values (10);
+select * from tmp_gtt_preserve_innodb;
+select * from tmp_gtt_preserve_myisam;
+truncate tmp_gtt_preserve_innodb;
+--echo # but not change the GTT definitions
+--error ER_LOCK_WAIT_TIMEOUT
+alter table tmp_gtt_preserve_innodb add column ver2 int;
+--error ER_LOCK_WAIT_TIMEOUT
+drop table tmp_gtt_preserve_myisam;
+connection default;
+unlock tables;
+select * from tmp_gtt_preserve_innodb;
+select * from tmp_gtt_preserve_myisam;
+
+--echo # Together with a base table, which is locked as before
+flush tables tmp_gtt_preserve_innodb, base_1 with read lock;
+connection con1;
+insert tmp_gtt_preserve_innodb values (11);
+--error ER_LOCK_WAIT_TIMEOUT
+insert base_1 values (1);
+connection default;
+unlock tables;
+
+--echo # FOR EXPORT
+flush tables tmp_gtt_preserve_innodb for export;
+connection con1;
+insert tmp_gtt_preserve_innodb values (12);
+select * from tmp_gtt_preserve_innodb;
+--error ER_LOCK_WAIT_TIMEOUT
+alter table tmp_gtt_preserve_innodb add column ver2 int;
+connection default;
+unlock tables;
+
+--echo # The global FLUSH TABLES WITH READ LOCK does not stop instances
+flush tables with read lock;
+connection con1;
+insert tmp_gtt_preserve_innodb values (13);
+select * from tmp_gtt_preserve_innodb;
+truncate tmp_gtt_preserve_innodb;
+connection default;
+unlock tables;
+disconnect con1;
+connection default;
+
+--echo # Prepared statement, also after the GTT is replaced by a base
+--echo # table with the same name
+create global temporary table gtt_then_base_1 (a int)
+  on commit preserve rows;
+prepare s from 'flush tables gtt_then_base_1 with read lock';
+execute s;
+unlock tables;
+drop table gtt_then_base_1;
+create table gtt_then_base_1 (a int);
+execute s;
+connect (con1,localhost,root,,test);
+set lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+insert gtt_then_base_1 values (1);
+disconnect con1;
+connection default;
+unlock tables;
+deallocate prepare s;
+
+--echo # A local temporary table can't be created while the connection
+--echo # has a GTT instance with the same name
+--error ER_TABLE_EXISTS_ERROR
+create temporary table tmp_gtt_preserve_myisam (z int);
+--echo # Drop the GTT instance
+drop temporary table tmp_gtt_preserve_myisam;
+--echo # A local temporary table that shadows a GTT definition with the
+--echo # same name
+create temporary table tmp_gtt_preserve_myisam (z int);
+flush tables tmp_gtt_preserve_myisam with read lock;
+unlock tables;
+drop temporary table tmp_gtt_preserve_myisam;
+select * from tmp_gtt_preserve_myisam;
+
+drop table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+drop table base_1, gtt_then_base_1;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # FLUSH TABLES ... FOR EXPORT of an InnoDB GTT exports the empty
+--echo # GTT definition. The files can be imported with IMPORT TABLESPACE:
+--echo # - as a new GTT, by copying the .frm, .ibd and .cfg files
+--echo # - into an existing GTT or base table after DISCARD TABLESPACE,
+--echo #   by copying the .ibd and .cfg files
+--echo #
+
+--source include/count_sessions.inc
+let $MYSQLD_DATADIR= `select @@datadir`;
+create database db_import;
+create global temporary table tmp_gtt_preserve_innodb (a int, key(a))
+  engine=innodb on commit preserve rows;
+insert tmp_gtt_preserve_innodb values (1),(2);
+create global temporary table db_import.tmp_gtt_discard
+  (a int, key(a)) engine=innodb on commit preserve rows;
+insert db_import.tmp_gtt_discard values (20);
+create table db_import.base_import (a int, key(a)) engine=innodb;
+--echo # DISCARD TABLESPACE drops the GTT instance of this connection
+alter table db_import.tmp_gtt_discard discard tablespace;
+alter table db_import.base_import discard tablespace;
+
+flush tables tmp_gtt_preserve_innodb for export;
+--list_files $MYSQLD_DATADIR/test tmp_gtt_preserve_innodb.*
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.frm $MYSQLD_DATADIR/db_import/tmp_gtt_preserve_innodb.frm
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.ibd $MYSQLD_DATADIR/db_import/tmp_gtt_preserve_innodb.ibd
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.cfg $MYSQLD_DATADIR/db_import/tmp_gtt_preserve_innodb.cfg
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.ibd $MYSQLD_DATADIR/db_import/tmp_gtt_discard.ibd
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.cfg $MYSQLD_DATADIR/db_import/tmp_gtt_discard.cfg
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.ibd $MYSQLD_DATADIR/db_import/base_import.ibd
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.cfg $MYSQLD_DATADIR/db_import/base_import.cfg
+unlock tables;
+insert tmp_gtt_preserve_innodb values (3);
+
+alter table db_import.tmp_gtt_preserve_innodb import tablespace;
+alter table db_import.tmp_gtt_discard import tablespace;
+alter table db_import.base_import import tablespace;
+--list_files $MYSQLD_DATADIR/db_import tmp_gtt_preserve_innodb.*
+
+--echo # The imported GTT definitions can be used
+show create table db_import.tmp_gtt_preserve_innodb;
+select * from db_import.tmp_gtt_preserve_innodb;
+insert db_import.tmp_gtt_preserve_innodb values (30);
+select * from db_import.tmp_gtt_preserve_innodb;
+select * from db_import.tmp_gtt_discard;
+insert db_import.tmp_gtt_discard values (40);
+select * from db_import.tmp_gtt_discard;
+connect (con1,localhost,root,,db_import);
+insert tmp_gtt_preserve_innodb values (31);
+select * from tmp_gtt_preserve_innodb;
+insert tmp_gtt_discard values (41);
+select * from tmp_gtt_discard;
+disconnect con1;
+connection default;
+
+--echo # The data of the GTT instance is not exported
+select * from db_import.base_import;
+insert db_import.base_import values (10);
+select * from db_import.base_import;
+check table db_import.base_import;
+
+select * from tmp_gtt_preserve_innodb;
+drop table tmp_gtt_preserve_innodb;
+
+--list_files $MYSQLD_DATADIR/db_import tmp_gtt_preserve_innodb.*
+drop table db_import.tmp_gtt_preserve_innodb;
+--list_files $MYSQLD_DATADIR/db_import tmp_gtt_preserve_innodb.*
+drop database db_import;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # SHOW TABLE STATUS and INFORMATION_SCHEMA.TABLES show the GTT
+--echo # instance of the connection like a local temporary table, with
+--echo # Temporary='Y', in addition to the GTT definition. Both have the
+--echo # table type GLOBAL TEMPORARY.
+--echo # SHOW TABLES only shows the GTT definition.
+--echo #
+
+--source include/have_sequence.inc
+--source include/count_sessions.inc
+create table base_1 (a int) engine=myisam;
+create global temporary table tmp_gtt_preserve_myisam (a int) engine=myisam on commit preserve rows;
+create global temporary table tmp_gtt_preserve_innodb (a int) engine=innodb on commit preserve rows;
+create global temporary table tmp_gtt_delete_myisam (a int) engine=myisam on commit delete rows;
+create temporary table tmp_local_1 (a int) engine=myisam;
+insert tmp_local_1 values (1),(2);
+
+let $is_tables= select table_name, table_type, engine, table_rows, temporary from information_schema.tables where table_schema = 'test' and (table_name like 'tmp_gtt%' or table_name like 'base%' or table_name like 'tmp_local%') order by table_name, temporary;
+
+--echo # No instances: only the GTT definitions
+eval $is_tables;
+
+--echo # With instances
+insert tmp_gtt_preserve_myisam select seq from seq_1_to_100000;
+insert tmp_gtt_preserve_innodb select seq from seq_1_to_100000;
+--echo # The GTT instance has the rows, the GTT definition is empty
+--replace_column 6 # 7 # 8 # 9 # 10 # 12 # 13 # 14 # 19 #
+show table status like 'tmp_gtt_preserve_myisam';
+--echo # Only MyISAM tables, as they have an exact row count
+select table_name, table_type, engine, table_rows, temporary
+  from information_schema.tables
+  where table_schema = 'test' and engine = 'MyISAM' and
+    (table_name like 'tmp_gtt%' or table_name like 'base%' or
+     table_name like 'tmp_local%')
+  order by table_name, temporary;
+--echo # The space used by the InnoDB instance is shown
+select table_name, temporary, data_length > 0
+  from information_schema.tables
+  where table_schema = 'test' and table_name = 'tmp_gtt_preserve_innodb'
+  order by temporary;
+
+--echo # SHOW FULL TABLES only shows the GTT definition
+show full tables like 'tmp_gtt%';
+
+--echo # Other connections only see the GTT definition
+connect (con1,localhost,root,,test);
+eval $is_tables;
+disconnect con1;
+connection default;
+
+--echo # ON COMMIT DELETE ROWS: the instance exists until commit
+begin;
+insert tmp_gtt_delete_myisam values (1),(2),(3);
+select table_name, table_type, table_rows, temporary
+  from information_schema.tables
+  where table_schema = 'test' and table_name = 'tmp_gtt_delete_myisam'
+  order by temporary;
+commit;
+select table_name, table_type, table_rows, temporary
+  from information_schema.tables
+  where table_schema = 'test' and table_name = 'tmp_gtt_delete_myisam'
+  order by temporary;
+
+--echo # After TRUNCATE there is no instance
+truncate tmp_gtt_preserve_myisam;
+select table_name, table_type, table_rows, temporary
+  from information_schema.tables
+  where table_schema = 'test' and table_name = 'tmp_gtt_preserve_myisam'
+  order by temporary;
+
+drop temporary table tmp_local_1;
+drop table base_1, tmp_gtt_preserve_myisam, tmp_gtt_preserve_innodb, tmp_gtt_delete_myisam;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # CACHE INDEX and LOAD INDEX INTO CACHE are not supported for GTTs,
+--echo # with or without a GTT instance. They give a note for each GTT.
+--echo # The GTT is not opened, so no instance is created.
+--echo #
+
+set global keycache1.key_buffer_size= 128*1024;
+create table base_1 (a int, key(a)) engine=myisam;
+create global temporary table tmp_gtt_delete_myisam (a int, key(a))
+  engine=myisam on commit delete rows;
+create global temporary table tmp_gtt_preserve_innodb (a int, key(a))
+  engine=innodb on commit preserve rows;
+
+--echo # No GTT instances
+cache index base_1, tmp_gtt_delete_myisam, tmp_gtt_preserve_innodb
+  in keycache1;
+load index into cache base_1, tmp_gtt_delete_myisam,
+  tmp_gtt_preserve_innodb;
+select table_name, temporary from information_schema.tables
+  where table_schema = 'test' and table_name like 'tmp_gtt%'
+  order by table_name, temporary;
+
+--echo # With GTT instances
+begin;
+insert tmp_gtt_delete_myisam values (1);
+insert tmp_gtt_preserve_innodb values (1);
+cache index base_1, tmp_gtt_delete_myisam, tmp_gtt_preserve_innodb
+  in keycache1;
+load index into cache base_1, tmp_gtt_delete_myisam,
+  tmp_gtt_preserve_innodb;
+commit;
+
+--echo # A local temporary table that shadows a GTT definition works
+create temporary table tmp_gtt_delete_myisam (a int, key(a)) engine=myisam;
+cache index tmp_gtt_delete_myisam in keycache1;
+drop temporary table tmp_gtt_delete_myisam;
+
+drop table base_1, tmp_gtt_delete_myisam, tmp_gtt_preserve_innodb;
+set global keycache1.key_buffer_size= 0;
+
+--echo #
+--echo # A statement that fails to open its tables releases the metadata
+--echo # locks it took, also inside a transaction and when a GTT instance
+--echo # with ON COMMIT DELETE ROWS was opened
+--echo #
+
+--source include/count_sessions.inc
+create table base_1 (a int) engine=myisam;
+create table base_merge (a int) engine=merge union=(base_1, no_such_table);
+create global temporary table tmp_gtt_delete (a int) on commit delete rows;
+connect (con1,localhost,root,,test);
+set lock_wait_timeout= 1;
+connection default;
+
+--echo # Autocommit, with a GTT instance
+--error ER_NO_SUCH_TABLE
+update tmp_gtt_delete, no_such_table set tmp_gtt_delete.a= 1;
+--error ER_NO_SUCH_TABLE
+delete tmp_gtt_delete from tmp_gtt_delete, no_such_table;
+
+--echo # In a transaction
+begin;
+--error ER_NO_SUCH_TABLE
+update base_1, tmp_gtt_delete, no_such_table set base_1.a= 1;
+--error ER_NO_SUCH_TABLE
+delete base_1 from base_1, tmp_gtt_delete, no_such_table;
+connection con1;
+alter table base_1 add column ver2 int;
+connection default;
+commit;
+
+--echo # HANDLER OPEN in a transaction
+begin;
+--error ER_WRONG_MRG_TABLE
+handler base_merge open;
+connection con1;
+rename table base_merge to base_merge_ver2;
+rename table base_merge_ver2 to base_merge;
+connection default;
+commit;
+
+disconnect con1;
+drop table base_merge, base_1, tmp_gtt_delete;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # ALTER TABLE of a GTT waits for metadata locks on the GTT
+--echo # definition up to lock_wait_timeout, like other DDL
+--echo #
+
+--source include/count_sessions.inc
+create global temporary table tmp_gtt_preserve (a int)
+  on commit preserve rows;
+connect (con1,localhost,root,,test);
+flush tables tmp_gtt_preserve with read lock;
+connection default;
+set @save_lock_wait_timeout= @@lock_wait_timeout;
+set lock_wait_timeout= 60;
+send alter table tmp_gtt_preserve add column ver2 int;
+connection con1;
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = 'Waiting for table metadata lock' and
+        info like 'alter table tmp_gtt_preserve%';
+--source include/wait_condition.inc
+unlock tables;
+connection default;
+reap;
+set lock_wait_timeout= @save_lock_wait_timeout;
+show create table tmp_gtt_preserve;
+disconnect con1;
+drop table tmp_gtt_preserve;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # pseudo_slave_mode and pseudo_thread_id don't affect GTTs. A
+--echo # connection has one instance of a GTT, also when pseudo_thread_id
+--echo # changes. XA PREPARE in pseudo_slave_mode sets pseudo_thread_id
+--echo # to 0 and detaches the XA transaction from the connection.
+--echo #
+
+--source include/count_sessions.inc
+create table base_1 (a int) engine=innodb;
+create global temporary table tmp_gtt_preserve_innodb (a int)
+  engine=innodb on commit preserve rows;
+create global temporary table tmp_gtt_delete_innodb (a int)
+  engine=innodb on commit delete rows;
+
+set pseudo_slave_mode=1;
+insert tmp_gtt_preserve_innodb values (1);
+set pseudo_slave_mode=0;
+set pseudo_slave_mode=1;
+insert tmp_gtt_preserve_innodb values (2);
+set pseudo_slave_mode=0;
+set @save_pseudo_thread_id= @@pseudo_thread_id;
+set pseudo_thread_id= 4711;
+insert tmp_gtt_preserve_innodb values (3);
+select * from tmp_gtt_preserve_innodb;
+set pseudo_thread_id= @save_pseudo_thread_id;
+select * from tmp_gtt_preserve_innodb;
+truncate tmp_gtt_preserve_innodb;
+
+--echo # XA transaction with a local temporary table, for comparison
+connect (con1,localhost,root,,test);
+create temporary table tmp_local_1 (a int) engine=innodb;
+insert tmp_local_1 values (1);
+set pseudo_slave_mode=1;
+xa start 'xa_local';
+insert base_1 values (1);
+insert tmp_local_1 values (2);
+xa end 'xa_local';
+xa prepare 'xa_local';
+select @@pseudo_thread_id;
+--echo # tmp_local_1 is hidden, as pseudo_thread_id changed
+--error ER_NO_SUCH_TABLE
+select * from tmp_local_1;
+disconnect con1;
+connection default;
+
+--echo # XA transaction with GTT instances
+connect (con1,localhost,root,,test);
+insert tmp_gtt_preserve_innodb values (1);
+set pseudo_slave_mode=1;
+xa start 'xa_gtt';
+insert base_1 values (2);
+insert tmp_gtt_preserve_innodb values (2);
+insert tmp_gtt_delete_innodb values (1);
+xa end 'xa_gtt';
+xa prepare 'xa_gtt';
+select @@pseudo_thread_id;
+--echo # XA PREPARE in pseudo_slave_mode emptied the ON COMMIT DELETE
+--echo # ROWS GTT. The ON COMMIT PRESERVE ROWS GTT is still used.
+select * from tmp_gtt_delete_innodb;
+select * from tmp_gtt_preserve_innodb;
+insert tmp_gtt_preserve_innodb values (3);
+lock tables tmp_gtt_preserve_innodb write;
+insert tmp_gtt_preserve_innodb values (4);
+unlock tables;
+select * from tmp_gtt_preserve_innodb;
+truncate tmp_gtt_preserve_innodb;
+insert tmp_gtt_preserve_innodb values (5);
+--echo # Disconnect with GTT instances and the XA transaction prepared
+disconnect con1;
+connection default;
+--source include/wait_until_count_sessions.inc
+
+--sorted_result
+xa recover;
+xa rollback 'xa_local';
+xa rollback 'xa_gtt';
+select * from base_1;
+select * from tmp_gtt_preserve_innodb;
+drop table base_1, tmp_gtt_preserve_innodb, tmp_gtt_delete_innodb;
+
+--echo #
+--echo # A GTT used by a view, when another connection has changed the GTT
+--echo # definition. PREPARE uses the existing GTT instance, or the GTT
+--echo # definition if there is no instance. EXECUTE creates the instance
+--echo # from the definition if there is none.
+--echo #
+
+--source include/count_sessions.inc
+create global temporary table tmp_gtt_preserve (a int)
+  on commit preserve rows;
+insert into tmp_gtt_preserve values (1);
+connect (con1,localhost,root,,test);
+alter table tmp_gtt_preserve add column b int;
+create view view_gtt as select a, b from tmp_gtt_preserve;
+connection default;
+--echo # The instance has no column b
+--error ER_VIEW_INVALID
+select * from view_gtt;
+--error ER_VIEW_INVALID
+prepare s from 'select * from view_gtt';
+--echo # No instance: PREPARE uses the definition, which has column b.
+--echo # EXECUTE creates an instance with column b.
+truncate table tmp_gtt_preserve;
+prepare s from 'select * from view_gtt';
+execute s;
+insert into tmp_gtt_preserve values (2, 3);
+execute s;
+connection con1;
+alter table tmp_gtt_preserve drop column b;
+connection default;
+--echo # The definition has no column b, the instance still has it
+select * from view_gtt;
+prepare s from 'select * from view_gtt';
+execute s;
+execute s;
+--echo # No instance: EXECUTE creates an instance without column b
+truncate table tmp_gtt_preserve;
+--error ER_VIEW_INVALID
+execute s;
+--echo # An existing instance without column b
+truncate table tmp_gtt_preserve;
+insert into tmp_gtt_preserve values (4);
+--error ER_VIEW_INVALID
+execute s;
+--error ER_VIEW_INVALID
+select * from view_gtt;
+--echo # No instance: PREPARE uses the definition, which has no column b
+truncate table tmp_gtt_preserve;
+--error ER_VIEW_INVALID
+prepare s from 'select * from view_gtt';
+disconnect con1;
+connection default;
+drop view view_gtt;
+drop table tmp_gtt_preserve;
+--source include/wait_until_count_sessions.inc

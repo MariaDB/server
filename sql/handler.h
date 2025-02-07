@@ -33,6 +33,7 @@
 #include "mdl.h"
 #include "ha_handler_stats.h"
 #include "optimizer_costs.h"
+#include "datadict.h"
 
 #include "sql_analyze_stmt.h" // for Exec_time_tracker 
 
@@ -90,6 +91,10 @@ class select_result;
 #define HA_ADMIN_NEEDS_DATA_CONVERSION  -12
 #define HA_ADMIN_NEEDS_CHECK    -13
 #define HA_ADMIN_COMMIT_ERROR   -14
+/* Used by the SQL layer for a GTT without an instance in the connection */
+#define HA_ADMIN_NO_GTT_INSTANCE -15
+/* Used by the SQL layer for commands that are not supported for GTTs */
+#define HA_ADMIN_NOT_FOR_GTT     -16
 
 /**
    Return values for check_if_supported_inplace_alter().
@@ -118,6 +123,9 @@ enum chf_create_flags {
   CHF_RENAME_FLAG,
   CHF_INDEX_FLAG
 };
+
+enum gtt_table_options : uint
+{ GTT_NONE=0, GTT_TABLE=1, GTT_ON_COMMIT_DELETE_ROWS=2 };
 
 /* Bits in table_flags() to show what database can do */
 
@@ -514,6 +522,9 @@ enum chf_create_flags {
   as we do for other temporary tables.
 */
 #define HA_LEX_CREATE_SHARED_ACCESS_TMP_TABLE 128U
+
+/** GLOBAL TEMPORARY TABLE */
+#define HA_LEX_CREATE_GTT 256U
 
 #define HA_MAX_REC_LENGTH	65535
 
@@ -2268,6 +2279,7 @@ struct Table_scope_and_contents_source_pod_st // For trivial members
   uint options;				/* OR of HA_CREATE_ options */
   uint merge_insert_method;
   uint extra_size;                      /* length of extra data segment */
+  uint gtt_options;
   handlerton *db_type;
   /**
     Row type of the table definition.
@@ -2313,6 +2325,10 @@ struct Table_scope_and_contents_source_pod_st // For trivial members
     bzero(this, sizeof(*this));
   }
   bool tmp_table() const { return options & HA_LEX_CREATE_TMP_TABLE; }
+  /* True when creating a global temporary table (GTT) definition */
+  bool is_gtt() const { return (bool) (gtt_options & GTT_TABLE); }
+  bool on_commit_delete() const
+  { return gtt_options & GTT_ON_COMMIT_DELETE_ROWS; }
   void use_default_db_type(THD *thd)
   {
     db_type= tmp_table() ? ha_default_tmp_handlerton(thd)
@@ -5659,6 +5675,9 @@ void ha_commit_checkpoint_request(void *cookie, void (*pre_hook)(void *));
 int ha_create_table(THD *thd, const char *path, const char *db,
                     const char *table_name, HA_CREATE_INFO *create_info,
                     LEX_CUSTRING *frm, bool skip_frm_file);
+int ha_create_table_from_share(THD *thd, TABLE_SHARE *share,
+                               HA_CREATE_INFO *create_info,
+                               uint *ref_length);
 int ha_delete_table(THD *thd, handlerton *db_type, const char *path,
                     const LEX_CSTRING *db, const LEX_CSTRING *alias,
                     bool generate_warning);
@@ -5707,10 +5726,10 @@ public:
 int ha_discover_table(THD *thd, TABLE_SHARE *share);
 int ha_discover_table_names(THD *thd, const LEX_CSTRING *db, MY_DIR *dirp,
                             Discovered_table_list *result, bool reusable);
-bool ha_table_exists(THD *thd, const LEX_CSTRING *db,
-                     const LEX_CSTRING *table_name,
-                     LEX_CUSTRING *table_version= 0,
-                     handlerton **hton= 0, bool *is_sequence= 0);
+Table_type ha_table_exists(THD *thd, const LEX_CSTRING *db,
+                           const LEX_CSTRING *table_name,
+                           LEX_CUSTRING *table_version= 0,
+                           handlerton **hton= 0);
 bool ha_check_if_updates_are_ignored(THD *thd, handlerton *hton,
                                      const char *op);
 #endif /* MYSQL_SERVER */

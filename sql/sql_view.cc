@@ -461,8 +461,15 @@ bool mysql_create_view(THD *thd, TABLE_LIST *views,
     view->mdl_request.set_type(MDL_EXCLUSIVE);
   }
 
-  if (thd->open_temporary_tables(lex->query_tables) ||
+  if (thd->open_temporary_tables(lex->query_tables, TMP_TABLE_LOCAL) ||
       open_and_lock_tables(thd, lex->query_tables, TRUE, 0))
+  {
+    res= TRUE;
+    goto err_no_relink;
+  }
+
+  /* Drop a GTT instance with the view name, see drop_gtt_instance() */
+  if (thd->drop_gtt_instance(view->db, view->table_name) < 0)
   {
     res= TRUE;
     goto err_no_relink;

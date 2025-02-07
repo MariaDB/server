@@ -6409,9 +6409,22 @@ int handler::calculate_checksum()
 ** Some general functions that isn't in the handler class
 ****************************************************************************/
 
-static int ha_create_table_from_share(THD *thd, TABLE_SHARE *share,
-                                      HA_CREATE_INFO *create_info,
-                                      uint *ref_length)
+/**
+  Create the table in the storage engine from a table share
+
+  @param thd          Thread handler
+  @param share        Share of the table to create. share->path is the
+                      path of the new table.
+  @param create_info  Create options. The options stored in the share
+                      are copied to it.
+  @param ref_length   Set to the ref_length of the handler
+
+  @return 0 ok, otherwise error
+*/
+
+int ha_create_table_from_share(THD *thd, TABLE_SHARE *share,
+                               HA_CREATE_INFO *create_info,
+                               uint *ref_length)
 {
   TABLE table;
 
@@ -6794,32 +6807,34 @@ static my_bool discover_existence(THD *thd, plugin_ref plugin,
   discover_table_existence, etc), it still *may* be quite expensive
   and must be used sparingly.
 
-  @retval true    Table exists (even if the error occurred, like bad frm)
-  @retval false   Table does not exist (one can do CREATE TABLE table_name)
+  @return TABLE_TYPE_UNKNOWN   Table does not exist (one can do CREATE
+                               TABLE table_name)
+  @return TABLE_TYPE_FRM_ONLY  The .frm file exists, but the table can't
+                               be opened (engine not loaded, frm is
+                               invalid). *hton will be NULL.
+  @return TABLE_TYPE_NORMAL, TABLE_TYPE_SEQUENCE, TABLE_TYPE_VIEW or
+          TABLE_TYPE_GLOBAL_TEMPORARY   Type of the existing table
+
+  As TABLE_TYPE_UNKNOWN is 0, the return value can be tested as a bool.
 
   @note if frm exists and the table in engine doesn't, *hton will be set,
-        but the return value will be false.
-
-  @note if frm file exists, but the table cannot be opened (engine not
-        loaded, frm is invalid), the return value will be true, but
-        *hton will be NULL.
+        but the return value will be TABLE_TYPE_UNKNOWN.
 */
 
-bool ha_table_exists(THD *thd, const LEX_CSTRING *db,
-                     const LEX_CSTRING *table_name, LEX_CUSTRING *table_id,
-                     handlerton **hton, bool *is_sequence)
+Table_type ha_table_exists(THD *thd, const LEX_CSTRING *db,
+                           const LEX_CSTRING *table_name,
+                           LEX_CUSTRING *table_id, handlerton **hton)
 {
   handlerton *dummy;
-  bool dummy2;
+  char engine_buf[NAME_CHAR_LEN + 1];
+  LEX_CSTRING engine= { engine_buf, 0 };
+  Table_type frm_type;
   DBUG_ENTER("ha_table_exists");
 
   if (hton)
     *hton= 0;
   else if (engines_with_discover)
     hton= &dummy;
-  if (!is_sequence)
-    is_sequence= &dummy2;
-  *is_sequence= 0;
   if (table_id)
   {
     table_id->str= 0;
@@ -6829,56 +6844,78 @@ bool ha_table_exists(THD *thd, const LEX_CSTRING *db,
   TDC_element *element= tdc_lock_share(thd, db->str, table_name->str);
   if (element && element != MY_ERRPTR)
   {
+    Table_type type;
     if (!hton)
       hton= &dummy;
     *hton= element->share->db_type();
-    *is_sequence= element->share->table_type == TABLE_TYPE_SEQUENCE;
+    type= (*hton == view_pseudo_hton ? TABLE_TYPE_VIEW :
+           element->share->table_type);
     if (*hton != view_pseudo_hton && element->share->tabledef_version.length &&
         table_id &&
         (table_id->str= (uchar*)
          thd->memdup(element->share->tabledef_version.str, MY_UUID_SIZE)))
       table_id->length= MY_UUID_SIZE;
     tdc_unlock_share(element);
-    DBUG_RETURN(TRUE);
+    /*
+      Change unlikely TABLE_TYPE_UNKNOWN to TABLE_TYPE_NORMAL as we know the
+      table exists
+    */
+    DBUG_RETURN(type == TABLE_TYPE_UNKNOWN ? TABLE_TYPE_NORMAL : type);
   }
 
   char path[FN_REFLEN + 1];
   size_t path_len = build_table_filename(path, sizeof(path) - 1,
                                          db->str, table_name->str, "", 0);
-  st_discover_existence_args args= {path, path_len, db->str, table_name->str, 0, true};
+  st_discover_existence_args args=
+    {path, path_len, db->str, table_name->str, 0, true};
 
-  if (file_ext_exists(path, path_len, reg_ext))
+  /*
+    Get the type of the table from the .frm file. If the .frm file can't
+    be opened, ENOENT means that it doesn't exist. For other errors, use
+    access() to find out if the .frm file exists but can't be used (for
+    example because of a permission issue), or if it can't be found (for
+    example if the database directory can't be searched).
+    Discovery will be used if there is no .frm file.
+  */
+  strmake(path + path_len, reg_ext, FN_REFLEN - path_len);
+  frm_type= dd_frm_type(thd, path, &engine, table_id);
+  if (frm_type != TABLE_TYPE_UNKNOWN ||
+      (my_errno != ENOENT && !access(path, F_OK)))
   {
-    bool exists= true;
+    /* frm file exists. We know that there should be a table behind it */
+    switch (frm_type) {
+    case TABLE_TYPE_UNKNOWN:
+    case TABLE_TYPE_FRM_ONLY:
+      DBUG_PRINT("exit", (".frm exists but cannot be opened"));
+      DBUG_RETURN(TABLE_TYPE_FRM_ONLY);         // Frm exists
+    case TABLE_TYPE_VIEW:
+      if (hton)
+        *hton= view_pseudo_hton;
+      DBUG_PRINT("exit", ("Found view"));
+      DBUG_RETURN(TABLE_TYPE_VIEW);             // Frm exists
+    case TABLE_TYPE_SEQUENCE:
+    case TABLE_TYPE_GLOBAL_TEMPORARY:
+    case TABLE_TYPE_NORMAL:
+      break;
+    }
     if (hton)
     {
-      char engine_buf[NAME_CHAR_LEN + 1];
-      LEX_CSTRING engine= { engine_buf, 0 };
-      Table_type type= dd_frm_type(thd, path, &engine, table_id);
-
-      switch (type) {
-      case TABLE_TYPE_UNKNOWN:
-        DBUG_PRINT("exit", ("Exist, cannot be opened"));
-        DBUG_RETURN(true);                      // Frm exists
-      case TABLE_TYPE_VIEW:
-        *hton= view_pseudo_hton;
-        DBUG_PRINT("exit", ("Exist, view"));
-        DBUG_RETURN(true);                      // Frm exists
-      case TABLE_TYPE_SEQUENCE:
-        *is_sequence= true;
-        /* fall through */
-      case TABLE_TYPE_NORMAL:
-        {
-          plugin_ref p=  plugin_lock_by_name(thd, &engine,
-                                             MYSQL_STORAGE_ENGINE_PLUGIN);
-          *hton= p ? plugin_hton(p) : NULL;
-          if (*hton)      // verify that the table really exists
-            exists= discover_existence(thd, p, &args);
-        }
+      plugin_ref p=  plugin_lock_by_name(thd, &engine,
+                                         MYSQL_STORAGE_ENGINE_PLUGIN);
+      if (!(*hton= p ? plugin_hton(p) : NULL))
+      {
+        DBUG_PRINT("exit", (".frm exists, engine not loaded"));
+        DBUG_RETURN(TABLE_TYPE_FRM_ONLY);
+      }
+      /* verify that the table really exists */
+      if (!discover_existence(thd, p, &args))
+      {
+        DBUG_PRINT("exit", ("Table does not exist"));
+        DBUG_RETURN(TABLE_TYPE_UNKNOWN);
       }
     }
-    DBUG_PRINT("exit", (exists ? "Exists" : "Does not exist"));
-    DBUG_RETURN(exists);
+    DBUG_PRINT("exit", ("Exists"));
+    DBUG_RETURN(frm_type);
   }
 
   args.frm_exists= false;
@@ -6888,13 +6925,13 @@ bool ha_table_exists(THD *thd, const LEX_CSTRING *db,
     if (hton)
       *hton= args.hton;
     DBUG_PRINT("exit", ("discovery found file"));
-    DBUG_RETURN(TRUE);
+    DBUG_RETURN(TABLE_TYPE_NORMAL);
   }
 
   if (need_full_discover_for_existence)
   {
     TABLE_LIST table;
-    bool exists;
+    Table_type type= TABLE_TYPE_NORMAL;
     uint flags = GTS_TABLE | GTS_VIEW;
 
     if (!hton)
@@ -6909,6 +6946,10 @@ bool ha_table_exists(THD *thd, const LEX_CSTRING *db,
     if (hton && share)
     {
       *hton= share->db_type();
+      if (share->is_view)
+        type= TABLE_TYPE_VIEW;
+      else if (share->table_type != TABLE_TYPE_UNKNOWN)
+        type= share->table_type;
       if (table_id && share->tabledef_version.length &&
           (table_id->str=
            (uchar*) thd->memdup(share->tabledef_version.str, MY_UUID_SIZE)))
@@ -6917,13 +6958,17 @@ bool ha_table_exists(THD *thd, const LEX_CSTRING *db,
     }
 
     // the table doesn't exist if we've caught ER_NO_SUCH_TABLE and nothing else
-    exists= !no_such_table_handler.safely_trapped_errors();
-    DBUG_PRINT("exit", (exists ? "Exists" : "Does not exist"));
-    DBUG_RETURN(exists);
+    if (no_such_table_handler.safely_trapped_errors())
+    {
+      DBUG_PRINT("exit", ("Does not exist"));
+      DBUG_RETURN(TABLE_TYPE_UNKNOWN);
+    }
+    DBUG_PRINT("exit", ("Exists"));
+    DBUG_RETURN(type);
   }
 
   DBUG_PRINT("exit", ("Does not exist"));
-  DBUG_RETURN(FALSE);
+  DBUG_RETURN(TABLE_TYPE_UNKNOWN);
 }
 
 
@@ -7625,6 +7670,7 @@ bool handler::check_table_binlog_row_based_internal()
   }
 #endif
   return (table->s->can_do_row_logging &&
+          table->s->using_binlog() &&
           !table->versioned(VERS_TRX_ID) &&
           !(thd->variables.option_bits & OPTION_BIN_TMP_LOG_OFF) &&
           thd->is_current_stmt_binlog_format_row() &&
