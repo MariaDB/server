@@ -7204,6 +7204,12 @@ public:
   warnings, we set the thd->binlog_flags variable: the warning will be
   printed only if the statement is successfully logged.
 
+  Note that decide_logging_format() only changes binlog format from
+  STATEMENT or MIXED to ROW (or UNSPEC if no binlogging).
+  It will not change ROW to STATEMENT. Changing ROW back to STATEMENT only
+  happens for top level statements when THD::reset_for_next_command() calls
+  reset_current_stmt_binlog_format_row().
+
   @see THD::binlog_query
 
   @param[in] thd    Client thread
@@ -7403,10 +7409,16 @@ int THD::decide_logging_format(TABLE_LIST *tables)
       if (!share->using_binlog())
       {
         /*
-          This is a temporary table which was not logged in the binary log.
+          This is one of:
+          - A temporary table whose creation was not logged in the binary
+            log.
+          - A GTT instance.
+          - A GTT definition, opened by statements that use the definition
+            instead of an instance, like ALTER TABLE.
+          Changes to GTT tables are never logged as statements.
           Disable statement logging to enforce row level logging.
         */
-        DBUG_ASSERT(share->tmp_table);
+        DBUG_ASSERT(share->tmp_table || share->is_gtt_definition());
         flags&= ~HA_BINLOG_STMT_CAPABLE;
         /* We can only use row logging */
         set_current_stmt_binlog_format_row();
@@ -7676,8 +7688,13 @@ int THD::decide_logging_format(TABLE_LIST *tables)
                              wsrep_cs().mode() ==
                              wsrep::client_state::m_local),1))
 	  {
-            my_error((error= ER_BINLOG_STMT_MODE_AND_ROW_ENGINE), MYF(0), "");
-	  }
+            my_printf_error(ER_BINLOG_STMT_MODE_AND_ROW_ENGINE,
+                            "Statement cannot be logged as STATEMENT as at "
+                            "least one table is limited to row-based logging."
+                            " Switching temporarly to row format",
+                            MYF(ME_NOTE));
+            set_current_stmt_binlog_format_row();
+          }
         }
         else if (is_write && (unsafe_flags= lex->get_stmt_unsafe_flags()) != 0)
         {
@@ -7778,9 +7795,10 @@ int THD::decide_logging_format(TABLE_LIST *tables)
                             table_names.c_ptr());
       }
     }
-
     if (is_write && is_current_stmt_binlog_format_row())
       binlog_prepare_for_row_logging();
+    DBUG_ASSERT(current_stmt_binlog_format == BINLOG_FORMAT_ROW ||
+                current_stmt_binlog_format == BINLOG_FORMAT_STMT);
   }
   else
   {

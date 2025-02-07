@@ -977,7 +977,6 @@ struct rpl_group_info
     logic remains the same.
   */
   Rows_log_event_assembler *assembler;
-
   rpl_group_info(Relay_log_info *rli_);
   ~rpl_group_info();
   void reinit(Relay_log_info *rli);
@@ -1121,6 +1120,8 @@ inline bool not_new_trans(rpl_group_info* rgi)
 {
   return rgi && !rgi->is_new_trans;
 }
+
+
 /**
   The following functions for start_new_trans' ctor and dtor.
 */

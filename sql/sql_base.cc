@@ -59,6 +59,7 @@
 #include "sql_table.h"                          // build_table_filename
 #include "datadict.h"                           // dd_frm_is_view()
 #include "rpl_mi.h"                             // Master_info_index
+#include "temporary_tables.h"                   // release_gtt_mdl_locks()
 #include "rpl_rli.h"                            // rpl_group_info
 #include "index/hlindex.h"
 #ifdef  _WIN32
@@ -398,6 +399,9 @@ bool close_cached_tables(THD *thd, TABLE_LIST *tables,
 
       /* May return NULL if this table has already been closed via an alias. */
       if (! table)
+        continue;
+
+      if (table->s->tmp_table)                  // Ignore tmp tables
         continue;
 
       if (wait_while_table_is_used(thd, table,
@@ -1985,6 +1989,7 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
   uint flags= ot_ctx->get_flags();
   MDL_ticket *mdl_ticket;
   TABLE_SHARE *share;
+  uint open_flags;
   uint gts_flags;
   bool from_share= false;
   bool is_write_lock_request= table_list->mdl_request.is_write_lock_request();
@@ -2045,10 +2050,18 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
   {						// Using table locks
     TABLE *best_table= 0;
     int best_distance= INT_MIN;
+    /*
+      A GTT definition can be in the locked tables list, for example after
+      FLUSH TABLES gtt WITH READ LOCK. Skip it if the statement uses the
+      GTT instance, which is opened below.
+    */
+    bool skip_gtt_definition= !thd->use_gtt_definition(table_list);
+
     for (table=thd->open_tables; table ; table=table->next)
     {
       if (table->s->table_cache_key.length == key_length &&
-	  !memcmp(table->s->table_cache_key.str, key, key_length))
+	  !memcmp(table->s->table_cache_key.str, key, key_length) &&
+          !(skip_gtt_definition && table->s->is_gtt()))
       {
         if (Lex_ident_table(table->alias.to_lex_cstring()).streq(alias) &&
             table->query_id != thd->query_id && /* skip tables already used */
@@ -2109,6 +2122,9 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
            table->range_interval_check_partition(thd, table_list, ot_ctx)))
         DBUG_RETURN(true);
 #endif
+      /* A GTT definition is only used if the statement asks for it */
+      DBUG_ASSERT(!best_table->s->is_gtt() ||
+                  thd->use_gtt_definition(table_list));
       goto reset;
     }
 
@@ -2123,6 +2139,24 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
     }
 
     /*
+      A global temporary table does not have to be part of the LOCK
+      TABLES list, in the same way as a local temporary table. As only
+      the instance can be locked, also PREPARE uses the instance here.
+    */
+    if (thd->locked_tables_mode != LTM_PRELOCKED &&
+        !thd->use_gtt_definition(table_list, false))
+    {
+      int res= open_gtt_in_locked_tables_mode(thd, table_list, true);
+      if (res < 0)
+        DBUG_RETURN(TRUE);
+      if (res > 0)
+      {
+        table= table_list->table;
+        goto finalize;
+      }
+    }
+
+    /*
       No table in the locked tables list. In case of explicit LOCK TABLES
       this can happen if a user did not include the table into the list.
       In case of pre-locked mode locked tables list is generated automatically,
@@ -2130,7 +2164,8 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
       locked tables list was created.
     */
     if (thd->locked_tables_mode == LTM_PRELOCKED)
-      my_error(ER_NO_SUCH_TABLE, MYF(0), table_list->db.str, table_list->alias.str);
+      my_error(ER_NO_SUCH_TABLE, MYF(0), table_list->db.str,
+               table_list->alias.str);
     else
       my_error(ER_TABLE_NOT_LOCKED, MYF(0), alias.str);
     DBUG_RETURN(TRUE);
@@ -2164,8 +2199,7 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
 
   if (table_list->open_strategy == TABLE_LIST::OPEN_IF_EXISTS)
   {
-    if (!ha_table_exists(thd, &table_list->db, &table_list->table_name,
-                         NULL, NULL, NULL, 0))
+    if (!ha_table_exists(thd, &table_list->db, &table_list->table_name))
       DBUG_RETURN(FALSE);
   }
   else if (table_list->open_strategy == TABLE_LIST::OPEN_STUB)
@@ -2312,6 +2346,7 @@ retry_share:
   if (table)
   {
     DBUG_ASSERT(table->file != NULL);
+    DBUG_ASSERT(share->table_type != TABLE_TYPE_GLOBAL_TEMPORARY);
     if (table->file->discover_check_version())
     {
       tc_release_table(table);
@@ -2326,6 +2361,33 @@ retry_share:
   }
   else
   {
+    open_flags= EXTRA_RECORD;
+
+    if (share->table_type == TABLE_TYPE_GLOBAL_TEMPORARY)
+    {
+      /*
+        PREPARE uses the GTT instance of the connection if it exists, so
+        that EXECUTE finds the same table definition. This is needed for
+        tables used by a view, as those are not pre-opened as temporary
+        tables (OT_BASE_ONLY). PREPARE never creates an instance.
+      */
+      bool prepare_uses_definition=
+        !(thd->has_gtt_instances() &&
+          thd->find_tmp_table_share(table_list, TMP_TABLE_GLOBAL));
+      if (!(flags & MYSQL_OPEN_GTT_DEFINITION) &&
+          !thd->use_gtt_definition(table_list, prepare_uses_definition))
+      {
+        if (unlikely(thd->open_gtt_instance(share, table_list)))
+          goto err_lock;
+        /* The MDL lock is released by open_tables() */
+        table= table_list->table;
+        goto finalize;
+      }
+
+      // ALTER and DROP open a real table handle. Don't reuse it.
+      open_flags|= OPEN_NO_CACHE;
+    }
+
     enum open_frm_error error;
     /* make a new table */
     if (!(table=(TABLE*) my_malloc(key_memory_TABLE, sizeof(*table),
@@ -2334,7 +2396,7 @@ retry_share:
 
     error= open_table_from_share(thd, share, &table_list->alias,
                                  HA_OPEN_KEYFILE | HA_TRY_READ_ONLY,
-                                 EXTRA_RECORD,
+                                 open_flags,
                                  thd->open_options, table, FALSE,
                                  IF_PARTITIONING(table_list->partition_names,0));
 
@@ -2494,6 +2556,7 @@ retry_share:
     DBUG_RETURN(true);
   }
 #endif
+finalize:
   if (table_list->sequence && table->s->table_type != TABLE_TYPE_SEQUENCE)
   {
     my_error(ER_NOT_SEQUENCE, MYF(0), table_list->db.str, table_list->alias.str);
@@ -3472,6 +3535,7 @@ Open_table_context::Open_table_context(THD *thd, uint flags)
    m_flags(flags),
    m_action(OT_NO_ACTION),
    m_has_locks(thd->mdl_context.has_locks()),
+   m_has_gtt_mdl_locks(false),
    m_has_protection_against_grl(0),
    vers_create_count(0), range_interval_create_count(0)
 {}
@@ -4460,6 +4524,17 @@ open_and_process_table(THD *thd, TABLE_LIST *tables, uint *counter, uint flags,
       if (thd->has_temporary_tables())
         error= thd->open_temporary_table(tables);
     }
+    else if (!tables->table &&      // Not opened in mysql_execute_command
+             thd->has_gtt_instances() &&
+             !thd->use_gtt_definition(tables))
+    {
+      /*
+        Reuse an existing global temporary table instance, for example
+        when the table is used twice in the same statement. This must
+        be done before open_table() takes a MDL lock on the definition.
+      */
+      error= thd->open_temporary_table(tables, TMP_TABLE_GLOBAL);
+    }
 
     if (!error && !tables->table)
       error= open_table(thd, tables, ot_ctx);
@@ -4474,6 +4549,14 @@ open_and_process_table(THD *thd, TABLE_LIST *tables, uint *counter, uint flags,
       error= FALSE;
     }
     goto end;
+  }
+
+  /* Count the MDL locks of GTT instances, see release_gtt_mdl_locks() */
+  if (tables->mdl_request.ticket && is_gtt_instance(tables) &&
+      !(flags & MYSQL_OPEN_HAS_MDL_LOCK))
+  {
+    tmp_table_share(tables->table)->gtt_mdl_count++;
+    ot_ctx->set_has_gtt_mdl_locks();
   }
 
   /*
@@ -4590,7 +4673,7 @@ static bool upgrade_lock_if_not_exists(THD *thd,
     DEBUG_SYNC(thd,"create_table_before_check_if_exists");
     if (!create_info.or_replace() &&
         ha_table_exists(thd, &create_table->db, &create_table->table_name,
-                        NULL, &create_table->db_type, NULL, 0))
+                        NULL, &create_table->db_type))
     {
       if (create_info.if_not_exists())
       {
@@ -4822,11 +4905,13 @@ static bool rewind_to_restart(THD *thd, TABLE_LIST **start,
                               Sroutine_hash_entry ***sroutine_to_open,
                               bool recover)
 {
+  if (ot_ctx->has_gtt_mdl_locks())
+    release_gtt_mdl_locks(thd, *start, false);
   close_tables_for_reopen(thd, start, ot_ctx->start_of_statement_svp(), true);
   if (recover && ot_ctx->recover_from_failed_open())
     return true;
   /* Re-open temporary tables after close_tables_for_reopen(). */
-  if (thd->open_temporary_tables(*start))
+  if (thd->open_temporary_tables(*start, TMP_TABLE_LOCAL ))
     return true;
   *sroutine_to_open= &thd->lex->sroutines_list.first;
   return false;
@@ -5013,6 +5098,9 @@ restart:
             have failed to open since closing tables can trigger removal of
             elements from the table list (if MERGE tables are involved),
           */
+          /* The locks are released by close_tables_for_reopen() */
+          if (ot_ctx.has_gtt_mdl_locks())
+            release_gtt_mdl_locks(thd, *start, false);
           close_tables_for_reopen(thd, start, ot_ctx.start_of_statement_svp(),
                                   false);
 
@@ -5025,7 +5113,7 @@ restart:
             goto error;
 
           /* Re-open temporary tables after close_tables_for_reopen(). */
-          if (thd->open_temporary_tables(*start))
+          if (thd->open_temporary_tables(*start, TMP_TABLE_LOCAL))
             goto error;
 
           error= FALSE;
@@ -5269,6 +5357,23 @@ restart:
   }
 
 error:
+  /*
+    GTT instances do not need the MDL locks on their definitions. On
+    error, the locks are released by the caller.
+  */
+  if (ot_ctx.has_gtt_mdl_locks())
+    release_gtt_mdl_locks(thd, *start,
+                          !error &&
+                          !(thd->sql_command_flags() &
+                            CF_IMPLICIT_COMMIT_END));
+
+  /*
+    Register the GTT transaction participant only after all tables are
+    opened. On error the caller rolls back the statement transaction,
+    which drops new ON COMMIT DELETE ROWS instances in autocommit mode.
+  */
+  thd->register_gtt_participant_if_needed();
+
   THD_STAGE_INFO(thd, stage_after_opening_tables);
   thd_proc_info(thd, 0);
 
@@ -6299,9 +6404,19 @@ bool open_tables_for_query(THD *thd, TABLE_LIST *tables,
   DBUG_ASSERT(tables == thd->lex->query_tables);
 
   if (open_tables(thd, &tables, table_count,
-                  thd->stmt_arena->is_stmt_prepare() ? MYSQL_OPEN_FORCE_SHARED_MDL : 0,
+                  (thd->stmt_arena->is_stmt_prepare() ?
+                   MYSQL_OPEN_FORCE_SHARED_MDL : 0),
                   prelocking_strategy))
   {
+    /*
+      open_tables() may have registered the GTT transaction participant,
+      see THD::register_gtt_participant_if_needed(). Roll back the
+      statement transaction before the tables are closed, as in
+      open_and_lock_tables().
+    */
+    if (unlikely(!thd->in_sub_stmt &&
+                 thd->has_gtt_on_commit_delete_instances()))
+      trans_rollback_stmt(thd);
     close_thread_tables(thd);
     /* Don't keep locks for a failed statement. */
     thd->mdl_context.rollback_to_savepoint(mdl_savepoint);

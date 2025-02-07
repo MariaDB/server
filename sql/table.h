@@ -157,7 +157,6 @@ enum enum_table_ref_type
   TABLE_REF_TMP_TABLE
 };
 
-
 /*************************************************************************/
 
 /**
@@ -967,10 +966,12 @@ struct TABLE_SHARE
     This is set for all normal tables and for temporary tables that have
     the CREATE TABLE statement binary logged.
 
-    0 table is not in the binary log (not logged temporary table)
+    0 table is not in the binary log (not logged temporary table or
+      GTT instance; GTT instances are never logged)
     1 table create was logged (normal table or logged temp table)
     2 table create was logged but not all changes are in the binary log.
-      ROW LOGGING will be used for the table.
+      ROW LOGGING will be used for the table. This is always the case
+      for a GTT definition.
   */
   uint table_creation_was_logged;
 
@@ -1007,6 +1008,9 @@ struct TABLE_SHARE
   enum open_frm_error error;            /* error from open_table_def() */
   uint open_errno;                      /* error from open_table_def() */
   uint column_bitmap_size;
+  uint gtt_options;
+  /* AUTO_INCREMENT start value of GTT instances, see EXTRA2_GTT */
+  ulonglong gtt_auto_increment_value;
   uchar frm_version;
 
   enum enum_v_keys { NOT_INITIALIZED=0, NO_V_KEYS, V_KEYS };
@@ -1252,6 +1256,8 @@ struct TABLE_SHARE
   {
     if (is_view)
       return TABLE_REF_VIEW;
+    if (is_gtt())
+      return TABLE_REF_BASE_TABLE;
     switch (tmp_table) {
     case NO_TMP_TABLE:
       return TABLE_REF_BASE_TABLE;
@@ -1341,7 +1347,11 @@ struct TABLE_SHARE
   
   uint actual_n_key_parts(THD *thd);
 
-  LEX_CUSTRING *frm_image; ///< only during CREATE TABLE (@sa ha_create_table)
+  /*
+    Used only during CREATE TABLE (@sa ha_create_table) and for storing
+    GTT definitions (@sa open_table_def)
+  */
+  LEX_CUSTRING *frm_image;
 
   /*
     populates TABLE_SHARE from the table description in the binary frm image.
@@ -1407,7 +1417,25 @@ struct TABLE_SHARE
   {
     return table_creation_was_logged == 1;
   }
+  bool on_commit_delete() const
+  { return gtt_options & GTT_ON_COMMIT_DELETE_ROWS; }
+  /*
+    GTT = global temporary table.
+    is_gtt() is true both for the GTT definition (the TABLE_SHARE in
+    the table definition cache) and for a GTT instance (the connection
+    local temporary table created from the definition). Only an
+    instance has tmp_table set. Use is_gtt_instance() to test for an
+    instance.
+  */
+  inline bool is_gtt() const { return gtt_options & GTT_TABLE; }
+  /* True for a connection local instance of a GTT */
+  inline bool is_gtt_instance() const { return tmp_table && is_gtt(); }
+  /* True for the GTT definition, opened from the table definition cache */
+  inline bool is_gtt_definition() const { return !tmp_table && is_gtt(); }
+  /* True for a table created with CREATE TEMPORARY TABLE */
+  inline bool is_local_tmp_table() const { return tmp_table && !is_gtt(); }
 };
+
 
 /* not NULL, but cannot be dereferenced */
 #define UNUSABLE_TABLE_SHARE ((TABLE_SHARE*)1)

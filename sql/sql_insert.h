@@ -40,7 +40,10 @@ int vers_insert_history_row(TABLE *table);
 int check_duplic_insert_without_overlaps(THD *thd, TABLE *table,
                                          enum_duplicates duplic);
 void kill_delayed_threads(void);
+bool delayed_needs_normal_insert(THD *thd, TABLE_LIST *tables);
 bool binlog_create_table(THD *thd, TABLE *table, bool replace);
+int binlog_show_create_table(THD *thd, TABLE *table,
+                             Table_specification_st *create_info);
 bool binlog_drop_table(THD *thd, TABLE *table);
 int prepare_for_replace(TABLE *table, enum_duplicates handle_duplicates,
                         bool ignore);

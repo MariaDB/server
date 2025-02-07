@@ -1168,6 +1168,8 @@ mysql_rm_db_internal(THD *thd, const Lex_ident_db &db, bool if_exists,
   if (tables)
     mysql_ha_rm_tables(thd, tables);
 
+  thd->drop_gtt_instances_in_db(db);
+
   for (table= tables; table; table= table->next_local)
     deleted_tables++;
 
@@ -1287,7 +1289,7 @@ update_binlog:
       char quoted_name[FN_REFLEN+3];
 
       // Only write drop table to the binlog for tables that no longer exist.
-      if (ha_table_exists(thd, &tbl->db, &tbl->table_name, NULL, NULL, NULL, 0))
+      if (ha_table_exists(thd, &tbl->db, &tbl->table_name))
         continue;
 
       tbl_name_len= my_snprintf(quoted_name, sizeof(quoted_name), "%sQ",

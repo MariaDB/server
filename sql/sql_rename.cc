@@ -161,6 +161,21 @@ bool mysql_rename_tables(THD *thd, TABLE_LIST *table_list, bool silent,
                        0))
     goto err;
 
+  /*
+    DDL drops all GTT instances of this connection that have the same
+    name as a table in the statement, both old and new names, before
+    the operation. This is done after the table names are locked, so
+    that a RENAME that fails because of locking keeps the instances.
+  */
+  if (thd->has_gtt_instances())
+  {
+    for (TABLE_LIST *tl= table_list; tl; tl= tl->next_local)
+    {
+      if (thd->drop_gtt_instance(tl->db, tl->table_name) < 0)
+        goto err;
+    }
+  }
+
   error=0;
   bzero(&ddl_log_state, sizeof(ddl_log_state));
 
@@ -296,7 +311,7 @@ check_rename(THD *thd, rename_param *param,
   DBUG_ASSERT(param->new_alias.str);
 
   if (!ha_table_exists(thd, &ren_table->db, &param->old_alias,
-                       &param->old_version, &param->from_table_hton, NULL, 0) ||
+                       &param->old_version, &param->from_table_hton) ||
       !param->from_table_hton)
   {
     my_error(ER_NO_SUCH_TABLE, MYF(if_exists ? ME_NOTE : 0),
@@ -316,7 +331,7 @@ check_rename(THD *thd, rename_param *param,
     DBUG_RETURN(-1);
   }
 
-  if (ha_table_exists(thd, &new_db, &param->new_alias, NULL, NULL, NULL,
+  if (ha_table_exists(thd, &new_db, &param->new_alias, NULL, NULL,
                       (param->rename_flags & FN_TO_IS_TMP)))
   {
     my_error(ER_TABLE_EXISTS_ERROR, MYF(0), param->new_alias.str);

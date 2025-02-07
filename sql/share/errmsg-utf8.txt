@@ -12457,3 +12457,7 @@ ER_INVALID_BITWISE_AGGREGATE_OPERANDS_SIZE
         eng "Operand size %u exceeds maximum limit of 512 bytes for bitwise aggregate function"
 ER_JSON_OPTIMIZER_REPLAY_HL_REC_RANGE_CALLS_MATCH_FAILED
         eng "Failed to match the stats from replay context with the optimizer stats: %s with key_number %u, key %s doesn't exist in hl_records_in_range_calls"
+ER_TABLE_IN_USE
+        eng "Table %sQ.%sQ is in use."
+ER_GTT_ORPHAN_INSTANCE_DROPPED
+        eng "Orphan global temporary table instance %sQ.%sQ dropped"

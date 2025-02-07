@@ -1464,7 +1464,7 @@ public:
   index_clause_map current_index_hint_clause;
 
   /* it is for correct printing SELECT options */
-  thr_lock_type lock_type;  
+  thr_lock_type lock_type;
 
   /** System Versioning */
   int vers_setup_conds(THD *thd, TABLE_LIST *tables);
@@ -1767,6 +1767,7 @@ public:
   bool is_unit_nest() { return (nest_flags & UNIT_NEST_FL); }
   void mark_as_unit_nest() { nest_flags= UNIT_NEST_FL; }
   bool is_sj_conversion_prohibited(THD *thd);
+  bool is_select_or_tvc() const { return item_list.elements || tvc; }
 
   TABLE_LIST *find_table(THD *thd,
                          const LEX_CSTRING *db_name,
@@ -1774,7 +1775,7 @@ public:
   bool optimize_constant_subqueries();
   void optimize_out_order_list();
   void set_optimizer_hints(Optimizer_hint_parser_output *hl)
-  { 
+  {
     parsed_optimizer_hints= hl;
   }
   uint subquery_strategies_allowed(THD *thd) const;
@@ -3624,7 +3625,7 @@ public:
   LEX_USER *grant_user;
   XID *xid;
   THD *thd;
-  
+
   /* Optimizer hints */
   Opt_hints_global *opt_hints_global;
 
@@ -5128,12 +5129,16 @@ public:
     sql_command= command;
     create_info.set(options);
   }
+
+  /*
+    Scope can be 0, HA_LEX_CREATE_TMP_TABLE or HA_LEX_CREATE_GTT
+  */
   void set_command(enum_sql_command command,
                    uint scope,
                    DDL_options_st options)
   {
     set_command(command, options);
-    create_info.options|= scope; // HA_LEX_CREATE_TMP_TABLE or 0
+    create_info.options|= scope;
   }
   bool check_create_options(DDL_options_st options)
   {

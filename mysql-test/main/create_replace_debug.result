@@ -72,3 +72,49 @@ create or replace table t2 (y int) engine innodb select * from t1;
 ERROR HY000: Out of memory.
 set @@debug_dbug= @old_dbug;
 drop table t1;
+#
+# Test failed create replace select
+#
+reset master;
+set @save_create_tmp_table_binlog_formats=@@create_tmp_table_binlog_formats;
+set @save_drop_before_create_or_replace=@@drop_before_create_or_replace;
+set @save_binlog_format=@@binlog_format;
+set @@binlog_format="statement";
+set @@create_tmp_table_binlog_formats=statement;
+set @@drop_before_create_or_replace=1;
+create table t1 (a int);
+insert into t1 values (1),(2),(2);
+create or replace table t2 (a int);
+insert into t1 values (1);
+SET @@debug_dbug="+d,simulate_fail_in_create_table_from_items1";
+create or replace table t2 (a int) select * from t1;
+ERROR HY000: Internal error: debug
+select * from t2;
+a
+SET @@debug_dbug=@old_debug;
+SET @@debug_dbug="+d,simulate_fail_in_create_table_from_items2";
+create or replace table t2 (a int) select * from t1;
+ERROR HY000: Internal error: debug
+SET @@debug_dbug=@old_debug;
+select * from t2;
+ERROR 42S02: Table 'test.t2' doesn't exist
+set @@create_tmp_table_binlog_formats=@save_create_tmp_table_binlog_formats;
+set @@drop_before_create_or_replace=@save_drop_before_create_or_replace;
+set @@binlog_format=@save_binlog_format;
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create table t1 (a int)
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; insert into t1 values (1),(2),(2)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create or replace table t2 (a int)
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; insert into t1 values (1)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE IF EXISTS `test`.`t2`/* Generated to handle failed CREATE OR REPLACE */
+#
+# End of 13.3 test
+#

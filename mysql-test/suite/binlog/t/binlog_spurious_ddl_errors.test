@@ -28,17 +28,19 @@
 SET @old_binlog_format= @@global.binlog_format;
 INSTALL PLUGIN example SONAME 'ha_example';
 
---echo ################################################################################
---echo # Verifies if ER_BINLOG_STMT_MODE_AND_ROW_ENGINE happens by setting the binlog
---echo # format to STATEMENT and the transaction isolation level to READ COMMITTED as
---echo # such changes force Innodb to accept changes in the row format.
+--echo ########################################################################
+--echo # Verifies if ER_BINLOG_STMT_MODE_AND_ROW_ENGINE happens by setting the
+--echo # binlog format to STATEMENT and the transaction isolation level to READ
+--echo # COMMITTED as such changes force Innodb to accept changes in the row
+--echo # format.
 --echo #
---echo # When CREATE TABLE, ALTER TABLE, CREATE INDEX and CREATE TRIGGER are executed
---echo # any error should be triggered.
+--echo # When CREATE TABLE, ALTER TABLE, CREATE INDEX and CREATE TRIGGER are
+--echo # executed any error should be triggered.
 --echo # 
---echo # In contrast, CREATE TABLE ... SELECT should trigger the following error:
---echo # ER_BINLOG_STMT_MODE_AND_ROW_ENGINE.
---echo ################################################################################
+--echo # In contrast, CREATE TABLE ... SELECT used to trigger the following
+--echo # ER_BINLOG_STMT_MODE_AND_ROW_ENGINE, but not anymore.
+--echo ########################################################################
+
 SET binlog_format = STATEMENT;
 SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;
 CREATE TABLE t_row (a VARCHAR(100)) ENGINE = InnoDB;
@@ -48,26 +50,24 @@ ALTER TABLE t_row ADD COLUMN b INT;
 CREATE TRIGGER trig_row BEFORE INSERT ON t_row FOR EACH ROW INSERT INTO t_stmt VALUES (1);
 
 CREATE INDEX i ON t_row(a);
-
---error ER_BINLOG_STMT_MODE_AND_ROW_ENGINE
 CREATE TABLE t_row_new ENGINE = InnoDB SELECT * FROM t_row;
-
-DROP TABLE t_row;
+DROP TABLE t_row, t_row_new;
 
 --echo
 --echo
 
---echo ################################################################################
---echo # Verifies if ER_BINLOG_ROW_MODE_AND_STMT_ENGINE happens by setting the binlog
---echo # format to ROW and using a engine, i.e. EXAMPLE, that only supports STATEMENT.
+--echo #########################################################################
+--echo # Verifies if ER_BINLOG_ROW_MODE_AND_STMT_ENGINE happens by setting the
+--echo # binlog format to ROW and using a engine, i.e. EXAMPLE, that only
+--echo # supports STATEMENT.
 --echo #
---echo # When CREATE TABLE, ALTER TABLE, CREATE INDEX and CREATE TRIGGER are executed
---echo # the error ER_BINLOG_ROW_MODE_AND_STMT_ENGINE is not triggered. Note that other
---echo # errors are triggered due to restrictions in the engine.
+--echo # When CREATE TABLE, ALTER TABLE, CREATE INDEX and CREATE TRIGGER are
+--echo  executed the error ER_BINLOG_ROW_MODE_AND_STMT_ENGINE is not triggered.
+--echo # Note that other errors are triggered due to restrictions in the engine.
 --echo # 
---echo # In contrast, CREATE TABLE ... SELECT should trigger the following error:
+--echo # In contrast, CREATE TABLE ... SELECT should trigger the following
 --echo # ER_BINLOG_ROW_MODE_AND_STMT_ENGINE.
---echo ################################################################################
+--echo ########################################################################
 SET binlog_format = ROW;
 CREATE TABLE t_stmt (a VARCHAR(100)) ENGINE = EXAMPLE;
 

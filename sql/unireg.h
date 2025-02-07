@@ -128,6 +128,9 @@
 */
 #define I_S_EXTENDED_ERROR_HANDLING (1 << 22)
 
+/** This TABLE handle is not suitable for cache and should not be reused. */
+#define OPEN_NO_CACHE (1 << 23)
+
 /*
   Minimum length pattern before Turbo Boyer-Moore is used
   for SELECT "text" LIKE "%pattern%", excluding the two
@@ -179,6 +182,15 @@ enum extra2_frm_value_type {
     newer than their own HA_KEY_ALG_LAST.
   */
   EXTRA2_NEWEST_KEY_ALGORITHM=132,
+  /*
+    Marks the table as a global temporary table. The value is 9 bytes:
+    byte 0 is gtt_options, bytes 1-8 are the AUTO_INCREMENT start value
+    of the GTT instances, as the GTT definition never has any rows.
+    gtt_options is also stored in byte 59 of the frm header for older
+    GTT versions, but the value here is the one that is used. Older
+    servers do not know this type and refuse to open the table.
+  */
+  EXTRA2_GTT=133,
 };
 
 /*

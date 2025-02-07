@@ -300,7 +300,8 @@ Sql_cmd_truncate_table::handler_truncate(THD *thd, TABLE_LIST *table_ref,
 */
 
 bool Sql_cmd_truncate_table::lock_table(THD *thd, TABLE_LIST *table_ref,
-                                        bool *hton_can_recreate)
+                                        bool *hton_can_recreate,
+                                        bool *is_gtt)
 {
   const handlerton *hton;
   bool versioned;
@@ -347,6 +348,7 @@ bool Sql_cmd_truncate_table::lock_table(THD *thd, TABLE_LIST *table_ref,
       DBUG_RETURN(TRUE);
 #endif
 
+    *is_gtt= table->s->is_gtt();
     table_ref->mdl_request.ticket= table->mdl_ticket;
   }
   else
@@ -387,6 +389,7 @@ bool Sql_cmd_truncate_table::lock_table(THD *thd, TABLE_LIST *table_ref,
       }
     }
 #endif
+    *is_gtt= share->is_gtt();
 
     if (!versioned)
       tdc_remove_referenced_share(thd, share);
@@ -401,7 +404,7 @@ bool Sql_cmd_truncate_table::lock_table(THD *thd, TABLE_LIST *table_ref,
     }
   }
 
-  *hton_can_recreate= (!sequence &&
+  *hton_can_recreate= (!sequence && !*is_gtt &&
                        ha_check_storage_engine_flag(hton, HTON_CAN_RECREATE));
 
   if (versioned)
@@ -457,8 +460,16 @@ bool Sql_cmd_truncate_table::truncate_table(THD *thd, TABLE_LIST *table_ref)
   /* Initialize, or reinitialize in case of reexecution (SP). */
   m_ticket_downgrade= NULL;
 
+  if (table_ref->table && table_ref->table->s->is_gtt())
+  {
+    TABLE_SHARE *s= table_ref->table->s;
+    DBUG_ASSERT(s->tmp_table);
+    error= thd->drop_tmp_table_share(NULL, (TMP_TABLE_SHARE *)s, true);
+    thd->reset_sp_cache= true;
+    binlog_stmt= false; // Don't log Global temporary table's truncate
+  }
   /* If it is a temporary table, no need to take locks. */
-  if (is_temporary_table(table_ref))
+  else if (is_temporary_table(table_ref))
   {
     /*
       In RBR, the statement is not binlogged if the table is temporary or
@@ -503,7 +514,9 @@ bool Sql_cmd_truncate_table::truncate_table(THD *thd, TABLE_LIST *table_ref)
     }
 #endif /* WITH_WSREP */
 
-    if (lock_table(thd, table_ref, &hton_can_recreate))
+    bool is_gtt;
+
+    if (lock_table(thd, table_ref, &hton_can_recreate, &is_gtt))
       DBUG_RETURN(TRUE);
 
     /*
@@ -560,6 +573,8 @@ bool Sql_cmd_truncate_table::truncate_table(THD *thd, TABLE_LIST *table_ref)
         binlog_stmt= false;
     }
 
+    binlog_stmt&= !is_gtt;
+
     /*
       If we tried to open a MERGE table and failed due to problems with the
       children tables, the table will have been closed and table_ref->table
@@ -568,7 +583,10 @@ bool Sql_cmd_truncate_table::truncate_table(THD *thd, TABLE_LIST *table_ref)
     */
     table_ref->table= NULL;
     query_cache_invalidate2(thd, table_ref);
+
+    DBUG_ASSERT(!thd->find_tmp_table_share(table_ref, TMP_TABLE_GLOBAL));
   }
+
 
   /* DDL is logged in statement format, regardless of binlog format. */
   if (binlog_stmt)
@@ -599,6 +617,32 @@ bool Sql_cmd_truncate_table::execute(THD *thd)
   bool res= TRUE;
   TABLE_LIST *table= thd->lex->first_select_lex()->table_list.first;
   DBUG_ENTER("Sql_cmd_truncate_table::execute");
+
+  /*
+    A pre-opened GTT instance is truncated like a local temporary
+    table and needs no privileges, see check_grant().
+  */
+  if (!is_temporary_table(table) &&
+      ha_table_exists(thd, &table->db, &table->table_name) ==
+      TABLE_TYPE_GLOBAL_TEMPORARY)
+  {
+    /*
+      A GTT definition. TRUNCATE needs the DELETE or the DROP
+      privilege, so that a user can truncate a GTT without being able
+      to drop the definition. DROP is accepted, as it is enough for
+      TRUNCATE of other tables.
+      There is no instance in this connection, so there is no data to
+      truncate. Do nothing and do not lock the GTT definition, also
+      under LOCK TABLES, where the definition is never locked.
+      An ON COMMIT DELETE ROWS instance is dropped by the implicit
+      commit of TRUNCATE, so this is also the case for it.
+    */
+    if (check_single_table_access(thd, DELETE_ACL, table, true) &&
+        check_single_table_access(thd, DROP_ACL, table, false))
+      DBUG_RETURN(res);
+    my_ok(thd);
+    DBUG_RETURN(FALSE);
+  }
 
   if (check_one_table_access(thd, DROP_ACL, table))
     DBUG_RETURN(res);
