@@ -132,6 +132,7 @@ bool is_update_query(enum enum_sql_command command);
 extern "C" int thd_binlog_format(const MYSQL_THD thd);
 extern "C" bool thd_binlog_filter_ok(const MYSQL_THD thd);
 extern "C" bool thd_sqlcom_can_generate_row_events(const MYSQL_THD thd);
+extern "C" int thd_need_wait_reports(const MYSQL_THD thd);
 
 TABLE *find_fk_open_table(THD *thd, const char *db, size_t db_len,
 			  const char *table, size_t table_len);
@@ -2691,6 +2692,7 @@ innobase_trx_allocate(
 
 	trx = trx_create();
 
+        trx->need_wait_report = thd_need_wait_reports(thd);
 	trx->mysql_thd = thd;
 
 	innobase_trx_init(thd, trx);
