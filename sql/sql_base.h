@@ -411,9 +411,17 @@ inline bool setup_fields_with_no_wrap(THD *thd, Ref_ptr_array ref_pointer_array,
 class Prelocking_strategy
 {
 public:
+  /* Prelocking set for this statement is already built, set by init() */
+  bool has_prelocking_list= false;
+
   virtual ~Prelocking_strategy() = default;
 
-  virtual void reset(THD *thd) { };
+  /* Called by open_tables() at each (re)start of opening the tables */
+  void init(THD *thd)
+  {
+    has_prelocking_list= thd->lex->requires_prelocking();
+    reset(thd);
+  }
   virtual bool handle_routine(THD *thd, Query_tables_list *prelocking_ctx,
                               Sroutine_hash_entry *rt, sp_head *sp,
                               bool *need_prelocking) = 0;
@@ -430,6 +438,22 @@ public:
     Prelocking_strategy subclasses never included this.
   */
   virtual bool relinks_internal_tables() const { return false; }
+  /*
+    Whether extend_table_list() should let this strategy extend the
+    prelocking set for the table: by default a write target, or any table
+    when the statement uses DEFAULT.
+  */
+  virtual bool maybe_need_prelocking(THD *thd, TABLE_LIST *tables) const
+  {
+    return (tables->updating && tables->lock_type >= TL_FIRST_WRITE)
+      || thd->lex->default_used;
+  }
+
+  bool extend_table_list(THD *thd, TABLE_LIST *tables);
+
+protected:
+  /* Strategy-specific reset, called only by init() */
+  virtual void reset(THD *thd) { };
 };
 
 
@@ -459,17 +483,18 @@ public:
 class Multiupdate_prelocking_strategy : public DML_prelocking_strategy
 {
   bool done;
-  bool has_prelocking_list;
-public:
+protected:
   void reset(THD *thd) override;
+public:
   bool handle_end(THD *thd) override;
 };
 
 class Multidelete_prelocking_strategy : public DML_prelocking_strategy
 {
   bool done;
-public:
+protected:
   void reset(THD *thd) override;
+public:
   bool handle_end(THD *thd) override;
 };
 
@@ -558,10 +583,6 @@ inline bool open_and_lock_tables(THD *thd, TABLE_LIST *tables,
 
 
 bool restart_trans_for_tables(THD *thd, TABLE_LIST *table);
-
-bool extend_table_list(THD *thd, TABLE_LIST *tables,
-                       Prelocking_strategy *prelocking_strategy,
-                       bool has_prelocking_list);
 
 /**
   A context of open_tables() function, used to recover
