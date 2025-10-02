@@ -1559,6 +1559,13 @@ public:
   double cond_selectivity;
   List<st_cond_statistic> *cond_selectivity_sampling_explain;
 
+
+  inline double matching_rows_in_table()
+  {
+    return MY_MIN(rows2double(opt_range_condition_rows),
+                  rows2double(stat_records()) * cond_selectivity);
+  }
+
   table_map	map;                    /* ID bit of table (1,2,4,8,16...) */
 
   uint          lock_position;          /* Position in MYSQL_LOCK.table */
@@ -2730,7 +2737,27 @@ struct TABLE_LIST
   /* TODO: check if this can be joined with tablenr_exec */
   uint jtbm_table_no;
 
+  /*
+    Subquery's SELECT list. On second PS execution the subquery is not
+    processed so select_lex->item_list or ref_pointer_array are not valid.
+    These item pointers point to the arguments of Item_func_eq IN-equalities
+    in sj_on_expr.
+  */
+  List<Item_ptr>        sj_inner_expr_list;
+
   SJ_MATERIALIZATION_INFO *sj_mat_info;
+  /*
+    For semi-join nests: how much fanout this semi-join has: given one
+    record combination of outer tables, how many matching rows the
+    subquery would produce (at least 1). For example,
+      ... IN (SELECT o_customer FROM orders WHERE ...)
+    would produce average number of orders for one customer.
+    Computed in optimize_semijoin_nests(). If the nest can use
+    SJ-Materialization, this is a cruder estimate based on the
+    materialized table size. Otherwise, it is only computed when
+    new_mode=FIX_SEMIJOIN_DUPS_WEEDOUT_CHECK is set, and is 1.0 if not.
+  */
+  double sj_fanout_ratio;
 
   /*
     The structure of ON expression presented in the member above

@@ -564,6 +564,7 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
   in_to_exists_where= NULL;
   in_to_exists_having= NULL;
   emb_sjm_nest= NULL;
+  sjm_assumed_prefix= 0;
   sjm_lookup_tables= 0;
   sjm_scan_tables= 0;
   is_orig_degenerated= false;
@@ -11815,8 +11816,9 @@ get_costs_for_tables(JOIN *join, table_map remaining_tables, uint idx,
   do
   {
     table_map real_table_bit= s->table->map;
+    table_map dependent= s->dependent & ~join->sjm_assumed_prefix;
     if ((*allowed_tables & real_table_bit) &&
-        !(remaining_tables & s->dependent))
+        !(remaining_tables & dependent))
     {
 #ifdef DBUG_ASSERT_EXISTS
       DBUG_ASSERT(!check_interleaving_with_nj(s));
@@ -11856,7 +11858,7 @@ get_costs_for_tables(JOIN *join, table_map remaining_tables, uint idx,
     else
     {
       /* Verify that 'allowed_current_tables' was calculated correctly */
-      DBUG_ASSERT((remaining_tables & s->dependent) ||
+      DBUG_ASSERT((remaining_tables & dependent) ||
                   !(remaining_tables & real_table_bit) ||
                   !(*allowed_tables & real_table_bit) ||
                   check_interleaving_with_nj(s));
