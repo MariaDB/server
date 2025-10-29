@@ -3801,6 +3801,9 @@ public:
   uint8 derived_tables;
   uint8 context_analysis_only;
 
+  /* Zero by default, this counts the number of FULL JOINs in the query. */
+  uint16 full_join_count;
+
   Alter_info alter_info;
   Lex_prepared_stmt prepared_stmt;
   /*
