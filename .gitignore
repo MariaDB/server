@@ -66,6 +66,7 @@ extra/generate_option_list
 extra/mariabackup/mariabackup
 extra/mariabackup/mariadb-backup-pipe
 extra/mariabackup/mbstream
+extra/mariabackup/mariadb-backup-pipe
 extra/mariadb-migrate-config-file
 extra/mariadbd_options.h
 extra/my_print_defaults

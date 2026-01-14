@@ -4920,6 +4920,13 @@ Field *Item::create_field_for_create_select(MEM_ROOT *root, TABLE *table)
   return create_tmp_field_ex(root, table, &src, &param);
 }
 
+void select_create::recover_rm_table() const
+{
+  const LEX_CSTRING *table_name= table_case_name(create_info,
+                                                 &table_list->table_name);
+  quick_rm_table(thd, create_info->db_type, &table_list->db,
+                 table_name, QRMT_DEFAULT);
+}
 
 /**
   Create table from lists of fields and items (or just return TABLE
