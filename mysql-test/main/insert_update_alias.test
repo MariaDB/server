@@ -1,0 +1,313 @@
+--echo #
+--echo # MDEV-29919: Support INSERT ... VALUES AS alias ON DUPLICATE KEY UPDATE
+--echo #
+
+--echo #
+--echo # Test setup
+--echo #
+CREATE TABLE t1 (
+  a INT PRIMARY KEY,
+  b INT,
+  c INT
+);
+
+--echo #
+--echo # Basic INSERT AS alias ON DUPLICATE KEY UPDATE
+--echo #
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+  ON DUPLICATE KEY UPDATE b = new.b, c = new.c;
+SELECT * FROM t1;
+
+--echo #
+--echo # Multiple rows with AS alias
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200), (2, 30, 300) AS new
+  ON DUPLICATE KEY UPDATE b = new.b;
+SELECT * FROM t1 ORDER BY a;
+
+--echo #
+--echo # Expression using alias columns
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 5, 50) AS new
+  ON DUPLICATE KEY UPDATE b = new.b + new.c, c = new.a * 10;
+SELECT * FROM t1;
+
+--echo #
+--echo # Mix of alias and table column references
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+  ON DUPLICATE KEY UPDATE b = new.b, c = t1.c + new.c;
+SELECT * FROM t1;
+
+--echo #
+--echo # INSERT without ON DUPLICATE KEY (alias should be ignored)
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100) AS new;
+SELECT * FROM t1;
+
+--echo #
+--echo # Different alias names
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 99, 999) AS inserted_row
+  ON DUPLICATE KEY UPDATE b = inserted_row.b, c = inserted_row.c;
+SELECT * FROM t1;
+
+--echo #
+--echo # The AS keyword is required for the row alias
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+--error ER_PARSE_ERROR
+INSERT INTO t1 VALUES (1, 20, 200) new
+  ON DUPLICATE KEY UPDATE b = new.b;
+--error ER_PARSE_ERROR
+INSERT INTO t1 VALUES (1, 20, 200) AS 'new'
+  ON DUPLICATE KEY UPDATE b = new.b;
+--error ER_PARSE_ERROR
+INSERT INTO t1 VALUES (1, 20, 200) 'new'
+  ON DUPLICATE KEY UPDATE b = new.b;
+SELECT * FROM t1;
+
+--echo #
+--echo # Alias cannot be the same as the target table name
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+--error ER_NONUNIQ_TABLE
+INSERT INTO t1 VALUES (1, 50, 500) AS t1
+  ON DUPLICATE KEY UPDATE b = t1.b;
+--error ER_NONUNIQ_TABLE
+INSERT INTO t1 VALUES (2, 50, 500) AS t1;
+
+--echo #
+--echo # A VALUES alias inside a derived table is not an INSERT row alias
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+--error ER_PARSE_ERROR
+INSERT INTO t1 SELECT * FROM (VALUES (1, 2, 3) AS new) AS t2
+  ON DUPLICATE KEY UPDATE b = new.c;
+SELECT * FROM t1;
+
+--echo #
+--echo # A VALUES alias in the body of a CTE is not an INSERT row alias
+--echo #
+--error ER_PARSE_ERROR
+INSERT INTO t1 WITH cte AS (VALUES (1, 2, 3) AS new) SELECT * FROM cte
+  ON DUPLICATE KEY UPDATE b = new.b;
+SELECT * FROM t1;
+
+--echo #
+--echo # The row alias is not allowed if VALUES is a part of a UNION
+--echo #
+--error ER_PARSE_ERROR
+INSERT INTO t1 VALUES (1, 2, 3) AS new UNION VALUES (4, 5, 6)
+  ON DUPLICATE KEY UPDATE b = new.b;
+--error ER_PARSE_ERROR
+INSERT INTO t1 VALUES (1, 2, 3) UNION VALUES (4, 5, 6) AS new
+  ON DUPLICATE KEY UPDATE b = new.b;
+--error ER_PARSE_ERROR
+INSERT INTO t1 VALUES (1, 2, 3) AS new UNION SELECT 4, 5, 6
+  ON DUPLICATE KEY UPDATE b = new.b;
+SELECT * FROM t1;
+
+--echo #
+--echo # A VALUES alias in a subquery of ON DUPLICATE KEY UPDATE or of the
+--echo # VALUES list is not an INSERT row alias
+--echo #
+--error ER_PARSE_ERROR
+INSERT INTO t1 VALUES (1, 2, 3)
+  ON DUPLICATE KEY UPDATE b = a IN (VALUES (1) AS new);
+--error ER_PARSE_ERROR
+INSERT INTO t1 VALUES (1, 2, 3)
+  ON DUPLICATE KEY UPDATE b = (SELECT * FROM (VALUES (5) AS new) AS dt);
+--error ER_PARSE_ERROR
+INSERT INTO t1 VALUES (1, (SELECT * FROM (VALUES (5) AS new) AS dt), 3);
+SELECT * FROM t1;
+
+--echo #
+--echo # The row alias cannot be an assignment target
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+--error ER_BAD_FIELD_ERROR
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+  ON DUPLICATE KEY UPDATE new.b = 5;
+SELECT * FROM t1;
+
+--echo #
+--echo # A reference qualified with a database name is not the row alias
+--echo #
+--error ER_BAD_FIELD_ERROR
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+  ON DUPLICATE KEY UPDATE b = test.new.b;
+SELECT * FROM t1;
+
+--echo #
+--echo # A column that does not exist
+--echo #
+--error ER_BAD_FIELD_ERROR
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+  ON DUPLICATE KEY UPDATE b = new.d;
+
+--echo #
+--echo # The row alias in the left operand of IN, ANY and ALL
+--echo #
+CREATE TABLE t2 (x INT);
+INSERT INTO t2 VALUES (20), (30);
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100), (2, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200), (2, 25, 250) AS new
+  ON DUPLICATE KEY UPDATE b = new.b IN (SELECT x FROM t2),
+                          c = new.c > ANY (SELECT x FROM t2);
+SELECT * FROM t1;
+
+--echo #
+--echo # The row alias is not visible in a subquery of the update list
+--echo #
+--error ER_BAD_FIELD_ERROR
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+  ON DUPLICATE KEY UPDATE b = (SELECT new.b);
+--error ER_BAD_FIELD_ERROR
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+  ON DUPLICATE KEY UPDATE b = (SELECT MAX(x) FROM t2 WHERE x = new.b);
+DROP TABLE t2;
+
+--echo #
+--echo # VALUES() takes a column, not a column of the row alias
+--echo #
+--error ER_BAD_FIELD_ERROR
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+  ON DUPLICATE KEY UPDATE b = VALUES(new.b);
+
+--echo #
+--echo # The row alias is not visible in RETURNING
+--echo #
+--error ER_BAD_FIELD_ERROR
+INSERT INTO t1 VALUES (2, 20, 200) AS new RETURNING new.b;
+SELECT * FROM t1;
+
+--echo #
+--echo # A VALUES constructor in an ON DUPLICATE KEY UPDATE subquery must not
+--echo # clobber the row alias of the outer INSERT
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+  ON DUPLICATE KEY UPDATE
+    b = new.b + (SELECT COUNT(*) FROM (VALUES (5),(9)) AS dt),
+    c = new.c;
+SELECT * FROM t1;
+
+--echo #
+--echo # Verify that AS alias is NOT allowed in REPLACE
+--echo #
+--error ER_PARSE_ERROR
+REPLACE INTO t1 VALUES (1, 50, 500) AS new;
+
+--echo #
+--echo # Verify that AS alias is NOT allowed in CREATE ... VALUES
+--echo #
+--error ER_PARSE_ERROR
+CREATE TABLE t2 AS VALUES (1, 10, 100) AS new;
+
+--echo #
+--echo # Verify that AS alias is NOT allowed in a standalone VALUES
+--echo #
+--error ER_PARSE_ERROR
+VALUES (1, 10, 100) AS new;
+
+--echo #
+--echo # Prepared statement, executed several times
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+PREPARE stmt FROM 'INSERT INTO t1 VALUES (?, ?, ?) AS new
+  ON DUPLICATE KEY UPDATE b = new.b + t1.b, c = new.c';
+SET @a= 1, @b= 1, @c= 101;
+EXECUTE stmt USING @a, @b, @c;
+SELECT * FROM t1;
+SET @b= 2, @c= 102;
+EXECUTE stmt USING @a, @b, @c;
+EXECUTE stmt USING @a, @b, @c;
+SELECT * FROM t1;
+DEALLOCATE PREPARE stmt;
+
+--echo #
+--echo # Stored procedure, called several times
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+CREATE PROCEDURE p1(x INT)
+  INSERT INTO t1 VALUES (1, x, x) AS new
+    ON DUPLICATE KEY UPDATE b = new.b + t1.b, c = new.c;
+CALL p1(1);
+SELECT * FROM t1;
+CALL p1(2);
+CALL p1(3);
+SELECT * FROM t1;
+DROP PROCEDURE p1;
+
+--echo #
+--echo # INSERT into a view
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+CREATE VIEW v1 AS SELECT * FROM t1;
+INSERT INTO v1 VALUES (1, 20, 200) AS new
+  ON DUPLICATE KEY UPDATE b = new.b, c = v1.c + new.c;
+SELECT * FROM t1;
+--error ER_NONUNIQ_TABLE
+INSERT INTO v1 VALUES (1, 30, 300) AS v1
+  ON DUPLICATE KEY UPDATE b = v1.b;
+DROP VIEW v1;
+
+--echo #
+--echo # Table with an UPDATE trigger
+--echo #
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+CREATE TABLE t2 (old_b INT, new_b INT);
+CREATE TRIGGER tr1 BEFORE UPDATE ON t1 FOR EACH ROW
+  INSERT INTO t2 VALUES (OLD.b, NEW.b);
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+  ON DUPLICATE KEY UPDATE b = new.b;
+SELECT * FROM t1;
+SELECT * FROM t2;
+DROP TRIGGER tr1;
+DROP TABLE t2;
+
+--echo #
+--echo # In a trigger body NEW and OLD name the rows of the trigger, so they
+--echo # cannot be a row alias
+--echo #
+CREATE TABLE t2 (a INT, b INT);
+--error ER_PARSE_ERROR
+CREATE TRIGGER tr2 BEFORE INSERT ON t2 FOR EACH ROW
+  INSERT INTO t1 VALUES (1, 5, 50) AS new ON DUPLICATE KEY UPDATE b = new.b;
+--error ER_PARSE_ERROR
+CREATE TRIGGER tr2 BEFORE UPDATE ON t2 FOR EACH ROW
+  INSERT INTO t1 VALUES (1, 5, 50) AS old ON DUPLICATE KEY UPDATE b = old.b;
+--echo # Another alias works in a trigger body
+CREATE TRIGGER tr2 BEFORE INSERT ON t2 FOR EACH ROW
+  INSERT INTO t1 VALUES (1, 5, 50) AS r ON DUPLICATE KEY UPDATE b = r.b;
+INSERT INTO t2 VALUES (0, 999);
+SELECT * FROM t1;
+DROP TABLE t2;
+
+--echo #
+--echo # Cleanup
+--echo #
+DROP TABLE t1;
+
+--echo # End of 13.3 tests

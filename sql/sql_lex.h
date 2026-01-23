@@ -3760,6 +3760,10 @@ public:
   Sql_cmd *m_sql_cmd;
 
   enum enum_duplicates duplicates;
+  /* Row alias of INSERT ... VALUES (...) AS alias; str is NULL if none */
+  Lex_ident_table insert_values_alias;
+  /* Position of the row alias in the query, for error messages */
+  const char *insert_values_alias_pos;
   enum enum_tx_isolation tx_isolation;
   enum enum_ha_read_modes ha_read_mode;
   union {
@@ -5297,6 +5301,7 @@ public:
                                        bool distinct);
   SELECT_LEX *parsed_subselect(SELECT_LEX_UNIT *unit);
   bool parsed_insert_select(SELECT_LEX *firs_select);
+  bool set_insert_values_alias(const Lex_ident_cli_st &alias);
   void save_values_list_state();
   void restore_values_list_state();
   bool parsed_TVC_start();
