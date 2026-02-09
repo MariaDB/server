@@ -505,9 +505,10 @@ void upgrade_lock_type(THD *thd, thr_lock_type *lock_type,
       return;
     }
 
-    bool log_on= (thd->variables.option_bits & OPTION_BIN_LOG);
-    if (thd->wsrep_binlog_format(global_system_variables.binlog_format) == BINLOG_FORMAT_STMT &&
-        log_on && mysql_bin_log.is_open())
+    bool log_on= thd->binlog_ready_no_wsrep();
+    if (log_on &&
+        (thd->wsrep_binlog_format(global_system_variables.binlog_format) ==
+         BINLOG_FORMAT_STMT))
     {
       /*
         Statement-based binary logging does not work in this case, because:
@@ -859,7 +860,7 @@ bool mysql_insert(THD *thd, TABLE_LIST *table_list,
     By default, both logs are enabled (this won't cause problems if the server
     runs without --log-bin).
   */
-  bool log_on= (thd->variables.option_bits & OPTION_BIN_LOG);
+  bool log_on= thd->binlog_ready_no_wsrep();
 #endif
   thr_lock_type lock_type;
   Item *unused_conds= 0;
@@ -1417,7 +1418,7 @@ values_loop_end:
 	was_insert_delayed)
     {
       bool binlogged= 0;
-      if ((WSREP_EMULATE_BINLOG(thd) || mysql_bin_log.is_open()) &&
+      if ((thd->binlog_ready() || thd->binlog_evt_union.do_union) &&
           table->s->using_binlog())
       {
         int errcode= 0, skip_binlog= 0;
@@ -3581,10 +3582,13 @@ pthread_handler_t handle_delayed_insert(void *arg)
     thd->lex->sql_command= SQLCOM_INSERT;        // For innodb::store_lock()
 
     /*
-      INSERT DELAYED has to go to row-based format because the time
-      at which rows are inserted cannot be determined in mixed mode.
+      INSERT DELAYED has to use row-based logging because the time at
+      which rows are inserted cannot be determined. With
+      binlog_format=STATEMENT the client does a normal insert, see
+      upgrade_lock_type(). Row format is set unconditionally, as the
+      global binlog_format can change while the thread is running.
     */
-    thd->set_current_stmt_binlog_format_row_if_mixed();
+    thd->set_current_stmt_binlog_format_row();
     /* Don't annotate insert delayed binlog events */
     thd->variables.binlog_annotate_row_events= 0;
 
@@ -3931,7 +3935,11 @@ bool Delayed_insert::handle_inserts(void)
   */
   table->file->prepare_for_row_logging();
   table->file->prepare_for_modify(true, true);
-  using_bin_log= table->file->row_logging;
+  /*
+    INSERT DELAYED only supports row-based logging. Take the state of
+    the binary log once for the whole batch of rows.
+  */
+  using_bin_log= (table->s->can_do_row_logging && mysql_bin_log.is_open());
 
   /*
     We can't use row caching when using the binary log because if
@@ -3959,29 +3967,20 @@ bool Delayed_insert::handle_inserts(void)
       To get the exact auto_inc interval to store in the binlog we must not
       use values from the previous interval (of the previous rows).
     */
-    bool log_query= (row->log_query && row->query.str != NULL);
     DBUG_PRINT("delayed", ("query: '%s'  length: %lu", row->query.str ?
                            row->query.str : "[NULL]",
                            (ulong) row->query.length));
-    if (log_query)
+    if (row->query.str)
     {
       /*
-        Guaranteed that the INSERT DELAYED STMT will not be here
-        in SBR when mysql binlog is enabled.
-      */
-      DBUG_ASSERT(!mysql_bin_log.is_open() ||
-                  thd.is_current_stmt_binlog_format_row());
-
-      /*
-        This is the first value of an INSERT statement.
-        It is the right place to clear a forced insert_id.
-        This is usually done after the last value of an INSERT statement,
-        but we won't know this in the insert delayed thread. But before
-        the first value is sufficiently equivalent to after the last
-        value of the previous statement.
+        This is the first row of an INSERT statement, as only the first
+        row has the query. Release the reserved auto_increment values,
+        like a normal INSERT does at the end of the statement. Otherwise
+        a forced insert_id (SET insert_id) of this statement would be
+        ignored if the previous statement in the same batch reserved
+        values. This is done whether binary logging is on or not.
       */
       table->file->ha_release_auto_increment();
-      thd.auto_inc_intervals_in_cur_stmt_for_binlog.empty();
     }
     thd.first_successful_insert_id_in_prev_stmt= 
       row->first_successful_insert_id_in_prev_stmt;
@@ -4010,10 +4009,10 @@ bool Delayed_insert::handle_inserts(void)
       table->file->extra(HA_EXTRA_IGNORE_DUP_KEY);
       using_ignore=1;
     }
-    if (info.handle_duplicates == DUP_REPLACE &&
-        (!table->triggers ||
-         !table->triggers->has_delete_triggers()))
+    if (info.handle_duplicates == DUP_REPLACE)
     {
+      /* A table with triggers uses a normal insert */
+      DBUG_ASSERT(!table->triggers);
       table->file->extra(HA_EXTRA_WRITE_CAN_REPLACE);
       using_opt_replace= 1;
     }
@@ -4687,7 +4686,7 @@ bool select_insert::prepare_eof(bool in_create_table, bool org_table_dropped)
     Temporary tables will be logged only on CREATE in STMT format
     or on INSERT if all changes to the table is in the binlog.
   */
-  if ((WSREP_EMULATE_BINLOG(thd) || mysql_bin_log.is_open()) &&
+  if ((thd->binlog_ready() || thd->binlog_evt_union.do_union) &&
       (table->s->using_binlog() ||
        ((in_create_table &&
          (!table->s->tmp_table || thd->binlog_create_tmp_table()) &&
@@ -4876,7 +4875,7 @@ void select_insert::abort_result_set()
       if (!can_rollback_data())
         thd->transaction->all.modified_non_trans_table= TRUE;
 
-      if (WSREP_EMULATE_BINLOG(thd) || mysql_bin_log.is_open())
+      if (thd->binlog_ready())
       {
         StatementBinlog stmt_binlog(thd, !can_rollback_data() &&
                                     thd->binlog_need_stmt_format(transactional_table));
@@ -5404,7 +5403,7 @@ static int binlog_show_create_table(THD *thd, TABLE *table,
   */
   int result= 0;
 
-  if (WSREP_EMULATE_BINLOG(thd) || mysql_bin_log.is_open())
+  if (thd->binlog_ready())
   {
     DBUG_ASSERT(thd->is_current_stmt_binlog_format_row() ||
                 table->s->is_gtt());
@@ -5760,7 +5759,7 @@ bool select_create::send_eof()
 
 void select_create::abort_result_set()
 {
-  ulonglong save_option_bits;
+  BINLOG_STATE save;
   DBUG_ENTER("select_create::abort_result_set");
 
   /* Avoid double calls, could happen in case of out of memory on cleanup */
@@ -5787,11 +5786,10 @@ void select_create::abort_result_set()
     create or replace table, then we must log the statement.
   */
 
-  save_option_bits= thd->variables.option_bits;
-  thd->variables.option_bits&= ~OPTION_BIN_LOG;
+  thd->tmp_disable_binlog(&save, BINLOG_STATE_TMP_DISABLED);
   select_insert::abort_result_set();
   thd->transaction->stmt.modified_non_trans_table= FALSE;
-  thd->variables.option_bits= save_option_bits;
+  thd->reenable_binlog(&save);
 
   /*
     In the error case, we remove any partially created table. So clear any
