@@ -1183,7 +1183,7 @@ bool mysql_rm_table(THD *thd,TABLE_LIST *tables, bool if_exists,
       DBUG_RETURN(true);
     }
     DBUG_ASSERT(is_temporary_table(table) ||
-                !thd->find_tmp_table_share(table, Tmp_table_kind::GLOBAL));
+                !thd->find_tmp_table_share(table, TMP_TABLE_GLOBAL));
   }
 
   if (!drop_temporary)
@@ -2089,14 +2089,15 @@ bool log_drop_table(THD *thd, const LEX_CSTRING *db_name,
                     const LEX_CSTRING *handler_name,
                     bool partitioned,
                     const LEX_CUSTRING *id,
-                    bool temporary_table)
+                    bool temporary_table,
+                    bool table_was_deleted)
 {
   char buff[NAME_LEN*2 + 80];
   String query(buff, sizeof(buff), system_charset_info);
   bool error= 0;
   DBUG_ENTER("log_drop_table");
 
-  if (mysql_bin_log.is_open())
+  if (mysql_bin_log.is_open() && table_was_deleted)
   {
     query.length(0);
     query.append(STRING_WITH_LEN("DROP "));
@@ -2116,7 +2117,7 @@ bool log_drop_table(THD *thd, const LEX_CSTRING *db_name,
     */
     error= thd->binlog_query(THD::STMT_QUERY_TYPE,
                              query.ptr(), query.length(),
-                             FALSE, FALSE, temporary_table, 0) > 0;
+                             FALSE, TRUE, temporary_table, 0) > 0;
   }
   if (!temporary_table)
   {
@@ -4650,7 +4651,7 @@ check_global_temporary_tables_for_create(THD *thd,
   const TABLE *table= create_info->table;
   if ((table && table->s->tmp_table && table->s->global_tmp_table()) ||
       thd->find_temporary_table(db, table_name, THD::TMP_TABLE_ANY,
-                                Tmp_table_kind::GLOBAL))
+                                TMP_TABLE_GLOBAL))
   {
     my_error(ER_TABLE_IN_USE, MYF(0), db.str, table_name.str);
     return TRUE;
@@ -4767,7 +4768,7 @@ int create_table_impl(THD *thd,
     */
     TABLE *tmp_table= internal_tmp_table ? NULL :
                   thd->find_temporary_table(db, table_name, THD::TMP_TABLE_ANY,
-                                            Tmp_table_kind::TMP);
+                                            TMP_TABLE_LOCAL);
 
     if (tmp_table)
     {
@@ -5413,7 +5414,8 @@ err:
         If create_info->table was not set, it's a normal table and
         table_creation_was_logged will be set when the share is created.
       */
-      create_info->table->s->table_creation_was_logged= 1;
+      create_info->table->s->table_creation_was_logged=
+        !create_info->table->s->global_tmp_table() ? 1 : 2;
     }
     thd->binlog_xid= thd->query_id;
     ddl_log_update_xid(&ddl_log_state_create, thd->binlog_xid);
@@ -5897,15 +5899,17 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
   if (src_table->schema_table)
     local_create_info.max_rows= 0;
   /* Replace type of source table with one specified in the statement. */
-  local_create_info.options&= ~HA_LEX_CREATE_TMP_TABLE;
+  local_create_info.options&= ~(HA_LEX_CREATE_TMP_TABLE |
+                                HA_LEX_CREATE_GLOBAL_TMP_TABLE);
   local_create_info.options|= create_info->options;
-  local_create_info.table_options&= ~HA_OPTIONS_TO_RESET_CREATE_LIKE;
+  local_create_info.gtt_options= create_info->gtt_options;
+
   /*
     Do not inherit the ON COMMIT behavior,
     if the new table is not global temporary.
   */
   if (!create_info->global_tmp_table())
-    create_info->table_options&= ~HA_OPTION_ON_COMMIT_DELETE_ROWS;
+    create_info->gtt_options= GTT_NONE;
 
   local_create_info.table_options|= create_info->table_options;
   /* Reset auto-increment counter for the new table. */
@@ -6004,10 +6008,11 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
 #endif
 
   /*
-    If src table was a temporary table that was not replicated we have to write the
-    full table definition to the binary log.
+    If src table was a temporary table that was not replicated or a GTT table
+    we have to write the full table definition to the binary log.
   */
-  force_generated_create|= !src_table->table->s->table_creation_was_logged;
+  force_generated_create|= (!src_table->table->s->table_creation_was_logged ||
+                            src_table->table->s->global_tmp_table());
 
   if (thd->is_binlog_format_row() || force_generated_create)
   {
@@ -6119,7 +6124,8 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
             goto err;
           }
           if (local_create_info.table && thd->tmp_table_binlog_handled)
-            local_create_info.table->s->table_creation_was_logged= 1;
+            local_create_info.table->s->table_creation_was_logged=
+              !local_create_info.table->s->global_tmp_table() ? 1 : 2;
 
           if (new_table)
           {
@@ -6157,7 +6163,8 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
           Remember that tmp table creation was logged so that we know if
           we should log a delete of it.
         */
-        local_create_info.table->s->table_creation_was_logged= 1;
+        local_create_info.table->s->table_creation_was_logged=
+          !local_create_info.table->s->global_tmp_table() ? 1 : 2;
         do_logging= TRUE;
       }
     }
@@ -6184,7 +6191,7 @@ err:
                      &create_info->org_storage_engine_name,
                      create_info->db_type == partition_hton,
                      &create_info->org_tabledef_version,
-                     create_info->tmp_table());
+                     create_info->tmp_table(), 1);
     }
     else if (res != 2)                         // Table was not dropped
     {
@@ -6251,7 +6258,7 @@ my_bool open_global_temporary_table(THD *thd, TABLE_SHARE *source,
   if (thd->has_open_global_temporary_tables())
   {
     if (thd->open_temporary_table_impl(out_table, &table,
-                                       Tmp_table_kind::GLOBAL))
+                                       TMP_TABLE_GLOBAL))
       return TRUE;
 
     if (table)
@@ -6281,6 +6288,7 @@ my_bool open_global_temporary_table(THD *thd, TABLE_SHARE *source,
     create_info.init();
     create_info.db_type= source->db_type();
     create_info.row_type= source->row_type;
+    create_info.gtt_options= source->gtt_options;
     create_info.alter_info= &alter_info;
 
     if (mysql_prepare_alter_table(thd, &global_table, &create_info,
@@ -6326,7 +6334,7 @@ my_bool open_global_temporary_table(THD *thd, TABLE_SHARE *source,
       open_gtt_on_error(&global_table);
       return TRUE;
     }
-    share->table_creation_was_logged= 0;
+    share->table_creation_was_logged= 2;        // Force ROW LOGGING
     closefrm(&global_table);
   }
 
@@ -9892,6 +9900,7 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
     db_create_options&= ~(HA_OPTION_DELAY_KEY_WRITE |
 			  HA_OPTION_NO_DELAY_KEY_WRITE);
   create_info->table_options|= db_create_options;
+  create_info->gtt_options= table->s->gtt_options;
 
   if (table->s->tmp_table)
     create_info->options|=HA_LEX_CREATE_TMP_TABLE;
@@ -11177,7 +11186,7 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
 
   if (table->s->global_tmp_table())
   {
-    if (thd->find_tmp_table_share(table_list, Tmp_table_kind::GLOBAL))
+    if (thd->find_tmp_table_share(table_list, TMP_TABLE_GLOBAL))
     {
       // The table is opened in the same connection.
       my_error(ER_TABLE_IN_USE, MYF(0), table_list->db.str,
@@ -11271,7 +11280,7 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
         THD::all_temp_tables list.
       */
       if (thd->find_tmp_table_share(alter_ctx.new_db, alter_ctx.new_name,
-                                    Tmp_table_kind::TMP))
+                                    TMP_TABLE_LOCAL))
       {
         my_error(ER_TABLE_EXISTS_ERROR, MYF(0), alter_ctx.new_alias.str);
         DBUG_RETURN(true);
@@ -12291,7 +12300,7 @@ alter_copy:
       thd->binlog_xid= 0;
       if (tmp_error)
         goto err_cleanup;
-      new_table->s->table_creation_was_logged= 1;
+      new_table->s->table_creation_was_logged= table_creation_was_logged;
     }
     goto end_temporary;
   }
@@ -13513,7 +13522,7 @@ bool mysql_checksum_table(THD *thd, TABLE_LIST *tables,
     /* Allow to open real tables only. */
     table->required_type= TABLE_TYPE_NORMAL;
 
-    if (thd->open_temporary_tables(table, Tmp_table_kind::TMP) ||
+    if (thd->open_temporary_tables(table, TMP_TABLE_LOCAL) ||
         open_and_lock_tables(thd, table, FALSE, 0))
     {
       t= NULL;
@@ -13911,7 +13920,11 @@ bool Sql_cmd_create_table_like::execute(THD *thd)
       goto end_with_restore_list;
     }
 
-    res= open_and_lock_tables(thd, create_info, lex->query_tables, TRUE, 0);
+    /*  decide_logging_format() will be called by select_create::postlock() */
+    res= open_and_lock_tables(thd, create_info, lex->query_tables, TRUE,
+                              MYSQL_OPEN_IGNORE_LOGGING_FORMAT);
+    (void) read_statistics_for_tables_if_needed(thd, lex->query_tables);
+
     if (unlikely(res))
     {
       /* Got error or warning. Set res to 1 if error */
