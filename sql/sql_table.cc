@@ -1162,7 +1162,7 @@ int write_bin_log_with_stat(THD *thd, bool clear_error,
 
 {
   int error= -1;                                // No logging of query
-  if (mysql_bin_log.is_open())
+  if (mysql_bin_log.is_open() && (thd->variables.option_bits & OPTION_BIN_LOG))
   {
     int errcode= 0;
     thd_proc_info(thd, "Writing to binlog");
