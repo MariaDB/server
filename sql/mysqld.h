@@ -306,6 +306,7 @@ extern ulong connection_errors_peer_addr;
 extern ulong log_warnings;
 extern my_bool encrypt_binlog;
 extern my_bool encrypt_tmp_disk_tables, encrypt_tmp_files;
+extern my_bool wsrep_emulate_bin_log;
 extern ulong encryption_algorithm;
 extern const char *encryption_algorithm_names[];
 extern long opt_secure_timestamp;

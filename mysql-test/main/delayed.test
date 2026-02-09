@@ -642,3 +642,30 @@ DROP TABLE t1;
 CREATE TABLE t_38726 (a TIMESTAMP ON UPDATE CURRENT_TIMESTAMP()) ENGINE=MYISAM;
 INSERT DELAYED INTO t_38726 VALUES ();
 DROP TABLE t_38726;
+
+--echo #
+--echo # SET insert_id with INSERT DELAYED, when the delayed insert thread
+--echo # handles the rows of several statements in one batch and binary
+--echo # logging is off
+--echo #
+
+CREATE TABLE base_1 (a INT NOT NULL AUTO_INCREMENT PRIMARY KEY, b INT)
+  ENGINE=MyISAM;
+--echo # Block the delayed insert thread until all rows are queued
+connect (con1,localhost,root,,);
+LOCK TABLE base_1 READ LOCAL;
+connection default;
+INSERT DELAYED INTO base_1 VALUES (NULL, 11), (NULL, 12);
+SET insert_id= 100;
+INSERT DELAYED INTO base_1 VALUES (NULL, 21);
+INSERT DELAYED INTO base_1 VALUES (NULL, 31);
+connection con1;
+UNLOCK TABLES;
+disconnect con1;
+connection default;
+--echo # Wait until the rows are written
+FLUSH TABLE base_1;
+SELECT * FROM base_1 ORDER BY a;
+DROP TABLE base_1;
+
+--echo # End of 12.2 tests

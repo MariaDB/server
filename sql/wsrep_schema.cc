@@ -111,23 +111,24 @@ namespace Wsrep_schema_impl
 class binlog_off
 {
 public:
-  binlog_off(THD* thd)
+  binlog_off(THD *thd)
     : m_thd(thd)
-    , m_option_bits(thd->variables.option_bits)
-    , m_sql_log_bin(thd->variables.sql_log_bin)
   {
-    thd->variables.option_bits&= ~OPTION_BIN_LOG;
-    thd->variables.sql_log_bin= 0;
+    thd->tmp_disable_binlog(&save,  BINLOG_STATE_WSREP_DISABLED);
   }
   ~binlog_off()
   {
-    m_thd->variables.option_bits= m_option_bits;
-    m_thd->variables.sql_log_bin= m_sql_log_bin;
+    m_thd->reenable_binlog(&save);
+    /*
+      WSREP wants to restore all option flags, not only disable
+      logging states (may not be needed but was done in original
+      WSREP code.
+    */
+    m_thd->variables.option_bits= save.option_bits;
   }
 private:
-  THD* m_thd;
-  ulonglong m_option_bits;
-  my_bool m_sql_log_bin;
+  THD *m_thd;
+  BINLOG_STATE save;
 };
 
 class wsrep_off
@@ -137,11 +138,12 @@ public:
     : m_thd(thd)
     , m_wsrep_on(thd->variables.wsrep_on)
   {
-    thd->variables.wsrep_on= 0;
+    thd->disable_wsrep_on();
   }
   ~wsrep_off()
   {
-    m_thd->variables.wsrep_on= m_wsrep_on;
+    if (m_wsrep_on)
+      m_thd->enable_wsrep_on();
   }
 private:
   THD* m_thd;
@@ -689,13 +691,16 @@ Wsrep_schema::~Wsrep_schema() = default;
 static void wsrep_init_thd_variables(THD *thd)
 {
   /* No Galera replication */
-  thd->variables.wsrep_on= 0;
+  thd->disable_wsrep_on();
   /* Allow modifications in a transaction read-only context */
   thd->tx_read_only= false;
   thd->variables.tx_read_only= false;
   /* No binlogging */
   thd->variables.sql_log_bin= 0;
+  thd->set_binlog_bit();
   thd->variables.option_bits&= ~OPTION_BIN_LOG;
+  thd->binlog_state|= BINLOG_STATE_BYPASS | BINLOG_STATE_TMP_DISABLED;
+  thd->check_binlog_state();
   /* No safe updates */
   thd->variables.option_bits&= ~OPTION_SAFE_UPDATES;
   /* No general log */

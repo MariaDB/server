@@ -20,7 +20,6 @@
 
 extern bool WSREP_ON_;
 extern bool WSREP_PROVIDER_EXISTS_;
-extern my_bool wsrep_emulate_bin_log;
 extern ulong wsrep_forced_binlog_format;
 
 #define WSREP_ON unlikely(WSREP_ON_)
@@ -53,6 +52,6 @@ extern ulong wsrep_forced_binlog_format;
 #define WSREP_NNULL(T) (0)
 #define WSREP_EMULATE_BINLOG(thd) (0)
 #define WSREP_EMULATE_BINLOG_NNULL(thd) (0)
-
+#define WSREP_PROVIDER_EXISTS_ false
 #endif
 #endif

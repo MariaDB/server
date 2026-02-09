@@ -1603,8 +1603,6 @@ x
 2
 truncate t;
 insert t1 values (10);
-Warnings:
-Note	1665	Statement cannot be logged as STATEMENT as at least one table is limited to row-based logging. Switching temporarly to row format
 select * from t;
 x
 10
@@ -1612,8 +1610,6 @@ truncate t;
 # Under LOCK TABLES, t is not listed
 lock tables t1 write;
 insert t1 values (20);
-Warnings:
-Note	1665	Statement cannot be logged as STATEMENT as at least one table is limited to row-based logging. Switching temporarly to row format
 select * from t;
 x
 20
@@ -1633,8 +1629,6 @@ truncate t;
 # Under LOCK TABLES, t is listed
 lock tables t1 write, t write;
 insert t1 values (30);
-Warnings:
-Note	1665	Statement cannot be logged as STATEMENT as at least one table is limited to row-based logging. Switching temporarly to row format
 select f(5);
 f(5)
 2

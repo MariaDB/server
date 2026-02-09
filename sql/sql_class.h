@@ -2497,6 +2497,7 @@ public:
   ulong     tmp_tables_disk_used;
   ulong     query_plan_fsort_passes;
   ulong query_plan_flags; 
+  enum enum_binlog_state binlog_state;
   uint in_sub_stmt;    /* 0,  SUB_STMT_TRIGGER or SUB_STMT_FUNCTION */
   bool enable_slow_log;
   bool last_insert_id_used;
@@ -3381,6 +3382,16 @@ enum class THD_WHERE
 };
 
 
+/* Save binlog state */
+
+class BINLOG_STATE
+{
+public:
+  ulonglong option_bits;
+  enum_binlog_state binlog_state;
+};
+
+
 const char *thd_where(THD *thd);
 
 
@@ -3816,7 +3827,23 @@ public:
   void binlog_prepare_for_row_logging();
   bool binlog_write_table_maps();
   uint count_tables_without_rollback(const TABLE *skip_table);
+  inline void tmp_disable_binlog(BINLOG_STATE *save, enum_binlog_state state)
+  {
+    save->binlog_state= binlog_state;
+    save->option_bits= variables.option_bits;
+    binlog_state|= BINLOG_STATE_BYPASS | state;
+    variables.option_bits&= ~OPTION_BIN_LOG;     // To be deleted
+    check_binlog_state();
+  }
+  inline void reenable_binlog(BINLOG_STATE *save)
+  {
+    binlog_state= save->binlog_state;
+    /* Only restore OPTION_BIN_LOG */
+    variables.option_bits= ((variables.option_bits & ~OPTION_BIN_LOG) |
+                            (save->option_bits & OPTION_BIN_LOG));
+    check_binlog_state();
 
+  }
   void set_server_id(uint32 sid) { variables.server_id = sid; }
 
   /*
@@ -3863,7 +3890,8 @@ public:
   int is_current_stmt_binlog_format_row() const
   {
     DBUG_ASSERT(current_stmt_binlog_format == BINLOG_FORMAT_STMT ||
-                current_stmt_binlog_format == BINLOG_FORMAT_ROW);
+                current_stmt_binlog_format == BINLOG_FORMAT_ROW ||
+                current_stmt_binlog_format == BINLOG_FORMAT_UNSPEC);
     return current_stmt_binlog_format == BINLOG_FORMAT_ROW;
   }
 
@@ -3900,15 +3928,14 @@ public:
   }
   /**
     Determine if binlogging is disabled for this session
-    @retval 0 if the current statement binlogging is disabled
+    @retval 1 if the current statement binlogging is disabled
               (could be because of binlog closed/binlog option
                is set to false).
-    @retval 1 if the current statement will be binlogged
+    @retval 0 if the current statement will be binlogged
   */
   inline bool is_current_stmt_binlog_disabled() const
   {
-    return (!(variables.option_bits & OPTION_BIN_LOG) ||
-            !mysql_bin_log.is_open());
+    return !binlog_ready_no_wsrep();
   }
 
   enum binlog_filter_state
@@ -3972,6 +3999,11 @@ private:
   enum_binlog_format current_stmt_binlog_format;
 
 public:
+  /*
+    Describe the current state of binary logging for the current statement.
+    Includes state of binary logging and also what disables it
+  */
+  enum_binlog_state binlog_state;
 
   /* 1 if binlog table maps has been written */
   bool binlog_table_maps;
@@ -4216,7 +4248,7 @@ public:
     if (first_successful_insert_id_in_cur_stmt == 0)
       first_successful_insert_id_in_cur_stmt= id_arg;
   }
-  void set_last_insert_id_from_cur_stmt()
+  inline void set_last_insert_id_from_cur_stmt()
   {
     if (first_successful_insert_id_in_cur_stmt > 0)
     {
@@ -4248,13 +4280,166 @@ public:
     auto_inc_intervals_forced.empty(); // in case of multiple SET INSERT_ID
     auto_inc_intervals_forced.append(next_id, ULONGLONG_MAX, 0);
   }
+  /* Check that binlog_state variable is correct */
+#ifndef DBUG_OFF
+  void check_binlog_state();
+#else
+  inline void check_binlog_state()
+  {}
+#endif
+
+  /*
+    Set variables.option_bits and binlog_states depending on state of
+    variables.sql_log_bin. Must be called when sql_log_bin changes value
+  */
+
   inline void set_binlog_bit()
   {
     if (variables.sql_log_bin)
-      variables.option_bits |= OPTION_BIN_LOG;
+    {
+      variables.option_bits|= OPTION_BIN_LOG;
+      binlog_state= binlog_state & ~BINLOG_STATE_USER_DISABLED;
+      /* Reset BINLOG_STATE_BYPASS if no disabled states */
+      if ((binlog_state & BINLOG_STATE_DISABLED) == BINLOG_STATE_BYPASS)
+        binlog_state= binlog_state & ~BINLOG_STATE_BYPASS;
+    }
     else
+    {
       variables.option_bits &= ~OPTION_BIN_LOG;
+      binlog_state|= BINLOG_STATE_BYPASS | BINLOG_STATE_USER_DISABLED;
+    }
+    check_binlog_state();
   }
+
+  /*
+    Return true if
+    (WSREP_NNULL(thd) && wsrep_emulate_bin_log) || mysql_bin_log.is_open()) is
+    true and binary logging is not disabled
+
+    Note that if Galera is used without a binary log, some flags are
+    ignored to ensure that all changes are sent to the other nodes
+    through the Galera protocol.  Disabling writing to binary log is
+    in this case happening in MYSQL_BIN_LOG::write()
+  */
+
+  inline bool binlog_ready() const
+  {
+    return ((binlog_state &
+             (unlikely(variables.wsrep_on && WSREP_PROVIDER_EXISTS_) ?
+              (BINLOG_STATE_DISABLED_WSREP | BINLOG_STATE_ACTIVE_WSREP) :
+              (BINLOG_STATE_DISABLED_WSREP | BINLOG_STATE_ACTIVE_WSREP |
+               BINLOG_STATE_DISABLED))) ==
+            BINLOG_STATE_ACTIVE_WSREP);
+  }
+
+   /* WSREP as above, but no check if Galara is using wsrep_emulate_bin_log */
+  inline bool binlog_ready_no_wsrep() const
+  {
+    return ((binlog_state &
+             (BINLOG_STATE_DISABLED_WSREP | BINLOG_STATE_DISABLED |
+              BINLOG_STATE_OPEN)) ==
+             BINLOG_STATE_OPEN);
+  }
+  /* As above, but check also if BINLOG_STATE_LOG_IN_FUNC_ACTIVE is used */
+  inline bool binlog_ready_no_wsrep_no_log_in_func() const
+  {
+    return ((binlog_state &
+             (BINLOG_STATE_DISABLED_WSREP | BINLOG_STATE_DISABLED |
+              BINLOG_STATE_OPEN | BINLOG_STATE_LOG_IN_FUNC_ACTIVE)) ==
+             BINLOG_STATE_OPEN);
+  }
+
+  /*
+    This can be used before decide_logging_format() is called.
+    It is not exact as some things may have changed since last query,
+    but can be used as a precheck to see if there is chance that binary
+    logging could happen.
+    In essence BINLOG_STATE_FILTER, BINLOG_STATE_READONLY and
+    BINLOG_STATE_WSREP_DISABLED are not checked
+  */
+  inline bool binlog_ready_precheck()
+  {
+    return ((binlog_state &
+             (BINLOG_STATE_DISABLED | BINLOG_STATE_ACTIVE)) ==
+             BINLOG_STATE_ACTIVE);
+  }
+
+
+  /*
+    Like binlog_ready() but accept the query if BINLOG_STATE_UNION_DISABLED
+    is set. This is to force logging of union events.
+    Union events are started by reset_sub_statement_state() or
+    sp_head::execute_function and will ensure that binlog_state is
+    not disabled before setting the flag.
+  */
+
+  inline bool binlog_ready_or_union() const
+  {
+    return (((binlog_state &
+              (unlikely(variables.wsrep_on && WSREP_PROVIDER_EXISTS_) ?
+               (BINLOG_STATE_DISABLED_WSREP | BINLOG_STATE_ACTIVE_WSREP) :
+               (BINLOG_STATE_DISABLED_WSREP | BINLOG_STATE_ACTIVE_WSREP |
+                BINLOG_STATE_DISABLED))) ==
+             BINLOG_STATE_ACTIVE_WSREP) ||
+            (binlog_state & BINLOG_STATE_UNION_DISABLED));
+  }
+
+  /*
+    Check if binlog will be used later for this statement with statement
+    logging. This is mainly relevant when we are in a sub statement
+    (where replication is disabled because of statement based logging).
+    It is used to decide things like 'will auto increment usage cause
+    binlogging'.
+    See handler::update_auto_increment().
+    We have to ignore states
+    BINLOG_STATE_TMP_DISABLED      Used by sp_head::execute_function()
+    BINLOG_STATE_SUBSTMT_DISABLED  Used by THD::reset_sub_statement_stat()
+    BINLOG_STATE_UNION_DISABLED    Used by start_union_events()
+    It is ok to ignore BINLOG_STATE_BYPASS as if binlogging is disabled
+    there is always another bit set.
+  */
+  inline bool binlog_ready_later()
+  {
+    return ((binlog_state &
+             ((BINLOG_STATE_DISABLED &
+               ~(BINLOG_STATE_TMP_DISABLED | BINLOG_STATE_SUBSTMT_DISABLED |
+                 BINLOG_STATE_UNION_DISABLED | BINLOG_STATE_BYPASS)) |
+              BINLOG_STATE_ACTIVE_WSREP)) ==
+            BINLOG_STATE_ACTIVE_WSREP);
+  }
+  inline void enable_wsrep_on()
+  {
+#ifdef WITH_WSREP
+    variables.wsrep_on= 1;
+    if (binlog_state & BINLOG_STATE_WSREP)
+      binlog_state|= BINLOG_STATE_ACTIVE_WSREP;
+#endif
+  }
+
+  inline void disable_wsrep_on()
+  {
+#ifdef WITH_WSREP
+    variables.wsrep_on= 0;
+    if (!(binlog_state & BINLOG_STATE_OPEN))
+      binlog_state= binlog_state & ~BINLOG_STATE_ACTIVE_WSREP;
+#endif
+  }
+
+  inline void set_wsrep_on(int set)
+  {
+    if (set)
+      enable_wsrep_on();
+    else
+      disable_wsrep_on();
+  }
+
+  /* We come here if binlog open state has changed */
+  inline void sync_binlog_state_with_binlog_open()
+  {
+    if (mysql_bin_log.is_open() != (binlog_state & BINLOG_STATE_OPEN))
+      sync_binlog_state_with_binlog_open_force();
+  }
+  void sync_binlog_state_with_binlog_open_force();
 
   ulonglong  limit_found_rows;
 
@@ -5583,6 +5768,8 @@ public:
                                 enum_binlog_format current_format)
   {
     DBUG_ENTER("set_binlog_format");
+    DBUG_ASSERT((binlog_state & BINLOG_STATE_ACTIVE) ||
+                current_format == BINLOG_FORMAT_UNSPEC);
     variables.binlog_format= format;
     current_stmt_binlog_format= current_format;
     DBUG_VOID_RETURN;
@@ -5590,8 +5777,12 @@ public:
   inline void set_binlog_format_stmt()
   {
     DBUG_ENTER("set_binlog_format_stmt");
-    variables.binlog_format=    BINLOG_FORMAT_STMT;
-    current_stmt_binlog_format= BINLOG_FORMAT_STMT;
+    DBUG_ASSERT(binlog_state & BINLOG_STATE_ACTIVE);
+    if (binlog_state & BINLOG_STATE_ACTIVE)
+    {
+      variables.binlog_format=    BINLOG_FORMAT_STMT;
+      current_stmt_binlog_format= BINLOG_FORMAT_STMT;
+    }
     DBUG_VOID_RETURN;
   }
   /*
@@ -5627,27 +5818,37 @@ public:
 
   inline void set_current_stmt_binlog_format(enum_binlog_format format)
   {
-    current_stmt_binlog_format= format;
+    if (binlog_state & BINLOG_STATE_ACTIVE)
+      current_stmt_binlog_format= format;
   }
 
   inline void set_current_stmt_binlog_format_row()
   {
     DBUG_ENTER("set_current_stmt_binlog_format_row");
-    current_stmt_binlog_format= BINLOG_FORMAT_ROW;
+    if (binlog_state & BINLOG_STATE_ACTIVE)
+      current_stmt_binlog_format= BINLOG_FORMAT_ROW;
     DBUG_VOID_RETURN;
   }
+
+  inline void set_current_stmt_binlog_format_unspec()
+  {
+    current_stmt_binlog_format= BINLOG_FORMAT_UNSPEC;
+  }
+
   /* Set binlog format temporarily to statement. Returns old format */
   inline enum_binlog_format set_current_stmt_binlog_format_stmt()
   {
     enum_binlog_format orig_format= current_stmt_binlog_format;
     DBUG_ENTER("set_current_stmt_binlog_format_stmt");
-    current_stmt_binlog_format= BINLOG_FORMAT_STMT;
+    if (binlog_state & BINLOG_STATE_ACTIVE)
+      current_stmt_binlog_format= BINLOG_FORMAT_STMT;
     DBUG_RETURN(orig_format);
   }
   inline void restore_stmt_binlog_format(enum_binlog_format format)
   {
     DBUG_ENTER("restore_stmt_binlog_format");
-    DBUG_ASSERT(is_current_stmt_binlog_format_stmt());
+    DBUG_ASSERT((binlog_state & BINLOG_STATE_ACTIVE) ||
+                format == BINLOG_FORMAT_UNSPEC);
     current_stmt_binlog_format= format;
     DBUG_VOID_RETURN;
   }
@@ -5659,10 +5860,15 @@ public:
                 YESNO(in_sub_stmt), show_system_thread(system_thread)));
     if (in_sub_stmt == 0)
     {
-      if (wsrep_binlog_format(variables.binlog_format) == BINLOG_FORMAT_ROW)
+      if (binlog_state == BINLOG_STATE_NONE)
+      {
+        DBUG_ASSERT(current_stmt_binlog_format == BINLOG_FORMAT_UNSPEC);
+      }
+      else if (wsrep_binlog_format(variables.binlog_format) ==
+               BINLOG_FORMAT_ROW)
         set_current_stmt_binlog_format_row();
       else
-        set_current_stmt_binlog_format_stmt();
+        set_current_stmt_binlog_format_stmt();  // STMT or MIXED
     }
     DBUG_VOID_RETURN;
   }
@@ -6887,14 +7093,6 @@ my_eof(THD *thd)
 
   TRANSACT_TRACKER(add_trx_state(thd, TX_RESULT_SET));
 }
-
-#define tmp_disable_binlog(A)                                              \
-  {ulonglong tmp_disable_binlog__save_options= (A)->variables.option_bits; \
-  (A)->variables.option_bits&= ~OPTION_BIN_LOG;                            \
-  (A)->variables.option_bits|= OPTION_BIN_TMP_LOG_OFF;
-
-#define reenable_binlog(A)                                                  \
-  (A)->variables.option_bits= tmp_disable_binlog__save_options; }
 
 
 inline date_conv_mode_t sql_mode_for_dates(THD *thd)
