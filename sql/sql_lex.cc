@@ -2581,7 +2581,7 @@ int Lex_input_stream::lex_one_token(YYSTYPE *yylval, THD *thd)
           else
           {
 #ifdef WITH_WSREP
-            if (WSREP(thd) && version == 99997 && wsrep_thd_is_local(thd))
+            if (WSREP_NNULL(thd) && version == 99997 && wsrep_thd_is_local(thd))
             {
               /*
                 The query is still being parsed, so it is not known whether
