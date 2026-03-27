@@ -1,0 +1,55 @@
+--source include/not_embedded.inc
+--source have_federatedx.inc
+--source include/federated.inc
+
+--echo #
+--echo # MDEV-39196: SELECT from information schema fails when
+--echo # FederatedX loses underlying table
+--echo #
+
+connection slave;
+CREATE TABLE federated.t1 (id INT NOT NULL, name VARCHAR(64));
+INSERT INTO federated.t1 VALUES (1, 'foo');
+CREATE TABLE federated.t2 (id INT NOT NULL);
+INSERT INTO federated.t2 VALUES (1), (2);
+
+connection master;
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t1 (id INT NOT NULL, name VARCHAR(64))
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t1';
+--replace_result $SLAVE_MYPORT SLAVE_PORT
+eval CREATE TABLE federated.t2 (id INT NOT NULL)
+  ENGINE=FEDERATED
+  CONNECTION='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t2';
+
+--echo # Drop one of the remote tables.
+connection slave;
+DROP TABLE federated.t1;
+
+connection master;
+--echo # The table is not open yet. The query must succeed, report the
+--echo # other table and name the inaccessible table in a warning.
+SELECT TABLE_NAME, TABLE_ROWS, TABLE_COMMENT
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'federated' ORDER BY TABLE_NAME;
+
+--echo # Same with the table taken from the table cache.
+SELECT TABLE_NAME, TABLE_ROWS, TABLE_COMMENT
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'federated' ORDER BY TABLE_NAME;
+
+--echo # Same for SHOW TABLE STATUS.
+--replace_column 4 # 6 # 7 # 8 # 9 # 10 # 12 # 13 # 14 #
+SHOW TABLE STATUS FROM federated;
+
+--echo # Using the table directly must still fail.
+--error ER_NO_SUCH_TABLE
+SELECT * FROM federated.t1;
+SELECT * FROM federated.t2 ORDER BY id;
+
+--echo # Cleanup.
+DROP TABLE federated.t1, federated.t2;
+connection slave;
+DROP TABLE federated.t2;
+--source include/federated_cleanup.inc
