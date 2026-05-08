@@ -95,6 +95,8 @@ extern const char *globerrs[];  /* my_error_messages is here */
 #define EXIT_CANNOT_CONNECT_TO_SERVICE	11
 #define EXIT_OPTION_DISABLED            12
 #define EXIT_ARGUMENT_INVALID           13
+#define EXIT_CHECK_SYNTAX_ERROR         14  /* --check-syntax: errors found */
+#define EXIT_CHECK_SYNTAX_INCOMPLETE    15  /* --check-syntax: input not fully checked */
 
 #ifdef	__cplusplus
 }

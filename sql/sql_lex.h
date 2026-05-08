@@ -5138,6 +5138,7 @@ public:
 
   Lex_input_stream m_lip;
   Yacc_state m_yacc;
+  /* --check-syntax: parse only. Cleared by init(), kept by reset() */
   bool parse_only;
 
   /**

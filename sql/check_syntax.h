@@ -15,4 +15,14 @@
    USA
 */
 
-bool syntax_checker(MYSQL_FILE *file);
+#ifndef CHECK_SYNTAX_INCLUDED
+#define CHECK_SYNTAX_INCLUDED
+
+class THD;
+struct st_mysql_file;
+typedef struct st_mysql_file MYSQL_FILE;
+
+int syntax_checker(MYSQL_FILE *file);
+void syntax_check_command(THD *thd);
+
+#endif /* CHECK_SYNTAX_INCLUDED */

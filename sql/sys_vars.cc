@@ -4094,6 +4094,7 @@ static Sys_var_set Sys_sql_mode(
                MODE_NO_AUTO_CREATE_USER),
        NO_MUTEX_GUARD, NOT_IN_BINLOG,
        ON_CHECK(check_sql_mode), ON_UPDATE(fix_sql_mode));
+export sys_var *Sys_sql_mode_ptr= &Sys_sql_mode; // for check_syntax.cc
 
 static const char *old_mode_names[]=
 {

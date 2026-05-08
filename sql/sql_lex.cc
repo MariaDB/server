@@ -28,6 +28,7 @@
 #include <hash.h>
 #include "sp_head.h"
 #include "sp.h"
+#include "sp_cache.h"                          // sp_cache_lookup()
 #include "sp_instr.h"                          // class sp_instr, ...
 #include "sql_select.h"
 #include "sql_cte.h"
@@ -10071,8 +10072,13 @@ sp_package *LEX::create_package_start(THD *thd,
            CALL db.p;     -- p is not a known package routine
     */
     sp_head *spec;
-    int ret= sp_handler_package_spec.
-               sp_cache_routine_reentrant(thd, name_arg, &spec);
+    int ret= 0;
+    /* --check-syntax: specifications are only in the cache, no mysql.proc */
+    if (thd->m_parser_state->parse_only)
+      spec= sp_cache_lookup(&thd->sp_package_spec_cache, name_arg);
+    else
+      ret= sp_handler_package_spec.
+             sp_cache_routine_reentrant(thd, name_arg, &spec);
     if (unlikely(!spec))
     {
       if (!ret)
