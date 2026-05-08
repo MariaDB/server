@@ -1,4 +1,6 @@
-# Test of syntax checker
+--echo #
+--echo # MDEV-39095: MariaDB server syntax checker
+--echo #
 
 --write_file $MYSQLTEST_VARDIR/tmp/syntax_checker.tmp
 -- ok queries
@@ -17,6 +19,89 @@ select -- hello ; there
 1;
 select 3 ; select 4;
 
+-- executable comments
+SELECT 1 /*! +1 */;
+SELECT 2 /*M! +1 */;
+-- These give an error, like with the mariadb client: the parser stops at
+-- the ';' in the comment and the rest, '*/', is parsed as the next statement
+SELECT 1 /*! +1 ; */;
+SELECT 2 /*M! +1 ; */;
+
+-- create table
+CREATE TABLE t (c INT);
+CREATE OR REPLACE TABLE t (c INT);
+CREATE TABLE IF NOT EXISTS t (c INT);
+CREATE TABLE t2 LIKE t1;
+CREATE TABLE IF NOT EXISTS t2 SELECT * FROM t;
+CREATE TABLE t (c INT) ENGINE=innodb;
+
+CREATE TABLE t (
+    a INT NOT NULL,
+    b INT DEFAULT 10,
+    c INT AUTO_INCREMENT PRIMARY KEY,
+    d VARCHAR(50),
+    e DATE,
+    f DECIMAL(10,2),
+    g INT AUTO_INCREMENT UNIQUE,
+    h DATETIME,
+    CONSTRAINT b_gt_10 CHECK (b > 10)
+);
+
+-- insert table
+INSERT INTO t VALUES (1, 'two', 3.14, 05-05-2005), (11, 'twenty two', 3.14, 05-05-2006);
+INSERT INTO t(a, b, c, d) VALUES (1, 'two', 3.14, 05-05-2005);
+INSERT INTO t SET a=1, b='two';
+INSERT INTO t SELECT * FROM t;
+
+-- alter table
+ALTER TABLE t ADD COLUMN IF NOT EXISTS c INT NOT NULL AUTO_INCREMENT;
+ALTER TABLE t MODIFY COLUMN IF EXISTS c INT UNIQUE;
+ALTER TABLE t DROP COLUMN IF EXISTS c;
+ALTER TABLE t ALTER COLUMN c SET DEFAULT 10;
+ALTER TABLE t ADD CONSTRAINT pk PRIMARY KEY (c);
+ALTER TABLE t DROP CONSTRAINT IF EXISTS pk;
+
+-- drop table
+DROP TABLE t;
+DROP TABLE IF EXISTS t;
+DROP TABLE t1, t2;
+
+-- select from table
+SELECT * FROM t;
+SELECT * FROM dbname.t;
+SELECT a, b, c FROM t;
+SELECT t1.a, t2.b FROM t1 JOIN t2 ON t1.a = t2.a
+WHERE t2.c IS NOT NULL AND t1.c IS NULL
+ORDER BY t1.d ASC
+LIMIT 10;
+
+-- update table
+UPDATE t set c=10;
+UPDATE t set c=10 WHERE d > 10;
+UPDATE t1, t2 SET t1.a = 10, t2.a = 20 WHERE t1.b = t2.b;
+
+-- delete table
+DELETE FROM t;
+DELETE FROM t WHERE t.a = 10;
+DELETE FROM t WHERE c in (SELECT c FROM t WHERE c > 10);
+DELETE FROM t ORDER BY TIMESTAMP LIMIT 100;
+TRUNCATE TABLE t;
+
+-- views
+CREATE VIEW v AS SELECT c FROM t;
+CREATE OR REPLACE VIEW v AS SELECT c FROM t WHERE c > 0;
+CREATE VIEW IF NOT EXISTS v AS SELECT c FROM t;
+CREATE VIEW v (c) AS SELECT 1;
+CREATE VIEW v AS SELECT c FROM t WITH CHECK OPTION;
+CREATE ALGORITHM=MERGE VIEW v AS SELECT c FROM t;
+CREATE SQL SECURITY DEFINER VIEW v AS SELECT c FROM t;
+ALTER VIEW v AS SELECT c FROM t;
+SELECT * FROM v;
+SELECT c FROM v WHERE c > 0;
+DROP VIEW v;
+DROP VIEW IF EXISTS v;
+DROP VIEW v1, v2;
+
 --errors
 foo;
 foo2;
@@ -25,10 +110,35 @@ select '1;
 '+;
 select 1+;
 select 10 ; select 3+ ; select 11;
+
+-- DDLs
+CREATE OR REPLACE TABLE;
+CREATE TABLE IF NOT EXISTS;
+CREATE TABLE t (c DUMMY_TYPE);
+INSERT INTO t VALUES;
+ALTER TABLE t;
+ALTER TABLE t MODIFY COLUMN c DUMMY_TYPE;
+DROP TABLE;
+
+-- DMLs
+SELECT * FROM;
+UPDATE t SET;
+DELETE TABLE;
+TRUNCATE TABLE;
+
+-- views
+CREATE VIEW;
+CREATE VIEW v;
+CREATE VIEW v AS;
+CREATE OR REPLACE VIEW;
+ALTER VIEW;
+ALTER VIEW v;
+DROP VIEW;
+
 EOF
 
 --error 1
---exec cat $MYSQLTEST_VARDIR/tmp/syntax_checker.tmp | $MYSQLD --no-defaults --check-syntax
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker.tmp
 --remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker.tmp
 
 --echo #
@@ -41,9 +151,711 @@ DELIMITER ;;
 select 2;;
 select 3+4;;
 select 1+1 ;; select 2+2 ;;
+delimiter      $$
+select 1$$
+selec 2$$
+delimiter //  # trialing whitespaces in delimiter token
+select 1//
+selec 2//
 delimiter ;
+select 1;
+/* delimiter $ */
+selec 2;
+DELIMITER ZZZZZZZZZZZZZZZ
+SELECT 1ZZZZZZZZZZZZZZZ
+SELEC 2ZZZZZZZZZZZZZZZ
+DELIMITER ;
+SELECT 1;
+-- Many statements in one query, like the mariadb client sends them
+DELIMITER ;;
+SELECT 1 ; SELECT 2;;
+SELECT 1; SELECT 2; ;;
+DELIMITER ;
+delimiter |
+set @a=1;
+select @a|
+SET sql_mode='ANSI_QUOTES'; CREATE TABLE "t" (a INT); SET sql_mode=''|
+delimiter ;
+-- Quoted, and space or tab around DELIMITER, like the client
+DELIMITER '$$'
+SELECT 1$$
+SELEC 2$$
+DELIMITER "//"
+SELECT 1//
+SELEC 2//
+  DELIMITER	|
+SELECT 1|
+SELEC 2|
+DELIMITER ;
+SELECT 1;
+SELEC 2;
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker2.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker2.tmp
+
+--echo # Errors in queries with many statements
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_multi.tmp
+DELIMITER |
+SELECT 1;
+SELEC 2;
+SELECT 3|
+SELEC 1; SELECT 2; SELEC 3|
+SELECT 1; SELECT 2;
+SELECT 3; SELEC 4|
+SELECT 1;
+
+-- Blank and comment lines are counted
+# for the line of the next statement
+SELEC 2|
+DELIMITER ;
+SELECT 1; SELEC 2;
+SELECT 1; SELECT 2; SELEC 3;
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_multi.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_multi.tmp
+
+--echo # '--' without a space is a comment only at the start of a statement,
+--echo # like in the client. Only line 1 is an error.
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_dashes.tmp
+SELECT 1
+--2 +
+;
+--comment
+  --comment
+SELECT 1 --
+;
+SELECT 1;--comment
+SELECT "a
+--b";
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_dashes.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_dashes.tmp
+
+--echo # Check SQL_MODE
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker3.tmp
+SET sql_mode='ANSI_QUOTES';
+CREATE TABLE "ansi" (c INT);
+SET sql_mode='';
+CREATE TABLE "after_reset" (c INT);
+SET sql_mode='DUMMY';
+-- SET GLOBAL is not executed
+SET GLOBAL sql_mode='';
+SET GLOBAL sql_mode='ANSI_QUOTES';
+CREATE TABLE "after_global" (c INT);
+SET @@global.sql_mode='ANSI_QUOTES';
+CREATE TABLE "after_global2" (c INT);
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker3.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker3.tmp
+
+--echo # Check SQL_MODE set from user variables, like in dumps
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_uservar.tmp
+/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
+/*!40103 SET @OLD_TIME_ZONE=@@TIME_ZONE */;
+/*!40103 SET TIME_ZONE='+00:00' */;
+/*!40103 SET TIME_ZONE=@OLD_TIME_ZONE */;
+/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;
+-- The old sql_mode is restored: "b" is an error
+SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='ANSI_QUOTES';
+CREATE TABLE "a" (c INT);
+SET SQL_MODE=@OLD_SQL_MODE;
+CREATE TABLE "b" (c INT);
+-- Through other user variables
+SET @m1='ANSI_QUOTES';
+SET @m2=@m1;
+SET SQL_MODE=@m2;
+CREATE TABLE "c" (c INT);
+SET SQL_MODE='';
+-- Not set before: unknown, so it's not used
+SET SQL_MODE=@not_set;
+-- Values that can't be computed unset the variable: "d" is an error
+SET @m1=SLEEP(10);
+SET SQL_MODE=@m1;
+CREATE TABLE "d" (c INT);
+-- If one value is wrong, nothing is set: @m2 is still 'ANSI_QUOTES'
+SET @m2='', SQL_MODE='DUMMY';
+SET SQL_MODE=@m2;
+CREATE TABLE "e" (c INT);
+-- Same variable set twice: the last one wins, "f" is an error
+SET SQL_MODE='';
+SET @m3='ANSI_QUOTES', @m3=SLEEP(0);
+SET SQL_MODE=@m3;
+CREATE TABLE "f" (c INT);
+SET @m3=SLEEP(0), @m3='ANSI_QUOTES';
+SET SQL_MODE=@m3;
+CREATE TABLE "g" (c INT);
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_uservar.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_uservar.tmp
+
+--echo # Check client character set changes (SET NAMES, ...)
+--echo # The identifiers are utf8 and the default client charset is latin1
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_charset.tmp
+CREATE TABLE hyvä1 (a INT);
+set names utf8mb3; create table hyvä2 (a int);
+SET NAMES latin1;
+SET CHARACTER SET utf8mb4;
+CREATE TABLE hyvä3 (a INT);
+SET NAMES latin1;
+SET character_set_client=utf8mb4;
+CREATE TABLE hyvä4 (a INT);
+SET NAMES latin1;
+-- SET GLOBAL doesn't change the session: "hyvä5" is an error
+SET GLOBAL character_set_client=utf8mb4;
+CREATE TABLE hyvä5 (a INT);
+-- Saved and restored like in dumps: "hyvä7" is an error
+/*!40101 SET @OLD_CHARACTER_SET_CLIENT=@@CHARACTER_SET_CLIENT */;
+/*!40101 SET NAMES utf8mb4 */;
+CREATE TABLE hyvä6 (a INT);
+/*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;
+CREATE TABLE hyvä7 (a INT);
+SET NAMES ucs2;
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --character-set-server=latin1 --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_charset.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_charset.tmp
+
+--echo # The statement splitter uses the new charset: the second byte of
+--echo # the sjis character is a backslash and must not escape the quote.
+--echo # Otherwise the string never ends, the DELIMITER lines are not seen
+--echo # by the splitter and are sent to the parser.
+
+perl;
+open(F, '>', "$ENV{MYSQLTEST_VARDIR}/tmp/syntax_checker_sjis.tmp") or die;
+print F "SET NAMES sjis;\n",
+        "SELECT '\x95\x5c';\n",
+        "DELIMITER //\n",
+        "CREATE PROCEDURE p() BEGIN SELECT 1; END //\n",
+        "DELIMITER ;\n",
+        "SELEC 2;\n";
+close(F);
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --character-set-server=latin1 --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_sjis.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_sjis.tmp
+
+--echo # Like the client, the statement splitter doesn't treat backslash as
+--echo # an escape in identifiers and with NO_BACKSLASH_ESCAPES.
+--echo # Otherwise the quote never ends and the DELIMITER lines after it
+--echo # are sent to the parser.
+
+perl;
+my $delim= "DELIMITER //\nCREATE PROCEDURE p() BEGIN SELECT 1; END //\n".
+           "DELIMITER ;\n";
+open(F, '>', "$ENV{MYSQLTEST_VARDIR}/tmp/syntax_checker_backslash.tmp") or die;
+print F "SET sql_mode='NO_BACKSLASH_ESCAPES';\n",
+        "SELECT 'C:\\';\n", $delim,
+        "SET NAMES sjis;\n",
+        "SELECT '\x95\x5c';\n", $delim,
+        "SET NAMES latin1;\n",
+        "SET sql_mode='';\n",
+        "SELECT 1 AS `a\\`;\n", $delim,
+        "SET sql_mode='ANSI_QUOTES';\n",
+        "SELECT 1 AS \"a\\\";\n", $delim,
+        "SET sql_mode='';\n",
+        "SELECT 'it\\'s';\n", $delim,
+        "SELEC 2;\n";
+close(F);
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --character-set-server=latin1 --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_backslash.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_backslash.tmp
+
+--echo # Check SQL_MODE=ORACLE PL/SQL syntax
+
+# These constructs are accepted only when sql_mode='ORACLE'
+# 'IS' instead of '()', VARCHAR2/NUMBER/RAW types,
+# ':=' for PL/SQL assignment, RETURN clause on functions,
+# EXCEPTION WHEN / RAISE block.
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker4.tmp
+SET sql_mode='ORACLE';
+
+-- Oracle-style functions.
+SELECT NVL(NULL, 'd');
+SELECT NVL2(NULL, 'a', 'b');
+SELECT TO_CHAR(123.45);
+
+SELECT DECODE(1, 1, 'one', 0, 'zero', 'other');
+SELECT DECODE_ORACLE(1, 1, 'one', 0, 'zero', 'other');
+
+-- Oracle style Stored Routines
+DELIMITER //
+BEGIN
+  NULL;
+END //
+
+CREATE PROCEDURE p IS
+BEGIN
+  NULL;
+END //
+
+CREATE PROCEDURE p1(x INT) IS
+  v VARCHAR2(10) := 'hello';
+  n NUMBER := 0;
+BEGIN
+  n := x + 1;
+END //
+
+CREATE FUNCTION f1(x INT) RETURN INT IS
+BEGIN
+  RETURN x * 2;
+END //
+
+CREATE PROCEDURE p_excp IS
+BEGIN
+  RAISE no_data_found;
+EXCEPTION
+  WHEN OTHERS THEN NULL;
+END //
+
+CREATE PACKAGE pkg AS
+  PROCEDURE p;
+  FUNCTION f RETURN INT;
+END //
+
+CREATE PACKAGE BODY pkg AS
+  PROCEDURE p IS BEGIN NULL; END;
+  FUNCTION f RETURN INT IS BEGIN RETURN 1; END;
+END //
+
+CREATE PROCEDURE p_type IS
+  v t.c%TYPE;
+BEGIN
+  NULL;
+END //
+
+CREATE PROCEDURE p_if(x INT) IS
+BEGIN
+  IF x = 1 THEN NULL;
+  ELSIF x = 2 THEN NULL;
+  ELSE NULL;
+  END IF;
+END //
+
+CREATE PROCEDURE p_loop IS
+  i INT := 0;
+BEGIN
+  LOOP
+    EXIT WHEN i > 10;
+    i := i + 1;
+  END LOOP;
+END //
+DELIMITER ;
+EOF
+
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker4.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker4.tmp
+
+--echo # CREATE PACKAGE BODY needs its CREATE PACKAGE earlier in the input.
+--echo # The body of p calls g() before g is defined, which is resolved
+--echo # from the package specification.
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_package.tmp
+DELIMITER $
+CREATE PACKAGE p AS FUNCTION f RETURN INT; FUNCTION g RETURN INT; END $
+CREATE PACKAGE BODY p AS
+  FUNCTION f RETURN INT AS BEGIN RETURN g(); END;
+  FUNCTION g RETURN INT AS BEGIN RETURN 10; END;
+END $
+CREATE PACKAGE BODY no_spec AS
+  FUNCTION f RETURN INT AS BEGIN RETURN 1; END;
+END $
+CREATE PACKAGE IF NOT EXISTS p AS FUNCTION h RETURN INT; END $
+CREATE PACKAGE BODY p AS
+  FUNCTION f RETURN INT AS BEGIN RETURN 1; END;
+  FUNCTION g RETURN INT AS BEGIN RETURN 2; END;
+END $
+CREATE OR REPLACE PACKAGE p AS FUNCTION h RETURN INT; END $
+CREATE PACKAGE BODY p AS
+  FUNCTION f RETURN INT AS BEGIN RETURN 1; END;
+END $
+DROP PACKAGE BODY p $
+CREATE PACKAGE BODY p AS FUNCTION h RETURN INT AS BEGIN RETURN 1; END; END $
+DROP PACKAGE p $
+CREATE PACKAGE BODY p AS FUNCTION h RETURN INT AS BEGIN RETURN 1; END; END $
+DROP PACKAGE IF EXISTS p $
+CREATE PACKAGE db1.q AS FUNCTION f RETURN INT; END $
+DROP PACKAGE db1.q $
+CREATE PACKAGE BODY db1.q AS FUNCTION f RETURN INT AS BEGIN RETURN 1; END; END $
+DELIMITER ;
+SELEC 1;
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --sql-mode=oracle --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_package.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_package.tmp
+
+# Oracle-only constructs WITHOUT sql_mode='ORACLE' must fail
+# (IS keyword, VARCHAR2/NUMBER types, RETURN clause)
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker5.tmp
+DELIMITER //
+CREATE PROCEDURE p IS
+BEGIN
+  NULL;
+END //
+
+CREATE FUNCTION f1(x INT) RETURN INT IS
+BEGIN
+  RETURN x * 2;
+END //
+
+CREATE PACKAGE pkg AS
+  PROCEDURE p;
+  FUNCTION f RETURN INT;
+END //
+
+CREATE PROCEDURE p_type() BEGIN
+  DECLARE v t.c%TYPE;
+END //
+
+CREATE PROCEDURE p_if(x INT) BEGIN
+  IF x = 1 THEN
+    SET @y = 1;
+  ELSIF x = 2 THEN
+    SET @y = 2;
+  END IF;
+END //
+
+CREATE PROCEDURE p_loop() BEGIN
+  DECLARE i INT DEFAULT 0;
+  LOOP
+    EXIT WHEN i > 10;
+    SET i = i + 1;
+  END LOOP;
+END //
+DELIMITER ;
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker5.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker5.tmp
+
+--echo # Check MariaDB stored routines (procedures and functions)
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker6.tmp
+DELIMITER //
+CREATE PROCEDURE p() BEGIN END //
+CREATE PROCEDURE p(IN x INT, OUT y INT) BEGIN SET y = x + 1; END //
+CREATE OR REPLACE PROCEDURE p() BEGIN END //
+CREATE PROCEDURE IF NOT EXISTS p() BEGIN END //
+CREATE FUNCTION f() RETURNS INT RETURN 1 //
+
+CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC
+BEGIN
+  RETURN x * 2;
+END //
+
+CREATE PROCEDURE p_logic() BEGIN
+  DECLARE c INT DEFAULT 0;
+  WHILE c < 10 DO
+    SET c = c + 1;
+  END WHILE;
+  IF c = 10 THEN
+    SET @x = 1;
+  ELSEIF c > 10 THEN
+    SET @x = 2;
+  ELSE
+    SET @x = 0;
+  END IF;
+END //
+DELIMITER ;
+
+CALL p();
+CALL p(1, @y);
+DROP PROCEDURE p;
+DROP FUNCTION f;
+DROP PROCEDURE IF EXISTS p;
+DROP FUNCTION IF EXISTS f;
+
+-- errors
+CREATE PROCEDURE;
+CREATE PROCEDURE p;
+CREATE FUNCTION;
+CREATE FUNCTION f;
+CREATE FUNCTION f() RETURN INT;
+DROP PROCEDURE;
+DROP FUNCTION;
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker6.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker6.tmp
+
+--echo # Check functions with the name of a native function
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_native_fn.tmp
+CREATE FUNCTION json_table() RETURNS INT RETURN 1;
+CREATE OR REPLACE FUNCTION json_table() RETURNS INT RETURN 1;
+CREATE FUNCTION concat(a INT) RETURNS INT RETURN a;
+CREATE FUNCTION json_table RETURNS INTEGER SONAME 'udf.so';
+CREATE FUNCTION concat RETURNS STRING SONAME 'udf.so';
+DELIMITER //
+CREATE FUNCTION json_table() RETURNS INT RETURN 1 //
+DELIMITER ;
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_native_fn.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_native_fn.tmp
+
+--echo # Check triggers and events
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker7.tmp
+DELIMITER //
+CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW
+BEGIN
+  SET NEW.c = NEW.c + 1;
+END //
+
+CREATE OR REPLACE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW
+BEGIN
+  SET NEW.c = OLD.c;
+END //
+
+CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO
+BEGIN
+  DELETE FROM t WHERE c < 0;
+END //
+
+CREATE OR REPLACE EVENT e ON SCHEDULE AT '2026-01-01 00:00:00' DO
+  INSERT INTO t VALUES (1) //
+ALTER EVENT e DISABLE //
+DELIMITER ;
+DROP TRIGGER tr;
+DROP TRIGGER IF EXISTS tr;
+DROP EVENT e;
+DROP EVENT IF EXISTS e;
+
+-- errors
+CREATE TRIGGER;
+CREATE TRIGGER tr;
+CREATE TRIGGER tr BEFORE INSERT;
+CREATE EVENT;
+CREATE EVENT e;
+CREATE EVENT e ON SCHEDULE;
+ALTER EVENT;
+DROP TRIGGER;
+DROP EVENT;
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker7.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker7.tmp
+
+--echo # Check sequences and CTEs
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker8.tmp
+-- sequences
+CREATE SEQUENCE s;
+CREATE SEQUENCE IF NOT EXISTS s INCREMENT BY 1 START WITH 1;
+CREATE OR REPLACE SEQUENCE s;
+ALTER SEQUENCE s INCREMENT BY 5;
+SELECT NEXTVAL(s);
+SELECT LASTVAL(s);
+SELECT NEXT VALUE FOR s;
+SELECT PREVIOUS VALUE FOR s;
+SELECT SETVAL(s, 100);
+DROP SEQUENCE s;
+DROP SEQUENCE IF EXISTS s;
+
+-- CTEs
+WITH cte AS (SELECT 1 AS c) SELECT * FROM cte;
+WITH cte (c) AS (SELECT 1) SELECT c FROM cte;
+WITH a AS (SELECT 1 AS c), b AS (SELECT 2 AS c) SELECT * FROM a JOIN b ON a.c = b.c;
+WITH RECURSIVE cte AS (
+  SELECT 1 AS c
+  UNION ALL
+  SELECT c + 1 FROM cte WHERE c < 5
+) SELECT * FROM cte;
+DELETE FROM t WHERE c IN (WITH cte AS (SELECT c FROM t) SELECT c FROM cte);
+
+-- errors
+CREATE SEQUENCE;
+ALTER SEQUENCE;
+DROP SEQUENCE;
+WITH;
+WITH cte;
+WITH cte AS;
+WITH RECURSIVE;
+
+-- Top-level WITH must wrap a SELECT in MariaDB. Attaching it directly
+WITH cte AS (SELECT c FROM t) DELETE FROM t WHERE c IN (SELECT c FROM cte);
+WITH cte AS (SELECT c FROM t) UPDATE t SET c = (SELECT c FROM cte);
+WITH cte AS (SELECT 1) INSERT INTO t SELECT * FROM cte;
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker8.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker8.tmp
+
+--echo # Check prepared statements
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker9.tmp
+PREPARE stmt FROM 'SELECT 1';
+PREPARE stmt FROM 'SELECT ?';
+PREPARE stmt FROM 'INSERT INTO t VALUES (?, ?)';
+PREPARE stmt FROM @q;
+EXECUTE stmt;
+EXECUTE stmt USING @a;
+EXECUTE stmt USING @a, @b;
+EXECUTE IMMEDIATE 'SELECT 1';
+EXECUTE IMMEDIATE @q USING @a;
+DEALLOCATE PREPARE stmt;
+DROP PREPARE stmt;
+
+-- errors
+PREPARE;
+PREPARE stmt;
+PREPARE stmt FROM;
+EXECUTE;
+EXECUTE stmt USING;
+-- 'EXECUTE IMMEDIATE;' is NOT a syntax error: the parser reads IMMEDIATE
+-- as a statement-name identifier (EXECUTE <name>)
+DEALLOCATE;
+DEALLOCATE PREPARE;
+DROP PREPARE;
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker9.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker9.tmp
+
+--echo # Check syntax provided by plugins: partitioning, data types, functions
+
+--source include/have_partition.inc
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_plugins.tmp
+CREATE TABLE t (a INT) PARTITION BY HASH (a) PARTITIONS 4;
+CREATE TABLE t (a INT) PARTITION BY KEY (a) PARTITIONS 2;
+CREATE TABLE t (a INT) PARTITION BY LIST (a) (PARTITION p0 VALUES IN (1,2));
+CREATE TABLE t (a INT) PARTITION BY RANGE (a)
+  (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE);
+ALTER TABLE t ADD PARTITION (PARTITION p2 VALUES LESS THAN (20));
+ALTER TABLE t DROP PARTITION p0;
+ALTER TABLE t ANALYZE PARTITION p0;
+ALTER TABLE t TRUNCATE PARTITION p0;
+ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE t2;
+ALTER TABLE t CONVERT PARTITION p0 TO TABLE t2;
+ALTER TABLE t REMOVE PARTITIONING;
+SELECT * FROM t PARTITION (p0);
+CREATE TABLE t (a INET6, b INET4, c UUID);
+SELECT CAST('::1' AS INET6), CAST('1.2.3.4' AS INET4);
+SELECT INET6_ATON('::1'), IS_IPV6('::1'), UUID_V7(), SYS_GUID();
+EOF
+
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_plugins.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_plugins.tmp
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_plugins2.tmp
+SELECT UUID_V7(1);
+CREATE FUNCTION inet6_aton RETURNS STRING SONAME 'udf.so';
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_plugins2.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_plugins2.tmp
+
+--echo # Partitioning is still refused with --skip-partition
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_plugins3.tmp
+CREATE TABLE t (a INT) PARTITION BY HASH (a);
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --skip-partition --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_plugins3.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_plugins3.tmp
+
+--echo # System variables of enabled plugins are known, also when the
+--echo # plugin is not initialized. Unknown names are still errors.
+
+--source include/have_innodb.inc
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_plugin_vars.tmp
+SET GLOBAL binlog_checksum = NONE;
+SET GLOBAL innodb_buffer_pool_size = 1;
+SET innodb_lock_wait_timeout = 5;
+SET GLOBAL aria_group_commit = 'none';
+SELECT @@innodb_lock_wait_timeout, @@global.aria_group_commit;
+SET GLOBAL innodb_no_such_variable = 1;
+SELECT @@no_such_plugin_variable;
+EOF
+
+--error 1
+--exec $MYSQLD --no-defaults --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_plugin_vars.tmp
+
+--echo # Variables of a disabled plugin are unknown, as in a running server
+
+--error 1
+--exec $MYSQLD --no-defaults --skip-innodb --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_plugin_vars.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_plugin_vars.tmp
+
+--echo #
+--echo # --check-syntax can't be used together with --bootstrap
+--echo # (mariadb-install-db passes unknown options to mariadbd --bootstrap)
+--echo #
+
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_bootstrap.tmp
 select 1;
 EOF
 
---exec cat $MYSQLTEST_VARDIR/tmp/syntax_checker2.tmp | $MYSQLD --no-defaults --check-syntax
---remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker2.tmp
+--write_file $MYSQLTEST_VARDIR/tmp/syntax_checker_bootstrap.cnf
+[mysqld]
+check-syntax
+EOF
+
+--echo # Option given on the command line
+--replace_regex /[0-9-]+ +[0-9:]+ +[0-9]+ \[ERROR\]/[ERROR]/
+--error 1
+--exec $MYSQLD --no-defaults --bootstrap --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_bootstrap.tmp 2>&1
+
+--echo # Option given in an option file
+--replace_regex /[0-9-]+ +[0-9:]+ +[0-9]+ \[ERROR\]/[ERROR]/
+--error 1
+--exec $MYSQLD --defaults-file=$MYSQLTEST_VARDIR/tmp/syntax_checker_bootstrap.cnf --bootstrap < $MYSQLTEST_VARDIR/tmp/syntax_checker_bootstrap.tmp 2>&1
+
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_bootstrap.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_bootstrap.cnf
+
+--echo #
+--echo # A query bigger than max_allowed_packet stops checking with an error
+--echo #
+
+perl;
+open(F, '>', "$ENV{MYSQLTEST_VARDIR}/tmp/syntax_checker_long1.tmp") or die;
+print F "SELECT 1;\nSELECT '", "x" x 2000, "';\nSELEC 2;\n";
+close(F);
+open(F, '>', "$ENV{MYSQLTEST_VARDIR}/tmp/syntax_checker_long2.tmp") or die;
+print F "SELECT 1;\nSELECT\n", (map { "  $_,\n" } 1..200), "  0;\nSELEC 2;\n";
+close(F);
+EOF
+
+--echo # One long line
+--error 1
+--exec $MYSQLD --no-defaults --max-allowed-packet=1024 --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_long1.tmp
+--echo # Many short lines
+--error 1
+--exec $MYSQLD --no-defaults --max-allowed-packet=1024 --check-syntax < $MYSQLTEST_VARDIR/tmp/syntax_checker_long2.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_long1.tmp
+--remove_file $MYSQLTEST_VARDIR/tmp/syntax_checker_long2.tmp
+
+--echo # End of 11.8 tests

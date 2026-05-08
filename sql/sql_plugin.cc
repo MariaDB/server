@@ -953,6 +953,12 @@ static SHOW_COMP_OPTION plugin_status(const LEX_CSTRING *name, int type)
     rc= SHOW_OPTION_DISABLED;
     if (plugin->state == PLUGIN_IS_READY)
       rc= SHOW_OPTION_YES;
+    /*
+      --check-syntax reads plugin options but doesn't initialize plugins.
+      An enabled plugin would be ready in a running server.
+    */
+    else if (opt_syntax_checker && plugin->load_option != PLUGIN_OFF)
+      rc= SHOW_OPTION_YES;
   }
   mysql_mutex_unlock(&LOCK_plugin);
   DBUG_RETURN(rc);
@@ -1832,6 +1838,14 @@ int plugin_init(int *argc, char **argv, int flags)
           bool opts_only= flags & PLUGIN_INIT_SKIP_INITIALIZATION &&
                          (flags & PLUGIN_INIT_SKIP_PLUGIN_TABLE ||
                           !plugin_table_engine);
+          /*
+            --check-syntax: data type and function plugins only register
+            names used by the parser and have no side effects.
+          */
+          if (opts_only && opt_syntax_checker &&
+              (plugin_ptr->plugin->type == MariaDB_DATA_TYPE_PLUGIN ||
+               plugin_ptr->plugin->type == MariaDB_FUNCTION_PLUGIN))
+            opts_only= false;
           error= plugin_initialize(&tmp_root, plugin_ptr, argc, argv,
                                    opts_only);
           if (error)
@@ -3069,8 +3083,14 @@ sys_var *find_sys_var(THD *thd, const char *str, size_t length,
 
   if (!hash_already_locked)
     mysql_prlock_rdlock(&LOCK_system_variables_hash);
+  /*
+    --check-syntax doesn't initialize plugins, so they can't be locked.
+    The variables of enabled plugins are registered and are only parsed,
+    so they can be used without a lock.
+  */
   if ((var= intern_find_sys_var(str, length)) &&
-      (pi= var->cast_pluginvar()))
+      (pi= var->cast_pluginvar()) &&
+      !(opt_syntax_checker && pi->plugin->load_option != PLUGIN_OFF))
   {
     mysql_mutex_lock(&LOCK_plugin);
     if (!intern_plugin_lock(thd ? thd->lex : 0, plugin_int_to_ref(pi->plugin),

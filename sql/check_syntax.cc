@@ -25,17 +25,21 @@
 #include "sql_class.h"
 #include "m_ctype.h"
 #include "sql_parse.h"
+#include "sp_head.h"
+#include "sp_cache.h"
+#include "check_syntax.h"
 
-class PARSER_STATE
+class Syntax_checker_state
 {
 public:
   LEX_STRING delimiter;
-  const char *query;
+  const char *query;                    // Statement being checked
+  uint query_line;                      // Line where 'query' starts
   uint start_line, end_line;
-  char delimiter_buff[5];
+  char delimiter_buff[16];     // matches mariadb client
   String rest_of_line;
 
-  PARSER_STATE()
+  Syntax_checker_state()
   {
     delimiter_buff[0]= ';';
     delimiter_buff[1]= 0;
@@ -55,7 +59,7 @@ public:
   }
 };
 
-PARSER_STATE syntax_parser;
+Syntax_checker_state syntax_parser;
 
 
 static bool is_empty_line(String *line)
@@ -97,6 +101,39 @@ static void remove_pre_space(String *line)
 }
 
 
+/*
+  Like fgets(), but returns the number of bytes read, so that a NUL byte
+  in the input can be found. Returns 0 on end of file or read error.
+*/
+
+static size_t read_line(MYSQL_FILE *file, char *buffer, size_t size)
+{
+  /* fgets() never writes '\n' after the end '\0' */
+  memset(buffer, '\n', size);
+  if (!mysql_file_fgets(buffer, (int) size, file))
+    return 0;
+  char *end= buffer + size - 1;
+  while (*end == '\n')
+    end--;
+  return (size_t) (end - buffer);
+}
+
+
+/*
+  Print an error found while reading the input. Shows the query
+  read so far, or the current line if no query is started.
+*/
+
+static void print_input_error(const String *query, const String *line,
+                              uint line_no, const char *msg, int code)
+{
+  const String *text= query->length() ? query : line;
+  fprintf(stdout, "Line: %6u  Query: '%.*s...'  Error '%s' (%d)\n",
+          query->length() ? syntax_parser.start_line : line_no,
+          (int) MY_MIN(text->length(), 64), text->ptr(), msg, code);
+}
+
+
 /**
   Read a query from stdin
 
@@ -105,15 +142,18 @@ static void remove_pre_space(String *line)
 
   @return 0 if ok
   @return 1 if end of file
+  @return 2 if error (error is printed)
 */
 
-static bool get_query(THD *thd, MYSQL_FILE *file, String *query)
+static int get_query(THD *thd, MYSQL_FILE *file, String *query)
 {
   char buffer[1024], line_buffer[1024];
-  CHARSET_INFO *charset_info= query->charset();
+  /* Use the current client charset, it may be changed by SET NAMES */
+  CHARSET_INFO *charset_info= thd->variables.character_set_client;
   String line(line_buffer, sizeof(line_buffer), charset_info);
   bool eof= 0, found_end= 0;
 
+  query->set_charset(charset_info);
   query->length(0);
   while (!eof && !found_end)
   {
@@ -124,6 +164,8 @@ static bool get_query(THD *thd, MYSQL_FILE *file, String *query)
     line.length(0);
     syntax_parser.start_line= syntax_parser.end_line;
     remove_pre_space(&syntax_parser.rest_of_line);
+    if (syntax_parser.rest_of_line.length())
+      syntax_parser.start_line--;            // Query starts on previous line
 
     for (found_end= 0 ; !found_end ;)
     {
@@ -135,22 +177,45 @@ static bool get_query(THD *thd, MYSQL_FILE *file, String *query)
       }
       else
       {
-        /* Read a full line */
-        while (!(eof= !mysql_file_fgets(buffer, sizeof(buffer), file)))
+        /*
+          Read a full line. These errors stop the check, as we can't find
+          where the next query starts.
+        */
+        size_t length;
+        while ((length= read_line(file, buffer, sizeof(buffer))))
         {
-          end= strend(buffer);
-          line.append(buffer, (size_t) (end - buffer));
-          if (end[-1] == '\n')
-            break;
+          line.append(buffer, length);
+          if (strlen(buffer) != length)
+          {
+            /* Like the client without --binary-mode */
+            print_input_error(query, &line, syntax_parser.end_line,
+                              "ASCII '\\0' appeared in the statement",
+                              ER_PARSE_ERROR);
+            return 2;
+          }
           if (line.length() + query->length() >
               thd->variables.max_allowed_packet)
           {
-            my_printf_error(ER_NET_PACKET_TOO_LARGE,
-                            "Line length bigger than max_allowed_packet "
-                            "(%lld).  Aborting parsing", MYF(ME_FATAL),
-                            (longlong) thd->variables.max_allowed_packet);
-            return (1);
+            char msg[100];
+            my_snprintf(msg, sizeof(msg), "Query is bigger than "
+                        "max_allowed_packet (%lu). Aborting parsing",
+                        thd->variables.max_allowed_packet);
+            print_input_error(query, &line, syntax_parser.end_line, msg,
+                              ER_NET_PACKET_TOO_LARGE);
+            return 2;
           }
+          if (buffer[length-1] == '\n')
+            break;
+        }
+        eof= !length;
+        if (eof && ferror(file->m_file))
+        {
+          char msg[100];
+          my_snprintf(msg, sizeof(msg), "Error reading input (Errcode: %d)",
+                      errno);
+          print_input_error(query, &line, syntax_parser.end_line, msg,
+                            ER_ERROR_ON_READ);
+          return 2;
         }
         syntax_parser.end_line++;
         found_end= eof;
@@ -162,6 +227,19 @@ static bool get_query(THD *thd, MYSQL_FILE *file, String *query)
         line.append('\n');
       }
       line.length(line.length()-1);           // Remove end '\n'
+
+      /*
+        Start of a new statement. Like the client, '--' without a space
+        is a comment and DELIMITER is a command only here.
+      */
+      const char *query_start= NULL;
+      if (!query->length())
+      {
+        const char *line_end= line.ptr() + line.length();
+        for (query_start= line.ptr();
+             query_start < line_end && my_isspace(charset_info, *query_start);
+             query_start++) ;
+      }
 
       /* Check if complete line */
       for (pos= line.ptr(), end= pos + line.length() ; pos < end; )
@@ -176,7 +254,15 @@ static bool get_query(THD *thd, MYSQL_FILE *file, String *query)
         }
         if (in_quote)
         {
-          if (pos[0] == '\\' && pos != end-1)
+          /*
+            Like the client: backslash escapes only in strings, not in
+            identifiers, and not with NO_BACKSLASH_ESCAPES.
+          */
+          if (pos[0] == '\\' && pos != end-1 &&
+              in_quote != '`' &&
+              !(in_quote == '"' &&
+                (thd->variables.sql_mode & MODE_ANSI_QUOTES)) &&
+              !(thd->variables.sql_mode & MODE_NO_BACKSLASH_ESCAPES))
           {
             pos+= 2;
             continue;
@@ -212,7 +298,7 @@ static bool get_query(THD *thd, MYSQL_FILE *file, String *query)
         }
         if (pos[0] == '#' ||
             ((pos[0] == '-' && pos[1] == '-') &&
-             (pos == line.ptr() || my_isspace(charset_info, pos[2]))))
+             (pos == query_start || my_isspace(charset_info, pos[2]))))
         {
           /* Found end of line comment. Remove comment */
           line.length(pos - line.ptr());
@@ -229,21 +315,24 @@ static bool get_query(THD *thd, MYSQL_FILE *file, String *query)
           continue;
         }
 
-        if (!query->length())
+        /* DELIMITER xxx or DELIMITER 'xxx', like the client */
+        if (pos == query_start && (size_t) (end - pos) > 9 &&
+            !charset_info->strnncoll(pos, 9, STRING_WITH_LEN("DELIMITER")) &&
+            my_isspace(charset_info, pos[9]))
         {
-        /* Check if DELIMITER xxx */
-          if (!query->charset()->strnncoll(line.ptr(), line.length(),
-                                         STRING_WITH_LEN("DELIMITER "), true))
+          const char *p= pos + 9, *delim_start;
+          char quote= 0;
+          while (p < end && my_isspace(charset_info, *p)) p++;
+          if (p < end && (*p == '\'' || *p == '"' || *p == '`'))
+            quote= *p++;
+          for (delim_start= p;
+               p < end && (quote ? *p != quote : !my_isspace(charset_info, *p));
+               p++) ;
+          if (p > delim_start && (!quote || p < end))
           {
-            const char *start= strrchr(line.c_ptr()+9,' ');
-            if (start + 1 < line.ptr() + line.length())
-            {
-              syntax_parser.set_delimiter(start+1,
-                                          line.length() -
-                                          (start+ 1 - line.ptr()));
-              line.length(0);
-              break;
-            }
+            syntax_parser.set_delimiter(delim_start, (size_t) (p - delim_start));
+            line.length(0);
+            break;
           }
         }
         if (!strncmp(pos, syntax_parser.delimiter.str,
@@ -261,14 +350,14 @@ static bool get_query(THD *thd, MYSQL_FILE *file, String *query)
         }
         pos++;
       }
-      if (!in_comment && !in_quote && !found_end &&
-          ((line.ptr()[0] == '#' ||
-            (line.ptr()[0] == '-' && line.ptr()[1] == '-') ||
-            !line.length())))
+      /* Comments are already removed above */
+      if (!in_comment && !in_quote && !found_end && !line.length())
       {
         if (!query->length())
           syntax_parser.start_line= syntax_parser.end_line;
-        continue;                               // Skip empty or comment lines
+        else
+          query->append('\n');   // keep line count for multi-stmts
+        continue;                // Skip empty or comment lines
       }
 
       query->append(line);
@@ -312,7 +401,13 @@ static bool get_query(THD *thd, MYSQL_FILE *file, String *query)
 }
 
 
-/* Ignore all errors */
+/*
+  Print errors. Notes and warnings are skipped, as the statement would
+  still succeed on the server (e.g. a stored function with the name of a
+  native function gives a note, while a UDF with such a name is an error).
+
+  Error status is set by THD::raise_condition() when we return false.
+*/
 
 class plugin_parser_error_handler : public Internal_error_handler
 {
@@ -324,9 +419,26 @@ public:
                         const char* msg,
                         Sql_condition ** cond_hdl) override
   {
+    if (*level != Sql_condition::WARN_LEVEL_ERROR)
+      return false;
     DBUG_ASSERT(strlen(syntax_parser.query) != 0);
+    /*
+      CREATE PACKAGE BODY looks for its CREATE PACKAGE in the cache filled
+      by cache_package_for_syntax_checker() and then in mysql.proc, which
+      doesn't exist here. This is the only place where the parser opens
+      mysql.proc and reports errors, so this error means that CREATE PACKAGE
+      was not found earlier in the input. lex->sql_command can't be used,
+      as open_system_tables_for_read() sets it to SQLCOM_SELECT.
+      The package name is not known here.
+    */
+    if (sql_errno == ER_NO_SUCH_TABLE && strstr(msg, "mysql.proc"))
+    {
+      sql_errno= ER_SP_DOES_NOT_EXIST;
+      msg= "PACKAGE does not exist: CREATE PACKAGE must come before "
+           "CREATE PACKAGE BODY";
+    }
     fprintf(stdout, "Line: %6u  Query: '%.*s'  Error '%s' (%d)\n",
-            syntax_parser.start_line,
+            syntax_parser.query_line,
             MY_MIN((int) strlen(syntax_parser.query)-1, // No newline
                    1024),
             syntax_parser.query,
@@ -338,6 +450,45 @@ public:
 };
 
 
+/*
+  Keep a parsed CREATE PACKAGE, so that a following CREATE PACKAGE BODY
+  finds it. Parsing the body needs the package specification: the body
+  is allowed only after CREATE PACKAGE, and the specification tells which
+  routine calls go to the package. A server reads it from mysql.proc and
+  caches it in thd->sp_package_spec_cache, we put it into the cache
+  directly, like sp_compile() + sp_cache_insert() do.
+  DROP PACKAGE removes it again. DROP PACKAGE BODY keeps the specification.
+
+  Called from mysql_parse() with --check-syntax for CREATE PACKAGE and
+  DROP PACKAGE.
+*/
+
+void cache_package_for_syntax_checker(THD *thd)
+{
+  LEX *lex= thd->lex;
+  sp_head *sp= lex->sphead, *old;
+
+  if (thd->is_error())
+    return;
+  if (lex->sql_command == SQLCOM_DROP_PACKAGE)
+  {
+    if ((old= sp_cache_lookup(&thd->sp_package_spec_cache, lex->spname)))
+      sp_cache_remove(&thd->sp_package_spec_cache, &old);
+    return;
+  }
+  if (!sp)
+    return;
+  if ((old= sp_cache_lookup(&thd->sp_package_spec_cache, sp)))
+  {
+    if (lex->create_info.if_not_exists())
+      return;                       // Keep the old one, like the server
+    sp_cache_remove(&thd->sp_package_spec_cache, &old);
+  }
+  sp_cache_insert(&thd->sp_package_spec_cache, sp);
+  lex->sphead= NULL;                // Now owned by the cache
+}
+
+
 /* This is needed as we have THD on the stack */
 PRAGMA_DISABLE_CHECK_STACK_FRAME
 
@@ -345,42 +496,86 @@ bool syntax_checker(MYSQL_FILE *file)
 {
   String query;
   bool error= 0;
+  int res;
   THD thd(next_thread_id());
   plugin_parser_error_handler err_handler;
-  DBUG_ENTER("execute_queries");
+  const LEX_CSTRING dummy_db= { STRING_WITH_LEN("dummy") };
+  DBUG_ENTER("syntax_checker");
 
-  thd.store_globals();                    // Setup current_thd and mysys_var
-  thd.init();                             // Needed for error messages
+  thd.store_globals();                  // Setup current_thd and mysys_var
+  thd.init();                           // Needed for error messages
+  thd.set_db(&dummy_db);                // Needed when db not specified in query
   thd.push_internal_handler(&err_handler);
-  query.set_charset(thd.variables.character_set_client);
+  thd.client_capabilities|= CLIENT_MULTI_QUERIES; // allow multi-stmt queries
 
-  while (!get_query(&thd, file, &query))
+  if (isatty(fileno(file->m_file)))
+  {
+    fprintf(stderr, "MariaDB syntax checker (interactive mode).\n");
+    fprintf(stderr, "Enter SQL statement followed by a semicolon(;). Press Ctrl-D to exit.\n\n");
+  }
+
+  while (!(res= get_query(&thd, file, &query)))
   {
     Parser_state parser_state;
+    char *stmt, *query_end;
 
     /* queries should always end with an end \0 to allow easy printing of it */
     query.append('\0'); query.length(query.length()-1);
+    stmt= (char*) query.ptr();
+    query_end= stmt + query.length();
+    syntax_parser.query_line= syntax_parser.start_line;
 
-    thd.set_query_and_id((char*) query.ptr(), query.length(), thd.charset(),
-                         next_query_id());
-    thd.set_time();
-    if (parser_state.init(&thd, thd.query(), query.length()))
+    if (parser_state.init(&thd, stmt, query.length()))
     {
       thd.protocol->end_statement();
       fprintf(stderr, "Got fatal error while initialising parser\n");
+      error= 1;
       break;
     }
     parser_state.parse_only= 1;
-    syntax_parser.query= query.ptr();          // For error printing
-    mysql_parse(&thd, thd.query(), query.length(), &parser_state);
-    error|= thd.is_error();
-    thd.clear_error(1);
-    delete_explain_query(thd.lex);
-    thd.reset_kill_query();  /* Ensure that killed_errmsg is released */
+
+    /*
+      Parse all statements in the query, like dispatch_command() does for
+      COM_QUERY with multi-statements.
+    */
+    for (;;)
+    {
+      const char *next;
+      bool stop;
+      uint length= (uint) (query_end - stmt);   // <= max_allowed_packet
+
+      thd.set_query_and_id(stmt, length, thd.charset(), next_query_id());
+      thd.set_time();
+      syntax_parser.query= stmt;                 // For error printing
+      mysql_parse(&thd, stmt, length, &parser_state);
+      error|= thd.is_error();
+      /* Like the server, don't continue after an error */
+      stop= thd.is_error() || !parser_state.m_lip.found_semicolon;
+      next= parser_state.m_lip.found_semicolon;
+      thd.clear_error(1);
+      delete_explain_query(thd.lex);
+      thd.reset_kill_query();  /* Ensure that killed_errmsg is released */
+      thd.get_stmt_da()->reset_diagnostics_area();
+      if (stop)
+        break;
+
+      /* Skip to next statement, counting lines for error printing */
+      for ( ; stmt < next; stmt++)
+        syntax_parser.query_line+= (*stmt == '\n');
+      while (stmt < query_end && my_isspace(thd.charset(), *stmt))
+        syntax_parser.query_line+= (*stmt++ == '\n');
+      if (stmt == query_end)
+        break;
+      parser_state.reset(stmt, (uint) (query_end - stmt));
+    }
+    /*
+      Free memory only after all statements are parsed, like
+      dispatch_command(). The parser buffers are on thd.mem_root.
+    */
     free_root(thd.mem_root,MYF(MY_KEEP_PREALLOC));
-    // thd.lex->restore_set_statement_var();
-    thd.get_stmt_da()->reset_diagnostics_area();
   }
+  if (res == 2)
+    error= 1;                           // Input could not be read
   thd.pop_internal_handler();
   query.free();
   syntax_parser.free();

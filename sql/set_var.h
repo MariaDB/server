@@ -368,6 +368,7 @@ public:
   set_var_user(Item_func_set_user_var *item)
     :user_var_item(item)
   {}
+  Item_func_set_user_var *item() const { return user_var_item; }
   int check(THD *thd) override;
   int update(THD *thd) override;
   int light_check(THD *thd) override;
@@ -456,6 +457,7 @@ int fill_sysvars(THD *thd, TABLE_LIST *tables, COND *cond);
 sys_var *find_sys_var(THD *thd, const char *str, size_t length= 0,
                       bool throw_error= false, bool hash_already_locked= false);
 int sql_set_variables(THD *thd, List<set_var_base> *var_list, bool free);
+void set_vars_for_syntax_checker(THD *thd);
 
 #define SYSVAR_AUTOSIZE(VAR,VAL)                        \
   do {                                                  \
