@@ -107,6 +107,7 @@
 #include "wsrep_thd.h"
 #include "wsrep_trans_observer.h" /* wsrep transaction hooks */
 #include "wsrep_schema.h"
+#include "check_syntax.h"
 
 static bool wsrep_mysql_parse(THD *thd, char *rawbuf, uint length,
                               Parser_state *parser_state);
@@ -7954,6 +7955,13 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
           int error __attribute__((unused))= 0;
           if (likely(!parser_state->parse_only))
             error= mysql_execute_command(thd);
+          else if (lex->sql_command == SQLCOM_SET_OPTION)
+            set_vars_for_syntax_checker(thd);
+#ifndef EMBEDDED_LIBRARY
+          else if (lex->sql_command == SQLCOM_CREATE_PACKAGE ||
+                   lex->sql_command == SQLCOM_DROP_PACKAGE)
+            cache_package_for_syntax_checker(thd);
+#endif
           MYSQL_QUERY_EXEC_DONE(error);
 	}
       }
