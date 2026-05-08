@@ -1,13 +1,235 @@
-Line:     18  Query: 'foo'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'foo
+Line:     22  Query: 'SELECT 1 /*! +1 ; */'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ' */
 ' at line 1' (1064)
-Line:     19  Query: 'foo2'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'foo2
+Line:     23  Query: 'SELECT 2 /*M! +1 ; */'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ' */
 ' at line 1' (1064)
-Line:     20  Query: 'select */ +1'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '/ +1
+Line:    101  Query: 'foo'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'foo
 ' at line 1' (1064)
-Line:     21  Query: 'select '1;
+Line:    102  Query: 'foo2'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'foo2
+' at line 1' (1064)
+Line:    103  Query: 'select */ +1'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '/ +1
+' at line 1' (1064)
+Line:    104  Query: 'select '1;
 '+'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
-Line:     23  Query: 'select 1+'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
-Line:     25  Query: 'select 3+ '  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    106  Query: 'select 1+'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    107  Query: 'select 3+ '  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    110  Query: 'CREATE OR REPLACE TABLE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    111  Query: 'CREATE TABLE IF NOT EXISTS'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    112  Query: 'CREATE TABLE t (c DUMMY_TYPE)'  Error 'Unknown data type: 'DUMMY_TYPE'' (4161)
+Line:    113  Query: 'INSERT INTO t VALUES'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    115  Query: 'ALTER TABLE t MODIFY COLUMN c DUMMY_TYPE'  Error 'Unknown data type: 'DUMMY_TYPE'' (4161)
+Line:    116  Query: 'DROP TABLE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    119  Query: 'SELECT * FROM'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    120  Query: 'UPDATE t SET'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    121  Query: 'DELETE TABLE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'TABLE
+' at line 1' (1064)
+Line:    122  Query: 'TRUNCATE TABLE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    125  Query: 'CREATE VIEW'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    126  Query: 'CREATE VIEW v'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    127  Query: 'CREATE VIEW v AS'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    128  Query: 'CREATE OR REPLACE VIEW'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    129  Query: 'ALTER VIEW'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    130  Query: 'ALTER VIEW v'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:    131  Query: 'DROP VIEW'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
 #
 # Check DELIMITER
 #
+# Errors in queries with many statements
+Line:      3  Query: 'SELEC 2;
+SELECT 3'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'SELEC 2;
+SELECT 3
+' at line 1' (1064)
+Line:      5  Query: 'SELEC 1; SELECT 2; SELEC 3'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'SELEC 1; SELECT 2; SELEC 3
+' at line 1' (1064)
+Line:      7  Query: 'SELEC 4'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'SELEC 4
+' at line 1' (1064)
+Line:     12  Query: 'SELEC 2'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'SELEC 2
+' at line 1' (1064)
+Line:     14  Query: 'SELEC 2'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'SELEC 2
+' at line 1' (1064)
+Line:     15  Query: 'SELEC 3'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'SELEC 3
+' at line 1' (1064)
+# Check SQL_MODE
+Line:      4  Query: 'CREATE TABLE "after_reset" (c INT)'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '"after_reset" (c INT)
+' at line 1' (1064)
+Line:      5  Query: 'SET sql_mode='DUMMY''  Error 'Variable 'sql_mode' can't be set to the value of 'DUMMY'' (1231)
+Line:      9  Query: 'CREATE TABLE "after_global" (c INT)'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '"after_global" (c INT)
+' at line 1' (1064)
+Line:     11  Query: 'CREATE TABLE "after_global2" (c INT)'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '"after_global2" (c INT)
+' at line 1' (1064)
+# Check SQL_MODE set from user variables, like in dumps
+Line:     10  Query: 'CREATE TABLE "b" (c INT)'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '"b" (c INT)
+' at line 1' (1064)
+Line:     22  Query: 'CREATE TABLE "d" (c INT)'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '"d" (c INT)
+' at line 1' (1064)
+Line:     24  Query: 'SET @m2='', SQL_MODE='DUMMY''  Error 'Variable 'sql_mode' can't be set to the value of 'DUMMY'' (1231)
+# Check client character set changes (SET NAMES, ...)
+# The identifiers are utf8 and the default client charset is latin1
+Line:      1  Query: 'CREATE TABLE hyvä1 (a INT)'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '¤1 (a INT)
+' at line 1' (1064)
+Line:     12  Query: 'CREATE TABLE hyvä5 (a INT)'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '¤5 (a INT)
+' at line 1' (1064)
+Line:     18  Query: 'CREATE TABLE hyvä7 (a INT)'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '¤7 (a INT)
+' at line 1' (1064)
+Line:     19  Query: 'SET NAMES ucs2'  Error 'Variable 'character_set_client' can't be set to the value of 'ucs2'' (1231)
+# The statement splitter uses the new charset: the second byte of
+# the sjis character is a backslash and must not escape the quote.
+# Otherwise the string never ends, the DELIMITER lines are not seen
+# by the splitter and are sent to the parser.
+Line:      6  Query: 'SELEC 2'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'SELEC 2
+' at line 1' (1064)
+# Like the client, the statement splitter doesn't treat backslash as
+# an escape in identifiers and with NO_BACKSLASH_ESCAPES.
+# Otherwise the quote never ends and the DELIMITER lines after it
+# are sent to the parser.
+Line:     27  Query: 'SELEC 2'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'SELEC 2
+' at line 1' (1064)
+# Check SQL_MODE=ORACLE PL/SQL syntax
+# CREATE PACKAGE BODY needs its CREATE PACKAGE earlier in the input.
+# The body of p calls g() before g is defined, which is resolved
+# from the package specification.
+Line:      7  Query: 'CREATE PACKAGE BODY no_spec AS
+  FUNCTION f RETURN INT AS BEGIN RETURN 1; END;
+END '  Error 'PACKAGE does not exist: CREATE PACKAGE must come before CREATE PACKAGE BODY' (1305)
+Line:     16  Query: 'CREATE PACKAGE BODY p AS
+  FUNCTION f RETURN INT AS BEGIN RETURN 1; END;
+END '  Error 'FUNCTION `dummy.p.h` is declared in the package specification but is not defined in the package body' (4095)
+Line:     22  Query: 'CREATE PACKAGE BODY p AS FUNCTION h RETURN INT AS BEGIN RETURN 1; END; END '  Error 'PACKAGE does not exist: CREATE PACKAGE must come before CREATE PACKAGE BODY' (1305)
+Line:     26  Query: 'CREATE PACKAGE BODY db1.q AS FUNCTION f RETURN INT AS BEGIN RETURN 1; END; END '  Error 'PACKAGE does not exist: CREATE PACKAGE must come before CREATE PACKAGE BODY' (1305)
+Line:     28  Query: 'SELEC 1'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '1
+' at line 1' (1064)
+Line:      2  Query: 'CREATE PROCEDURE p IS
+BEGIN
+  NULL;
+END '  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'IS
+BEGIN
+  NULL;
+END 
+' at line 1' (1064)
+Line:      7  Query: 'CREATE FUNCTION f1(x INT) RETURN INT IS
+BEGIN
+  RETURN x * 2;
+END '  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'RETURN INT IS
+BEGIN
+  RETURN x * 2;
+END 
+' at line 1' (1064)
+Line:     12  Query: 'CREATE PACKAGE pkg AS
+  PROCEDURE p;
+  FUNCTION f RETURN INT;
+END '  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'AS
+  PROCEDURE p;
+  FUNCTION f RETURN INT;
+END 
+' at line 1' (1064)
+Line:     17  Query: 'CREATE PROCEDURE p_type() BEGIN
+  DECLARE v t.c%TYPE;
+END '  Error 'Unknown data type: 't'' (4161)
+Line:     21  Query: 'CREATE PROCEDURE p_if(x INT) BEGIN
+  IF x = 1 THEN
+    SET @y = 1;
+  ELSIF x = 2 THEN
+    SET @y = 2;
+  END IF;
+END '  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'x = 2 THEN
+    SET @y = 2;
+  END IF;
+END 
+' at line 4' (1064)
+Line:     29  Query: 'CREATE PROCEDURE p_loop() BEGIN
+  DECLARE i INT DEFAULT 0;
+  LOOP
+    EXIT WHEN i > 10;
+    SET i = i + 1;
+  END LOOP;
+END '  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'EXIT WHEN i > 10;
+    SET i = i + 1;
+  END LOOP;
+END 
+' at line 4' (1064)
+# Check MariaDB stored routines (procedures and functions)
+Line:     36  Query: 'CREATE PROCEDURE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     37  Query: 'CREATE PROCEDURE p'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     38  Query: 'CREATE FUNCTION'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     39  Query: 'CREATE FUNCTION f'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     40  Query: 'CREATE FUNCTION f() RETURN INT'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'RETURN INT
+' at line 1' (1064)
+Line:     41  Query: 'DROP PROCEDURE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     42  Query: 'DROP FUNCTION'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+# Check functions with the name of a native function
+Line:      4  Query: 'CREATE FUNCTION json_table RETURNS INTEGER SONAME 'udf.so''  Error 'This function 'json_table' has the same name as a native function' (1585)
+Line:      5  Query: 'CREATE FUNCTION concat RETURNS STRING SONAME 'udf.so''  Error 'This function 'concat' has the same name as a native function' (1585)
+# Check triggers and events
+Line:     27  Query: 'CREATE TRIGGER'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     28  Query: 'CREATE TRIGGER tr'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     29  Query: 'CREATE TRIGGER tr BEFORE INSERT'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     30  Query: 'CREATE EVENT'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     31  Query: 'CREATE EVENT e'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     32  Query: 'CREATE EVENT e ON SCHEDULE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     33  Query: 'ALTER EVENT'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     34  Query: 'DROP TRIGGER'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     35  Query: 'DROP EVENT'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+# Check sequences and CTEs
+Line:     26  Query: 'CREATE SEQUENCE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     27  Query: 'ALTER SEQUENCE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     28  Query: 'DROP SEQUENCE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     29  Query: 'WITH'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     30  Query: 'WITH cte'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     31  Query: 'WITH cte AS'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     32  Query: 'WITH RECURSIVE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     35  Query: 'WITH cte AS (SELECT c FROM t) DELETE FROM t WHERE c IN (SELECT c FROM cte)'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'DELETE FROM t WHERE c IN (SELECT c FROM cte)
+' at line 1' (1064)
+Line:     36  Query: 'WITH cte AS (SELECT c FROM t) UPDATE t SET c = (SELECT c FROM cte)'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'UPDATE t SET c = (SELECT c FROM cte)
+' at line 1' (1064)
+Line:     37  Query: 'WITH cte AS (SELECT 1) INSERT INTO t SELECT * FROM cte'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'INSERT INTO t SELECT * FROM cte
+' at line 1' (1064)
+# Check prepared statements
+Line:     14  Query: 'PREPARE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     15  Query: 'PREPARE stmt'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     16  Query: 'PREPARE stmt FROM'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     17  Query: 'EXECUTE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     18  Query: 'EXECUTE stmt USING'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     21  Query: 'DEALLOCATE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     22  Query: 'DEALLOCATE PREPARE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+Line:     23  Query: 'DROP PREPARE'  Error 'You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 2' (1064)
+# Check syntax provided by plugins: partitioning, data types, functions
+Line:      1  Query: 'SELECT UUID_V7(1)'  Error 'Incorrect parameter count in the call to native function 'UUID_V7'' (1582)
+Line:      2  Query: 'CREATE FUNCTION inet6_aton RETURNS STRING SONAME 'udf.so''  Error 'This function 'inet6_aton' has the same name as a native function' (1585)
+# Partitioning is still refused with --skip-partition
+Line:      1  Query: 'CREATE TABLE t (a INT) PARTITION BY HASH (a)'  Error 'The MariaDB server is running with the --skip-partition option so it cannot execute this statement' (1290)
+# System variables of enabled plugins are known, also when the
+# plugin is not initialized. Unknown names are still errors.
+Line:      6  Query: 'SET GLOBAL innodb_no_such_variable = 1'  Error 'Unknown system variable 'innodb_no_such_variable'' (1193)
+Line:      7  Query: 'SELECT @@no_such_plugin_variable'  Error 'Unknown system variable 'no_such_plugin_variable'' (1193)
+# Variables of a disabled plugin are unknown, as in a running server
+Line:      2  Query: 'SET GLOBAL innodb_buffer_pool_size = 1'  Error 'Unknown system variable 'innodb_buffer_pool_size'' (1193)
+Line:      3  Query: 'SET innodb_lock_wait_timeout = 5'  Error 'Unknown system variable 'innodb_lock_wait_timeout'' (1193)
+Line:      5  Query: 'SELECT @@innodb_lock_wait_timeout, @@global.aria_group_commit'  Error 'Unknown system variable 'innodb_lock_wait_timeout'' (1193)
+Line:      6  Query: 'SET GLOBAL innodb_no_such_variable = 1'  Error 'Unknown system variable 'innodb_no_such_variable'' (1193)
+Line:      7  Query: 'SELECT @@no_such_plugin_variable'  Error 'Unknown system variable 'no_such_plugin_variable'' (1193)
+#
+# --check-syntax can't be used together with --bootstrap
+# (mariadb-install-db passes unknown options to mariadbd --bootstrap)
+#
+# Option given on the command line
+[ERROR] --check-syntax can't be used together with --bootstrap
+# Option given in an option file
+[ERROR] --check-syntax can't be used together with --bootstrap
+#
+# A query bigger than max_allowed_packet stops checking with an error
+#
+# One long line
+Line:      2  Query: 'SELECT 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...'  Error 'Query is bigger than max_allowed_packet (1024). Aborting parsing' (1153)
+# Many short lines
+Line:      2  Query: 'SELECT
+  1,
+  2,
+  3,
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11,
+...'  Error 'Query is bigger than max_allowed_packet (1024). Aborting parsing' (1153)

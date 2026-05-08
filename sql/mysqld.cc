@@ -340,7 +340,7 @@ PSI_statement_info stmt_info_rpl;
 static bool lower_case_table_names_used= 0;
 static bool volatile select_thread_in_use, signal_thread_in_use;
 static my_bool opt_debugging= 0, opt_external_locking= 0, opt_console= 0;
-static my_bool opt_short_log_format= 0, opt_syntax_checker;
+static my_bool opt_short_log_format= 0;
 
 ulong max_used_connections;
 time_t max_used_connections_time;
@@ -878,7 +878,7 @@ bool metadata_lock_info_plugin_loaded= 0;
 /* Static variables */
 
 my_bool opt_stack_trace;
-my_bool opt_expect_abort= 0, opt_bootstrap= 0;
+my_bool opt_expect_abort= 0, opt_bootstrap= 0, opt_syntax_checker= 0;
 static my_bool opt_myisam_log;
 static int cleanup_done;
 static ulong opt_specialflag;
@@ -5103,7 +5103,10 @@ static int init_server_components()
 
   if (opt_syntax_checker)
   {
-    /* Disable components not needed by syntax checked */
+    /* Never read tables from disk, even when started inisde a datadir */
+    mysql_data_home= (char*) "#check-synatx#";
+    mysql_data_home_len= (uint) strlen(mysql_data_home);
+    /* Disable components not needed by syntax checker */
     opt_bin_log= opt_bin_log_used= binlog_format_used= 0;
     opt_log_slave_updates= 0;
     log_output_options= LOG_NONE;
@@ -5111,10 +5114,20 @@ static int init_server_components()
     default_tmp_storage_engine= 0;
     enforced_storage_engine= 0;
     opt_use_ssl= 0;
+#ifdef WITH_WSREP
+    /* Don't load the provider or join a cluster from a Galera my.cnf */
     wsrep_recovery= 0;
+    global_system_variables.wsrep_on= 0;
+    WSREP_ON_= false;
+#endif
     opt_noacl= 1;
     opt_silent_startup= 1;
     global_system_variables.log_warnings= 0;
+    /*
+      On Windows opt_error_log defaults to true and would reopen stdout/stderr
+      onto the .err file, hiding our output.
+    */
+    opt_error_log= 0;
   }
 
   query_cache_set_min_res_unit(query_cache_min_res_unit);
@@ -5357,7 +5370,7 @@ static int init_server_components()
 #ifdef WITH_WSREP
   if (wsrep_init_server()) unireg_abort(1);
 
-  if (WSREP_ON && !wsrep_recovery && !opt_abort)
+  if (WSREP_ON && !wsrep_recovery && !opt_abort && !opt_syntax_checker)
   {
     if (opt_bootstrap) // bootstrap option given - disable wsrep functionality
     {
@@ -5477,9 +5490,9 @@ static int init_server_components()
   */
 
   if (plugin_init(&remaining_argc, remaining_argv,
-                  (opt_noacl | opt_syntax_checker ?
+                  (opt_noacl || opt_syntax_checker ?
                    PLUGIN_INIT_SKIP_PLUGIN_TABLE : 0) |
-                  (opt_abort | opt_syntax_checker ?
+                  (opt_abort || opt_syntax_checker ?
                    PLUGIN_INIT_SKIP_INITIALIZATION : 0)))
   {
     sql_print_error("Failed to initialize plugins.");
@@ -5857,7 +5870,8 @@ static int init_server_components()
   prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
 #endif
 
-  ft_init_stopwords();
+  if (!opt_syntax_checker)
+    ft_init_stopwords();
 
   init_max_user_conn();
   init_global_user_stats();
@@ -6140,7 +6154,8 @@ int mysqld_main(int argc, char **argv)
     We have enough space for fiddling with the argv, continue
   */
   check_data_home(mysql_real_data_home);
-  if (my_setwd(mysql_real_data_home, opt_abort ? 0 : MYF(MY_WME)) && !opt_abort)
+  if (!opt_syntax_checker &&
+      my_setwd(mysql_real_data_home, opt_abort ? 0 : MYF(MY_WME)) && !opt_abort)
     unireg_abort(1);				/* purecov: inspected */
 
   /* Atomic write initialization must be done as root */
@@ -6827,7 +6842,7 @@ struct my_option my_long_options[]=
   {"character-set-server", 'C', "Set the default character set",
    &default_character_set_name, &default_character_set_name,
    0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0 },
-  {"check_syntax", 0, "Check syntax of queries on stdin",
+  {"check-syntax", 0, "Check syntax of queries on stdin",
    &opt_syntax_checker, &opt_syntax_checker, 0, GET_BOOL, NO_ARG, 0, 0, 0, 0,
    0, 0},
   {"chroot", 'r', "Chroot mariadbd process during startup",
@@ -9075,6 +9090,17 @@ static int get_options(int *argc_ptr, char ***argv_ptr)
     return 1;
   }
 #endif
+
+  /*
+    Refuse --check-syntax with --bootstrap here, so that every tool that
+    runs bootstrap (mariadb-install-db, mtr, ...) is covered, also when
+    the option comes from an option file.
+  */
+  if (opt_syntax_checker && opt_bootstrap)
+  {
+    sql_print_error("--check-syntax can't be used together with --bootstrap");
+    return 1;
+  }
 
   if (opt_disable_networking)
     mysqld_port= mysqld_extra_port= 0;
