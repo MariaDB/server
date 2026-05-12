@@ -4285,6 +4285,77 @@ NULL	5	9
 Warnings:
 Warning	4219	Hint JOIN_SUFFIX(`t3`,`t2`) is ignored as conflicting/duplicated
 drop table t1, t2, t3;
+# Empty MyISAM FULL JOIN partner.  MyISAM reports an exact 0 row
+# count, so the table used to be promoted to a JT_SYSTEM const
+# NULL row at optimize time.  The synthesized NULL row drove the
+# LEFT JOIN component to emit a bogus row of NULLs when the
+# other partner was also empty.  Earlier still, the duplicate
+# filter setup crashed in this scenario.  FULL JOIN tables
+# bypass the const table optimization.
+create table t1 (pk int) ENGINE=MyISAM;
+create table t2 (pk int) ENGINE=InnoDB;
+select t1.pk from t1 full join t2 on (true);
+pk
+select t1.pk from t1 left join t2 on (true)
+union
+select t1.pk from t1 right join t2 on (true);
+pk
+drop table t1, t2;
+# Both partners empty MyISAM.
+create table t1 (pk int) ENGINE=MyISAM;
+create table t2 (pk int) ENGINE=MyISAM;
+select * from t1 full join t2 on (true);
+pk	pk
+select * from t1 left join t2 on (true)
+union
+select * from t1 right join t2 on (true);
+pk	pk
+drop table t1, t2;
+# Empty MyISAM on the left, InnoDB on the right with rows.  The
+# bug was masked here because the phantom left NULL row happened
+# to produce the same rows the null complement pass would.
+create table t1 (pk int) ENGINE=MyISAM;
+create table t2 (pk int) ENGINE=InnoDB;
+insert into t2 values (10), (20);
+select * from t1 full join t2 on (true);
+pk	pk
+NULL	10
+NULL	20
+select * from t1 left join t2 on (true)
+union
+select * from t1 right join t2 on (true);
+pk	pk
+NULL	10
+NULL	20
+drop table t1, t2;
+# Empty MyISAM on the right (the side that does not normally
+# become const) and empty InnoDB on the left.
+create table t1 (pk int) ENGINE=InnoDB;
+create table t2 (pk int) ENGINE=MyISAM;
+select * from t1 full join t2 on (true);
+pk	pk
+select * from t1 left join t2 on (true)
+union
+select * from t1 right join t2 on (true);
+pk	pk
+drop table t1, t2;
+# MyISAM partners with one row each.  Without the guards, the
+# stats.records <= 1 path would also have promoted them.
+create table t1 (a int) ENGINE=MyISAM;
+create table t2 (b int) ENGINE=MyISAM;
+insert into t1 values (1);
+insert into t2 values (2);
+select * from t1 full join t2 on t1.a = t2.b;
+a	b
+1	NULL
+NULL	2
+select * from t1 left join t2 on t1.a = t2.b
+union
+select * from t1 right join t2 on t1.a = t2.b;
+a	b
+1	NULL
+NULL	2
+drop table t1, t2;
 # MDEV-39605: a merged derived table containing a FULL JOIN previously
 # hit an assertion in table elimination.  simplify_joins
 # preserves the derived's nested join (no on_expr, not a semi-join)
@@ -4374,6 +4445,31 @@ f
 1
 1
 drop table t1, t2, t3;
+# First, an inner FULL JOIN leaf that
+# carries its own on_expr did not inherit dep_tables from the
+# enclosing nests, so its dependency on the leftmost FULL JOIN
+# table was lost and the optimizer would pick it as the first
+# table.  Second, compute_full_join_nest_tables iterated only
+# FULL JOIN leaves and walked their embedding chain, missing
+# any FULL JOIN table whose left side was a nest of inner
+# joins (where the nest carries JOIN_TYPE_FULL but its leaves
+# do not).  These two issues led to an invalid FULL JOIN table
+# order.
+create table t1 (pk int);
+create table t2 (pk int);
+create table t3 (pk int);
+create table t4 (pk int);
+create table t5 (pk int);
+select t2.pk as field1 from t1
+full join t2
+full join t4
+full join t5 right join t3 on (true)
+on (true)
+full join t5 as alias2 on (true)
+on (true)
+on t1.pk = alias2.pk;
+field1
+drop table t1, t2, t3, t4, t5;
 # The FULL JOIN table can be a nest of inner joins, so in that
 # case the nest carries JOIN_TYPE_FULL but its leaves do not.
 # compute_full_join_nest_tables must still pick those leaves
