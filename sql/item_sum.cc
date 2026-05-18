@@ -558,8 +558,6 @@ void Item_sum::mark_as_sum_func()
 
 void Item_sum::print(String *str, enum_query_type query_type)
 {
-  /* orig_args is not filled with valid values until fix_fields() */
-  Item **pargs= fixed() ? orig_args : args;
   str->append(func_name_cstring());
   if (sum_func() == PLUGIN_SUM_FUNC && has_with_distinct())
     str->append(STRING_WITH_LEN("distinct "));
@@ -570,18 +568,25 @@ void Item_sum::print(String *str, enum_query_type query_type)
   */
   if (!is_aggr_sum_func())
     str->append('(');
-  for (uint i=0 ; i < arg_count ; i++)
-  {
-    if (i)
-      str->append(',');
-    pargs[i]->print(str, query_type);
-  }
+  print_sum_args(str, query_type);
   str->append(')');
   if (has_filter())
   {
     str->append(STRING_WITH_LEN(" FILTER(WHERE "));
     (fixed() ? orig_filter : filter_expr)->print(str, query_type);
     str->append(')');
+  }
+}
+
+void Item_sum::print_sum_args(String *str, enum_query_type query_type) const
+{
+  /* orig_args is not filled with valid values until fix_fields() */
+  Item **pargs= fixed() ? orig_args : args;
+  for (uint i=0 ; i < arg_count ; i++)
+  {
+    if (i)
+      str->append(',');
+    pargs[i]->print(str, query_type);
   }
 }
 
@@ -1501,8 +1506,9 @@ Field *Item_sum_min_max::create_tmp_field(MEM_ROOT *root,
 ***********************************************************************/
 
 Item_sum_sp::Item_sum_sp(THD *thd, Name_resolution_context *context_arg,
-                           sp_name *name_arg, sp_head *sp, List<Item> &list)
-  :Item_sum(thd, list), Item_sp(thd, context_arg, name_arg)
+                           sp_name *name_arg, sp_head *sp, List<Item> &list,
+                           const Lex_ident_column *arg_names)
+  :Item_sum(thd, list), Item_sp(thd, context_arg, name_arg, arg_names)
 {
   set_maybe_null();
   quick_group= 0;
@@ -1541,6 +1547,12 @@ Item_sum_sp::fix_fields(THD *thd, Item **ref)
   if (!m_sp)
   {
     my_missing_function_error(m_name->m_name, ErrConvDQName(m_name).ptr());
+    process_error(thd);
+    return TRUE;
+  }
+
+  if (map_named_args(thd, arg_count))
+  {
     process_error(thd);
     return TRUE;
   }
@@ -1679,6 +1691,18 @@ Item_sum_sp::fix_length_and_dec(THD *thd)
 LEX_CSTRING Item_sum_sp::func_name_cstring() const
 {
   return Item_sp::func_name_cstring(current_thd, false);
+}
+
+
+void Item_sum_sp::print_sum_args(String *str,
+                                 enum_query_type query_type) const
+{
+  /*
+    orig_args is not filled with valid values until fix_fields(), and is
+    not set at all without arguments
+  */
+  if (arg_count)
+    print_call_args(str, query_type, fixed() ? orig_args : args, arg_count);
 }
 
 Item* Item_sum_sp::copy_or_same(THD *thd)

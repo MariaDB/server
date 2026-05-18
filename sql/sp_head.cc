@@ -1740,28 +1740,182 @@ sp_rcontext *sp_head::rcontext_create(THD *thd, Field *ret_value,
 }
 
 
+/*
+  The position of the formal parameter that the i-th actual argument is
+  passed to. actual_to_formal is NULL if all arguments are positional.
+*/
+static inline uint formal_param(const uint *actual_to_formal, uint i)
+{
+  return actual_to_formal ? actual_to_formal[i] : i;
+}
+
+
 sp_rcontext *sp_head::rcontext_create(THD *thd, Field *ret_value,
-                                      List<Item> *args)
+                                      List<Item> *args,
+                                      const uint *actual_to_formal)
 {
   DBUG_ASSERT(args);
   Row_definition_list defs;
   if (m_pcont->retrieve_field_definitions(thd, &defs))
     return NULL;
-  if (defs.adjust_formal_params_to_actual_params(thd, args))
+  if (defs.adjust_formal_params_to_actual_params(thd, args, actual_to_formal))
     return NULL;
   return rcontext_create(thd, ret_value, &defs, true);
 }
 
 
 sp_rcontext *sp_head::rcontext_create(THD *thd, Field *ret_value,
-                                      Item **args, uint arg_count)
+                                      Item **args, uint arg_count,
+                                      const uint *actual_to_formal)
 {
   Row_definition_list defs;
   if (m_pcont->retrieve_field_definitions(thd, &defs))
     return NULL;
-  if (defs.adjust_formal_params_to_actual_params(thd, args, arg_count))
+  if (defs.adjust_formal_params_to_actual_params(thd, args, arg_count,
+                                                 actual_to_formal))
     return NULL;
   return rcontext_create(thd, ret_value, &defs, true);
+}
+
+
+/**
+  Check the arguments of a stored routine call, and collect their names.
+
+  An argument with an explicit name, e.g. name => expr or expr AS name,
+  is passed to the parameter with this name. A positional argument cannot
+  follow a named one. The call is checked when it is parsed, so the error
+  is reported e.g. by CREATE PROCEDURE.
+
+  @param thd             Thread handle
+  @param args            Arguments of the call, can be NULL
+  @param err             The error to report: ER_WRONG_PARAMETERS_TO_PROCEDURE
+                         or ER_WRONG_PARAMETERS_TO_STORED_FCT
+  @param routine         The routine name for the error message
+  @param[out] arg_names  If not NULL: NULL if no argument is named.
+                         Otherwise an array allocated on thd->mem_root,
+                         with an element per argument: its name, or a
+                         null name if the argument is positional.
+  @retval false          OK
+  @retval true           Error
+*/
+
+bool sp_head::collect_named_args(THD *thd, List<Item> *args, uint err,
+                                 const char *routine,
+                                 const Lex_ident_column **arg_names)
+{
+  Lex_ident_column *names= NULL;
+  bool named= false;
+  if (arg_names)
+    *arg_names= NULL;
+  if (!args)
+    return false;
+  List_iterator_fast<Item> it(*args);
+  Item *arg;
+  for (uint i= 0; (arg= it++); i++)
+  {
+    if (!arg->is_explicit_name())
+    {
+      if (named)
+      {
+        my_error(err, MYF(0), routine);
+        return true;
+      }
+      continue;
+    }
+    named= true;
+    if (!arg_names)
+      continue;
+    if (!names && !(names= thd->calloc<Lex_ident_column>(args->elements)))
+      return true;
+    names[i]= arg->name;
+  }
+  if (arg_names)
+    *arg_names= names;
+  return false;
+}
+
+
+/**
+  Map the arguments of a call with named arguments to formal parameters.
+
+  Positional arguments are passed to the parameters with the same
+  position, they must precede the named ones. A named argument is passed
+  to the parameter with this name. A parameter cannot be passed twice.
+  A parameter that is not passed must have a default value: it is
+  evaluated inside the routine, see sp_instr_set_default_param.
+
+  @param thd        Thread handle
+  @param arg_names  Names of the arguments, see collect_named_args()
+  @param arg_count  Number of arguments
+
+  @return           An array of arg_count elements allocated on
+                    thd->mem_root: for every argument the position of
+                    the formal parameter it is passed to.
+  @retval NULL      Error
+*/
+
+const uint *sp_head::map_named_args(THD *thd,
+                                    const Lex_ident_column *arg_names,
+                                    uint arg_count) const
+{
+  uint params= m_pcont->context_var_count();
+  uint *actual_to_formal= thd->alloc<uint>(arg_count);
+  bool *passed= thd->calloc<bool>(params);
+  if (!actual_to_formal || !passed)
+    return NULL;
+
+  for (uint i= 0; i < arg_count; i++)
+  {
+    uint param;
+    if (arg_names[i].str)
+    {
+      for (param= 0; param < params; param++)
+      {
+        if (m_pcont->get_context_variable(param)->name.streq(arg_names[i]))
+          break;
+      }
+      if (param == params)
+      {
+        my_error(ER_SP_UNDECLARED_VAR, MYF(0), arg_names[i].str);
+        return NULL;
+      }
+    }
+    else
+    {
+      /*
+        A positional argument after a named one was rejected by
+        collect_named_args() when the call was parsed.
+      */
+      DBUG_ASSERT(i == 0 || !arg_names[i - 1].str);
+      if (i >= params)
+      {
+        my_error(ER_SP_WRONG_NO_OF_ARGS, MYF(0), m_handler->type_str(),
+                 ErrConvDQName(this).ptr(), params, arg_count);
+        return NULL;
+      }
+      param= i;
+    }
+    if (passed[param])
+    {
+      my_error(ER_SP_DUP_PARAM, MYF(0),
+               m_pcont->get_context_variable(param)->name.str);
+      return NULL;
+    }
+    passed[param]= true;
+    actual_to_formal[i]= param;
+  }
+
+  for (uint param= 0; param < params; param++)
+  {
+    if (!passed[param] &&
+        !m_pcont->get_context_variable(param)->default_value)
+    {
+      my_error(ER_SP_WRONG_NO_OF_ARGS, MYF(0), m_handler->type_str(),
+               ErrConvDQName(this).ptr(), params, arg_count);
+      return NULL;
+    }
+  }
+  return actual_to_formal;
 }
 
 
@@ -1958,8 +2112,13 @@ err:
   @param thd               Thread handle
   @param argp              Passed arguments (these are items from containing
                            statement?)
-  @param argcount          Number of passed arguments. We need to check if
-                           this is correct.
+  @param argcount          Number of passed arguments. It is checked here
+                           for a positional call; a call with named
+                           arguments was checked by map_named_args().
+  @param actual_to_formal  NULL if all arguments are positional. For a call
+                           with named arguments: the position of the formal
+                           parameter for every argument,
+                           see map_named_args().
   @param return_value_fld  Save result here.
 
   @todo
@@ -1979,6 +2138,7 @@ err:
 
 bool
 sp_head::execute_function(THD *thd, Item **argp, uint argcount,
+                          const uint *actual_to_formal,
                           Field *return_value_fld, sp_rcontext **func_ctx,
                           Query_arena *call_arena)
 {
@@ -2003,9 +2163,12 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
 
     If it is not, use my_error() to report an error, or it will not terminate
     the invoking query properly.
+
+    A call with named arguments was checked by map_named_args().
   */
-  if (argcount < (params - default_params) ||
-      argcount > params)
+  if (!actual_to_formal &&
+      (argcount < (params - default_params) ||
+       argcount > params))
   {
     /*
       Need to use my_error here, or it will not terminate the
@@ -2031,7 +2194,8 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
   {
     thd->set_n_backup_active_arena(call_arena, &backup_arena);
 
-    if (!(*func_ctx= rcontext_create(thd, return_value_fld, argp, argcount)))
+    if (!(*func_ctx= rcontext_create(thd, return_value_fld, argp, argcount,
+                                     actual_to_formal)))
     {
       thd->restore_active_arena(call_arena, &backup_arena);
       err_status= TRUE;
@@ -2047,18 +2211,25 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
     thd->restore_active_arena(call_arena, &backup_arena);
   }
 
-  /* Pass arguments. */
+  /*
+    Pass arguments. The parameters that are not passed get their default
+    values inside the function, see sp_instr_set_default_param.
+    func_ctx is reused for every row and execution: forget the parameters
+    that were passed the last time.
+  */
+  (*func_ctx)->reset_inited_params();
   for (arg_no= 0; arg_no < argcount; arg_no++)
   {
+    uint param= formal_param(actual_to_formal, arg_no);
     /* Arguments must be fixed in Item_func_sp::fix_fields */
     DBUG_ASSERT(argp[arg_no]->fixed());
 
-    err_status= bind_input_param(thd, argp[arg_no], arg_no,
+    err_status= bind_input_param(thd, argp[arg_no], param,
                                  octx, *func_ctx, TRUE);
     if (err_status)
       goto err_with_cleanup;
+    (*func_ctx)->set_param_inited(param);
   }
-  (*func_ctx)->set_inited_param_count(arg_no);
 
   /*
     Item_sp::execute_impl() earlier decided on the PS safe context, before the
@@ -2104,13 +2275,32 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
     binlog_buf.append('.');
     append_identifier(thd, &binlog_buf, &m_name);
     binlog_buf.append('(');
-    for (arg_no= 0; arg_no < argcount; arg_no++)
+    /*
+      Print the passed parameters in the order of their declaration.
+      After the first parameter that is not passed the rest are
+      printed as named arguments.
+    */
+    bool named= false;
+    bool first= true;
+    for (arg_no= 0; arg_no < params; arg_no++)
     {
       String str_value_holder;
       String *str_value;
 
-      if (arg_no)
+      if (!(*func_ctx)->is_param_inited(arg_no))
+      {
+        named= true;
+        continue;
+      }
+      if (!first)
         binlog_buf.append(',');
+      first= false;
+      if (named)
+      {
+        append_identifier(thd, &binlog_buf,
+                          &m_pcont->get_context_variable(arg_no)->name);
+        binlog_buf.append(STRING_WITH_LEN(" => "));
+      }
 
       Item_field *item= (*func_ctx)->get_parameter(arg_no);
       str_value= item->type_handler()->print_item_value(thd, item,
@@ -2223,7 +2413,9 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
       */
       for (arg_no= 0; arg_no < argcount; arg_no++)
       {
-        err_status= bind_output_param(thd, argp[arg_no], arg_no, octx, *func_ctx);
+        err_status= bind_output_param(thd, argp[arg_no],
+                                      formal_param(actual_to_formal, arg_no),
+                                      octx, *func_ctx);
         if (err_status)
           break;
       }
@@ -2297,8 +2489,23 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
   if (m_parent && m_parent->instantiate_if_needed(thd))
     DBUG_RETURN(true);
 
-  if (args->elements < (params - default_params) ||
-      args->elements > params)
+  /*
+    A call with named arguments: find the formal parameter for every
+    argument. The parameters that are not passed get their default values
+    inside the procedure, see sp_instr_set_default_param.
+  */
+  const Lex_ident_column *arg_names;
+  const uint *actual_to_formal= NULL;
+  if (collect_named_args(thd, args, ER_WRONG_PARAMETERS_TO_PROCEDURE,
+                         m_name.str, &arg_names))
+    DBUG_RETURN(TRUE);
+  if (arg_names)
+  {
+    if (!(actual_to_formal= map_named_args(thd, arg_names, args->elements)))
+      DBUG_RETURN(TRUE);
+  }
+  else if (args->elements < (params - default_params) ||
+           args->elements > params)
   {
     my_error(ER_SP_WRONG_NO_OF_ARGS, MYF(0), "PROCEDURE",
              ErrConvDQName(this).ptr(), params, args->elements);
@@ -2309,7 +2516,7 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
   if (! octx)
   {
     /* Create a temporary old context. */
-    if (!(octx= rcontext_create(thd, NULL, args)))
+    if (!(octx= rcontext_create(thd, NULL, args, actual_to_formal)))
     {
       DBUG_PRINT("error", ("Could not create octx"));
       DBUG_RETURN(TRUE);
@@ -2323,7 +2530,7 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
 
   if (!pkg)
   {
-    if (!(nctx= rcontext_create(thd, NULL, args)))
+    if (!(nctx= rcontext_create(thd, NULL, args, actual_to_formal)))
     {
       delete nctx; /* Delete nctx if it was init() that failed. */
       thd->spcont= save_spcont;
@@ -2336,7 +2543,7 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
     {
       Query_arena backup_arena;
       thd->set_n_backup_active_arena(this, &backup_arena);
-      nctx= pkg->rcontext_create(thd, NULL, args);
+      nctx= pkg->rcontext_create(thd, NULL, args, actual_to_formal);
       thd->restore_active_arena(this, &backup_arena);
       if (!nctx)
       {
@@ -2362,11 +2569,12 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
       if (!arg_item)
         break;
 
-      err_status= bind_input_param(thd, arg_item, i, octx, nctx, FALSE);
+      uint param= formal_param(actual_to_formal, i);
+      err_status= bind_input_param(thd, arg_item, param, octx, nctx, FALSE);
       if (err_status)
         break;
+      nctx->set_param_inited(param);
     }
-    nctx->set_inited_param_count(args->elements);
 
     /*
       Okay, got values for all arguments. Close tables that might be used by
@@ -2475,7 +2683,9 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
       if (!arg_item)
         break;
 
-      err_status= bind_output_param(thd, arg_item, i, octx, nctx);
+      err_status= bind_output_param(thd, arg_item,
+                                    formal_param(actual_to_formal, i),
+                                    octx, nctx);
       if (err_status)
         break;
     }

@@ -138,9 +138,9 @@ sp_rcontext::sp_rcontext(sp_head *owner,
    m_return_value_set(false),
    m_in_sub_stmt(in_sub_stmt),
    m_handlers(PSI_INSTRUMENT_MEM), m_handler_call_stack(PSI_INSTRUMENT_MEM),
-   m_ccount(0),
-   m_inited_params_count(0)
+   m_ccount(0)
 {
+  my_bitmap_clear(&m_inited_params);
 }
 
 
@@ -220,14 +220,30 @@ bool Row_definition_list::append_uniq(MEM_ROOT *mem_root, Spvar_definition *var)
 }
 
 
+/*
+  actual_to_formal is not NULL for a call with named arguments:
+  actual_to_formal[i] is the position of the formal parameter that
+  the i-th actual parameter is passed to.
+*/
 bool Row_definition_list::
-       adjust_formal_params_to_actual_params(THD *thd, List<Item> *args)
+       adjust_formal_params_to_actual_params(THD *thd, List<Item> *args,
+                                             const uint *actual_to_formal)
 {
   List_iterator<Spvar_definition> it(*this);
   List_iterator<Item> it_args(*args);
   DBUG_ASSERT(elements >= args->elements );
   Spvar_definition *def;
   Item *arg;
+  if (actual_to_formal)
+  {
+    for (uint i= 0; (arg= it_args++); i++)
+    {
+      def= elem(actual_to_formal[i]);
+      if (def->type_handler()->adjust_spparam_type(def, arg))
+        return true;
+    }
+    return false;
+  }
   while ((def= it++) && (arg= it_args++))
   {
     if (def->type_handler()->adjust_spparam_type(def, arg))
@@ -239,11 +255,22 @@ bool Row_definition_list::
 
 bool Row_definition_list::
        adjust_formal_params_to_actual_params(THD *thd,
-                                             Item **args, uint arg_count)
+                                             Item **args, uint arg_count,
+                                             const uint *actual_to_formal)
 {
   List_iterator<Spvar_definition> it(*this);
   DBUG_ASSERT(elements >= arg_count );
   Spvar_definition *def;
+  if (actual_to_formal)
+  {
+    for (uint i= 0; i < arg_count; i++)
+    {
+      def= elem(actual_to_formal[i]);
+      if (def->type_handler()->adjust_spparam_type(def, args[i]))
+        return true;
+    }
+    return false;
+  }
   for (uint i= 0; (def= it++) && (i < arg_count) ; i++)
   {
     if (def->type_handler()->adjust_spparam_type(def, args[i]))
@@ -265,7 +292,15 @@ bool sp_rcontext::alloc_arrays(THD *thd)
     m_case_expr_holders.reset(thd->calloc<Item_cache *>(n), n);
   }
 
-  return !m_cstack.array() || !m_case_expr_holders.array();
+  /*
+    At least one bit, even if the routine has no parameters: a bitmap of
+    0 bits is not usable for most operations, see create_last_bit_mask().
+  */
+  uint params= MY_MAX(m_root_parsing_ctx->context_var_count(), 1);
+  my_bitmap_map *buf= (my_bitmap_map*) thd->alloc(bitmap_buffer_size(params));
+
+  return !m_cstack.array() || !m_case_expr_holders.array() || !buf ||
+         my_bitmap_init(&m_inited_params, buf, params);
 }
 
 

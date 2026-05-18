@@ -742,8 +742,11 @@ enum class item_base_t : item_flags_t
                                    // Note, not all items used as a search
                                    // condition set this flag yet.
   AT_TOP_LEVEL=          (1<<6),   // At top (AND) level of item tree
-  IS_IN_PS_SAFE_CONTEXT= (1<<7)    // Appears bare in PS safe context,
+  IS_IN_PS_SAFE_CONTEXT= (1<<7),   // Appears bare in PS safe context,
                                    // such as assignment right hand.
+  IS_NAMED_ARGUMENT=     (1<<8)    // A call argument named with a syntax
+                                   // that only routines accept, e.g.
+                                   // name => expr (also IS_EXPLICIT_NAME).
 };
 
 
@@ -1079,6 +1082,20 @@ public:
   { return (bool) (base_flags & item_base_t::FIXED); }
   inline bool is_explicit_name() const
   { return (bool) (base_flags & item_base_t::IS_EXPLICIT_NAME); }
+  inline bool is_named_argument() const
+  { return (bool) (base_flags & item_base_t::IS_NAMED_ARGUMENT); }
+  /*
+    Mark this item as an argument named with a syntax that only stored
+    routines and UDFs accept: name => expr, or expr AS name in a CALL
+    argument list. Other callees reject it, see LEX::reject_named_args().
+    It is also an explicit name, so native functions reject it too.
+  */
+  void set_named_argument(THD *thd, const LEX_CSTRING &arg_name)
+  {
+    base_flags|= item_base_t::IS_EXPLICIT_NAME |
+                 item_base_t::IS_NAMED_ARGUMENT;
+    set_name(thd, arg_name);
+  }
   inline bool is_in_with_cycle() const
   { return (bool) (base_flags & item_base_t::IS_IN_WITH_CYCLE); }
   inline bool is_cond() const
@@ -6315,7 +6332,23 @@ public:
   Field *sp_result_field;
   Item_args sp_result_field_items;
 
-  Item_sp(THD *thd, Name_resolution_context *context_arg, sp_name *name_arg);
+  /*
+    Names of the arguments of a call with named arguments, NULL if all
+    arguments are positional. It has an element per argument: its name,
+    or a null name if the argument is positional. The names are collected
+    when the call is parsed, because the argument Items can be replaced
+    later, e.g. by references to view fields.
+  */
+  const Lex_ident_column *m_arg_names;
+  /*
+    For a call with named arguments: the position of the formal parameter
+    for every argument, see sp_head::map_named_args(). It depends on the
+    routine definition, so it is evaluated on every fix_fields().
+  */
+  const uint *m_actual_to_formal;
+
+  Item_sp(THD *thd, Name_resolution_context *context_arg, sp_name *name_arg,
+          const Lex_ident_column *arg_names= nullptr);
   Item_sp(THD *thd, Item_sp *item);
   virtual ~Item_sp()
   {
@@ -6334,6 +6367,9 @@ public:
   bool execute_impl(THD *thd, Item **args, uint arg_count);
   bool init_result_field(THD *thd, uint max_length, uint maybe_null,
                          bool *null_value, LEX_CSTRING *name);
+  bool map_named_args(THD *thd, uint arg_count);
+  void print_call_args(String *str, enum_query_type query_type,
+                       Item **args, uint arg_count) const;
   void process_error(THD *thd)
   {
     if (context)

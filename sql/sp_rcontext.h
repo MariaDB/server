@@ -271,10 +271,12 @@ public:
   /////////////////////////////////////////////////////////////////////////
   // Parameters.
   /////////////////////////////////////////////////////////////////////////
-  uint get_inited_param_count() const
-  { return m_inited_params_count; }
-  void set_inited_param_count(uint count)
-  { m_inited_params_count= count; }
+  bool is_param_inited(uint var_idx) const
+  { return bitmap_is_set(&m_inited_params, var_idx); }
+  void set_param_inited(uint var_idx)
+  { bitmap_set_bit(&m_inited_params, var_idx); }
+  void reset_inited_params()
+  { bitmap_clear_all(&m_inited_params); }
 
   /////////////////////////////////////////////////////////////////////////
   // SQL-handlers.
@@ -469,9 +471,11 @@ private:
   /// Array of CASE expression holders.
   Bounds_checked_array<Item_cache *> m_case_expr_holders;
 
-  /// Number of parameters initialized by the callee. This is used to
-  /// determine which parameters should be initialized with the default value.
-  uint m_inited_params_count;
+  /// Parameters initialized by the caller. This is used to determine
+  /// which parameters should be initialized with the default value.
+  /// It is a bitmap rather than a counter, because a call with named
+  /// arguments can omit a parameter that is followed by passed ones.
+  MY_BITMAP m_inited_params;
 }; // class sp_rcontext : public Sql_alloc
 
 #endif /* _SP_RCONTEXT_H_ */

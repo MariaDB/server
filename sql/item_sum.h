@@ -541,6 +541,8 @@ public:
   void reset_forced_const() { const_item_cache= false; }
   bool const_during_execution() const override { return false; }
   void print(String *str, enum_query_type query_type) override;
+  /* Print the arguments for print(), comma separated */
+  virtual void print_sum_args(String *str, enum_query_type query_type) const;
   void fix_num_length_and_dec();
 
   /**
@@ -1590,7 +1592,8 @@ public:
               sp_head *sp);
 
   Item_sum_sp(THD *thd, Name_resolution_context *context_arg, sp_name *name,
-              sp_head *sp, List<Item> &list);
+              sp_head *sp, List<Item> &list,
+              const Lex_ident_column *arg_names);
   Item_sum_sp(THD *thd, Item_sum_sp *item);
 
   enum Sumfunctype sum_func () const override
@@ -1604,6 +1607,7 @@ public:
   bool fix_length_and_dec(THD *thd) override;
   bool fix_fields(THD *thd, Item **ref) override;
   LEX_CSTRING func_name_cstring() const override;
+  void print_sum_args(String *str, enum_query_type query_type) const override;
   const Type_handler *type_handler() const override;
   bool add() override;
 
