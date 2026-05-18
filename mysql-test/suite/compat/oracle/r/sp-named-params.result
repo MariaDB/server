@@ -1,0 +1,192 @@
+#
+# MDEV-38329: Named Parameters in Invocation of Stored Routines
+#
+SET sql_mode=ORACLE;
+CREATE PROCEDURE p1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) AS
+BEGIN
+SELECT a, b, c;
+END;
+$$
+CREATE FUNCTION f1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) RETURN INT AS
+BEGIN
+RETURN a * 10000 + b * 100 + c;
+END;
+$$
+#
+# Direct procedure call, without the CALL keyword
+#
+BEGIN
+p1(c => 3, a => 1);
+p1(1, c => 3);
+p1(b => 2, a => 1);
+test.p1(c => 3, a => 1);
+END;
+$$
+a	b	c
+1	2	3
+a	b	c
+1	2	3
+a	b	c
+1	2	30
+a	b	c
+1	2	3
+BEGIN
+p1(a => 1, 2);
+END;
+$$
+ERROR HY000: Incorrect parameters to procedure 'p1'
+BEGIN
+p1(a => 1, x => 2);
+END;
+$$
+ERROR 42000: Undeclared variable: x
+#
+# Function call in an assignment
+#
+DECLARE
+r INT;
+BEGIN
+r:= f1(c => 3, a => 1);
+SELECT r;
+r:= test.f1(b => 2, a => 1);
+SELECT r;
+END;
+$$
+r
+10203
+r
+10230
+#
+# Package routines
+#
+CREATE PACKAGE pkg AS
+PROCEDURE p1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30);
+FUNCTION f1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) RETURN INT;
+PROCEDURE p2;
+END;
+$$
+CREATE PACKAGE BODY pkg AS
+v INT;
+PROCEDURE p1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) AS
+BEGIN
+SELECT a, b, c, v;
+END;
+FUNCTION f1(a INT, b INT DEFAULT a + 1, c INT DEFAULT 30) RETURN INT AS
+BEGIN
+RETURN a * 10000 + b * 100 + c + v;
+END;
+PROCEDURE p2 AS
+BEGIN
+p1(c => 3, a => 1);
+SELECT f1(c => 3, a => 1), pkg.f1(b => 2, a => 1);
+END;
+BEGIN
+v:= 0;
+END;
+$$
+CALL pkg.p1(c => 3, a => 1);
+a	b	c	v
+1	2	3	0
+CALL test.pkg.p1(1, c => 3);
+a	b	c	v
+1	2	3	0
+SELECT pkg.f1(c => 3, a => 1);
+pkg.f1(c => 3, a => 1)
+10203
+SELECT pkg.f1(1, c => 3);
+pkg.f1(1, c => 3)
+10203
+SELECT test.pkg.f1(b => 2, a => 1);
+test.pkg.f1(b => 2, a => 1)
+10230
+CALL pkg.p2();
+a	b	c	v
+1	2	3	0
+f1(c => 3, a => 1)	pkg.f1(b => 2, a => 1)
+10203	10230
+SELECT pkg.f1(a => 1, x => 2);
+ERROR 42000: Undeclared variable: x
+SELECT test.pkg.f1(a => 1, 2);
+ERROR 42000: Incorrect parameters in the call to stored function 'pkg.f1'
+SELECT pkg.f1(b => 2);
+ERROR 42000: Incorrect number of arguments for FUNCTION test.pkg.f1; expected 3, got 1
+CREATE VIEW v1 AS SELECT pkg.f1(c => 3, a => 1) AS f1,
+test.pkg.f1(b => 2, a => 1) AS f2;
+SHOW CREATE VIEW v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE VIEW "v1" AS select "test"."pkg"."f1"("c" => 3,"a" => 1) AS "f1","test"."pkg"."f1"("b" => 2,"a" => 1) AS "f2"	latin1	latin1_swedish_ci
+SELECT * FROM v1;
+f1	f2
+10203	10230
+DROP VIEW v1;
+DROP PACKAGE pkg;
+#
+# Only stored routines and UDFs have named arguments: the names are
+# not silently ignored by constructors, associative arrays and methods
+#
+DECLARE
+TYPE rec_t IS RECORD (a INT, b INT);
+r rec_t;
+BEGIN
+r:= rec_t(b => 2, a => 1);
+END;
+$$
+ERROR 42000: Incorrect parameters in the call to native function 'rec_t'
+DECLARE
+TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+arr arr_t;
+BEGIN
+arr:= arr_t(abc => 1);
+END;
+$$
+ERROR 42000: Incorrect parameters in the call to native function 'arr_t'
+DECLARE
+TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+arr arr_t;
+BEGIN
+arr(k => 'x'):= 1;
+END;
+$$
+ERROR 42000: Incorrect parameters in the call to native function 'arr'
+DECLARE
+TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+arr arr_t;
+BEGIN
+SELECT arr(k => 'x');
+END;
+$$
+ERROR 42000: Incorrect parameters in the call to native function 'arr'
+DECLARE
+TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+arr arr_t;
+BEGIN
+arr.delete(k => 'x');
+END;
+$$
+ERROR 42000: Incorrect parameters in the call to native function 'delete'
+DECLARE
+TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+arr arr_t;
+BEGIN
+SELECT arr.exists(k => 'x');
+END;
+$$
+ERROR 42000: Incorrect parameters in the call to native function 'exists'
+# The associative array constructor still takes its keys
+DECLARE
+TYPE arr_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+arr arr_t;
+BEGIN
+arr:= arr_t('abc' => 1, 'def' => 2);
+SELECT arr.count, arr.first, arr('def');
+arr:= arr_t(3 AS 'ghi', 4 AS 'jkl');
+SELECT arr.count, arr.first, arr('jkl');
+END;
+$$
+arr.count	arr.first	arr('def')
+2	abc	2
+arr.count	arr.first	arr('jkl')
+2	ghi	4
+DROP PROCEDURE p1;
+DROP FUNCTION f1;
+# End of 13.3 tests

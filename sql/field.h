@@ -5869,9 +5869,11 @@ public:
     return list->push_back(var, mem_root) ? NULL : list;
   }
   bool append_uniq(MEM_ROOT *thd, Spvar_definition *var);
-  bool adjust_formal_params_to_actual_params(THD *thd, List<Item> *args);
+  bool adjust_formal_params_to_actual_params(THD *thd, List<Item> *args,
+                                             const uint *actual_to_formal);
   bool adjust_formal_params_to_actual_params(THD *thd,
-                                             Item **args, uint arg_count);
+                                             Item **args, uint arg_count,
+                                             const uint *actual_to_formal);
   bool resolve_type_refs(THD *);
   Row_definition_list *deep_copy(THD *thd) const;
 };

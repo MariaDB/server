@@ -4262,6 +4262,16 @@ public:
       assoc_array.delete - an SP variable procedure method call
   */
   bool direct_call(THD *thd, const Qualified_ident *ident, List<Item> *args);
+  /*
+    Check the argument list of a procedure call, with or without CALL:
+    the named arguments come after the positional ones.
+  */
+  bool check_call_args(THD *thd, List<Item> *args);
+  /*
+    Raise an error if an argument is a named argument, see
+    Item::set_named_argument(). Only stored routines and UDFs have them.
+  */
+  bool reject_named_args(List<Item> *args, const LEX_CSTRING &callee) const;
 
   bool assoc_assign_start(THD *thd, Qualified_ident *ident);
   const sp_type_def *find_type_def(const Lex_ident_sys_st& name) const;

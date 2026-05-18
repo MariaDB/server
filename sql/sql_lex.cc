@@ -7347,6 +7347,10 @@ bool LEX::sp_set_assign_lvalue_function(THD *thd,
   DBUG_ASSERT(ident);
   DBUG_ASSERT(item);
 
+  // The arguments of a functor, e.g. a key, do not have names
+  if (reject_named_args(args, ident->part(0)))
+    return true;
+
   sp_pcontext *ctx;
   const Sp_rcontext_handler *rh;
 
@@ -10923,7 +10927,7 @@ bool LEX::direct_call(THD *thd, const Qualified_ident *ident,
 {
   DBUG_ASSERT(ident);
   if (!ident->spvar())
-    return false; // A procedure call
+    return check_call_args(thd, args); // A procedure call
 
   /*
     ident->part(0) is a known SP variable.
@@ -10945,6 +10949,10 @@ bool LEX::direct_call(THD *thd, const Qualified_ident *ident,
     return true;
   }
 
+  // Methods do not have named parameters
+  if (reject_named_args(args, ident->part(1)))
+    return true;
+
   if (!(item= ident->spvar()->type_handler()->
                create_item_method_or_error(thd,
                                   Type_handler::object_method_type_t::PROCEDURE,
@@ -10959,6 +10967,34 @@ bool LEX::direct_call(THD *thd, const Qualified_ident *ident,
   if (!(insert_list= List<Item>::make(thd->mem_root, item)))
     return true;
 
+  return false;
+}
+
+
+bool LEX::check_call_args(THD *thd, List<Item> *args)
+{
+  DBUG_ASSERT(sql_command == SQLCOM_CALL);
+  const sp_name *name= static_cast<Sql_cmd_call*>(m_sql_cmd)->m_name;
+  return sp_head::collect_named_args(thd, args,
+                                     ER_WRONG_PARAMETERS_TO_PROCEDURE,
+                                     name->m_name.str, nullptr);
+}
+
+
+bool LEX::reject_named_args(List<Item> *args,
+                            const LEX_CSTRING &callee) const
+{
+  if (!args)
+    return false;
+  List_iterator_fast<Item> it(*args);
+  for (Item *arg; (arg= it++); )
+  {
+    if (arg->is_named_argument())
+    {
+      my_error(ER_WRONG_PARAMETERS_TO_NATIVE_FCT, MYF(0), callee.str);
+      return true;
+    }
+  }
   return false;
 }
 
@@ -11372,6 +11408,9 @@ Item *LEX::make_item_func_or_method_call(THD *thd,
       (spv= find_variable(&sys_a, &rh)) &&
       spv->type_handler()->has_methods())
   {
+    // Methods do not have named parameters
+    if (reject_named_args(args, sys_b))
+      return nullptr;
     if (Item *item= spv->type_handler()->
                create_item_method_or_error(thd,
                                   Type_handler::object_method_type_t::FUNCTION,
@@ -11455,10 +11494,16 @@ Item *LEX::make_item_func_call_generic(THD *thd,
 
   thd->lex->safe_to_cache_query= 0;
 
+  const Lex_ident_column *arg_names;
+  if (sp_head::collect_named_args(thd, args,
+                                  ER_WRONG_PARAMETERS_TO_STORED_FCT,
+                                  pkg_dot_func.str, &arg_names))
+    return NULL;
+
   if (args && args->elements > 0)
     return new (thd->mem_root) Item_func_sp(thd, thd->lex->current_context(),
                                             qname, &sp_handler_package_function,
-                                            *args);
+                                            *args, arg_names);
   return new (thd->mem_root) Item_func_sp(thd, thd->lex->current_context(),
                                           qname, &sp_handler_package_function);
 }

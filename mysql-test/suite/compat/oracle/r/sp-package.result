@@ -3103,7 +3103,8 @@ SELECT test.pkg1.f1('xxx');
 test.pkg1.f1('xxx')
 xxx
 SELECT test.pkg1.f1('xxx' AS a);
-ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'AS a)' at line 1
+test.pkg1.f1('xxx' AS a)
+xxx
 DROP PACKAGE pkg1;
 #
 # MDEV-19328 sql_mode=ORACLE: Package function in VIEW

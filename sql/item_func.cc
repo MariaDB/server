@@ -6722,9 +6722,10 @@ Item_func_sp::Item_func_sp(THD *thd, Name_resolution_context *context_arg,
 
 Item_func_sp::Item_func_sp(THD *thd, Name_resolution_context *context_arg,
                            sp_name *name_arg, const Sp_handler *sph,
-                           List<Item> &list):
-  Item_func(thd, list), Item_sp(thd, context_arg, name_arg), m_handler(sph),
-  m_filter(NULL)
+                           List<Item> &list,
+                           const Lex_ident_column *arg_names):
+  Item_func(thd, list), Item_sp(thd, context_arg, name_arg, arg_names),
+  m_handler(sph), m_filter(NULL)
 {
   set_maybe_null();
 }
@@ -6747,7 +6748,10 @@ Item_func_sp::func_name_cstring() const
 void
 Item_func_sp::print(String *str, enum_query_type query_type)
 {
-  Item_func::print(str, query_type);
+  str->append(func_name_cstring());
+  str->append('(');
+  print_call_args(str, query_type, args, arg_count);
+  str->append(')');
   if (m_filter)
   {
     str->append(STRING_WITH_LEN(" FILTER(WHERE "));
@@ -6965,7 +6969,8 @@ Item_func_sp::fix_fields(THD *thd, Item **ref)
       List<Item> list;
       for (uint i= 0; i < arg_count; i++)
         list.push_back(args[i]);
-      item_sp= new (thd->mem_root) Item_sum_sp(thd, context, m_name, sp, list);
+      item_sp= new (thd->mem_root) Item_sum_sp(thd, context, m_name, sp, list,
+                                               m_arg_names);
     }
     else
       item_sp= new (thd->mem_root) Item_sum_sp(thd, context, m_name, sp);
@@ -6985,6 +6990,12 @@ Item_func_sp::fix_fields(THD *thd, Item **ref)
       DBUG_RETURN(TRUE);
 
     DBUG_RETURN(FALSE);
+  }
+
+  if (map_named_args(thd, arg_count))
+  {
+    process_error(thd);
+    DBUG_RETURN(TRUE);
   }
 
   res= Item_func::fix_fields(thd, ref);
