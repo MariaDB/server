@@ -10656,3 +10656,25 @@ int TABLE::hlindex_read_end()
 {
   return mhnsw_read_end(this);
 }
+
+int TABLE::hlindexes_bulk_insert_begin(ha_rows rows)
+{
+  if (s->hlindexes())
+  {
+    if (!hlindex || !hlindex->in_use)
+      if (int err= open_hlindexes_for_write())
+        return err;
+
+    DBUG_ASSERT(hlindex && hlindex->in_use);
+    if (int err= mhnsw_bulk_insert_begin(this, key_info + s->keys, rows))
+      return err;
+  }
+  return 0;
+}
+
+int TABLE::hlindexes_bulk_insert_end()
+{
+  if (hlindex && hlindex->in_use)
+    return mhnsw_bulk_insert_end(this, key_info + s->keys);
+  return 0;
+}
