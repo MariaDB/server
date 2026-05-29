@@ -13091,6 +13091,7 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
   bool make_unversioned= from->versioned() && !to->versioned();
   bool keep_versioned= from->versioned() && to->versioned();
   bool bulk_insert_started= 0;
+  bool hlindex_bulk_started= 0;
   Field *to_row_start= NULL, *to_row_end= NULL, *from_row_end= NULL;
   MYSQL_TIME query_start;
   DBUG_ENTER("copy_data_between_tables");
@@ -13135,7 +13136,14 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
 
   from->file->info(HA_STATUS_VARIABLE);
   to->file->extra(HA_EXTRA_PREPARE_FOR_ALTER_TABLE);
-  if (!to->s->long_unique_table && !to->s->hlindexes())
+
+  if (to->s->hlindexes())
+  {
+    if (to->hlindexes_bulk_insert_begin(from->file->stats.records) == 0)
+      hlindex_bulk_started= 1;
+  }
+  if (!to->s->long_unique_table &&
+      (!to->s->hlindexes() || hlindex_bulk_started))
   {
     to->file->ha_start_bulk_insert(from->file->stats.records,
                                    ignore ? 0 : HA_CREATE_UNIQUE_INDEX_BY_SORT);
@@ -13482,6 +13490,14 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
   }
 
   bulk_insert_started= 0;
+  if (hlindex_bulk_started && to->hlindexes_bulk_insert_end() && error <= 0)
+  {
+    if (!thd->is_error())
+      to->file->print_error(my_errno, MYF(0));
+    error= 1;
+  }
+  hlindex_bulk_started= 0;
+
   if (error <= 0 && !to->s->hlindexes())
   {
     Abort_on_warning_instant_set save_abort_on_warning(thd, false);
@@ -13673,6 +13689,8 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
 end:
   if (bulk_insert_started)
     (void) to->file->ha_end_bulk_insert();
+  if (hlindex_bulk_started)
+    (void) to->hlindexes_bulk_insert_end();
 
   if (init_read_record_done)
     end_read_record(&info);

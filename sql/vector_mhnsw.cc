@@ -132,6 +132,11 @@ enum Graph_table_indices {
 class MHNSW_Share;
 class FVectorNode;
 
+using BulkLink= Atomic_relaxed<FVectorNode *>;
+
+static_assert(sizeof(BulkLink) == sizeof(FVectorNode *));
+static_assert(alignof(BulkLink) == alignof(FVectorNode *));
+
 /*
   One vector, an array of coordinates in ctx->vec_len dimensions
 */
@@ -396,14 +401,29 @@ struct FVector
 */
 struct Neighborhood: public Sql_alloc
 {
-  FVectorNode **links;
+  union
+  {
+    FVectorNode **links;
+    BulkLink *bulk_links;
+  };
   size_t num;
+
   FVectorNode **init(FVectorNode **ptr, size_t n)
   {
     num= 0;
     links= ptr;
     n= MY_ALIGN(n, 8);
     bzero(ptr, n*sizeof(*ptr));
+    return ptr + n;
+  }
+
+  BulkLink *init_bulk(BulkLink *ptr, size_t n)
+  {
+    num= 0;
+    bulk_links= ptr;
+    n= MY_ALIGN(n, 8);
+    for (size_t i= 0; i < n; i++)
+      new (ptr + i) BulkLink(nullptr);
     return ptr + n;
   }
 };
@@ -454,7 +474,7 @@ public:
                               Stats *stats) const;
   int load(TABLE *graph);
   int load_from_record(TABLE *graph);
-  int save(TABLE *graph);
+  int save(TABLE *graph, bool bulk= false);
   size_t tref_len() const;
   size_t gref_len() const;
   uchar *gref() const;
@@ -485,7 +505,7 @@ public:
 class MHNSW_Share : public Sql_alloc
 {
   mysql_mutex_t cache_lock;     // for node_cache and stats
-  mysql_mutex_t node_lock[8];
+  mysql_mutex_t node_lock[127];  // XXX how to choose what's the best value here?
 
   void cache_internal(FVectorNode *node)
   {
@@ -516,7 +536,7 @@ public:
   const uint M;
   metric_type metric;
   bool use_subdist;
-
+  bool bulk_active=false;
   MHNSW_Share(TABLE *t)
     : tref_len(t->file->ref_length), gref_len(t->hlindex->file->ref_length),
       M(static_cast<uint>(t->s->key_info[t->s->keys].option_struct->M)),
@@ -538,18 +558,39 @@ public:
       mysql_mutex_destroy(node_lock + i);
   }
 
-  uint lock_node(FVectorNode *ptr)
+  uint node_lock_ticket(FVectorNode *ptr) const
   {
     my_hasher_st hasher= my_hasher_mysql5x();
     my_hash_sort_bin(&hasher, 0, (uchar*)&ptr, sizeof(ptr));
-    uint ticket= hasher.m_nr1 % array_elements(node_lock);
+    return hasher.m_nr1 % array_elements(node_lock);
+  }
+
+  uint lock_node(FVectorNode *ptr)
+  {
+    uint ticket= node_lock_ticket(ptr);
     mysql_mutex_lock(node_lock + ticket);
     return ticket;
+  }
+
+  bool try_lock_node(FVectorNode *ptr, uint &ticket)
+  {
+    ticket= node_lock_ticket(ptr);
+    return mysql_mutex_trylock(node_lock + ticket) == 0;
   }
 
   void unlock_node(uint ticket)
   {
     mysql_mutex_unlock(node_lock + ticket);
+  }
+
+  void assert_node_locked(uint ticket)
+  {
+    mysql_mutex_assert_owner(node_lock + ticket);
+  }
+
+  void assert_node_unlocked(FVectorNode *ptr)
+  {
+    mysql_mutex_assert_not_owner(node_lock + node_lock_ticket(ptr));
   }
 
   uint max_neighbors(size_t layer) const
@@ -562,6 +603,11 @@ public:
     byte_len= len;
     vec_len= len / sizeof(float);
     use_subdist= maybe_use_subdist(vec_len);
+  }
+
+  size_t cache_size()
+  {
+    return root_size(&root);
   }
 
   static int acquire(MHNSW_Share **ctx, TABLE *table, bool for_update);
@@ -642,9 +688,12 @@ public:
 
   void *alloc_neighborhood(size_t max_layer)
   {
+    const size_t slots= MY_ALIGN(M, 4)*2 + MY_ALIGN(M, 8)*max_layer;
+    const size_t link_size= bulk_active ? sizeof(BulkLink)
+                                        : sizeof(FVectorNode*);
     mysql_mutex_lock(&cache_lock);
     auto p= alloc_root(&root, sizeof(Neighborhood)*(max_layer+1) +
-             sizeof(FVectorNode*)*(MY_ALIGN(M, 4)*2 + MY_ALIGN(M,8)*max_layer));
+                               link_size*slots);
     mysql_mutex_unlock(&cache_lock);
     return p;
   }
@@ -681,6 +730,7 @@ public:
     stats.subdist.add(addend.subdist);
     mysql_mutex_unlock(&cache_lock);
   }
+
   void get_cache_info(size_t *nodes, size_t *mem_size)
   {
     mysql_mutex_lock(&cache_lock);
@@ -987,9 +1037,18 @@ int FVectorNode::alloc_neighborhood(uint8_t layer)
     return 0;
   max_layer= layer;
   neighbors= (Neighborhood*)ctx->alloc_neighborhood(layer);
-  auto ptr= (FVectorNode**)(neighbors + (layer+1));
-  for (size_t i= 0; i <= layer; i++)
-    ptr= neighbors[i].init(ptr, ctx->max_neighbors(i));
+  if (ctx->bulk_active)
+  {
+    auto ptr= (BulkLink*)(neighbors + (layer+1));
+    for (size_t i= 0; i <= layer; i++)
+      ptr= neighbors[i].init_bulk(ptr, ctx->max_neighbors(i));
+  }
+  else
+  {
+    auto ptr= (FVectorNode**)(neighbors + (layer+1));
+    for (size_t i= 0; i <= layer; i++)
+      ptr= neighbors[i].init(ptr, ctx->max_neighbors(i));
+  }
   return 0;
 }
 
@@ -1034,11 +1093,6 @@ int FVectorNode::load_from_record(TABLE *graph)
   FVector *vec_ptr= FVector::align_ptr(tref() + tref_len());
   memcpy(vec_ptr->data(), v->ptr(), v->length());
   vec_ptr->postprocess(ctx->use_subdist, ctx->vec_len);
-  /*
-    For COSINE the vector was normalized in FVector::create(), so abs2 is
-    known to be exactly 0.5. Recomputing it from the quantized int16
-    coordinates only adds rounding noise and degrades the recall (MDEV-39858).
-  */
   if (ctx->metric == COSINE)
     vec_ptr->abs2= 0.5f;
 
@@ -1074,7 +1128,13 @@ int FVectorNode::load_from_record(TABLE *graph)
 void FVectorNode::push_neighbor(size_t layer, FVectorNode *other)
 {
   DBUG_ASSERT(neighbors[layer].num < ctx->max_neighbors(layer));
-  neighbors[layer].links[neighbors[layer].num++]= other;
+  size_t cur_num= neighbors[layer].num;
+  if (ctx->bulk_active)
+    neighbors[layer].bulk_links[cur_num].store(other,
+                                               std::memory_order_relaxed);
+  else
+    neighbors[layer].links[cur_num]= other;
+  neighbors[layer].num= cur_num + 1;
 }
 
 size_t FVectorNode::tref_len() const { return ctx->tref_len; }
@@ -1098,8 +1158,10 @@ struct MHNSW_param
   Stats acc;
   dgt_mode mode;
   double max_est_size;
-  MHNSW_param(MHNSW_Share *ctx, TABLE *graph, int layer)
-    : ctx(ctx), graph(graph), layer(layer)
+  MEM_ROOT *mem_root;
+  MHNSW_param(MHNSW_Share *ctx, TABLE *graph, int layer, MEM_ROOT *mem_root_arg= nullptr)
+    : ctx(ctx), graph(graph), layer(layer),
+      mem_root(mem_root_arg ? mem_root_arg : (graph ? graph->in_use->mem_root : nullptr))
   {
     Stats stats;
     mode= ctx->read_stats(&stats);
@@ -1177,7 +1239,7 @@ static int select_neighbors(MHNSW_param *p, FVectorNode *target,
   if (pq.init(max_ef, false, Visited::cmp))
     return my_errno= HA_ERR_OUT_OF_MEM;
 
-  MEM_ROOT * const root= p->graph->in_use->mem_root;
+  MEM_ROOT * const root= p->mem_root;
   auto discarded= (Visited**)my_safe_alloca(sizeof(Visited**)*max_neighbor_connections);
   size_t discarded_num= 0;
   Neighborhood &neighbors= target->neighbors[p->layer];
@@ -1191,35 +1253,49 @@ static int select_neighbors(MHNSW_param *p, FVectorNode *target,
   }
   if (extra_candidate)
     pq.push(new (root) Visited(extra_candidate, extra_candidate->distance_to(target->vec)));
-
   DBUG_ASSERT(pq.elements());
-  neighbors.num= 0;
 
-  while (pq.elements() && neighbors.num < max_neighbor_connections)
+  size_t temp_num = 0;
+  FVectorNode **temp_links = (FVectorNode**)my_safe_alloca(sizeof(FVectorNode*) * max_neighbor_connections);
+
+  while (pq.elements() && temp_num < max_neighbor_connections)
   {
     Visited *vec= pq.pop();
     FVectorNode * const node= vec->node;
     const float target_dista= std::max(32*FLT_EPSILON, vec->distance_to_target);
     bool discard= false;
-    for (size_t i=0; i < neighbors.num; i++)
-      if ((discard= node->distance_greater_than(neighbors.links[i]->vec,
+    for (size_t i=0; i < temp_num; i++)
+      if ((discard= node->distance_greater_than(temp_links[i]->vec,
                             target_dista, p->mode, &p->acc) < target_dista))
         break;
     if (!discard)
-      target->push_neighbor(p->layer, node);
-    else if (discarded_num + neighbors.num < max_neighbor_connections)
+      temp_links[temp_num++]= node;
+    else if (discarded_num + temp_num < max_neighbor_connections)
       discarded[discarded_num++]= vec;
   }
 
-  for (size_t i=0; i < discarded_num && neighbors.num < max_neighbor_connections; i++)
-    target->push_neighbor(p->layer, discarded[i]->node);
+  for (size_t i= 0; i < discarded_num && temp_num < max_neighbor_connections; i++)
+    temp_links[temp_num++]= discarded[i]->node;
 
+  if (p->ctx->bulk_active)
+  {
+    for (size_t i= 0; i < temp_num; i++)
+      neighbors.bulk_links[i].store(temp_links[i], std::memory_order_relaxed);
+  }
+  else
+  {
+    for (size_t i= 0; i < temp_num; i++)
+      neighbors.links[i]= temp_links[i];
+  }
+  neighbors.num= temp_num;
+
+  my_safe_afree(temp_links, sizeof(FVectorNode*) * max_neighbor_connections);
   my_safe_afree(discarded, sizeof(Visited**)*max_neighbor_connections);
   return 0;
 }
 
 
-int FVectorNode::save(TABLE *graph)
+int FVectorNode::save(TABLE *graph, bool bulk)
 {
   DBUG_ASSERT(vec);
   DBUG_ASSERT(neighbors);
@@ -1245,7 +1321,12 @@ int FVectorNode::save(TABLE *graph)
   {
     *ptr++= (uchar)(neighbors[i].num);
     for (size_t j= 0; j < neighbors[i].num; j++, ptr+= gref_len())
-      memcpy(ptr, neighbors[i].links[j]->gref(), gref_len());
+    {
+      FVectorNode *neighbor= bulk
+        ? neighbors[i].bulk_links[j].load(std::memory_order_relaxed)
+        : neighbors[i].links[j];
+      memcpy(ptr, neighbor->gref(), gref_len());
+    }
   }
   graph->field[FIELD_NEIGHBORS]->store_binary(neighbor_blob, total_size);
 
@@ -1274,21 +1355,100 @@ int FVectorNode::save(TABLE *graph)
 static int update_second_degree_neighbors(MHNSW_param *p, FVectorNode *node)
 {
   const uint max_neighbors= p->ctx->max_neighbors(p->layer);
-  // it seems that one could update nodes in the gref order
-  // to avoid InnoDB deadlocks, but it produces no noticeable effect
-  for (size_t i=0; i < node->neighbors[p->layer].num; i++)
+  const bool bulk= p->ctx->bulk_active;
+  Neighborhood &neighbors= node->neighbors[p->layer];
+  if (bulk)
+    p->ctx->assert_node_unlocked(node);
+
+  size_t num_neighbors;
+  size_t q_capacity;
+  if (bulk)
   {
-    FVectorNode *neigh= node->neighbors[p->layer].links[i];
+    num_neighbors= 0;
+    q_capacity= max_neighbors;
+  }
+  else
+  {
+    num_neighbors= neighbors.num;
+    q_capacity= num_neighbors;
+  }
+
+  if (!q_capacity)
+    return 0;
+
+  /*
+    Snapshot the links into a stable worklist because bulk writers may change
+    this unlocked neighborhood while it is being read.
+  */
+  FVectorNode **q= (FVectorNode**)
+    my_safe_alloca(sizeof(FVectorNode*) * q_capacity);
+  SCOPE_EXIT([q, q_capacity]() {
+    my_safe_afree(q, sizeof(*q) * q_capacity);
+  });
+
+  if (bulk)
+  {
+    while (num_neighbors < max_neighbors)
+    {
+      FVectorNode *neighbor= neighbors.bulk_links[num_neighbors].load(
+                               std::memory_order_relaxed);
+      if (!neighbor)
+        break;
+      q[num_neighbors++]= neighbor;
+    }
+  }
+  else
+    memcpy(q, neighbors.links, sizeof(*q) * num_neighbors);
+
+  if (num_neighbors == 0)
+    return 0;
+
+  size_t head= 0;
+  size_t tail= 0;
+  size_t q_len= num_neighbors;
+
+  while (q_len > 0)
+  {
+    FVectorNode *neigh= q[head];
+    head= (head + 1) % num_neighbors;
+    q_len--;
+
+    uint ticket= 0;
+    if (bulk)
+    {
+      // Benchmarking showed 37% of workers time waiting on this lock,
+      // hurting scalability, so defer contended nodes instead of blocking.
+      // Totally skipping nodes without pushing them back in the queue made
+      // the graph slightly worse, with no noticeable reduction in build time.
+      if (q_len == 0)
+        ticket= p->ctx->lock_node(neigh);
+      else if (!p->ctx->try_lock_node(neigh, ticket))
+      {
+        q[tail]= neigh;
+        tail= (tail + 1) % num_neighbors;
+        q_len++;
+        continue;
+      }
+    }
+
     Neighborhood &neighneighbors= neigh->neighbors[p->layer];
+    if (bulk)
+      p->ctx->assert_node_locked(ticket);
+    int err= 0;
     if (neighneighbors.num < max_neighbors)
       neigh->push_neighbor(p->layer, node);
     else
-      if (int err= select_neighbors(p, neigh, neighneighbors, node,
-                                    max_neighbors))
-        return err;
-    if (int err= neigh->save(p->graph))
+      err= select_neighbors(p, neigh, neighneighbors, node, max_neighbors);
+
+    if (bulk)
+      p->ctx->unlock_node(ticket);
+    else if (!err)
+      err= neigh->save(p->graph);
+
+    if (err)
       return err;
   }
+
   return 0;
 }
 
@@ -1310,7 +1470,7 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
 {
   DBUG_ASSERT(inout->num > 0);
 
-  MEM_ROOT * const root= p->graph->in_use->mem_root;
+  MEM_ROOT * const root= p->mem_root;
   Queue<Visited> candidates, best;
   bool skip_deleted;
   uint ef= result_size;
@@ -1351,6 +1511,8 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
 
   float furthest_best= best.is_empty() ? FLT_MAX
                        : lenient_furthest(best, p->acc.diameter, leniency);
+  const bool bulk= p->ctx->bulk_active;
+
   while (candidates.elements())
   {
     const Visited &cur= *candidates.pop();
@@ -1360,9 +1522,30 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
     visited.flush();
 
     Neighborhood &neighbors= cur.node->neighbors[p->layer];
-    FVectorNode **links= neighbors.links, **end= links + neighbors.num;
-    for (; links < end; links+= 8)
+    size_t cur_num= bulk ? p->ctx->max_neighbors(p->layer) : neighbors.num;
+    for (size_t offset= 0; offset < cur_num; offset+= 8)
     {
+      FVectorNode *batch[8]= {};
+      FVectorNode **links;
+      if (bulk)
+      {
+        // Reinterpreting atomic links as pointers triggers TSAN warnings, so
+        // copy them into a pointer batch for SIMD.
+        links= batch;
+        for (size_t i= 0; i < 8; i++)
+        {
+          batch[i]= neighbors.bulk_links[offset + i].load(
+                      std::memory_order_relaxed);
+          if (!batch[i])
+          {
+            cur_num= offset + i;
+            break;
+          }
+        }
+      }
+      else
+        links= neighbors.links + offset;
+
       uint8_t res= visited.seen(links);
       if (res == 0xff)
         continue;
@@ -1384,11 +1567,12 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
       {
         if (res & (1 << i))
           continue;
-        if (int err= links[i]->load(p->graph))
+        FVectorNode *node= links[i];
+        if (int err= node->load(p->graph))
           return err;
         if (!best.is_full())
         {
-          Visited *v= visited.create(links[i], links[i]->distance_to(target));
+          Visited *v= visited.create(node, node->distance_to(target));
           if (v->distance_to_target <= threshold)
             continue;
           p->acc.diameter= std::max(p->acc.diameter, v->distance_to_target);
@@ -1400,9 +1584,9 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
         }
         else
         {
-          Visited *v= visited.create(links[i],
-                        links[i]->distance_greater_than(target, furthest_best,
-                                                        p->mode, &p->acc));
+          Visited *v= visited.create(node,
+                        node->distance_greater_than(target, furthest_best,
+                                                    p->mode, &p->acc));
           if (v->distance_to_target <= threshold)
             continue;
           if (v->distance_to_target < furthest_best)
@@ -1437,8 +1621,14 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
 }
 
 
+static int mhnsw_bulk_insert_row(TABLE *table, KEY *keyinfo);
+
 int mhnsw_insert(TABLE *table, KEY *keyinfo)
 {
+  //Check if bulk insert is active
+  if (table->hlindex->context)
+    return mhnsw_bulk_insert_row(table, keyinfo);
+
   THD *thd= table->in_use;
   TABLE *graph= table->hlindex;
   MY_BITMAP *old_map= dbug_tmp_use_all_columns(table, &table->read_set);
@@ -1536,6 +1726,315 @@ int mhnsw_insert(TABLE *table, KEY *keyinfo)
   return 0;
 }
 
+
+struct MHNSW_Bulk_context : public Sql_alloc {
+  MHNSW_Share *ctx;
+  DYNAMIC_ARRAY nodes;
+  size_t start_node_idx;
+  uint8_t current_max_layer;
+};
+
+struct BulkBuildThreadArg
+{
+  MHNSW_Bulk_context *bulk;
+  size_t start_idx;
+  size_t end_idx;
+  int error;
+};
+
+
+static void *bulk_build_thread(void *param)
+{
+  my_thread_init();
+  SCOPE_EXIT([]() { my_thread_end(); });
+
+  BulkBuildThreadArg *arg= (BulkBuildThreadArg*) param;
+  MHNSW_Bulk_context *bulk= arg->bulk;
+  MHNSW_Share *ctx= bulk->ctx;
+  // Sort this thread's chunk by descending layer
+  FVectorNode **chunk_start= dynamic_element(&bulk->nodes, arg->start_idx, FVectorNode**);
+  FVectorNode **chunk_end= dynamic_element(&bulk->nodes, arg->end_idx, FVectorNode**);
+  std::sort(chunk_start, chunk_end, [](const FVectorNode *a, const FVectorNode *b) {
+    return a->max_layer > b->max_layer;
+  });
+
+  MEM_ROOT thread_root;
+  init_alloc_root(PSI_INSTRUMENT_MEM, &thread_root, 256*1024, 0, MYF(0));
+  SCOPE_EXIT([&thread_root]() { free_root(&thread_root, MYF(0)); });
+
+  for (size_t i = arg->start_idx; i < arg->end_idx; i++)
+  {
+    FVectorNode *target= *(FVectorNode**)dynamic_element(&bulk->nodes, i, FVectorNode**);
+    const uint8_t max_layer= ctx->start->max_layer;
+    uint8_t target_layer= target->max_layer;
+
+    MHNSW_param p(ctx, nullptr, max_layer, &thread_root);
+    p.acc.graph_size= 1;
+
+    const size_t max_found= ctx->max_neighbors(0);
+    Neighborhood candidates;
+    candidates.init((FVectorNode**)alloc_root(&thread_root,
+                    sizeof(FVectorNode*) * (max_found + 8)), max_found);
+    candidates.links[candidates.num++]= ctx->start;
+
+    for (; p.layer > target_layer; p.layer--)
+    {
+      if ((arg->error= search_layer(&p, target->vec, NEAREST, 1, &candidates, false)))
+        return nullptr;
+    }
+
+    for (; p.layer >= 0; p.layer--)
+    {
+      uint max_neighbors= ctx->max_neighbors(p.layer);
+      if ((arg->error= search_layer(&p, target->vec, NEAREST, max_neighbors, &candidates, true)))
+        return nullptr;
+      if ((arg->error= select_neighbors(&p, target, candidates, 0,
+                                        max_neighbors)))
+        return nullptr;
+    }
+
+    ctx->add_to_stats(p.acc);
+
+    for (p.layer= target_layer; p.layer >= 0; p.layer--)
+    {
+      if ((arg->error= update_second_degree_neighbors(&p, target)))
+        return nullptr;
+    }
+
+
+    free_root(&thread_root, MYF(MY_MARK_BLOCKS_FREE));
+  }
+
+  return nullptr;
+}
+
+int mhnsw_bulk_insert_begin(TABLE *table, KEY *keyinfo, ha_rows rows)
+{
+  TABLE *graph= table->hlindex;
+  DBUG_ASSERT(graph);
+  DBUG_ASSERT(keyinfo->algorithm == HA_KEY_ALG_VECTOR);
+  DBUG_ASSERT(keyinfo->usable_key_parts == 1);
+
+  MHNSW_Share *ctx= nullptr;
+  int err= MHNSW_Share::acquire(&ctx, table, true);
+  SCOPE_EXIT([&ctx, table](){ if (ctx) ctx->release(table); });
+  if (err && err != HA_ERR_END_OF_FILE && err != HA_ERR_KEY_NOT_FOUND)
+    return err;
+
+
+  uint N= std::thread::hardware_concurrency();
+  if (N <= 1)
+  {
+    push_warning_printf(table->in_use, Sql_condition::WARN_LEVEL_NOTE,
+                        ER_UNKNOWN_ERROR,
+                        "MHNSW: Parallel insert disabled, because available thread count is %u",
+                        N);
+    return 0;
+  }
+  if (rows < N * 100)
+  {
+    return 0;
+  }
+
+  MHNSW_Bulk_context *bulk= new (table->in_use->mem_root) MHNSW_Bulk_context();
+  if (!bulk)
+    return HA_ERR_OUT_OF_MEM;
+
+  /*we add a 10% margin to avoid reallocations when rows is approximate (InnoDB)*/
+  if (my_init_dynamic_array(PSI_INSTRUMENT_MEM, &bulk->nodes, sizeof(FVectorNode*),
+                            rows + rows / 10, rows, MYF(0)))
+    return HA_ERR_OUT_OF_MEM;
+
+  bulk->ctx= ctx;
+  bulk->ctx->bulk_active= 1;
+  DBUG_ASSERT(!bulk->ctx->start);
+  bulk->current_max_layer= 0;
+  bulk->start_node_idx= 0;
+  table->hlindex->context= bulk;
+  ctx= nullptr;
+  return 0;
+}
+
+static int mhnsw_bulk_insert_row(TABLE *table, KEY *keyinfo)
+{
+  TABLE *graph= table->hlindex;
+  MHNSW_Bulk_context *bulk= (MHNSW_Bulk_context*)graph->context;
+  MHNSW_Share *ctx= bulk->ctx;
+  MY_BITMAP *old_map= dbug_tmp_use_all_columns(table, &table->read_set);
+  SCOPE_EXIT([table, old_map]() {
+    dbug_tmp_restore_column_map(&table->read_set, old_map);
+  });
+
+  DBUG_ASSERT(graph);
+  DBUG_ASSERT(bulk);
+  DBUG_ASSERT(keyinfo->algorithm == HA_KEY_ALG_VECTOR);
+  DBUG_ASSERT(keyinfo->usable_key_parts == 1);
+
+  Field *vec_field= keyinfo->key_part->field;
+  String buf, *res= vec_field->val_str(&buf);
+
+  DBUG_ASSERT(vec_field->binary());
+  DBUG_ASSERT(vec_field->cmp_type() == STRING_RESULT);
+  DBUG_ASSERT(res); // ER_INDEX_CANNOT_HAVE_NULL
+  DBUG_ASSERT(res->length() > 0 && res->length() % 4 == 0);
+  DBUG_ASSERT(table->file->ref_length <= graph->field[FIELD_TREF]->field_length);
+
+  table->file->position(table->record[0]);
+
+  if (ctx->byte_len == 0)
+    ctx->set_lengths(res->length());
+
+  if (ctx->byte_len != res->length())
+    return my_errno= HA_ERR_CRASHED;
+
+  const double NORMALIZATION_FACTOR= 1 / std::log(ctx->M);
+  double log= -std::log(my_rnd(&table->in_use->rand)) * NORMALIZATION_FACTOR;
+  uint8_t max_layer= bulk->current_max_layer;
+  uint8_t target_layer= std::min<uint8_t>(static_cast<uint8_t>(std::floor(log)), max_layer + 1);
+
+  if (target_layer > bulk->current_max_layer)
+  {
+    bulk->current_max_layer= target_layer;
+    bulk->start_node_idx= bulk->nodes.elements;
+  }
+
+  FVectorNode *node= new (ctx->alloc_node())
+    FVectorNode(ctx, table->file->ref, target_layer, res->ptr());
+
+  if (insert_dynamic(&bulk->nodes, (uchar*)&node))
+    return HA_ERR_OUT_OF_MEM;
+
+  const size_t memory_usage= ctx->cache_size();
+  if (memory_usage > mhnsw_max_cache_size)
+  {
+    push_warning_printf(table->in_use, Sql_condition::WARN_LEVEL_NOTE,
+                        ER_UNKNOWN_ERROR,
+                        "MHNSW: Bulk insert disabled because memory usage (%llu) "
+                        "exceeds mhnsw_max_cache_size (%llu). Falling back to normal insert.",
+                        (ulonglong)memory_usage,
+                        (ulonglong)mhnsw_max_cache_size);
+    return mhnsw_bulk_insert_end(table, keyinfo);
+  }
+  return 0;
+}
+
+int mhnsw_bulk_insert_end(TABLE *table, KEY *keyinfo)
+{
+  TABLE *graph= table->hlindex;
+  if (!graph->context)
+    return 0;
+
+  MHNSW_Bulk_context *bulk= (MHNSW_Bulk_context*)graph->context;
+
+  DBUG_ASSERT(graph);
+  DBUG_ASSERT(bulk);
+
+  MHNSW_Share *ctx= bulk->ctx;
+  SCOPE_EXIT([ctx, bulk, table](){
+    delete_dynamic(&bulk->nodes);
+    // Bulk nodes use atomic links, so they cannot be reused by the normal path.
+    ctx->reset(table->s);
+    ctx->bulk_active= 0;
+    ctx->release(table);
+    table->hlindex->context= nullptr;
+  });
+
+  if (bulk->nodes.elements == 0)
+    return 0;
+
+  // Swap the start node (highest layer) to index 0
+  if (bulk->start_node_idx != 0)
+  {
+    FVectorNode **arr= (FVectorNode**)bulk->nodes.buffer;
+    std::swap(arr[0], arr[bulk->start_node_idx]);
+  }
+  ctx->start= *dynamic_element(&bulk->nodes, 0, FVectorNode**);
+
+  // XXX how many threads to use?
+  uint N= std::max(1u, std::thread::hardware_concurrency());
+  size_t total_nodes= bulk->nodes.elements - 1;
+  size_t workers= N;
+
+  pthread_t *threads= (pthread_t*) my_malloc(PSI_INSTRUMENT_MEM, sizeof(pthread_t) * workers, MYF(MY_WME));
+  BulkBuildThreadArg *args= (BulkBuildThreadArg*) my_malloc(PSI_INSTRUMENT_MEM, sizeof(BulkBuildThreadArg) * workers, MYF(MY_WME));
+  SCOPE_EXIT([threads, args]() {
+    my_free(threads);
+    my_free(args);
+  });
+  if (!threads || !args)
+  {
+    return HA_ERR_OUT_OF_MEM;
+  }
+
+  size_t chunk_size = total_nodes / workers;
+  size_t remainder = total_nodes % workers;
+  size_t current_start = 1;
+
+  size_t workers_spawned= 0;
+
+  for (size_t i= 0; i < workers; i++)
+  {
+    size_t count= chunk_size + (i < remainder);
+    args[i].bulk= bulk;
+    args[i].start_idx = current_start;
+    args[i].end_idx = current_start + count;
+    args[i].error= 0;
+    current_start += count;
+
+    int err= mysql_thread_create(0, &threads[i], nullptr, bulk_build_thread, &args[i]);
+    if (err)
+    {
+      for (size_t j= 0; j < workers_spawned; j++)
+        pthread_join(threads[j], nullptr);
+      return HA_ERR_OUT_OF_MEM;
+    }
+    workers_spawned++;
+  }
+
+  int final_err= 0;
+  for (size_t i= 0; i < workers_spawned; i++)
+  {
+    pthread_join(threads[i], nullptr);
+    if (args[i].error && !final_err)
+      final_err= args[i].error;
+  }
+
+  if (final_err)
+    return final_err;
+
+  graph->file->ha_start_bulk_insert(bulk->nodes.elements, 0);
+  bool bulk_base_started= true;
+  SCOPE_EXIT([graph, &bulk_base_started](){
+    if (bulk_base_started)
+      graph->file->ha_end_bulk_insert();
+  });
+
+  for (size_t i= 0; i < bulk->nodes.elements; i++)
+  {
+    FVectorNode *node= *(FVectorNode**)dynamic_element(&bulk->nodes, i, FVectorNode**);
+    if (int err= node->save(graph, true))
+      return err;
+  }
+
+  bulk_base_started= false;
+  if (int err= graph->file->ha_end_bulk_insert())
+    return err;
+
+  if (int err= graph->file->ha_rnd_init(0))
+    return err;
+  SCOPE_EXIT([graph](){ graph->file->ha_rnd_end(); });
+
+  // XXX don't do it for InnoDB, grefs can be guessed w/o write.
+  // It only takes ~10 seconds per 1M rows.
+  for (size_t i= 0; i < bulk->nodes.elements; i++)
+  {
+    FVectorNode *node= *(FVectorNode**)dynamic_element(&bulk->nodes, i, FVectorNode**);
+    if (int err= node->save(graph, true))
+      return err;
+  }
+
+  return 0;
+}
 
 struct Search_context: public Sql_alloc
 {
