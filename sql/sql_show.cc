@@ -2671,6 +2671,14 @@ int show_create_table_ex(THD *thd, TABLE_LIST *table_list, const char *force_db,
           error= 1;
       }
     }
+    else if (!table->part_info && share->partition_info_str_len &&
+             !share->auto_partitioned)
+    {
+      packet->append('\n');
+      if (packet->append(share->partition_info_str,
+                         share->partition_info_str_len))
+        error= 1;
+    }
   }
 #endif
   tmp_restore_column_map(&table->read_set, old_map);

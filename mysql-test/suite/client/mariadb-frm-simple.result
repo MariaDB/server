@@ -1,0 +1,44 @@
+MariaDB frm parser test #1
+simple file
+CREATE TABLE `table_simple` (
+  `id` int(11) DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci
+CREATE TABLE t_comments_with_indexes (
+id INT COMMENT 'Primary key with index',
+name VARCHAR(100) COMMENT 'Name field with regular index',
+email VARCHAR(255) COMMENT 'Email with unique constraint',
+category VARCHAR(50) COMMENT 'Category for grouping',
+content TEXT COMMENT 'Full-text searchable content',
+PRIMARY KEY (id),
+INDEX idx_name (name) COMMENT 'Index for name lookups',
+UNIQUE KEY idx_email (email) COMMENT 'Unique constraint on email',
+INDEX idx_category (category) COMMENT 'Category grouping index',
+FULLTEXT KEY ft_content (content) COMMENT 'Full-text search index'
+) COMMENT = 'Table demonstrating comments on both fields and indexes';
+CREATE TABLE `t_comments_with_indexes` (
+  `id` int(11) NOT NULL COMMENT 'Primary key with index',
+  `name` varchar(100) DEFAULT NULL COMMENT 'Name field with regular index',
+  `email` varchar(255) DEFAULT NULL COMMENT 'Email with unique constraint',
+  `category` varchar(50) DEFAULT NULL COMMENT 'Category for grouping',
+  `content` text DEFAULT NULL COMMENT 'Full-text searchable content',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `idx_email` (`email`) USING HASH COMMENT 'Unique constraint on email',
+  KEY `idx_name` (`name`) COMMENT 'Index for name lookups',
+  KEY `idx_category` (`category`) COMMENT 'Category grouping index',
+  FULLTEXT KEY `ft_content` (`content`) COMMENT 'Full-text search index'
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci COMMENT='Table demonstrating comments on both fields and indexes'
+DROP TABLE t_comments_with_indexes;
+CREATE TABLE t_comments_vcols (
+first_name VARCHAR(50) COMMENT 'User first name',
+last_name VARCHAR(50) COMMENT 'User last name',
+full_name VARCHAR(101) AS (CONCAT(first_name, ' ', last_name)) COMMENT 'Computed full name',
+name_length INT AS (LENGTH(CONCAT(first_name, last_name))) STORED COMMENT 'Stored computed name length'
+) COMMENT = 'Table with comments on virtual/generated columns';
+CREATE TABLE `t_comments_vcols` (
+  `first_name` varchar(50) DEFAULT NULL COMMENT 'User first name',
+  `last_name` varchar(50) DEFAULT NULL COMMENT 'User last name',
+  `full_name` varchar(101) GENERATED ALWAYS AS (concat(`first_name`,' ',`last_name`)) VIRTUAL COMMENT 'Computed full name',
+  `name_length` int(11) GENERATED ALWAYS AS (octet_length(concat(`first_name`,`last_name`))) STORED COMMENT 'Stored computed name length'
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci COMMENT='Table with comments on virtual/generated columns'
+DROP TABLE t_comments_vcols;
+Tests completed

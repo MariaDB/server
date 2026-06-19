@@ -12,6 +12,7 @@ usr/bin/aria_dump_log
 usr/bin/aria_ftdump
 usr/bin/aria_pack
 usr/bin/aria_read_log
+usr/bin/mariadb-frm
 usr/bin/mariadb-service-convert
 usr/bin/mariadbd-multi
 usr/bin/mariadbd-safe
