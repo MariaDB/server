@@ -100,6 +100,10 @@ static int get_partition_id_linear_key_sub(partition_info *part_info, uint32 *pa
 static uint32 get_next_partition_via_walking(PARTITION_ITERATOR*);
 static void set_up_range_analysis_info(partition_info *part_info);
 static uint32 get_next_subpartition_via_walking(PARTITION_ITERATOR*);
+static bool vers_calc_hist_parts(THD *thd, my_time_t end,
+                                 const Vers_part_info::interval_t &interval,
+                                 uint num_subparts, uint *hist_parts,
+                                 TABLE_SHARE *s);
 #endif
 
 uint32 get_next_partition_id_range(PARTITION_ITERATOR* part_iter);
@@ -6166,11 +6170,15 @@ the generated partition syntax in a correct manner.
           /*
             Fast alter changes only partitioning options. It cannot be done
             if the interval is changed or the table definition is changed.
+            With INTERVAL ... AUTO and default partitions this ALTER copies
+            the table and lays out the history again (see below).
           */
           DBUG_EXECUTE_IF("prep_alter_part_table_get_clone_oom",
                           DBUG_SET("+d,simulate_out_of_memory"););
-          if (!(tab_part_info= tab_part_info->get_clone(thd)))
-            DBUG_RETURN(TRUE);
+          partition_info *clone= tab_part_info->get_clone(thd);
+          if (!clone)
+            goto err;
+          tab_part_info= clone;
         }
         else
         {
@@ -6179,9 +6187,7 @@ the generated partition syntax in a correct manner.
           table->mark_table_for_reopen();
         }
         /* Keep now_part and hist_part of the existing partitions */
-        tab_part_info->vers_info->interval= part_info->vers_info->interval;
-        tab_part_info->vers_info->limit= part_info->vers_info->limit;
-        tab_part_info->vers_info->auto_hist= part_info->vers_info->auto_hist;
+        tab_part_info->vers_info->copy_settings(*part_info->vers_info);
         thd->work_part_info= part_info= tab_part_info;
         *partition_changed= true;
       }
@@ -6214,6 +6220,133 @@ the generated partition syntax in a correct manner.
       }
 
       /*
+        Handle system-versioned auto-partitioning: size the new layout.
+        Align STARTS to the oldest historical row_end (a user STARTS at or
+        before it is kept) and create enough history partitions to cover the
+        newest one and the query time, so pre-existing history is spread
+        across partitions instead of crammed into a single one.
+
+        Only for INTERVAL ... AUTO (interval.is_set() && auto_hist) on
+        TIMESTAMP-based versioning, when the parsed clause (alt_part_info,
+        not part_info, which may already be the table's) has no explicit
+        partition list (use_default_partitions). A fast ALTER (a table already
+        partitioned BY SYSTEM_TIME, the same INTERVAL and STARTS, no
+        PARTITIONS N and no other alter flags) skips it, to keep the frm-only
+        path cheap; FORCE or any other alter flag takes the clone path above
+        instead, so the re-layout makes it a copy.
+      */
+      const bool vers_auto_alter=
+        (alter_info->partition_flags & ALTER_PARTITION_INFO) &&
+        part_info->part_type == VERSIONING_PARTITION &&
+        part_info->vers_info->auto_hist;
+      if (vers_auto_alter && table->versioned(VERS_TIMESTAMP) &&
+          part_info->vers_info->interval.is_set() &&
+          alt_part_info->use_default_partitions && !*fast_alter_table)
+      {
+        Timestamp min_ts(0, 0), max_ts(0, 0);
+        Vers_part_info *vers_info= part_info->vers_info;
+        auto &interval= vers_info->interval;
+        /*
+          Block DML from here on: history written after the range is read
+          would not fit the computed layout. online_alter_check_supported()
+          keeps the copy offline for this, so with history the lock is held
+          until the end.
+          LOCK=NONE and ALGORITHM=INPLACE/NOCOPY/INSTANT are rejected before
+          waiting for the lock.
+        */
+        if (alter_info->requested_lock == Alter_info::ALTER_TABLE_LOCK_NONE)
+        {
+          Alter_info::report_lock_none_unsupported(
+            Alter_info::vers_history_read_reason);
+          goto err;
+        }
+        if (alter_info->algorithm_is_nocopy(thd))
+        {
+          alter_info->report_algorithm_unsupported(thd);
+          goto err;
+        }
+        DBUG_ASSERT(!table->s->tmp_table); /* no versioned temporary tables */
+        const enum_mdl_type mdl_type= table->mdl_ticket->get_type();
+        if (thd->mdl_context.upgrade_shared_lock(
+              table->mdl_ticket, MDL_SHARED_NO_WRITE,
+              thd->variables.lock_wait_timeout))
+          goto err;
+        alter_info->vers_history_read= true;
+        bool has_history;
+        if (table->vers_get_history_range(thd, min_ts, max_ts, has_history))
+          goto err;
+        if (has_history)
+        {
+          DBUG_ASSERT(max_ts.tv_sec <= TIMESTAMP_MAX_VALUE);
+          DBUG_ASSERT(min_ts.tv_sec <= max_ts.tv_sec);
+          if (!vers_info->starts_clause || interval.start > min_ts.tv_sec)
+          {
+            /* str_interval captures the old STARTS before vers_set_starts(). */
+            ErrConvTimestamp str_interval(thd, interval.start);
+            if (part_info->vers_set_starts(thd, min_ts.tv_sec,
+                                           table->s->table_name.str))
+              goto err;
+            if (vers_info->starts_clause)
+            {
+              ErrConvTimestamp str_min_ts(thd, min_ts, TIME_SECOND_PART_DIGITS);
+              ErrConvTimestamp str_interval2(thd, interval.start);
+              push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                                  WARN_VERS_WRONG_STARTS,
+                                  ER_THD(thd, WARN_VERS_WRONG_STARTS),
+                                  table->s->table_name.str,
+                                  str_interval.ptr(), str_min_ts.ptr(),
+                                  str_interval2.ptr());
+            }
+          }
+
+          /* PARTITIONS N given by the user is kept if it is more */
+          const uint user_parts= alt_part_info->use_default_num_partitions ?
+                                 0 : alt_part_info->num_parts;
+          part_info->use_default_num_partitions= false;
+          part_info->use_default_partitions= true;
+          if (!part_info->use_default_subpartitions)
+          {
+            /* Replace an explicit subpartition list, keeping its size */
+            part_info->use_default_subpartitions= true;
+            part_info->use_default_num_subpartitions= false;
+          }
+          part_info->default_partitions_setup= false;
+          part_info->partitions.empty();
+          part_info->vers_info->now_part= NULL;
+          part_info->vers_info->hist_part= NULL;
+
+          /*
+            Cover the query time too, so DML right after the ALTER finds an
+            existing partition for its history; if the layout (history and
+            current partitions, times subpartitions) exceeds MAX_PARTITIONS,
+            the ALTER fails.
+          */
+          const my_time_t end= MY_MAX(max_ts.tv_sec, thd->query_start());
+          uint hist_parts= 0;
+          if (vers_calc_hist_parts(thd, end, interval,
+                                   MY_MAX(part_info->num_subparts, 1),
+                                   &hist_parts, table->s))
+            goto err;
+          part_info->num_parts= MY_MAX(hist_parts + 1, user_parts);
+        } /* if (has_history) */
+        else
+        {
+          /*
+            No history to lay out: the default layout does not depend on the
+            rows, so DML may go on and the copy may run online.
+          */
+          alter_info->vers_history_read= false;
+          table->mdl_ticket->downgrade_lock(mdl_type);
+          DEBUG_SYNC(thd, "vers_alter_after_lock_downgrade");
+        }
+      }
+
+      /* Deferred from vers_set_interval(): STARTS may have been re-aligned */
+      if (vers_auto_alter && part_info->vers_info->starts_clause)
+        part_info->vers_warn_starts_beyond_query(thd,
+                                                 table->s->table_name.str);
+
+      /*
         Set up partition default_engine_type either from the create_info
         or from the previus table
       */
@@ -6238,7 +6371,7 @@ the generated partition syntax in a correct manner.
         DBUG_ASSERT(create_info->db_type);
         create_info->db_type= partition_hton;
       }
-    }
+    } /* if (thd->work_part_info) */
   }
   DBUG_RETURN(FALSE);
 err:
@@ -6246,6 +6379,399 @@ err:
   if (saved_part_info)
     table->part_info= saved_part_info;
   DBUG_RETURN(TRUE);
+}
+
+
+/**
+  Calculate the number of history partitions required for a time range.
+
+  Uses @c interval.start as the left boundary and @p end as the right
+  boundary. For intervals without a year or month component the count is
+  computed arithmetically using interval2sec(). For month- or year-based
+  intervals, boundaries are advanced step by step using date_add_interval()
+  in UTC.
+
+  @param thd         Current thread.
+  @param end         Right boundary (inclusive) as a UNIX timestamp: the
+                     newest history row_end or the query time, whichever
+                     is later.
+  @param interval    Partition interval definition.
+  @param num_subparts  Number of subpartitions per partition (at least 1).
+  @param hist_parts  Out parameter receiving the number of history partitions
+                     needed.
+  @param s           Table share, used to name the table in error messages.
+
+  @retval false  Success.
+  @retval true   Error: interval overflow, or the history partitions with the
+                 current partition (times @p num_subparts) would exceed
+                 @c MAX_PARTITIONS. The error is reported.
+*/
+static bool vers_calc_hist_parts(THD *thd, my_time_t end,
+                                 const Vers_part_info::interval_t &interval,
+                                 uint num_subparts, uint *hist_parts,
+                                 TABLE_SHARE *s)
+{
+  uint error= 0;
+  my_time_t start= interval.start;
+  DBUG_ASSERT(hist_parts != NULL);
+  DBUG_ASSERT(num_subparts > 0);
+  DBUG_ASSERT(!interval.step.neg); /* rejected by vers_set_interval() */
+  /* STARTS <= oldest history <= end */
+  DBUG_ASSERT(start <= end);
+  *hist_parts= 0;
+
+  if (!(interval.step.year || interval.step.month))
+  {
+    my_time_t range= end - start;
+    /* As in date_add_interval(), so that interval2sec() does not overflow */
+    if (interval_days_out_of_range(&interval.step))
+      goto out_of_range;
+    const longlong i_sec= interval2sec(&interval.step);
+    DBUG_ASSERT(i_sec > 0);
+
+    /*
+      A history partition k covers [start + k*i, start + (k+1)*i), so a row
+      whose row_end lands exactly on a boundary start + k*i belongs to
+      partition k and needs k+1 history partitions. Hence floor(range/i) + 1,
+      not ceil(range/i).
+    */
+    const longlong parts= range / i_sec + 1;
+    if ((parts + 1) * num_subparts > MAX_PARTITIONS)
+      goto too_many;
+    *hist_parts= static_cast<uint>(parts);
+    return false;
+  }
+
+  /*
+    Step the boundaries in UTC, as check_vers_constants() and
+    vers_set_hist_part() lay them out: the count must match those
+    boundaries. The session zone could cross a DST gap and miscount.
+  */
+  MYSQL_TIME boundary;
+  my_tz_OFFSET0->gmt_sec_to_TIME(&boundary, start);
+
+  while (start <= end)
+  {
+    if (date_add_interval(thd, &boundary, interval.type, interval.step,
+                          false))
+      goto out_of_range;
+
+    start= my_tz_OFFSET0->TIME_to_gmt_sec(&boundary, &error);
+    if (error && error != ER_WARN_DATA_OUT_OF_RANGE)
+      goto out_of_range;
+
+    if ((++(*hist_parts) + 1) * num_subparts > MAX_PARTITIONS)
+      goto too_many;
+    /*
+      Boundary past TIMESTAMP_MAX_VALUE: this is the partial last history
+      partition, as in check_vers_constants().
+    */
+    if (error)
+      break;
+  }
+
+  return false;
+
+out_of_range:
+  my_error(ER_DATA_OUT_OF_RANGE, MYF(ME_WARNING), "TIMESTAMP", "INTERVAL");
+  goto fail;
+too_many:
+  my_error(ER_TOO_MANY_PARTITIONS_ERROR, MYF(ME_WARNING));
+fail:
+  my_error(ER_VERS_HIST_PART_FAILED, MYF(0), s->db.str, s->table_name.str);
+  return true;
+}
+
+
+/**
+  Find the shortest index usable for scanning the row-end field in order.
+
+  Selects an index whose first key part is the row-end field and that supports
+  an ordered forward read of that leading part, so its first entry and its last
+  entry before the current-row (max) key yield the range of historical row-end
+  values. To qualify, an index must:
+
+  - start with the row-end field;
+  - support ordered index reads (@c HA_READ_ORDER);
+  - allow a leading-prefix read, i.e. not require the whole key
+    (@c HA_ONLY_WHOLE_INDEX), unless it consists of a single key part;
+  - not sort the row-end part in reverse (@c HA_REVERSE_SORT).
+
+  Among the candidates the one with the shortest key length is chosen.
+
+  @note keys_in_use_for_query is intentionally not consulted, as ALTER TABLE
+        does not call setup_tables().
+
+  @return Index number of the chosen key, or @c MAX_KEY if none qualifies.
+*/
+uint TABLE::vers_end_best_idx() const
+{
+  KEY *key= key_info, *best_key= NULL;
+  uint best_idx= MAX_KEY;
+  Field *end_field= vers_end_field();
+  const field_index_t end_field_idx= end_field->field_index;
+  for (uint idx= 0; idx < s->keys; idx++, key++)
+  {
+    DBUG_ASSERT(key->key_part->fieldnr > 0);
+    ulonglong index_flags;
+    if (key->key_part->fieldnr - 1 == end_field_idx &&
+        ((index_flags= file->index_flags(idx, 0, false)) & HA_READ_ORDER) &&
+        (!(index_flags & HA_ONLY_WHOLE_INDEX) ||
+         key->user_defined_key_parts == 1) &&
+        !(key->key_part->key_part_flag & HA_REVERSE_SORT) &&
+        (!best_key || best_key->key_length > key->key_length))
+    {
+      best_key= key;
+      best_idx= idx;
+    }
+  }
+  return best_idx;
+}
+
+
+/**
+  Find the minimum and maximum historical row-end timestamps in a versioned
+  table.
+
+  Selects the shortest forward index that starts with the row-end field and
+  reads its first entry (the minimum) and the last entry before the current-row
+  (max) key (the maximum historical value). If no usable index exists, or the
+  table has disabled indexes (ALTER ... DISABLE KEYS), falls back to a full
+  table scan. The scan warns with advice to add the index only if it read any
+  row and no usable index exists (a disabled one does not count as missing).
+  Current rows (row_end at the maximum Timestamp value, or at the pre-11.5
+  marker 2038-01-19 03:14:07.999999) are not taken for history on either path.
+
+  Takes and releases the table lock if the handler is not locked yet, and
+  then commits the transaction that lock started, keeping the isolation
+  level, the read-only flag and the rollback flags of the statement.
+  Overwrites record[0].
+
+  In debug builds, when a usable index exists and the DBUG_IF
+  "test_mdev-25529" flag is set, both the index and the scan paths run and
+  their results are asserted to be equal.
+
+  @param thd     Current thread.
+  @param min_ts  Out parameter: minimum historical row-end timestamp.
+                 Set to TIMESTAMP_MAX_VALUE.999999 when the table has no
+                 history.
+  @param max_ts  Out parameter: maximum historical row-end timestamp.
+                 Set to MY_TIME_T_MIN when the table has no history.
+  @param has_history  Out parameter: whether the table has any history row.
+                 Tell "no history" by it, not by min_ts and max_ts: a
+                 history row_end can be within the first second of 1970.
+
+  @retval false  Success.
+  @retval true   Error (table lock or unlock, handler error, kill or
+                 commit), reported.
+*/
+bool TABLE::vers_get_history_range(THD *thd, Timestamp &min_ts,
+                                   Timestamp &max_ts, bool &has_history)
+{
+  DBUG_ASSERT(versioned());
+  Field *end_field= vers_end_field();
+  const uint best_idx= vers_end_best_idx();
+  KEY *best_key= best_idx == MAX_KEY ? NULL : key_info + best_idx;
+  /*
+    Advise adding an index only if there is none: with disabled keys
+    (ALTER ... DISABLE KEYS) the advice is wrong.
+  */
+  const bool warn_slow= !best_key;
+  if (file->indexes_are_disabled())
+    best_key= NULL;
+
+  int error= 0;
+  bool reported= false; /* an error already in the diagnostics area */
+  MYSQL_LOCK *lock= NULL;
+  const Timestamp ts_max(TIMESTAMP_MAX_VALUE, TIME_MAX_SECOND_PART);
+  const Timestamp ts_min(MY_TIME_T_MIN, 0);
+  min_ts= ts_max;
+  max_ts= ts_min;
+  has_history= false;
+#ifndef DBUG_OFF
+  Timestamp min_ts2(0, 0), max_ts2(0, 0);
+  bool has_history2= false;
+#endif /* DBUG_OFF */
+  MY_BITMAP *save_read_set=  read_set;
+  MY_BITMAP *save_write_set= write_set;
+  DBUG_ASSERT(save_read_set != &tmp_set);
+  bitmap_clear_all(&tmp_set);
+  column_bitmaps_set(&tmp_set, &tmp_set);
+  bitmap_set_bit(read_set, end_field->field_index);
+  file->column_bitmaps_signal(false);
+  DBUG_ASSERT(thd->mdl_context.is_lock_owner(MDL_key::TABLE, s->db.str,
+                                              s->table_name.str,
+                                              MDL_SHARED_READ));
+  DBUG_ASSERT(!s->tmp_table); /* no versioned temporary tables */
+  if (file->get_lock_type() == F_UNLCK)
+  {
+    /*
+      Take the table lock, not only the external lock: some engines (Aria)
+      set up their transaction in THR_LOCK callbacks.
+    */
+    TABLE *tbl= this;
+    DBUG_EXECUTE_IF("vers_history_range_lock_fail",
+                    my_error(ER_LOCK_WAIT_TIMEOUT, MYF(0));
+                    error= 1;
+                    goto end;);
+    if (!(lock= mysql_lock_tables(thd, &tbl, 1, 0)))
+    {
+      error= 1; /* already reported */
+      goto end;
+    }
+  }
+
+  if (best_key)
+  {
+    uchar search_key[MAX_KEY_LENGTH];
+    KEY_PART_INFO *key_part= best_key->key_part;
+    const uint key_prefix_len= key_part[0].store_length;
+    /* Read relative to the row_end value in record[0] */
+    auto read_key= [&](enum ha_rkey_function find_flag)
+    {
+      key_copy(search_key, record[0], best_key, key_prefix_len);
+      return file->ha_index_read_map(record[0], search_key, key_part_map(1),
+                                     find_flag);
+    };
+
+    /* Get range from index */
+    if ((error= file->ha_index_init(best_idx, true)))
+      goto end_unlock;
+
+    error= file->ha_index_first(record[0]);
+    if (!error && end_field->is_max())
+    {
+      /*
+        is_max() also takes the pre-11.5 current-row marker (row_end at
+        TIMESTAMP_OLD_MAX_VALUE), which sorts below history after 2038: read
+        after it.
+      */
+      error= read_key(HA_READ_AFTER_KEY);
+    }
+    if (!error && !end_field->is_max())
+    {
+      min_ts.tv_sec= end_field->get_timestamp(&min_ts.tv_usec);
+      end_field->set_max();
+      error= read_key(HA_READ_BEFORE_KEY);
+      if (!error && end_field->is_max())
+      {
+        /* Current rows with the old marker: read before them */
+        end_field->store_timestamp(TIMESTAMP_OLD_MAX_VALUE,
+                                   TIME_MAX_SECOND_PART);
+        error= read_key(HA_READ_BEFORE_KEY);
+      }
+      /* The first entry is history, so there is a last one */
+      DBUG_ASSERT(error != HA_ERR_END_OF_FILE &&
+                  error != HA_ERR_KEY_NOT_FOUND);
+      if (!error)
+      {
+        max_ts.tv_sec= end_field->get_timestamp(&max_ts.tv_usec);
+        has_history= true;
+      }
+    }
+    else if (error == HA_ERR_END_OF_FILE || error == HA_ERR_KEY_NOT_FOUND)
+      error= 0; /* no history */
+
+    file->ha_index_end();
+
+    if (error)
+      goto end_unlock;
+
+#ifndef DBUG_OFF
+    /* Test both index and scan, compare the results between them */
+    min_ts2= min_ts;
+    max_ts2= max_ts;
+    has_history2= has_history;
+    if (DBUG_IF("test_mdev-25529"))
+    {
+      min_ts= ts_max;
+      max_ts= ts_min;
+      has_history= false;
+      goto jump_scan;
+    }
+#endif /* DBUG_OFF */
+  }
+  else
+  {
+#ifndef DBUG_OFF
+jump_scan:
+#endif /* DBUG_OFF */
+    /* Get range by scan */
+    ha_rows rows= 0;
+    Timestamp ts(0, 0);
+    if ((error= file->ha_rnd_init(1)))
+      goto end_unlock;
+
+    while (!(error= file->ha_rnd_next(record[0])))
+    {
+      DEBUG_SYNC(thd, "vers_get_history_range_scan");
+      if (thd->killed)
+      {
+        error= HA_ERR_ABORTED_BY_USER; /* print_error() reports the kill */
+        break;
+      }
+      rows++;
+      if (end_field->is_max()) /* current row, also the pre-11.5 marker */
+        continue;
+      ts.tv_sec= end_field->get_timestamp(&ts.tv_usec);
+      has_history= true;
+      if (ts.cmp(min_ts) < 0)
+        min_ts= ts;
+      if (ts.cmp(max_ts) > 0)
+        max_ts= ts;
+    }
+
+    file->ha_rnd_end();
+    if (warn_slow && rows && error == HA_ERR_END_OF_FILE)
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                          WARN_VERS_SLOW_ROW_END,
+                          ER_THD(thd, WARN_VERS_SLOW_ROW_END),
+                          s->table_name.str);
+#ifndef DBUG_OFF
+    if (best_key && error == HA_ERR_END_OF_FILE)
+    {
+      DBUG_ASSERT(DBUG_IF("test_mdev-25529"));
+      DBUG_ASSERT(min_ts.cmp(min_ts2) == 0);
+      DBUG_ASSERT(max_ts.cmp(max_ts2) == 0);
+      DBUG_ASSERT(has_history == has_history2);
+    }
+#endif /* DBUG_OFF */
+  }
+
+  if (error == HA_ERR_END_OF_FILE)
+    error= 0;
+
+end_unlock:
+  if (error)
+    file->print_error(error, MYF(0));
+  if (lock)
+  {
+    if (mysql_unlock_tables(thd, lock))
+      reported= true;
+    /*
+      mysql_lock_tables() started a transaction. With autocommit=0 its read
+      view would stay open until the end of the ALTER, and a copy reading
+      with it would miss the rows committed after prep_alter_part_table()
+      lets DML go on again. ALTER committed at its start, so this commits
+      only the range read. Keep what the commit resets: the rollback flags,
+      as mysql_trans_commit_alter_copy_data() does, the read-only flag, and
+      the REPEATABLE READ that mysql_alter_table() set for the online copy.
+    */
+    const uint save_unsafe_rollback_flags=
+      thd->transaction->stmt.m_unsafe_rollback_flags;
+    const enum_tx_isolation save_tx_isolation= thd->tx_isolation;
+    const bool save_tx_read_only= thd->tx_read_only;
+    if (trans_commit_stmt(thd) || trans_commit_implicit(thd))
+      reported= true;
+    thd->transaction->stmt.m_unsafe_rollback_flags= save_unsafe_rollback_flags;
+    thd->tx_isolation= save_tx_isolation;
+    thd->tx_read_only= save_tx_read_only;
+  }
+
+end:
+  column_bitmaps_set(save_read_set, save_write_set);
+  file->column_bitmaps_signal(false);
+  return error != 0 || reported;
 }
 
 

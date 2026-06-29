@@ -5948,7 +5948,7 @@ bool Field_timestampf::is_max(const uchar *ptr_arg) const
 
   /* Allow old max value and new max value */
   DBUG_RETURN((timestamp == TIMESTAMP_MAX_VALUE ||
-               timestamp == INT_MAX32) &&
+               timestamp == TIMESTAMP_OLD_MAX_VALUE) &&
               mi_uint3korr(ptr_arg + 4) == TIME_MAX_SECOND_PART);
 }
 
