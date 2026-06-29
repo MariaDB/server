@@ -687,13 +687,17 @@ add_interval(MYSQL_TIME *ltime, const Time_zone *time_zone,
 
 
 /*
-  Computes the sum of a timestamp plus interval.
+  Computes the smallest next > time_now obtained by adding a multiple of
+  the given interval (i_value, i_type) to start, taking into account
+  time_zone conversions and DST ambiguities. A month-based interval may
+  be added in two steps, and a day cut to the end of a shorter month by
+  the first step stays cut.
 
   SYNOPSIS
     get_next_time()
       time_zone     event time zone
-      next          the sum
-      start         add interval_value to this time
+      next          the result
+      start         the time the interval is added to
       time_now      current time
       i_value       quantity of time type interval to add
       i_type        type of interval to add (SECOND, MINUTE, HOUR, WEEK ...)
