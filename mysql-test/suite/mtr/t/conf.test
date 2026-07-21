@@ -1,0 +1,676 @@
+# MDEV-30281 - options of a child mariadb-test-run.pl from the [mtr] group of
+# option files: the --defaults-* options, --mtr-config-only, the environment
+# variables, the errors; the precedence between the suites and the
+# combination options of the [mtr] group and the command line ones; a wrong
+# --parallel value
+--source feat.inc
+
+--echo #### suites of the [mtr] group ####
+
+--echo # config file suites replace the default ones
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/suites.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # command line exclusion trims the config file list
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/suites.cnf --do-test=no_such_test --suite=!main > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # command line suites replace the config file ones
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/suites.cnf --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# The default suite set depends on the build: show only whether mtr (not a
+# default suite) and main- (a default one) are in it
+--write_file $CONF_DIR/suites.pl
+while (<>) {
+  next unless /^Using suites:/;
+  print "mtr ", (/[ ,]mtr[,\n]/ ? "is" : "is not"), " there, main- ",
+        (/[ ,]main-[,\n]/ ? "is" : "is not"), " there\n";
+}
+EOF
+
+--echo # --user-args ignores the config file suites
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/suites.cnf --start --user-args --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--exec perl $CONF_DIR/suites.pl $TAIL_OUT
+
+# --dry-run: the stress test is listed, not run
+--echo # --stress ignores the config file suites
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/suites.cnf --stress=dummy --dry-run > $TAIL_OUT 2>&1 || true
+--exec grep -E "^stress[.]wrapper|ERROR" $TAIL_OUT
+
+--echo # --stress with a command line exclusion
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/suites.cnf --stress=dummy --do-test=no_such_test --suite=!main > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --user-args keeps a command line exclusion
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/suites.cnf --start --user-args --do-test=no_such_test --suite=!main > $TAIL_OUT 2>&1 || true
+--exec perl $CONF_DIR/suites.pl $TAIL_OUT
+
+--echo # --user-args with a command line suite
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/suites.cnf --start --user-args --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo #### --combination-select and --combination of the [mtr] group ####
+
+--write_file $CONF_DIR/combsel.cnf
+[mtr]
+combination-select=2
+EOF
+
+--write_file $CONF_DIR/comb.cnf
+[mtr]
+combination=--x
+combination=--y
+EOF
+
+--write_file $CONF_DIR/combboth.cnf
+[mtr]
+combination=--x
+combination-select=2
+EOF
+
+--write_file $CONF_DIR/combbad.cnf
+[mtr]
+combination-select=x
+EOF
+
+--echo # combination-select of the [mtr] group
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/combsel.cnf --list-combinations mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --combination replaces it
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/combsel.cnf --combination=--x --list-combinations mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # combination of the [mtr] group
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/comb.cnf --list-combinations mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --combination is added to it
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/comb.cnf --combination=--z --list-combinations mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --combination-select replaces it
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/comb.cnf -c 2 --list-combinations mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # both in the [mtr] group
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/combboth.cnf --list-combinations mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # wrong combination-select in the [mtr] group
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/combbad.cnf --list-combinations mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo #### --mtr-config-only ####
+
+--write_file $CONF_DIR/mco0.cnf
+[mtr]
+suite=main,mtr
+mtr-config-only=0
+EOF
+
+--echo # mtr-config-only=0 in the [mtr] group
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/mco0.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/mcox.cnf
+[mtr]
+mtr-config-only=maybe
+EOF
+
+--write_file $CONF_DIR/mcoinc.cnf
+[mtr]
+!include mcox.cnf
+EOF
+
+--echo # mtr-config-only with a wrong value in an included file
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/mcoinc.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # mtr-config-only with a wrong value
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/mcox.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --mtr-config-only
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/suites.cnf --mtr-config-only --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo #### options from the [mtr] group of option files ####
+
+--mkdir $CONF_DIR/inc.d
+--write_file $CONF_DIR/main.cnf
+# header comment
+[client]
+user=nobody
+[mysqld]
+s1.replicate-do-db=db1
+hot-cache.key-buffer-size=1M
+key_buffer_size 1M
+[MTR] # trailing comment [with brackets]
+  suite=mtr # trailing comment
+mysqld=--one
+mysqld = --two
+mysqld="--hash=a#b"
+mysqld='--esc=a\sb\\c\q'
+#skip-test=commented
+; also a comment
+force
+!unknown directive
+!  include inc.cnf
+!include no_such_file.cnf
+!includedir inc.d
+[mtr.sfx]
+parallel=3
+[mtr]
+parallel=4
+EOF
+--write_file $CONF_DIR/inc.cnf
+[mtr]
+mysqld=--three
+EOF
+--write_file $CONF_DIR/inc.d/a.cnf
+[mtr]
+mysqld=--four
+EOF
+--write_file $CONF_DIR/inc.d/b.txt
+[mtr]
+mysqld=--not-a-cnf-file
+EOF
+--mkdir $CONF_DIR/inc.d/dir.cnf
+--write_file $CONF_DIR/inc.d/w.cnf
+[mtr]
+mysqld=--world-writable
+EOF
+--chmod 0666 $CONF_DIR/inc.d/w.cnf
+--write_file $CONF_DIR/inc.d/unreadable.cnf
+[mtr]
+mysqld=--unreadable
+EOF
+--chmod 0000 $CONF_DIR/inc.d/unreadable.cnf
+# root can read unreadable.cnf anyway, so its option is not shown
+--let $NORM_CONF= /--mysqld=--unreadable\n//
+
+--echo # --print-defaults: comments, quotes, repeated options, includes
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/main.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM $NORM_CONF
+--source include/grep.inc
+
+--echo # --defaults-group-suffix
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/main.cnf --defaults-group-suffix=.sfx --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM $NORM_CONF
+--source include/grep.inc
+
+--echo # --no-defaults
+--exec $CHILD_CONF --no-defaults --defaults-file=$CONF_DIR/main.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # the [mtr] options are used
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/main.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/badopt.cnf
+[mtr]
+no-such-option=1
+EOF
+
+--echo # wrong option in the config file
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/badopt.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # wrong option on the command line
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/main.cnf --no-such-option > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/novalue.cnf
+[mtr]
+suite
+EOF
+
+--echo # option without its value in the config file
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/novalue.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/novalue2.cnf
+[mtr]
+vardir
+force
+EOF
+
+--echo # option without its value followed by another option
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/novalue2.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/names.cnf
+[mtr]
+tail_lines=5
+EOF
+
+--echo # '_' in an option name is '-'
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/names.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/novalue3.cnf
+[mtr]
+Vardir
+force
+EOF
+
+--echo # option without its value, in another letter case
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/novalue3.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/badvalue.cnf
+[mtr]
+repeat=two
+EOF
+
+--echo # wrong value of an option in the config file
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/badvalue.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/novaluebool.cnf
+[mtr]
+force=1
+EOF
+
+--echo # value of an option that takes none
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/novaluebool.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --defaults-extra-file with --defaults-file
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/suites.cnf --defaults-extra-file=$CONF_DIR/main.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/negated.cnf
+[mtr]
+noreorder=0
+EOF
+
+--echo # value of a negated option
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/negated.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/novaluesfx.cnf
+[mtr.sfx]
+vardir
+force
+EOF
+
+--echo # option without its value in a group with a suffix
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/novaluesfx.cnf --defaults-group-suffix=.sfx --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # group suffix from the MARIADB_GROUP_SUFFIX variable
+--exec $CHILD_ENV MARIADB_GROUP_SUFFIX=.sfx $CHILD_CMD --defaults-file=$CONF_DIR/novaluesfx.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # group suffix from the MYSQL_GROUP_SUFFIX variable
+--exec $CHILD_ENV MYSQL_GROUP_SUFFIX=.sfx $CHILD_CMD --defaults-file=$CONF_DIR/novaluesfx.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/mtronly.cnf
+[mtr]
+suite=mtr
+EOF
+
+--echo # option file from the MTR_CONFIG variable
+--exec $CHILD_ENV MTR_CONFIG=$CONF_DIR/suites.cnf $CHILD_CMD --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --defaults-file replaces it
+--exec $CHILD_ENV MTR_CONFIG=$CONF_DIR/suites.cnf $CHILD_CMD --defaults-file=$CONF_DIR/mtronly.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # missing file from the MTR_CONFIG_EXTRA variable
+--exec $CHILD_ENV MTR_CONFIG_EXTRA=$CONF_DIR/no_such_file.cnf $CHILD_CMD --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# The standard locations are read here, so only this option and errors are shown
+--echo # --defaults-extra-file replaces it
+--exec $CHILD_ENV MTR_CONFIG_EXTRA=$CONF_DIR/no_such_file.cnf $CHILD_CMD --defaults-extra-file=$CONF_DIR/mtronly.cnf --print-defaults 2>&1 | grep -xE -e "--suite=mtr|.*ERROR.*"
+
+--mkdir $CONF_DIR/mhome
+--write_file $CONF_DIR/mhome/my.cnf
+[mtr]
+suite=order1
+EOF
+
+--write_file $CONF_DIR/order2.cnf
+[mtr]
+suite=order2
+EOF
+
+--mkdir $CONF_DIR/home3
+--write_file $CONF_DIR/home3/.my.cnf
+[mtr]
+suite=order3
+EOF
+
+--echo # order of the files: MARIADB_HOME, the extra file, ~/.my.cnf
+--exec $CHILD_ENV MARIADB_HOME=$CONF_DIR/mhome HOME=$CONF_DIR/home3 $CHILD_CMD --defaults-extra-file=$CONF_DIR/order2.cnf --print-defaults 2>&1 | grep -oE "suite=order[0-9]"
+
+--write_file $CONF_DIR/dashes.cnf
+[mtr]
+force
+--
+suite=main
+EOF
+
+--echo # line of dashes alone
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/dashes.cnf --suite=mtr --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/nogroup.cnf
+force
+[mtr]
+suite=mtr
+EOF
+
+--echo # option outside of any group
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/nogroup.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/nogroup2.cnf
+parallel=2
+[mtr]
+suite=mtr
+EOF
+
+--echo # option with a value outside of any group
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/nogroup2.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/marker.cnf
+[mtr]
+force
+_end_of_config___
+vardir
+suite=main
+EOF
+
+--echo # line of the marker that mtr puts between the option file and the command line options
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/marker.cnf --suite=mtr --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# With POSIXLY_CORRECT Getopt::Long stops at the first argument that is not
+# an option, which the marker between the option file options and the
+# command line ones would be
+--echo # POSIXLY_CORRECT is set (with an abbreviated option)
+--exec $CHILD_ENV POSIXLY_CORRECT=1 $CHILD_CMD --defaults-file=$CONF_DIR/mtronly.cnf --noreord --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/oneletter.cnf
+[mtr]
+C=no
+EOF
+
+--echo # one-letter option name (C is --print-core, c is --combination-select)
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/oneletter.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/dash.cnf
+[mtr]
+-vardir=/tmp/x
+EOF
+
+--echo # option name with a dash in front
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/dash.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # -M joined with another one-letter option
+--exec $CHILD -vM --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # an abbreviation is not taken for an option file option
+--exec $CHILD --print mtr.single > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # wrong --parallel value
+--exec $CHILD --parallel=x --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/syntax.cnf
+[mtr]
+force
+[client
+EOF
+
+--echo # syntax error in an explicit file
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/syntax.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # syntax error in the extra file
+--exec $CHILD_CONF --defaults-extra-file=$CONF_DIR/syntax.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/unreadable_top.cnf
+[mtr]
+force
+EOF
+--chmod 0000 $CONF_DIR/unreadable_top.cnf
+
+# root can read the file anyway: then mtr must read it
+--write_file $CONF_DIR/stops.pl
+open(my $h, "<", $ARGV[0]) or die;
+my $out= join("", <$h>);
+print((($> != 0 and $out =~ /ERROR: Config file .*unreadable_top.* cannot be read/) or
+       ($> == 0 and $out =~ /^--force$/m)) ? "ok\n" : $out);
+EOF
+--echo # explicit file that cannot be read: mtr stops (root reads it)
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/unreadable_top.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--exec perl $CONF_DIR/stops.pl $TAIL_OUT
+
+# The standard locations are read here, so only errors are counted
+--echo # /dev/null as the extra file
+--exec $CHILD_ENV HOME=$CONF_DIR $CHILD_CMD --defaults-extra-file=/dev/null --print-defaults > $TAIL_OUT 2>&1
+--exec grep -c "ERROR" $TAIL_OUT || true
+
+--echo # abbreviated --defaults-file
+--exec $CHILD_ENV HOME=$CONF_DIR $CHILD_CMD --defaults-f=$CONF_DIR/suites.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # abbreviated --defaults-file with --mtr-config-only
+--exec $CHILD_ENV HOME=$CONF_DIR $CHILD_CMD --defaults-f=$CONF_DIR/suites.cnf -M --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/dfin.cnf
+[mtr]
+defaults-file=suites.cnf
+EOF
+
+--echo # defaults-file in the [mtr] group
+--exec $CHILD_ENV HOME=$CONF_DIR $CHILD_CMD --defaults-extra-file=$CONF_DIR/dfin.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # missing extra file
+--exec $CHILD_CONF --defaults-extra-file=$CONF_DIR/no_such_file.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/nodir.cnf
+[mtr]
+force
+!includedir no_such_dir
+EOF
+--write_file $CONF_DIR/absdir.cnf
+[mtr]
+force
+!includedir /no/such/dir
+EOF
+
+--echo # !includedir of a missing absolute directory
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/absdir.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # !includedir of a missing directory
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/nodir.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # explicit file that is a directory
+--exec $CHILD_CONF --defaults-file=$CONF_DIR --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # missing explicit file
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/no_such_file.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # world-writable file
+--chmod 0666 $CONF_DIR/badopt.cnf
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/badopt.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# The standard locations are read here, so only the lines about our own
+# ~/.my.cnf are taken: /etc/my.cnf of the host may have an [mtr] group too
+--mkdir $CONF_DIR/home
+--write_file $CONF_DIR/home/.my.cnf
+[mysqld]
+  datadir = /indented/line
+	[mtr]
+	suite=indented_ok
+EOF
+
+--echo # ~/.my.cnf with indented lines
+--exec $CHILD_ENV HOME=$CONF_DIR/home $CHILD_CMD --print-defaults 2>&1 | grep -E "mtrconf|indented_ok" > $TAIL_OUT || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--copy_file $CONF_DIR/nodir.cnf $CONF_DIR/home/nodir.cnf
+--remove_file $CONF_DIR/home/.my.cnf
+--write_file $CONF_DIR/home/.my.cnf
+[mtr]
+force
+!include nodir.cnf
+EOF
+
+--echo # error in a file included by ~/.my.cnf names ~/.my.cnf
+--exec $CHILD_ENV HOME=$CONF_DIR/home $CHILD_CMD --do-test=no_such_test --suite=mtr 2>&1 | grep -E "mtrconf|No tests" > $TAIL_OUT || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # wrong mtr-config-only value in ~/.my.cnf is a warning
+--copy_file $CONF_DIR/mcox.cnf $CONF_DIR/home/mcox.cnf
+--remove_file $CONF_DIR/home/.my.cnf
+--write_file $CONF_DIR/home/.my.cnf
+[mtr]
+!include mcox.cnf
+EOF
+--exec $CHILD_ENV HOME=$CONF_DIR/home $CHILD_CMD --do-test=no_such_test --suite=mtr 2>&1 | grep -E "mtrconf|No tests" > $TAIL_OUT || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--remove_file $CONF_DIR/home/.my.cnf
+--write_file $CONF_DIR/home/.my.cnf
+[mtr]
+force
+[client
+EOF
+
+--echo # syntax error in ~/.my.cnf does not stop mtr
+--exec $CHILD_ENV HOME=$CONF_DIR/home $CHILD_CMD --do-test=no_such_test --suite=mtr 2>&1 | grep -E "mtrconf|No tests" > $TAIL_OUT || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--write_file $CONF_DIR/template.cnf
+[mysqld]
+!inclde default_my.cnf
+EOF
+
+--write_file $CONF_DIR/cycle.cnf
+[mtr]
+force
+!include cycle.cnf
+EOF
+
+--echo # include cycle
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/cycle.cnf --print-defaults > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--exec grep -E "maximum include|ERROR|^--" $TAIL_OUT | sort | uniq -c | sed 's/^ *//'
+
+--echo # unknown directive in a test .cnf template
+--replace_regex $NORM
+--exec perl -I$MYSQL_TEST_DIR/lib -MMy::Config -e 'My::Config->new(shift)' $CONF_DIR/template.cnf 2>&1 || true
+
+--write_file $CONF_DIR/template_noname.cnf
+[mysqld]
+!include  
+EOF
+
+--echo # !include without a name in a test .cnf template
+--replace_regex $NORM
+--exec perl -I$MYSQL_TEST_DIR/lib -MMy::Config -e 'My::Config->new(shift)' $CONF_DIR/template_noname.cnf 2>&1 || true
+
+--write_file $CONF_DIR/template_noinc.cnf
+[mysqld]
+!include no_such_file.cnf
+EOF
+
+--echo # missing include file in a test .cnf template
+--replace_regex $NORM
+--exec perl -I$MYSQL_TEST_DIR/lib -MMy::Config -e 'My::Config->new(shift)' $CONF_DIR/template_noinc.cnf 2>&1 || true
+
+--write_file $CONF_DIR/template_cycle.cnf
+[mysqld]
+!include template_cycle.cnf
+EOF
+
+--echo # include cycle in a test .cnf template
+--replace_regex $NORM
+--exec perl -I$MYSQL_TEST_DIR/lib -MMy::Config -e 'My::Config->new(shift)' $CONF_DIR/template_cycle.cnf 2>&1 || true
+
+--remove_file $TAIL_OUT
+--exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child
