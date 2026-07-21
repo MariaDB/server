@@ -26,7 +26,7 @@
 --let $CHILD_CONF= $CHILD_ENV HOME="$HOME" $CHILD_CMD
 --let $CHILD= $CHILD_CONF --no-defaults
 --let $TAIL_OUT= $MYSQLTEST_VARDIR/tmp/tail_out.txt
-# scratch files of the tests
+# option files of the config file cases
 --let $CONF_DIR= $MYSQLTEST_VARDIR/tmp/mtrconf
 
 # include/grep.inc inputs, constant across cases
@@ -35,4 +35,12 @@
 # normalize the volatile parts (numbers, paths, stack lines) of the child's output
 --let $NORM= /pid: [0-9]+, winpid: [0-9]+/pid: PID, winpid: PID/ /The server \[/Server [/ /crashed while running '[^']*'/crashed/ /failed during test run/crashed/ /< snip [0-9]+ lines >/< snip N lines >/ /[0-9]{4}-[0-9]{2}-[0-9]{2} +[0-9:]+ +[0-9]+ \[Warning\]/[Warning]/ /[0-9]+ +[0-9:]+ \[ERROR\] [^ ]+ got signal/[ERROR] got signal/ /[^\n]*mariadbd[(]my_print_stacktrace[^\n]*/mariadbd(my_print_stacktrace <...cut...>/ /[^\n]*handle_fatal_signal[^\n]*/<...cut...>/ /[^\n]*mariadbd[(]main[^\n]*/mariadbd(main <...cut...>/ /Thread pointer:[^\n]*/Thread pointer: <...cut...>/ /stack_bottom =[^\n]*/stack_bottom = <...cut...>/ /(Max [a-zA-Z ]+?)  +[^\n]*/\1 <...cut...>/ /Core pattern:[^\n]*/Core pattern: <...cut...>/ /Kernel version:[^\n]*/Kernel version: <...cut...>/ /[^ ']*mtrconf/CONFDIR/ /\[ pass \][ 0-9]*/[ pass ]/
 
+# every line of the hint paragraphs that --omit-hints removes
+--let $HINT_LINES= ^(Sorry, we probably made a mistake|Your assistance in bug reporting|To report this bug|a bug on https|Please include the information|information below|The information page at|contains instructions to obtain|Following these instructions|The log files in var/log may give you|If you want to report this error|https://jira.mariadb.org|Attempting backtrace|.note: Retrieving this information may fail)
+
+# an option file that several of the tests use
 --mkdir $CONF_DIR
+--write_file $CONF_DIR/suites.cnf
+[mtr]
+suite=main,mtr
+EOF

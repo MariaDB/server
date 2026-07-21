@@ -109,6 +109,11 @@ EOF
 --replace_regex $GDB_NORM
 --exec grep -E "$GDB_LINES" $TAIL_OUT
 
+--echo # --omit-hints leaves out the banner above the stack trace
+--exec $CHILD_GDB $CHILD_CMD --no-defaults --print-core=short --omit-hints mtr/misc.core > $TAIL_OUT 2>&1 || true
+--replace_regex $GDB_NORM
+--exec grep -E "$GDB_LINES" $TAIL_OUT
+
 # With print method 'auto' the other debuggers are tried after gdb. lldb that
 # cannot load the core waits for input, so mtr must give it none. The child
 # mtr gets an input that never ends, and a fake lldb says if it got any, and
