@@ -247,6 +247,7 @@ use warnings;
 use Carp;
 use IO::File;
 use File::Basename;
+use POSIX ();
 
 #
 # Constructor for My::Config
@@ -254,17 +255,56 @@ use File::Basename;
 #
 # Array of arrays
 #
+# With $user_file the file is parsed as a user option file, by the rules of
+# my_load_defaults() (mysys/my_default.c) instead of those of a test .cnf
+# template:
+# - a world-writable file is ignored with a warning, also when it is read by
+#   !include or !includedir;
+# - a line starting with '#' or ';' is a comment, also inside a group, and
+#   an unquoted '#' starts a comment anywhere in an option line;
+# - a group name ends at the first ']';
+# - quotes around a value are removed and backslash escapes are processed;
+# - every occurrence of a repeated option is kept, and entries() lists
+#   all the options in file order, also when a group is opened again;
+# - an unknown !directive and a file read by !include or !includedir that
+#   is missing or cannot be read are ignored;
+# - a !directive at include depth 10 is skipped with a warning (in a test
+#   .cnf template it is an error).
+#
+# Unlike my_load_defaults():
+# - a relative !include or !includedir is looked up next to the including
+#   file first, as in a test .cnf template, and only then relative to the
+#   current directory;
+# - an error in a file read by !include or !includedir is an error of the
+#   including file too (my_load_defaults() reports it and goes on with the
+#   including file), so that it is not overlooked.
+#
 # $level is the include depth, 0 for the top file.
 #
 sub new {
-  my ($class, $path, $level)= @_;
+  my ($class, $path, $user_file, $level)= @_;
   $level//= 0;
   my $group_name= undef;
 
   my $self= bless { groups => [
       My::Config::Group::ENV->new('ENV'),
       My::Config::Group::OPT->new('OPT'),
-    ] }, $class;
+    ], user_file => $user_file, path => $path, entries => [] }, $class;
+
+  # Anyone could have changed a world-writable file. As in mysys, this is not
+  # checked if the file cannot be written because of a read-only filesystem
+  # or because the file is immutable.
+  if ($user_file and $^O ne 'MSWin32')
+  {
+    my @st= stat($path);
+    if (@st and POSIX::S_ISREG($st[2]) and ($st[2] & 0002) and
+        (POSIX::access($path, &POSIX::W_OK) or not ($!{EROFS} or $!{EPERM})))
+    {
+      warning("World-writable config file '$path' is ignored");
+      return $self;
+    }
+  }
+
   my $F= IO::File->new($path, "<")
     or die "Can't open config file '$path': $!\n";
 
@@ -272,11 +312,19 @@ sub new {
     chomp($line);
     # Remove any trailing CR from Windows edited files
     $line=~ s/\cM$//;
-    # Leading whitespace is insignificant, as in my_load_defaults()
+    # Leading whitespace and whitespace after a '!' are insignificant, as in
+    # my_load_defaults()
     $line=~ s/^\s+//;
+    $line=~ s/^!\s+/!/;
+    $line=~ s/\s+$// if $line =~ /^!/;
+
+    if ( $user_file && $line !~ /^[\[!]/ ) {
+      next if $line =~ /^[#;]/;
+      $line= remove_end_comment($line);
+    }
 
     # [group]
-    if ( $line =~ /^\[(.*)\]/ ) {
+    if ( $line =~ ($user_file ? qr/^\[([^\]]*?)\s*\]/ : qr/^\[(.*)\]/) ) {
       # New group found
       $group_name= $1;
       #print "group: $group_name\n";
@@ -302,27 +350,39 @@ sub new {
 
     # Stop include cycles, like my_load_defaults() does
     elsif ( $line =~ /^\!/ and $level >= 10 ) {
-      die "$path:$.: maximum include depth reached at '$line'\n";
+      die "$path:$.: maximum include depth reached at '$line'\n"
+        unless $user_file;
+      warning("skipping '$line' directive as maximum include recursion ".
+              "level was reached in file $path at line $.");
     }
 
     # !includedir <dir> - include all .cnf files in the directory
     elsif ( $line =~ /^\!includedir\s+(.*?)\s*$/ ) {
       # Resolve relative to the including file first, like !include; fall back
       # to the raw path only if that directory does not exist.
-      my $dir= dirname($path)."/".$1;
-      $dir= $1 unless -d $dir;
-
-      # A missing includedir is silently ignored, as libmariadb does
-      if ( opendir(my $dh, $dir) ) {
-        foreach my $name ( sort grep { /\.cnf$/ } readdir($dh) ) {
-          my $file= "$dir/$name";
-          # Skip subdirectories or symlinks named *.cnf, as libmariadb does,
-          # so a stray non-file entry does not turn into a hard open failure.
-          next unless -f $file;
-          $self->append(My::Config->new($file, $level + 1));
-        }
-        closedir($dh);
+      my $dir= $1;
+      my $tried= $dir;
+      if ($dir !~ m{^/}) {
+        $tried= dirname($path)."/".$dir;
+        $dir= $tried if -d $tried;
       }
+
+      # A directory that cannot be opened is an error, as in
+      # my_load_defaults()
+      opendir(my $dh, $dir)
+        or die "$path:$.: cannot open includedir '$dir'".
+               ($tried ne $dir ? " (nor '$tried')" : "").": $!\n";
+      foreach my $name ( sort grep { /\.cnf$/ } readdir($dh) ) {
+        my $file= "$dir/$name";
+        # Skip anything that is not a regular file (e.g. a subdirectory
+        # named *.cnf), so a stray entry does not turn into a hard open
+        # failure. A symlink to a regular file is read. In a user option
+        # file a file that cannot be read is skipped too, as in mysys.
+        next unless -f $file;
+        next if $user_file and not -r $file;
+        $self->append(My::Config->new($file, $user_file, $level + 1));
+      }
+      closedir($dh);
     }
 
     # !include <filename>
@@ -334,20 +394,34 @@ sub new {
 	# Try to include file relativ to current dir
 	$include_file_name= $1;
       }
+      # A file that is missing or cannot be read is skipped in a user
+      # option file, as my_load_defaults() does
+      next if $user_file and not (-f $include_file_name and
+                                  -r $include_file_name);
       die "$path:$.: include file '$include_file_name' does not exist\n"
 	unless -f $include_file_name;
 
-      $self->append(My::Config->new($include_file_name, $level + 1));
+      $self->append(My::Config->new($include_file_name, $user_file,
+                                    $level + 1));
     }
 
-    # Any other !directive is ignored
+    # !include or !includedir without a name is an error, as in
+    # my_load_defaults()
+    elsif ( $line =~ /^\!(include(?:dir)?)\s*$/ ) {
+      die "$path:$.: '!$1' needs a name\n";
+    }
+
+    # Any other !directive is ignored in a user option file, as
+    # my_load_defaults() does. In a test .cnf template or a .combinations
+    # file it is a mistake (e.g. a misspelled !include).
     elsif ( $line =~ /^\!/ ) {
+      die "$path:$.: unknown directive '$line'\n" unless $user_file;
       next;
     }
 
     # A '#' or ';' line before any group is a header/comment (e.g. "#MySQL
-    # option file"), as libmariadb treats it - not an option. In-group '#foo'
-    # pseudo-options (below) are unaffected.
+    # option file") - not an option. In-group '#foo' pseudo-options (below),
+    # used in test .cnf templates, are unaffected.
     elsif ( !$group_name && $line =~ /^\s*[#;]/ ) {
       next;
     }
@@ -361,7 +435,7 @@ sub new {
 	unless $group_name;
 
       #print "$option\n";
-      $self->insert($group_name, $option, undef);
+      $self->insert($group_name, $option, undef, $user_file);
     }
 
     # <option>=<value>
@@ -372,8 +446,9 @@ sub new {
       die "$path:$.: option '$option=$value' outside of any group\n"
 	unless $group_name;
 
+      $value= unquote_value($value) if $user_file;
       #print "$option=$value\n";
-      $self->insert($group_name, $option, $value);
+      $self->insert($group_name, $option, $value, $user_file);
     }
 
     # Comments
@@ -381,12 +456,23 @@ sub new {
       # Skip comment
       next;
     }
+    # In a user option file any line in a group is an option, as in
+    # my_load_defaults(): the name is the text before '=' (e.g. a
+    # multi-source s1.replicate-do-db, a key cache name, or even a malformed
+    # "key_buffer_size 1M", which only matters if its group is read)
+    elsif ( $user_file and $line =~ /^([^=\[][^=]*?)?\s*(?:=\s*(.*?))?\s*$/ ) {
+      my ($option, $value)= ($1 // '', $2);
+      die "$path:$.: option '$line' outside of any group\n"
+	unless $group_name;
+      $value= unquote_value($value) if defined $value;
+      $self->insert($group_name, $option, $value, $user_file);
+    }
     # Correctly process Replication Filter when they are defined
     # with connection name.
     elsif ( $line =~ /^([\w]+.[\w]+)\s*=\s*(.*)\s*/){
        my $option= $1;
        my $value= $2;
-       $self->insert($group_name, $option, $value);
+       $self->insert($group_name, $option, $value, $user_file);
     }
     else {
       die "$path:$.: unexpected line '$line'\n";
@@ -395,6 +481,71 @@ sub new {
   undef $F;			# Close the file
 
   return $self;
+}
+
+#
+# Remove the quotes around an option value and process its backslash
+# escapes, like my_load_defaults() in mysys/my_default.c
+#
+sub unquote_value
+{
+  my $value= shift;
+  $value= substr($value, 1, -1)
+    if length($value) > 1 and $value =~ /^(["'])/ and substr($value, -1) eq $1;
+  my %escape= (n => "\n", t => "\t", r => "\r", b => "\b", s => ' ',
+               '"' => '"', "'" => "'", '\\' => '\\');
+  $value =~ s/\\(.)/exists $escape{$1} ? $escape{$1} : "\\$1"/ge;
+  return $value;
+}
+
+#
+# Print a warning about an option file, through mtr_warning() if mtr is
+# running
+#
+sub warning
+{
+  my $msg= shift;
+  if (defined &main::mtr_warning)
+  {
+    main::mtr_warning($msg);
+  }
+  else
+  {
+    print STDERR "Warning: $msg\n";
+  }
+}
+
+#
+# Cut an unquoted '#' comment off the end of the line, like
+# remove_end_comment() in mysys/my_default.c
+#
+sub remove_end_comment
+{
+  my $line= shift;
+  my ($quote, $escape)= ('', 0);
+  for my $i (0 .. length($line) - 1)
+  {
+    my $c= substr($line, $i, 1);
+    if (($c eq "'" or $c eq '"') and !$escape)
+    {
+      if (!$quote)
+      {
+        $quote= $c;
+      }
+      elsif ($quote eq $c)
+      {
+        $quote= '';
+      }
+    }
+    if (!$quote and $c eq '#')
+    {
+      $line= substr($line, 0, $i);
+      last;
+    }
+    $escape= ($quote and $c eq '\\' and !$escape);
+  }
+  $line=~ s/\s+$//;
+  return $line;
 }
 
 #
@@ -422,9 +573,21 @@ sub insert {
     $if_not_exist= 1 if ($multipart_options{$tmp_option});
 
     # Add the option to the group
-    $group->insert($option, $value, $if_not_exist);
+    my $opt= $group->insert($option, $value, $if_not_exist);
+    push @{$self->{entries}}, [ $group_name, $opt, $self->{path} ]
+      if $self->{user_file};
   }
   return $group;
+}
+
+#
+# List of [ group name, My::Config::Option, file name ] of a user option file
+# in file order, also for the files it includes (empty for a test .cnf
+# template)
+#
+sub entries {
+  my ($self)= @_;
+  return @{$self->{entries}};
 }
 
 #
@@ -477,6 +640,17 @@ sub _group_insert {
 #
 sub append {
   my ($self, $from)= @_;
+
+  if ($self->{user_file}) {
+    # Keep the file order of the appended options
+    foreach my $entry ($from->entries()) {
+      $self->insert($entry->[0], $entry->[1]->name(), $entry->[1]->value(),
+                    1);
+      # The option comes from the included file
+      $self->{entries}->[-1]->[2]= $entry->[2];
+    }
+    return;
+  }
 
   foreach my $group ($from->groups()) {
     foreach my $option ($group->options()) {
