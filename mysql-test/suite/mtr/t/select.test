@@ -1,0 +1,157 @@
+# MDEV-30281 - selection of the tests of a child mariadb-test-run.pl:
+#   * --list-combinations and --combination-select (suite/mtr/misc.empty)
+#   * --suite with exclusions
+--source feat.inc
+
+--echo #### --list-combinations ####
+--exec $CHILD --list-combinations mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo #### --ps --list-combinations ####
+--exec $CHILD --ps --list-combinations mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # a test without combinations together with one that has them
+--exec $CHILD --list-combinations mtr.single mtr/misc.empty 2>&1 | grep -c "^mtr/misc.empty,"
+--exec $CHILD --list-combinations mtr.single mtr/misc.empty 2>&1 | grep -cx "Combinations for mtr.single: "
+--exec $CHILD --list-combinations mtr.single mtr/misc.empty 2>&1 | grep -c "^mtr[.]single," || true
+
+--echo # --comb, the short form of --combination
+--exec $CHILD --comb=--x --list-combinations mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo #### --combination-select ####
+
+--echo # --list-combinations of a test skipped by --skip-test
+--exec $CHILD --list-combinations --skip-test=empty mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # a forced combination is not affected
+--exec $CHILD --list-combinations -c 1 mtr/misc.empty,lcase2 > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM /Logging:[^\n]*\n//
+--source include/grep.inc
+
+--echo # second combination of every file
+--exec $CHILD --list-combinations --combination-select=2 mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # last combination of every file
+--exec $CHILD --lc -c -1 mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # last but two combination of every file: the first one of a file of three
+--exec $CHILD --list-combinations -c -3 mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # negative and out of range
+--exec $CHILD --list-combinations -c -4 mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM /for the 3 combinations [^\n]*/for the 3 combinations .../
+--source include/grep.inc
+
+--echo # a file with a combination whose options the test already has is left as is
+--exec $CHILD --list-combinations -c 3 --mysqld=--lower_case_table_names=1 mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# The order in which the combination sets are walked is not fixed, so the
+# combinations shown before the skip are cut
+--echo # out of range for one of the files: the test is skipped
+--exec $CHILD -c 4 mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM /misc[.]empty( '[^']*')? +\[/misc.empty [/ /for the 3 combinations [^\n]*/for the 3 combinations .../
+--source include/grep.inc
+
+--echo # out of range: --list-combinations shows the skip
+--exec $CHILD --list-combinations -c 4 mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM /for the 3 combinations [^\n]*/for the 3 combinations .../
+--source include/grep.inc
+
+--echo # with --combination
+--exec $CHILD -c 1 --combination=--x mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # zero
+--exec $CHILD -c 0 mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # not a number
+--exec $CHILD -c x mtr/misc.empty > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo #### --suite with negation ####
+
+--echo # everything is excluded
+--exec $CHILD --suite=main,!main > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # exclusion that matches no suite
+--exec $CHILD --do-test=no_such_test --suite=mtr,!no_such_suite > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# The default suite set depends on the build, so only show whether the two
+# suites are in it. The overlay suffix of "rpl-" does not prevent the match.
+--echo # exclusion from the default suite set
+--exec $CHILD --do-test=no_such_test --suite=!rpl > $TAIL_OUT 2>&1 || true
+--exec perl -ne 'print "main- ", (/[ ,]main-[,\n]/ ? "is" : "is not"), " there, rpl- ", (/[ ,]rpl-[,\n]/ ? "is" : "is not"), " there\n" if /^Using suites:/' $TAIL_OUT
+
+--echo #### --suite accumulation and precedence ####
+
+--echo # command line suites accumulate
+--exec $CHILD --do-test=no_such_test --suite=main-,rpl- --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # later exclusion trims the earlier list
+--exec $CHILD --do-test=no_such_test --suite=mtr,main --suite=!main > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # earlier exclusion applies to the later list
+--exec $CHILD --do-test=no_such_test --suite=!mtr --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # exclusion in the same list
+--exec $CHILD --do-test=no_such_test --suite=mtr,main,!main > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # exclusion of a suite with a slash in its name
+--exec $CHILD --do-test=no_such_test --suite=compat/oracle,compat/mssql,mtr,!compat/oracle > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # a test named on the command line is run also from an excluded suite
+--exec $CHILD --suite=!mtr --dry-run mtr.single 2>&1 | grep -E "^mtr[.]single|ERROR"
+
+--echo # exclusion of a suite that a wildcard brings in
+--exec $CHILD --dry-run "--suite=engines/*,!engines/iuds" 2>&1 | grep -oE "^engines/[a-z_]+|WARNING.*" | sort -u
+
+--echo # misspelled exclusion next to a wildcard
+--exec $CHILD --do-test=no_such_test "--suite=engines/*,!engines/iud" > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # every suite of a wildcard is excluded
+--exec $CHILD --do-test=no_such_test "--suite=engines/iud*,!engines/iuds" > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # the same next to another suite
+--exec $CHILD --do-test=no_such_test "--suite=mtr,engines/iud*,!engines/iuds" > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--remove_file $TAIL_OUT
+--exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child

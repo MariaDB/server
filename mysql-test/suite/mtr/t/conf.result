@@ -1,0 +1,194 @@
+#### suites of the [mtr] group ####
+# config file suites replace the default ones
+Using suites: main,mtr
+No tests to run...
+# command line exclusion trims the config file list
+Using suites: mtr
+No tests to run...
+# command line suites replace the config file ones
+Using suites: mtr
+No tests to run...
+# --user-args ignores the config file suites
+mtr is not there, main- is there
+# --stress ignores the config file suites
+stress.wrapper
+# --stress with a command line exclusion
+mysql-test-run: *** ERROR: --stress cannot be combined with a --suite=!NAME exclusion
+# --user-args keeps a command line exclusion
+mtr is not there, main- is not there
+# --user-args with a command line suite
+mysql-test-run: *** ERROR: --user-args cannot be combined with named suites or tests
+#### --combination-select and --combination of the [mtr] group ####
+# combination-select of the [mtr] group
+Combinations for mtr/misc.empty: lcase1,nm,trx_id
+mtr/misc.empty,lcase1,nm,trx_id
+# --combination replaces it
+Combinations for mtr/misc.empty: --x
+mtr/misc.empty,--x
+# combination of the [mtr] group
+Combinations for mtr/misc.empty: --x,--y
+mtr/misc.empty,--x
+mtr/misc.empty,--y
+# --combination is added to it
+Combinations for mtr/misc.empty: --x,--y,--z
+mtr/misc.empty,--x
+mtr/misc.empty,--y
+mtr/misc.empty,--z
+# --combination-select replaces it
+Combinations for mtr/misc.empty: lcase1,nm,trx_id
+mtr/misc.empty,lcase1,nm,trx_id
+# both in the [mtr] group
+mysql-test-run: *** ERROR: --combination-select cannot be used with --combination (both are in the [mtr] group)
+# wrong combination-select in the [mtr] group
+mysql-test-run: *** ERROR: --combination-select in the [mtr] group must be a non-zero integer, not 'x'
+#### --mtr-config-only ####
+# mtr-config-only=0 in the [mtr] group
+--suite=main,mtr
+# mtr-config-only with a wrong value in an included file
+mysql-test-run: *** ERROR: CONFDIR/mcox.cnf: mtr-config-only in [mtr] takes no value or 0/1/off/on/false/true, not 'maybe'
+# mtr-config-only with a wrong value
+mysql-test-run: *** ERROR: CONFDIR/mcox.cnf: mtr-config-only in [mtr] takes no value or 0/1/off/on/false/true, not 'maybe'
+# --mtr-config-only
+Using suites: main,mtr
+No tests to run...
+#### options from the [mtr] group of option files ####
+# --print-defaults: comments, quotes, repeated options, includes
+mysql-test-run: WARNING: World-writable config file 'CONFDIR/inc.d/w.cnf' is ignored
+--suite=mtr
+--mysqld=--one
+--mysqld=--two
+--mysqld=--hash=a#b
+--mysqld=--esc=a b\c\q
+--force
+--mysqld=--three
+--mysqld=--four
+--parallel=4
+# --defaults-group-suffix
+mysql-test-run: WARNING: World-writable config file 'CONFDIR/inc.d/w.cnf' is ignored
+--suite=mtr
+--mysqld=--one
+--mysqld=--two
+--mysqld=--hash=a#b
+--mysqld=--esc=a b\c\q
+--force
+--mysqld=--three
+--mysqld=--four
+--parallel=3
+--parallel=4
+# --no-defaults
+# the [mtr] options are used
+mysql-test-run: WARNING: World-writable config file 'CONFDIR/inc.d/w.cnf' is ignored
+Using suites: mtr
+No tests to run...
+# wrong option in the config file
+Invalid config file option "no-such-option" in the [mtr] group of CONFDIR/badopt.cnf
+# wrong option on the command line
+mysql-test-run: WARNING: World-writable config file 'CONFDIR/inc.d/w.cnf' is ignored
+Invalid command-line option "--no-such-option"
+# option without its value in the config file
+mysql-test-run: *** ERROR: CONFDIR/novalue.cnf: option 'suite' in the [mtr] group needs a value
+# option without its value followed by another option
+mysql-test-run: *** ERROR: CONFDIR/novalue2.cnf: option 'vardir' in the [mtr] group needs a value
+# '_' in an option name is '-'
+--tail-lines=5
+# option without its value, in another letter case
+mysql-test-run: *** ERROR: CONFDIR/novalue3.cnf: option 'vardir' in the [mtr] group needs a value
+# wrong value of an option in the config file
+Wrong value "two" of config file option "repeat" in the [mtr] group of CONFDIR/badvalue.cnf
+# value of an option that takes none
+Config file option "force" in the [mtr] group of CONFDIR/novaluebool.cnf takes no value
+# --defaults-extra-file with --defaults-file
+mysql-test-run: WARNING: --defaults-extra-file / $MTR_CONFIG_EXTRA is ignored with --defaults-file / $MTR_CONFIG
+Using suites: main,mtr
+No tests to run...
+# value of a negated option
+Config file option "noreorder" in the [mtr] group of CONFDIR/negated.cnf takes no value
+# option without its value in a group with a suffix
+mysql-test-run: *** ERROR: CONFDIR/novaluesfx.cnf: option 'vardir' in the [mtr.sfx] group needs a value
+# group suffix from the MARIADB_GROUP_SUFFIX variable
+mysql-test-run: *** ERROR: CONFDIR/novaluesfx.cnf: option 'vardir' in the [mtr.sfx] group needs a value
+# group suffix from the MYSQL_GROUP_SUFFIX variable
+mysql-test-run: *** ERROR: CONFDIR/novaluesfx.cnf: option 'vardir' in the [mtr.sfx] group needs a value
+# option file from the MTR_CONFIG variable
+Using suites: main,mtr
+No tests to run...
+# --defaults-file replaces it
+Using suites: mtr
+No tests to run...
+# missing file from the MTR_CONFIG_EXTRA variable
+mysql-test-run: *** ERROR: Config file 'CONFDIR/no_such_file.cnf' (--defaults-extra-file or $MTR_CONFIG_EXTRA): No such file or directory
+# --defaults-extra-file replaces it
+--suite=mtr
+# order of the files: MARIADB_HOME, the extra file, ~/.my.cnf
+suite=order1
+suite=order2
+suite=order3
+# line of dashes alone
+mysql-test-run: *** ERROR: CONFDIR/dashes.cnf: '--' in the [mtr] group is not an option name
+# option outside of any group
+mysql-test-run: *** ERROR: CONFDIR/nogroup.cnf:1: option 'force' outside of any group
+# option with a value outside of any group
+mysql-test-run: *** ERROR: CONFDIR/nogroup2.cnf:1: option 'parallel=2' outside of any group
+# line of the marker that mtr puts between the option file and the command line options
+mysql-test-run: *** ERROR: CONFDIR/marker.cnf: '_end_of_config___' in the [mtr] group is not an option name
+# POSIXLY_CORRECT is set (with an abbreviated option)
+Using suites: mtr
+No tests to run...
+# one-letter option name (C is --print-core, c is --combination-select)
+mysql-test-run: *** ERROR: CONFDIR/oneletter.cnf: one-letter option 'C' in the [mtr] group is not supported, use the long option name
+# option name with a dash in front
+Invalid config file option "-vardir" in the [mtr] group of CONFDIR/dash.cnf
+# -M joined with another one-letter option
+Invalid command-line option "-M": joined with other one-letter options, it must be the first one
+# an abbreviation is not taken for an option file option
+Invalid command-line option "--print"
+# wrong --parallel value
+mysql-test-run: *** ERROR: Invalid parallel value 'x', use 'auto' or a positive number
+# syntax error in an explicit file
+mysql-test-run: *** ERROR: CONFDIR/syntax.cnf:3: unexpected line '[client'
+# syntax error in the extra file
+mysql-test-run: *** ERROR: CONFDIR/syntax.cnf:3: unexpected line '[client'
+# explicit file that cannot be read: mtr stops (root reads it)
+ok
+# /dev/null as the extra file
+0
+# abbreviated --defaults-file
+mysql-test-run: *** ERROR: --defaults-file='CONFDIR/suites.cnf' was not read as an option file: give it on the command line with its full name
+# abbreviated --defaults-file with --mtr-config-only
+mysql-test-run: *** ERROR: --defaults-file='CONFDIR/suites.cnf' was not read as an option file: give it on the command line with its full name
+# defaults-file in the [mtr] group
+mysql-test-run: *** ERROR: CONFDIR/dfin.cnf: defaults-file in the [mtr] group is not read as an option file: give --defaults-file on the command line
+# missing extra file
+mysql-test-run: *** ERROR: Config file 'CONFDIR/no_such_file.cnf' (--defaults-extra-file or $MTR_CONFIG_EXTRA): No such file or directory
+# !includedir of a missing absolute directory
+mysql-test-run: *** ERROR: CONFDIR/absdir.cnf:3: cannot open includedir '/no/such/dir': No such file or directory
+# !includedir of a missing directory
+mysql-test-run: *** ERROR: CONFDIR/nodir.cnf:3: cannot open includedir 'no_such_dir' (nor 'CONFDIR/no_such_dir'): No such file or directory
+# explicit file that is a directory
+mysql-test-run: *** ERROR: Config file 'CONFDIR' (--defaults-file or $MTR_CONFIG) is a directory
+# missing explicit file
+mysql-test-run: *** ERROR: Config file 'CONFDIR/no_such_file.cnf' (--defaults-file or $MTR_CONFIG): No such file or directory
+# world-writable file
+mysql-test-run: WARNING: World-writable config file 'CONFDIR/badopt.cnf' is ignored
+# ~/.my.cnf with indented lines
+--suite=indented_ok
+# error in a file included by ~/.my.cnf names ~/.my.cnf
+mysql-test-run: WARNING: CONFDIR/home/nodir.cnf:3: cannot open includedir 'no_such_dir' (nor 'CONFDIR/home/no_such_dir'): No such file or directory; ignoring CONFDIR/home/.my.cnf
+No tests to run...
+# wrong mtr-config-only value in ~/.my.cnf is a warning
+mysql-test-run: WARNING: CONFDIR/home/mcox.cnf: mtr-config-only in [mtr] takes no value or 0/1/off/on/false/true, not 'maybe'; ignoring it
+No tests to run...
+# syntax error in ~/.my.cnf does not stop mtr
+mysql-test-run: WARNING: CONFDIR/home/.my.cnf:3: unexpected line '[client'; ignoring CONFDIR/home/.my.cnf
+No tests to run...
+# include cycle
+11 --force
+1 mysql-test-run: WARNING: skipping '!include cycle.cnf' directive as maximum include recursion level was reached in file CONFDIR/cycle.cnf at line 3
+# unknown directive in a test .cnf template
+CONFDIR/template.cnf:2: unknown directive '!inclde default_my.cnf'
+# !include without a name in a test .cnf template
+CONFDIR/template_noname.cnf:2: '!include' needs a name
+# missing include file in a test .cnf template
+CONFDIR/template_noinc.cnf:2: include file 'no_such_file.cnf' does not exist
+# include cycle in a test .cnf template
+CONFDIR/template_cycle.cnf:2: maximum include depth reached at '!include template_cycle.cnf'

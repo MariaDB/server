@@ -1,0 +1,107 @@
+#### --head-log / --tail-log (crash report) ####
+mtr/misc.crash                           [ fail ]
+Server [mysqld.1 - pid: PID, winpid: PID, exit: 256] crashed
+Server log from this test:
+----------SERVER LOG START-----------
+< snip N lines >
+Writing a core file...
+Core pattern: <...cut...>
+Kernel version: <...cut...>
+----------SERVER LOG END-------------
+# lines of the head part, with the start line and the marker
+17
+# lines of the tail part, with the marker and the end line
+17
+# a hint paragraph in the tail part and one at the end of the report
+2
+#### --head-log alone (crash report) ####
+mtr/misc.crash                           [ fail ]
+Server [mysqld.1 - pid: PID, winpid: PID, exit: 256] crashed
+Server log from this test:
+----------SERVER LOG START-----------
+< snip N lines >
+----------SERVER LOG END-------------
+# lines of the head part, with the start line and the marker
+7
+#### --omit-all (crash report) ####
+mtr/misc.crash                           [ fail ]
+Server [mysqld.1 - pid: PID, winpid: PID, exit: 256] crashed
+Server log from this test:
+----------SERVER LOG START-----------
+[ERROR] got signal 11 ;
+Writing a core file...
+Core pattern: <...cut...>
+Kernel version: <...cut...>
+----------SERVER LOG END-------------
+# no line of a hint paragraph
+0
+# the server version is kept
+1
+#### --tail-warnings (shutdown-warnings report) ####
+# --tail-warnings=0
+mtr/misc.warn                            [ fail ]
+***Warnings generated in error logs during shutdown after running tests: mtr/misc.warn
+< snip N lines >
+snip 29 lines
+# --tail-warnings=5
+mtr/misc.warn                            [ fail ]
+***Warnings generated in error logs during shutdown after running tests: mtr/misc.warn
+< snip N lines >
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+snip 24 lines
+# --tail-warnings=-1
+mtr/misc.warn                            [ fail ]
+***Warnings generated in error logs during shutdown after running tests: mtr/misc.warn
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+# --head-warnings=2
+mtr/misc.warn                            [ fail ]
+***Warnings generated in error logs during shutdown after running tests: mtr/misc.warn
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+< snip N lines >
+snip 27 lines
+# --head=2 (the head-* options; the tail-* ones are 0, also one given before it)
+mtr/misc.warn                            [ fail ]
+***Warnings generated in error logs during shutdown after running tests: mtr/misc.warn
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+< snip N lines >
+snip 27 lines
+# --tail=1 (the tail-* options; the head-* ones are 0, also one given before it)
+mtr/misc.warn                            [ fail ]
+***Warnings generated in error logs during shutdown after running tests: mtr/misc.warn
+< snip N lines >
+[Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
+snip 28 lines
