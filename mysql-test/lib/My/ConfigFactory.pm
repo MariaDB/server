@@ -56,13 +56,6 @@ sub get_basedir {
   return $basedir;
 }
 
-sub get_testdir {
-  my ($self, $group)= @_;
-  my $testdir= $group->if_exist('testdir') ||
-    $self->{ARGS}->{testdir};
-  return $testdir;
-}
-
 # Retrive build directory (which is different from basedir in out-of-source build)
 sub get_bindir {
   if (defined $ENV{MTR_BINDIR})
@@ -124,14 +117,7 @@ sub fix_server_id {
   my ($self, $config, $group_name, $group)= @_;
 #define in the order that mysqlds are listed in my.cnf 
 
-  my $server_id= $group->if_exist('server-id');
-  if (defined $server_id){
-    if (!is_unique($config, 'server-id', $server_id)) {
-      croak "The server-id($server_id) for '$group_name' is not unique";
-    }
-    return $server_id;
-  }
-
+  my $server_id;
   do {
     $server_id= $self->{SERVER_ID}++;
   } while(!is_unique($config, 'server-id', $server_id));
