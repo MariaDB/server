@@ -20,7 +20,11 @@
 # and of the options of the [mtr] group, print-core among them
 --let $CHILD_NOCORE= perl $MYSQL_TEST_DIR/mariadb-test-run.pl --vardir=$MYSQLTEST_VARDIR/tmp/tail_child --force --max-test-fail=0
 --let $CHILD_CMD= $CHILD_NOCORE --print-core=no
---let $CHILD= $CHILD_ENV HOME="$HOME" $CHILD_CMD
+# $CHILD_CONF is for the cases that read option files; all the other ones use
+# $CHILD, which reads none, so the result does not depend on the [mtr] options
+# of the host
+--let $CHILD_CONF= $CHILD_ENV HOME="$HOME" $CHILD_CMD
+--let $CHILD= $CHILD_CONF --no-defaults
 --let $TAIL_OUT= $MYSQLTEST_VARDIR/tmp/tail_out.txt
 # scratch files of the tests
 --let $CONF_DIR= $MYSQLTEST_VARDIR/tmp/mtrconf

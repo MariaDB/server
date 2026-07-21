@@ -48,64 +48,64 @@ EOF
 --let $GDB_NORM= /'[^']*sql.mariadbd'/'MARIADBD'/ /backtrace of [[:graph:]]*sql.mariadbd/backtrace of MARIADBD/ /coredump [[:graph:]]*/coredump CORE/
 
 --echo # --print-core=custom:<code> runs the given gdb commands
---exec $CHILD_GDB $CHILD_CMD "--print-core=custom:thread apply all bt" mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB $CHILD_CMD --no-defaults "--print-core=custom:thread apply all bt" mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex $GDB_NORM
 --exec grep -E "$GDB_LINES" $TAIL_OUT
 
 --echo # --print-core without a value is 'short', and the test name stays one
---exec $CHILD_GDB $CHILD_CMD --print-core mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB $CHILD_CMD --no-defaults --print-core mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex $GDB_NORM
 --exec grep -E "misc.core +[[]|$GDB_LINES" $TAIL_OUT
 
 --echo # -C without a value
---exec $CHILD_GDB $CHILD_CMD -C mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB $CHILD_CMD --no-defaults -C mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex $GDB_NORM
 --exec grep -E "misc.core +[[]|$GDB_LINES" $TAIL_OUT
 
 --echo # no --print-core: the format is 'medium', or the one of MTR_PRINT_CORE
---exec $CHILD_GDB $CHILD_NOCORE mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB $CHILD_NOCORE --no-defaults mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex $GDB_NORM
 --exec grep -E "$GDB_LINES" $TAIL_OUT
---exec $CHILD_GDB MTR_PRINT_CORE="custom:info threads" $CHILD_NOCORE mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB MTR_PRINT_CORE="custom:info threads" $CHILD_NOCORE --no-defaults mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex $GDB_NORM
 --exec grep -E "$GDB_LINES" $TAIL_OUT
 
 --echo # --print-core with the format as the next argument
---exec $CHILD_GDB $CHILD_CMD --print-core detailed mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB $CHILD_CMD --no-defaults --print-core detailed mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex $GDB_NORM
 --exec grep -E "misc.core +[[]|$GDB_LINES" $TAIL_OUT
 
 --echo # custom without gdb commands (as --print-core=custom and as --print-core custom), and with a print method that is not gdb
---exec $CHILD_GDB $CHILD_CMD --print-core=custom --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB $CHILD_CMD --no-defaults --print-core=custom --do-test=no_such_test > $TAIL_OUT 2>&1 || true
 --exec grep -o "ERROR: --print-core.*" $TAIL_OUT
---exec $CHILD_GDB $CHILD_CMD --print-core custom --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB $CHILD_CMD --no-defaults --print-core custom --do-test=no_such_test > $TAIL_OUT 2>&1 || true
 --exec grep -o "ERROR: --print-core.*" $TAIL_OUT
---exec $CHILD_GDB $CHILD_CMD "--print-core=custom:bt" --print-method=lldb --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB $CHILD_CMD --no-defaults "--print-core=custom:bt" --print-method=lldb --do-test=no_such_test > $TAIL_OUT 2>&1 || true
 --exec grep -o "ERROR: --print-core.*" $TAIL_OUT
 
 --echo # gdb does not tell the binary of the core
---exec $CHILD_GDB FAKE_GDB_BINARY= $CHILD_CMD --print-core=short --print-method=gdb mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB FAKE_GDB_BINARY= $CHILD_CMD --no-defaults --print-core=short --print-method=gdb mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex /binary generated [[:graph:]]*/binary generated CORE/
 --exec grep -E "found 'core'|gdb cannot tell|Core was generated|no stack trace" $TAIL_OUT
---exec $CHILD_GDB FAKE_GDB_NOCORE=1 $CHILD_CMD --print-core=short --print-method=gdb mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB FAKE_GDB_NOCORE=1 $CHILD_CMD --no-defaults --print-core=short --print-method=gdb mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex /binary generated [[:graph:]]*/binary generated CORE/
 --exec grep -E "found 'core'|gdb cannot tell|gdb failed|gdb \(fake\)|no stack trace" $TAIL_OUT
 
 --echo # a wrong MTR_PRINT_CORE value is ignored with a warning
---exec $CHILD_ENV MTR_PRINT_CORE=bogus $CHILD_NOCORE --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--exec $CHILD_ENV MTR_PRINT_CORE=bogus $CHILD_NOCORE --no-defaults --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
 --exec grep -o "WARNING: MTR_PRINT_CORE.*" $TAIL_OUT
---exec $CHILD_ENV MTR_PRINT_CORE=custom $CHILD_NOCORE --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--exec $CHILD_ENV MTR_PRINT_CORE=custom $CHILD_NOCORE --no-defaults --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
 --exec grep -oE "(WARNING|ERROR): (MTR_PRINT_CORE|--print-core).*" $TAIL_OUT
---exec $CHILD_ENV MTR_PRINT_CORE=custom:bt $CHILD_NOCORE --print-method=lldb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--exec $CHILD_ENV MTR_PRINT_CORE=custom:bt $CHILD_NOCORE --no-defaults --print-method=lldb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
 --exec grep -o "WARNING: MTR_PRINT_CORE.*" $TAIL_OUT
 
 --echo # an empty MTR_PRINT_CORE is the same as none
---exec $CHILD_ENV MTR_PRINT_CORE= $CHILD_NOCORE --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--exec $CHILD_ENV MTR_PRINT_CORE= $CHILD_NOCORE --no-defaults --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
 --exec grep -oE "WARNING: MTR_PRINT_CORE.*|No tests to run.*" $TAIL_OUT
 
 --echo # gdb fails: its output and the reason are shown
 # With print method 'auto' the other debuggers would be tried on the core
---exec $CHILD_GDB FAKE_GDB_FAIL=1 $CHILD_CMD --print-core=short --print-method=gdb mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB FAKE_GDB_FAIL=1 $CHILD_CMD --no-defaults --print-core=short --print-method=gdb mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex $GDB_NORM
 --exec grep -E "$GDB_LINES" $TAIL_OUT
 
@@ -137,12 +137,12 @@ EOF
 --exec chmod +x $CONF_DIR/bin8/lldb $CONF_DIR/bin8/dbx
 
 --echo # gdb fails with print method 'auto': lldb is tried and gets no input
---exec $CHILD_GDB FAKE_GDB_FAIL=1 PATH="$CONF_DIR/bin8:$CONF_DIR/bin6:$PATH" $CHILD_CMD --print-core=short mtr/misc.core < /dev/zero > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB FAKE_GDB_FAIL=1 PATH="$CONF_DIR/bin8:$CONF_DIR/bin6:$PATH" $CHILD_CMD --no-defaults --print-core=short mtr/misc.core < /dev/zero > $TAIL_OUT 2>&1 || true
 --replace_regex $GDB_NORM
 --exec grep -E "$GDB_LINES|Trying '|lldb failed|lldb \(fake\)" $TAIL_OUT
 
 --echo # lldb is not found
---exec $CHILD_GDB FAKE_GDB_FAIL=1 FAKE_LLDB_NOT_FOUND=1 PATH="$CONF_DIR/bin8:$CONF_DIR/bin6:$PATH" $CHILD_CMD --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB FAKE_GDB_FAIL=1 FAKE_LLDB_NOT_FOUND=1 PATH="$CONF_DIR/bin8:$CONF_DIR/bin6:$PATH" $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex $GDB_NORM
 --exec grep -E "Trying 'lldb'|lldb failed|lldb not found|no stack trace" $TAIL_OUT
 
@@ -192,29 +192,29 @@ EOF
 --let $SERVER_NORM= /'[^']*.mariadbd'/'SERVER'/
 
 --echo # the path in the core is truncated: the server mtr ran is taken
---exec $CHILD_GDB MTR_BINDIR="$LONG_BINDIR" FAKE_GDB_BINARY="$TRUNCATED" $CHILD_CMD --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB MTR_BINDIR="$LONG_BINDIR" FAKE_GDB_BINARY="$TRUNCATED" $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex /[^[:space:]']*l{80}[^[:space:]']*/LONG_MARIADBD/
 --exec grep -E "$BIN_LINES" $TAIL_OUT
 
 --echo # the server path starts with the truncated path of another binary: the full path in the core is taken
---exec $CHILD_GDB MTR_BINDIR="$LONG_BINDIR" FAKE_GDB_BINARY="$TRUNCATED" CORE_TRUNCATED="$TRUNCATED" CORE_BINARY="$LONGER_BINARY" $CHILD_CMD --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB MTR_BINDIR="$LONG_BINDIR" FAKE_GDB_BINARY="$TRUNCATED" CORE_TRUNCATED="$TRUNCATED" CORE_BINARY="$LONGER_BINARY" $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex /[^[:space:]']*l{90}/LONGER_DIR/
 --exec grep -E "$BIN_LINES" $TAIL_OUT
 
 # 'strings' fails after its output here, which is not reported as the path
 # is found
 --echo # the truncated path of another binary: its full path is found in the core
---exec $CHILD_GDB FAKE_GDB_BINARY="$OTHER_PATH" CORE_TRUNCATED="$OTHER_PATH" CORE_BINARY="$OTHER_BINARY" FAKE_STRINGS_FAIL=late $CHILD_CMD --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB FAKE_GDB_BINARY="$OTHER_PATH" CORE_TRUNCATED="$OTHER_PATH" CORE_BINARY="$OTHER_BINARY" FAKE_STRINGS_FAIL=late $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex /[^[:space:]']*o{80}/OTHER_DIR/
 --exec grep -E "$BIN_LINES" $TAIL_OUT
 
 --echo # no file in the core starts with the truncated path: the server mtr ran is the last resort
---exec $CHILD_GDB FAKE_GDB_BINARY="$NO_PATH" CORE_TRUNCATED="$NO_PATH" $CHILD_CMD --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB FAKE_GDB_BINARY="$NO_PATH" CORE_TRUNCATED="$NO_PATH" $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex $SERVER_NORM
 --exec grep -E "generated by|^strings |'strings'" $TAIL_OUT
 
 --echo # 'strings' fails: it is reported, and the server mtr ran is the last resort
---exec $CHILD_GDB FAKE_GDB_BINARY="$NO_PATH" FAKE_STRINGS_FAIL=early $CHILD_CMD --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
+--exec $CHILD_GDB FAKE_GDB_BINARY="$NO_PATH" FAKE_STRINGS_FAIL=early $CHILD_CMD --no-defaults --print-core=short mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex $SERVER_NORM
 --exec grep -E "generated by|^strings |'strings'" $TAIL_OUT
 
@@ -236,7 +236,7 @@ EOF
 --exec chmod +x $CONF_DIR/bin7/gzip $CONF_DIR/bin7/bootstrap
 
 --echo # a core of the bootstrap that cannot be compressed
---exec $CHILD_ENV PATH="$CONF_DIR/bin7:$PATH" MYSQLD_BOOTSTRAP=$CONF_DIR/bin7/bootstrap $CHILD_CMD --suite=mtr --do-test=single > $TAIL_OUT 2>&1 || true
+--exec $CHILD_ENV PATH="$CONF_DIR/bin7:$PATH" MYSQLD_BOOTSTRAP=$CONF_DIR/bin7/bootstrap $CHILD_CMD --no-defaults --suite=mtr --do-test=single > $TAIL_OUT 2>&1 || true
 --replace_regex /[^ ]*tail_child/VARDIR/
 --exec grep -E "found 'core'|gzip failed|Compressed file|Error executing|Could not print the bootstrap core" $TAIL_OUT
 --file_exists $MYSQLTEST_VARDIR/tmp/tail_child/install.db/core
