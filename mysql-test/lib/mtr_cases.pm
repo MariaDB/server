@@ -413,6 +413,20 @@ sub collect_suite_name($$)
         m@^.*/(?:mysql-test/suite|$plugin_suitedir_regex)/(.*)$@o or confess $_;
         push @{$suites{$1}}, $_;
       }
+      # A suite excluded with "!NAME" may be among those of a wildcard. A
+      # name without one is left alone: it may be the suite of a test that
+      # is named on the command line, which an exclusion does not affect.
+      if ($suitename =~ /[*?\[]/)
+      {
+        my @excluded= grep { $::opt_suite_exclude{$_} } keys %suites;
+        for (@excluded)
+        {
+          delete $suites{$_};
+          $::opt_suite_exclude{$_}= 2;
+        }
+        if (%suites)      { $::suite_wildcard_kept++; }
+        elsif (@excluded) { $::suite_wildcard_emptied++; }
+      }
     }
   } else {
     $suites{$suitename} = [ $::glob_mysql_test_dir . "/main",
