@@ -221,7 +221,13 @@ my @DEFAULT_SUITES= qw(
     period-
     sysschema-
   );
-my $opt_suites;
+my @opt_suites;
+# The suites excluded with "!NAME", for those that a wildcard name brings in.
+# The value is 2 for an exclusion that excluded a suite.
+our %opt_suite_exclude;
+# Set by collect_suite_name(): the number of the wildcard names with a suite
+# left, and of those that had suites which all got excluded
+our ($suite_wildcard_kept, $suite_wildcard_emptied)= (0, 0);
 
 our $opt_verbose= 0;  # Verbose output, enable with --verbose
 our $exe_patch;
@@ -366,6 +372,14 @@ $| = 1; # Automatically flush STDOUT
 
 main();
 
+# An exclusion that excluded no suite is most likely a typo
+sub warn_unused_suite_exclusions
+{
+  mtr_warning("Suite exclusion !$_ (from --suite or [mtr] suite=) does ".
+              "not exclude any suite")
+    for sort grep { $opt_suite_exclude{$_} == 1 } keys %opt_suite_exclude;
+}
+
 sub main {
   $ENV{MTR_PERL}= mixed_path($^X);
 
@@ -412,13 +426,46 @@ sub main {
   check_debug_support();
   environment_setup();
 
-  if (!$opt_suites) {
-    $opt_suites= join ',', collect_default_suites(@DEFAULT_SUITES);
+  # Resolve the suite list. A "!NAME" entry excludes NAME; if only exclusions
+  # are given, they apply to the default suite set. @opt_suites holds the
+  # command line names or, if the command line named no suite to run, the
+  # [mtr] config file ones followed by the command line "!" names (see
+  # command_line_setup).
+  my ($suites, $suite_wildcard, $suite_plain);
+  {
+    my @names;
+    for my $s (@opt_suites) {
+      if ($s =~ /^!(.+)/) { $opt_suite_exclude{(split /-/, $1)[0]}= 1; }
+      else                { push @names, $s; }
+    }
+    @names= collect_default_suites(@DEFAULT_SUITES) unless @names;
+    for (@names)
+    {
+      my $name= (split /-/, $_)[0];
+      $opt_suite_exclude{$name}= 2 if $opt_suite_exclude{$name};
+    }
+    # A name with a wildcard (engines/*) is expanded later, in
+    # collect_suite_name(), which drops the excluded suites: what it matches
+    # is not known here
+    $suite_wildcard= grep { /[*?\[]/ } @names;
+    warn_unused_suite_exclusions() unless $suite_wildcard;
+    @names= grep { !$opt_suite_exclude{(split /-/, $_)[0]} } @names;
+    mtr_error("All suites are excluded (by --suite or [mtr] suite=)")
+      unless @names;
+    $suite_plain= grep { !/[*?\[]/ } @names;
+    $suites= join ',', @names;
   }
-  mtr_report("Using suites: $opt_suites") unless @opt_cases;
+  mtr_report("Using suites: $suites") unless @opt_cases;
 
   mtr_report("Collecting tests...");
-  my $tests= collect_test_cases($opt_reorder, $opt_suites, \@opt_cases, \@opt_skip_test_list);
+  my $tests= collect_test_cases($opt_reorder, $suites, \@opt_cases, \@opt_skip_test_list);
+  if ($suite_wildcard)
+  {
+    warn_unused_suite_exclusions();
+    mtr_error("All suites are excluded (by --suite or [mtr] suite=)")
+      if $suite_wildcard_emptied and not $suite_wildcard_kept and
+         not $suite_plain and not @opt_cases;
+  }
   if (@$tests == 0) {
     mtr_report("No tests to run...");
     exit 0;
@@ -1429,6 +1476,7 @@ sub command_line_setup {
   my $opt_comment;
   my $opt_usage;
   my $opt_list_options;
+  my @config_suites;
 
   # Read the command line options
   # Note: Keep list in sync with usage at end of this file
@@ -1461,7 +1509,15 @@ sub command_line_setup {
              # Control what test suites or cases to run
              'force+'                   => \$opt_force,
              'skip-not-found'           => \$opt_skip_not_found,
-             'suite|suites=s'           => \$opt_suites,
+             # Suites accumulate, separately for the [mtr] config file and
+             # the command line. GetOptions shifts the arguments off @ARGV as
+             # it parses them, so the marker is still in @ARGV while the
+             # config options are parsed.
+             'suite|suites=s'           => sub {
+               my $suites= (grep { $_ eq "---end-of-config---" } @ARGV) ?
+                           \@config_suites : \@opt_suites;
+               push @$suites, split(/,/, $_[1]);
+             },
              'skip-rpl'                 => \&collect_option,
              'skip-test=s'              => \&collect_option,
              'do-test=s'                => \&collect_option,
@@ -1650,6 +1706,11 @@ sub command_line_setup {
     mtr_error("--$option='$value' was not read as an option file: give it",
               "on the command line with its full name");
   }
+  # Suites named on the command line replace the config file ones; command
+  # line "!NAME" exclusions alone are added to them.
+  my @cmdline_suites= @opt_suites;
+  my $cmdline_suites= grep { !/^!/ } @opt_suites;
+  @opt_suites= (@config_suites, @opt_suites) unless $cmdline_suites;
   usage("") if $opt_usage;
   list_options(\%options) if $opt_list_options;
 
@@ -2097,7 +2158,9 @@ sub command_line_setup {
     mtr_error("--user-args only valid with --start options")
       unless $start_only;
     mtr_error("--user-args cannot be combined with named suites or tests")
-      if $opt_suites || @opt_cases;
+      if $cmdline_suites || @opt_cases;
+    # No suite was named on the command line: ignore the config file ones
+    @opt_suites= @cmdline_suites;
   }
 
   # --------------------------------------------------------------------------
@@ -2118,8 +2181,11 @@ sub command_line_setup {
     $opt_stress=~ s/,/ /g;
     $opt_user_args= 1;
     mtr_error("--stress cannot be combined with named ordinary suites or tests")
-      if $opt_suites || @opt_cases;
-    $opt_suites="stress";
+      if $cmdline_suites || @opt_cases;
+    # The stress suite replaces the suite list, so an exclusion would be lost
+    mtr_error("--stress cannot be combined with a --suite=!NAME exclusion")
+      if @cmdline_suites;
+    @opt_suites= ("stress");
     @opt_cases= ("wrapper");
     $ENV{MST_OPTIONS}= $opt_stress;
   }
@@ -6483,7 +6549,12 @@ Options to control what test suites or cases to run
                         prefix may be suite.testname or just testname
   suite[s]=NAME1,..,NAMEN
                         Collect tests in suites from the comma separated
-                        list of suite names.
+                        list of suite names. A name prefixed with '!' is
+                        excluded. Names accumulate within the command line
+                        and within the [mtr] config file; suites named on the
+                        command line replace the config file ones. '!'-names
+                        alone trim the config file suites if there are any,
+                        the default set otherwise.
                         The default is: "@DEFAULT_SUITES"
   skip-rpl              Skip the replication test cases.
   big-test              Also run tests marked as "big". Repeat this option
