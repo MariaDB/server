@@ -324,6 +324,39 @@ sub combinations_from_file($$)
   @combs;
 }
 
+#
+# --combination-select=N: keep only the Nth combination of a combination set.
+# A set is what one .combinations file gives to a test, joined with the
+# combinations of its overlay counterpart, so the selection is done here and
+# not when a file is read. N is 1-based, a negative N counts from the end (-1
+# is the last). Only the available combinations are counted: those skipped by
+# a suite.pm are not in the set. A set of one combination has nothing to
+# select from and is left as is. If N is out of range for a set, the test is
+# skipped.
+#
+sub select_combination
+{
+  my ($tinfo, $test_combs, @combs)= @_;
+  return @combs
+    unless defined $::opt_comb_sel and @combs > 1;
+  # A combination forced with test,combination or one whose options the
+  # test already has (from its .opt, suite.opt or --mysqld) is chosen by
+  # make_combinations(); leave the set to it
+  return @combs
+    if grep { $test_combs->{$_->{name}} or
+              (@{$_->{comb_opt}} and
+               My::Options::is_subset($tinfo->{master_opt}, $_->{comb_opt}) and
+               My::Options::is_subset($tinfo->{slave_opt}, $_->{comb_opt})) }
+            @combs;
+  my $n= $::opt_comb_sel;
+  my $i= $n > 0 ? $n - 1 : $n;
+  return ({ skip => "--combination-select=$n is out of range for the ".
+                    scalar(@combs)." combinations ".
+                    join(',', map { $_->{name} } @combs) })
+    if $i >= @combs or $i < -@combs;
+  return ($combs[$i]);
+}
+
 our %disabled;
 our %disabled_wildcards;
 sub parse_disabled {
@@ -909,7 +942,11 @@ sub collect_one_test_case {
   my @cases = ($tinfo);
   for my $comb ($suite->{combinations}, @{$file_combinations{$filename}})
   {
-    @cases = map make_combinations($_, \%test_combs, @{$comb}), @cases;
+    # The selection is done for each case: a combination of an earlier set
+    # may have given it the options of one of this set
+    @cases = map make_combinations($_, \%test_combs,
+                                   select_combination($_, \%test_combs,
+                                                      @{$comb})), @cases;
   }
   my @no_combs = grep { $test_combs{$_} == 1 } keys %test_combs;
   if (@no_combs) {

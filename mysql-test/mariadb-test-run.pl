@@ -243,6 +243,7 @@ our $opt_big_test= 0;
 our $opt_staging_run= 0;
 
 our @opt_combinations;
+our $opt_comb_sel;
 
 our @opt_extra_mysqld_opt;
 our @opt_mysqld_envs;
@@ -1477,6 +1478,8 @@ sub command_line_setup {
   my $opt_usage;
   my $opt_list_options;
   my @config_suites;
+  my @config_combinations;
+  my $config_comb_sel;
 
   # Read the command line options
   # Note: Keep list in sync with usage at end of this file
@@ -1523,7 +1526,23 @@ sub command_line_setup {
              'do-test=s'                => \&collect_option,
              'start-from=s'             => \&collect_option,
              'big-test+'                => \$opt_big_test,
-	     'combination=s'            => \@opt_combinations,
+	     # 'comb' keeps the abbreviation of --combination working, which
+	     # combination-select would make ambiguous
+	     # The ones of the [mtr] config file are kept apart: the command
+	     # line ones are added to them, but a command line
+	     # --combination-select replaces them, see below
+	     'combination|comb=s'       => sub {
+	       my $combs= (grep { $_ eq "---end-of-config---" } @ARGV) ?
+	                  \@config_combinations : \@opt_combinations;
+	       push @$combs, $_[1];
+	     },
+	     # -c does not clash with -C (--print-core): with bundling a
+	     # one-letter option is case-sensitive
+	     'combination-select|c=s'   => sub {
+	       my $sel= (grep { $_ eq "---end-of-config---" } @ARGV) ?
+	                \$config_comb_sel : \$opt_comb_sel;
+	       $$sel= $_[1];
+	     },
              'experimental=s'           => \@opt_experimentals,
              'staging-run'              => \$opt_staging_run,
 
@@ -1713,6 +1732,34 @@ sub command_line_setup {
   @opt_suites= (@config_suites, @opt_suites) unless $cmdline_suites;
   usage("") if $opt_usage;
   list_options(\%options) if $opt_list_options;
+
+  # --combination-select cannot be used with --combination, so one of them on
+  # the command line replaces both of the [mtr] config file. Only the
+  # --combination options of the two sources are joined.
+  my $comb_in_config;
+  if (defined $opt_comb_sel)
+  {
+  }
+  elsif (@opt_combinations)
+  {
+    unshift @opt_combinations, @config_combinations;
+  }
+  else
+  {
+    $opt_comb_sel= $config_comb_sel;
+    @opt_combinations= @config_combinations;
+    $comb_in_config= 1;
+  }
+  # Validate --combination-select here, so a bad value is rejected even when
+  # the selected test(s) have no combinations. The range is checked per test
+  # in mtr_cases::select_combination().
+  mtr_error("--combination-select". ($comb_in_config ?
+            " in the [mtr] group" : ""). " must be a non-zero integer, not ".
+            "'$opt_comb_sel'")
+    if defined $opt_comb_sel and $opt_comb_sel !~ /^-?[1-9][0-9]*$/;
+  mtr_error("--combination-select cannot be used with --combination".
+            ($comb_in_config ? " (both are in the [mtr] group)" : ""))
+    if defined $opt_comb_sel and @opt_combinations;
 
   # --------------------------------------------------------------------------
   # Setup verbosity
@@ -6507,8 +6554,21 @@ Options to control what engine/variation to run:
   print-defaults        Print the options read from the option files and exit
   mtr-config-only, M    Do not pass --defaults-file / --defaults-extra-file on
                         as the config template options
-  combination=<opt>     Use at least twice to run tests with specified
-                        options to mysqld
+  combination=OPTIONS   Extra mysqld options making up one test combination.
+  comb=OPTIONS          Repeat it (two or more times) to run every test once
+                        per combination. When given, it applies to all tests
+                        and their .combinations files are ignored.
+  combination-select=N  Run only the Nth of the available combinations from
+  c=N                   each .combinations file, counting [] sections in
+                        file order (1-based). A negative N counts from the
+                        end, -1 being the last. A file with one combination
+                        is not affected, and neither is a file with a
+                        combination forced as test,combination or whose
+                        options the test already has (from its .opt file,
+                        suite.opt or --mysqld). A test is skipped if N is
+                        out of range for one of its files. Not allowed
+                        with --combination: given on the command line, one
+                        replaces the other of the [mtr] group.
   dry-run               Don't run any tests, print the list of tests
                         that were selected for execution
 
