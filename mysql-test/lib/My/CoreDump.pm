@@ -313,6 +313,17 @@ sub _gdb_format($) {
 }
 
 
+# Print the stack trace a debugger gave, under its banner unless the hints
+# are left out (--omit-hints). Returns true, as the print methods do when
+# they have printed a stack trace.
+sub _print_trace
+{
+  my ($banner, $output)= @_;
+  resfile_print(($::opt_omit_hints ? '' : $banner). $output. "\n");
+  return 1;
+}
+
+
 # Show why the debugger, or another program run for a core, failed: how it
 # ended (its wait status $status) and its output, if any is given, where it
 # prints the error
@@ -391,10 +402,9 @@ sub _gdb {
       "The following stack traces are from all threads (so the failing one is\n".
       "duplicated).\n"
   );
-  resfile_print "Output from gdb follows.".
+  return _print_trace("Output from gdb follows.".
     ($banner{$config{print_core}} ? " $banner{$config{print_core}}" : "\n").
-    "--------------------------\n". $gdb_output. "\n";
-  return 1;
+    "--------------------------\n", $gdb_output);
 }
 
 
@@ -432,12 +442,11 @@ sub _dbx {
   return if $? >> 8;
   return unless $dbx_output;
 
-  resfile_print <<EOF .  $dbx_output . "\n";
+  return _print_trace(<<EOF, $dbx_output);
 Output from dbx follows. Stack trace is printed for all threads in order,
 above this you should see info about which thread was the failing one.
 ----------------------------
 EOF
-  return 1;
 }
 
 
@@ -525,12 +534,11 @@ sub _cdb {
   $cdb_output=~ s/^Child\-SP          RetAddr           Call Site//gm;
   $cdb_output=~ s/\+0x([0-9a-fA-F]+)//gm;
   
-  resfile_print <<EOF . $cdb_output . "\n";
+  return _print_trace(<<EOF, $cdb_output);
 Output from cdb follows. Faulting thread is printed twice,with and without function parameters
 Search for STACK_TEXT to see the stack trace of 
 the faulting thread. Callstacks of other threads are printed after it.
 EOF
-  return 1;
 }
 
 
@@ -570,13 +578,12 @@ sub _lldb
   }
   return unless $lldb_output;
 
-  resfile_print <<EOF . $lldb_output . "\n";
+  return _print_trace(<<EOF, $lldb_output);
 Output from lldb follows. The first stack trace is from the failing thread.
 The following stack traces are from all threads (so the failing one is
 duplicated).
 --------------------------
 EOF
-  return 1;
 }
 
 
