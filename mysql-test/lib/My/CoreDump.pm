@@ -315,9 +315,13 @@ sub _gdb {
       "The following stack traces are from all threads (so the failing one is\n".
       "duplicated).\n"
   );
-  resfile_print "Output from gdb follows.".
-    ($banner{$config{print_core}} ? " $banner{$config{print_core}}" : "\n").
-    "--------------------------\n". $gdb_output. "\n";
+  unless ($::opt_omit_hints) {
+    resfile_print "Output from gdb follows.".
+      ($banner{$config{print_core}} ? " $banner{$config{print_core}}" : "\n").
+      "--------------------------\n". $gdb_output. "\n";
+  } else {
+    resfile_print $gdb_output . "\n";
+  }
   return 1;
 }
 
@@ -485,12 +489,16 @@ sub _lldb
   return if $?;
   return unless $lldb_output;
 
-  resfile_print <<EOF . $lldb_output . "\n";
+  unless ($::opt_omit_hints) {
+    resfile_print <<EOF . $lldb_output . "\n";
 Output from lldb follows. The first stack trace is from the failing thread.
 The following stack traces are from all threads (so the failing one is
 duplicated).
 --------------------------
 EOF
+  } else {
+    resfile_print $lldb_output . "\n";
+  }
   return 1;
 }
 
