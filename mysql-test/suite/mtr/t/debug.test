@@ -1,0 +1,66 @@
+# MDEV-30281 - debugging options of a child mariadb-test-run.pl:
+#   * --tail-lines on the result of a failed test (suite/mtr/misc.tail)
+#   * --exec-<debugger> and where mysqltest puts MYSQLTEST_EXEC_WRAP
+--source feat.inc
+
+# misc.tail has a result file, so mysqltest shows the last lines of the
+# result of the failed test; the last of them is the query that failed
+--echo #### --tail-lines (result of a failed test) ####
+
+--echo # --tail=2 sets it too
+--exec $CHILD --tail=2 mtr/misc.tail > $TAIL_OUT 2>&1 || true
+--exec sed -n "/just before the failure was/,/^select . from no_such/p" $TAIL_OUT
+
+--echo # --head=2 sets it to 0: the result is not shown
+--exec $CHILD --head=2 mtr/misc.tail > $TAIL_OUT 2>&1 || true
+--exec grep -c "just before the failure was" $TAIL_OUT || true
+--echo # the test was run
+--exec grep -c "misc.tail  *[[] fail " $TAIL_OUT || true
+
+--echo # a negative value: the whole result
+--exec $CHILD --tail-lines=-1 mtr/misc.tail > $TAIL_OUT 2>&1 || true
+--exec sed -n "/just before the failure was/,/^select . from no_such/p" $TAIL_OUT
+
+# --exec-rr / --exec-gdb set MYSQLTEST_EXEC_WRAP; a wrapper that prints
+# the command line shows where mysqltest puts it: after the leading
+# NAME=VALUE assignments, which may hold quotes and backslashes
+--echo #### MYSQLTEST_EXEC_WRAP ####
+--let MYSQLTEST_EXEC_WRAP= echo wrapped:
+--exec A='x y' B=\" C= printf ok
+--exec A="x \" y" printf ok
+--let MYSQLTEST_EXEC_WRAP=
+
+# misc.crash crashes the server with an --exec, which must run unwrapped
+--echo # MYSQLTEST_EXEC_WRAP from the environment is not used
+--exec $CHILD_ENV MYSQLTEST_EXEC_WRAP=echo $CHILD_CMD --no-defaults --nowarnings --omit-hints mtr/misc.crash > $TAIL_OUT 2>&1 || true
+--exec grep -c "Server log from this test" $TAIL_OUT
+--echo # the same run has --omit-hints alone: no line of a hint paragraph
+--exec grep -cE "$HINT_LINES" $TAIL_OUT || true
+--echo # but the resource limits are in the log
+--exec grep -c "^Resource Limits" $TAIL_OUT || true
+
+--echo # --exec-gdb takes no value
+--exec $CHILD --exec-gdb=foo --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # two exec debuggers
+--exec $CHILD --exec-gdb --exec-rr --do-test=no_such_test 2>&1 | grep -o "ERROR: Multiple exec debuggers specified"
+
+--write_file $CONF_DIR/execabbr.cnf
+[mtr]
+Exec-GD
+force
+EOF
+
+--echo # abbreviated in the [mtr] group, it does not need a value either
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/execabbr.cnf --suite=mtr --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# misc.wrap fails with the value of MYSQLTEST_EXEC_WRAP in its message
+--echo # the wrapper that mysqltest gets
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/execabbr.cnf mtr/misc.wrap 2>&1 | grep -o "wrap=\[[^]]*\]"
+
+--remove_file $TAIL_OUT
+--exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child
