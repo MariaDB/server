@@ -1,0 +1,40 @@
+#### --tail-lines (result of a failed test) ####
+# --tail=2 sets it too
+The result from queries just before the failure was:
+< snip >
+3
+select * from no_such_table_force_failure;
+# --head=2 sets it to 0: the result is not shown
+0
+# the test was run
+1
+# a negative value: the whole result
+The result from queries just before the failure was:
+select 1 as line1;
+line1
+1
+select 2 as line2;
+line2
+2
+select 3 as line3;
+line3
+3
+select * from no_such_table_force_failure;
+#### MYSQLTEST_EXEC_WRAP ####
+wrapped: printf ok
+wrapped: printf ok
+# MYSQLTEST_EXEC_WRAP from the environment is not used
+1
+# the same run has --omit-hints alone: no line of a hint paragraph
+0
+# but the resource limits are in the log
+1
+# --exec-gdb takes no value
+mysql-test-run: *** ERROR: --exec-gdb takes no value
+# two exec debuggers
+ERROR: Multiple exec debuggers specified
+# abbreviated in the [mtr] group, it does not need a value either
+Using suites: mtr
+No tests to run...
+# the wrapper that mysqltest gets
+wrap=[xterm -title exec -e gdb --args]
