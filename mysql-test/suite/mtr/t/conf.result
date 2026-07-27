@@ -158,6 +158,8 @@ mysql-test-run: *** ERROR: Invalid parallel value 'x', use 'auto' or a positive 
 ERROR: Wrong value 'bogus' for --print-core in the [mtr] group of CONFDIR/value1.cnf:2
 # print-method with a wrong value
 ERROR: Wrong value 'bogus' for --print-method in the [mtr] group of CONFDIR/value2.cnf:2
+# exec-gdb with a value
+ERROR: --exec-gdb in the [mtr] group of CONFDIR/value3.cnf:2 takes no value
 # two debuggers
 ERROR: Multiple debuggers specified: --gdb in the [mtr] group of CONFDIR/value5.cnf:2, --lldb in the [mtr] group of CONFDIR/value5.cnf:3
 # mem (vardir is given on the command line)

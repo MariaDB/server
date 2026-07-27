@@ -530,6 +530,15 @@ EOF
 --replace_regex $NORM
 --exec grep -o "ERROR: .*" $TAIL_OUT
 
+--write_file $CONF_DIR/value3.cnf
+[mtr]
+exec-gdb=x
+EOF
+--echo # exec-gdb with a value
+--exec $CHILD_ENV $CHILD_NOCORE --defaults-file=$CONF_DIR/value3.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--exec grep -o "ERROR: .*" $TAIL_OUT
+
 --write_file $CONF_DIR/value5.cnf
 [mtr]
 gdb

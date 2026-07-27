@@ -1,0 +1,9 @@
+# Inner test for --tail-lines: the test fails on its last query, and mysqltest
+# then shows the last lines of the result that it has got so far. It does so
+# only for a test with a result file.
+select 1 as line1;
+select 2 as line2;
+select 3 as line3;
+
+# Force the test to fail, see the header
+select * from no_such_table_force_failure;

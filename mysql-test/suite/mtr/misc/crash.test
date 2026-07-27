@@ -4,6 +4,8 @@
 --source include/not_windows.inc
 
 --let $pidf=`SELECT @@global.pid_file`
+# mtr.debug runs this test with MYSQLTEST_EXEC_WRAP in the environment, which
+# must not wrap this --exec
 --exec kill -SEGV `cat $pidf`
 
 # wait until the connection is gone
