@@ -539,6 +539,15 @@ EOF
 --replace_regex $NORM
 --exec grep -o "ERROR: .*" $TAIL_OUT
 
+--write_file $CONF_DIR/value4.cnf
+[mtr]
+terminal
+EOF
+--echo # terminal without a value
+--exec $CHILD_ENV $CHILD_NOCORE --defaults-file=$CONF_DIR/value4.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--exec grep -o "ERROR: .*" $TAIL_OUT
+
 --write_file $CONF_DIR/value5.cnf
 [mtr]
 gdb
@@ -593,6 +602,15 @@ print-method=lldb
 EOF
 --echo # print-core=custom:<code> with another print method
 --exec $CHILD_ENV $CHILD_NOCORE --defaults-file=$CONF_DIR/value10.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--exec grep -o "ERROR: .*" $TAIL_OUT
+
+--write_file $CONF_DIR/value11.cnf
+[mtr]
+terminal=xterm -e
+EOF
+--echo # terminal template without {command}, with --gdb on the command line
+--exec $CHILD_ENV $CHILD_NOCORE --defaults-file=$CONF_DIR/value11.cnf --gdb --do-test=no_such_test > $TAIL_OUT 2>&1 || true
 --replace_regex $NORM
 --exec grep -o "ERROR: .*" $TAIL_OUT
 

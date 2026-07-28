@@ -160,6 +160,8 @@ ERROR: Wrong value 'bogus' for --print-core in the [mtr] group of CONFDIR/value1
 ERROR: Wrong value 'bogus' for --print-method in the [mtr] group of CONFDIR/value2.cnf:2
 # exec-gdb with a value
 ERROR: --exec-gdb in the [mtr] group of CONFDIR/value3.cnf:2 takes no value
+# terminal without a value
+ERROR: --terminal in the [mtr] group of CONFDIR/value4.cnf:2 requires a value, as --terminal=TEMPLATE
 # two debuggers
 ERROR: Multiple debuggers specified: --gdb in the [mtr] group of CONFDIR/value5.cnf:2, --lldb in the [mtr] group of CONFDIR/value5.cnf:3
 # mem (vardir is given on the command line)
@@ -172,6 +174,8 @@ ERROR: --testcase-timeout in the [mtr] group of CONFDIR/value8.cnf:2 doesn't acc
 ERROR: Can't use --extern with --gdb in the [mtr] group of CONFDIR/value9.cnf:2
 # print-core=custom:<code> with another print method
 ERROR: --print-core=custom:<code> in the [mtr] group of CONFDIR/value10.cnf:2 needs gdb, print method is lldb in the [mtr] group of CONFDIR/value10.cnf:3
+# terminal template without {command}, with --gdb on the command line
+ERROR: Terminal template (--terminal in the [mtr] group of CONFDIR/value11.cnf:2) must have {command} as a separate word: xterm -e
 # suite-timeout=0
 ERROR: Invalid value '0' supplied for option --suite-timeout in the [mtr] group of CONFDIR/value12.cnf:2
 # user-args without --start
