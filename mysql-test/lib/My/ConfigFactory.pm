@@ -84,7 +84,9 @@ The usage text of C<mariadb-test-run.pl> also offers C<--defaults-file> to
 force a template (replacing the selection above) and C<--defaults-extra-file>
 to add one, but neither works at present: the two options are only stored in
 C<$mtr_cases::defaults_file> and C<$mtr_cases::defaults_extra_file>, which
-nothing reads. C<template_path> is set only by the selection above, and
+nothing uses as a template (C<mariadb-test-run.pl> reads them only to check
+that they were read as option files). C<template_path> is set only by the
+selection above, and
 C<< $args->{extra_template_path} >>, which C<mariadb-test-run.pl> passes in,
 is never set and is not read by this module.
 

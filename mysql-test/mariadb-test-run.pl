@@ -1188,36 +1188,44 @@ sub print_global_resfile {
 
 
 #
-# Read MTR's own options from the [mtr] group of the standard MariaDB option
-# files and merge them into @ARGV ahead of the command-line options, so the
-# latter take precedence. $args->{conf_file} (e.g. $ENV{MTR_CONFIG}) forces a
-# single file; otherwise the standard locations are searched. A
-# ---end-of-config--- marker separates config options from command-line
-# options so command_line_setup can report where an invalid option came from.
-# Parsing reuses My::Config.
+# get_defaults_options - read the standard defaults options off @ARGV.
+# Modelled on get_defaults_options() in mysys/my_default.c, with these
+# differences:
+# - the options are accepted anywhere on the command line, not only as the
+#   leading arguments, and --no-defaults need not be the first of them;
+# - the "--option value" form is accepted too, not only "--option=value";
+# - a repeated option takes its last value (in mysys the first one counts and
+#   the repeated one ends the defaults options);
+# - --mtr-config-only (-M) is read here as well.
+# As they are taken from anywhere, such an option cannot be the separate-word
+# value of another option: write --mysqld=--no-defaults, not
+# "--mysqld --no-defaults".
 #
+# --no-defaults, --defaults-group-suffix, --print-defaults and
+# --mtr-config-only are not declared in the main option table, so they are
+# consumed from @ARGV (the main GetOptions never sees them).
 #
-# get_defaults_options - mirror libmariadb's get_defaults_options(): read the
-# standard defaults options off @ARGV.
-#
-# --no-defaults, --defaults-group-suffix and --print-defaults are MTR-only, so
-# they are consumed from @ARGV (the main GetOptions never sees them).
-#
-# --defaults-file and --defaults-extra-file double as the server config
-# template (collected later by GetOptions), so they are only *peeked* here -
-# left in @ARGV for that second consumer. The two consumers read different
-# groups of the same file: [mysqld]/[client]/... for the template, [mtr] here.
+# --defaults-file and --defaults-extra-file are declared in the main option
+# table too, as the server config template options, so they are only *peeked*
+# here - left in @ARGV for the main GetOptions. (Nothing uses the values
+# collected there as a template at present; command_line_setup() reads them
+# only to check that they were read as option files.)
 #
 sub get_defaults_options
 {
   my %opt;
 
-  # Consume the MTR-only options from @ARGV
+  # As in mysys, only the full option names count: an abbreviation (or
+  # another letter case) belongs to the options of the main option table
+  my $getopt_config= Getopt::Long::Configure(qw(no_auto_abbrev no_ignore_case));
+
+  # Consume the options that the main option table does not declare
   Getopt::Long::GetOptionsFromArray(
     \@ARGV,
     'no-defaults'             => \$opt{no_defaults},
     'defaults-group-suffix=s' => \$opt{group_suffix},
-    'print-defaults'          => \$opt{print_defaults});
+    'print-defaults'          => \$opt{print_defaults},
+    'mtr-config-only|M'       => \$opt{mtr_config_only});
 
   # Peek the file options without removing them (parse a copy)
   my @copy= @ARGV;
@@ -1225,13 +1233,29 @@ sub get_defaults_options
     \@copy,
     'defaults-file=s'         => \$opt{conf_file},
     'defaults-extra-file=s'   => \$opt{extra_file});
+  Getopt::Long::Configure($getopt_config);
 
-  # --defaults-group-suffix falls back to the environment, as in libmariadb
+  # --defaults-group-suffix falls back to the environment, as in mysys
   $opt{group_suffix}= $ENV{MARIADB_GROUP_SUFFIX} unless defined $opt{group_suffix};
   $opt{group_suffix}= $ENV{MYSQL_GROUP_SUFFIX}   unless defined $opt{group_suffix};
 
   return \%opt;
 }
+
+#
+# check_option_file - stop with an error if the option file named by $what
+# cannot be read, as mysys does
+#
+sub check_option_file
+{
+  my ($file, $what)= @_;
+  mtr_error("Config file '$file' ($what) is a directory") if -d $file;
+  mtr_error("Config file '$file' ($what): $!") unless -e $file;
+  mtr_error("Config file '$file' ($what) cannot be read") unless -r $file;
+}
+
+# The option file and group each [mtr] option comes from, for error messages
+my (%config_option_file, %config_option_group);
 
 #
 # load_defaults - read MTR's own [mtr] options from the MariaDB option files
@@ -1254,9 +1278,10 @@ sub load_defaults
   }
 
   # Build the ordered list of option files. The reading and merge semantics
-  # follow libmariadb's my_search_option_files(), but the default locations
-  # below are the Unix set only (no Windows directories, no my.ini); for other
-  # platforms use an explicit MTR_CONFIG / --defaults-file, which work anywhere.
+  # follow my_search_option_files() in mysys/my_default.c, but the default
+  # locations below are the Unix set only (no Windows directories, no my.ini);
+  # for other platforms use an explicit MTR_CONFIG / --defaults-file, which
+  # work anywhere.
   my @files;
   if ($args->{no_defaults})
   {
@@ -1266,9 +1291,11 @@ sub load_defaults
   {
     # --defaults-file (or $MTR_CONFIG): this file only - not the standard
     # files, not --defaults-extra-file
-    # error on a missing explicit file, as libmariadb does
-    mtr_error("Config file '$args->{conf_file}' not found")
-      unless -f $args->{conf_file};
+    # error on a missing explicit file, as mysys does
+    check_option_file($args->{conf_file}, "--defaults-file or \$MTR_CONFIG");
+    mtr_warning("--defaults-extra-file / \$MTR_CONFIG_EXTRA is ignored with ".
+                "--defaults-file / \$MTR_CONFIG")
+      if defined $args->{extra_file};
     @files= ($args->{conf_file});
   }
   else
@@ -1279,25 +1306,35 @@ sub load_defaults
     push @files, "/etc/my.cnf", "/etc/mysql/my.cnf";
     my ($home)= grep { defined $ENV{$_} } qw(MARIADB_HOME MYSQL_HOME);
     push @files, "$ENV{$home}/my.cnf"      if defined $home;
+    # error on a missing explicit file, as mysys does
+    check_option_file($args->{extra_file},
+                      "--defaults-extra-file or \$MTR_CONFIG_EXTRA")
+      if defined $args->{extra_file};
     push @files, $args->{extra_file}       if defined $args->{extra_file};
     push @files, "$ENV{HOME}/.my.cnf"      if defined $ENV{HOME};
   }
 
   # Collect the requested groups' options from every existing file, in order.
-  # A later file's option overrides an earlier one (My::Config is last-wins),
-  # matching "if an option is set multiple times, the later setting wins".
+  # Every occurrence of an option is passed on, so a repeated multi-valued
+  # option (--mysqld, --suite, ...) accumulates like on the command line, and
+  # for a single-valued option GetOptions keeps the last one: a later file
+  # overrides an earlier one.
   my @opts;
+  my $mtr_config_only= $args->{mtr_config_only};
   my $group_re= join('|', map { quotemeta } @groups);
   for my $file (@files)
   {
-    next unless defined $file and -f $file;
+    # Like mysys, read also a file that is not a regular one (/dev/null, a
+    # pipe)
+    next unless defined $file and -e $file and not -d $file;
     # A standard location is not chosen by the user: skip it if unreadable,
     # as my_load_defaults() does, and only warn if it does not parse, so a
     # system config that MTR cannot read does not stop all testing.
     my $explicit= (defined $args->{conf_file} or
                    (defined $args->{extra_file} and $file eq $args->{extra_file}));
     next unless $explicit or -r $file;
-    my $config= eval { My::Config->new($file) };
+    # My::Config ignores a world-writable file, as my_load_defaults() does
+    my $config= eval { My::Config->new($file, 1) };
     if ($@)
     {
       # My::Config reports parse errors as "file:line: reason"; re-throw it
@@ -1305,18 +1342,72 @@ sub load_defaults
       # and a controlled exit.
       chomp(my $err= $@);
       mtr_error($err) if $explicit;
-      mtr_warning("$err; ignoring this file");
+      # The error may be in a file read by !include or !includedir, but the
+      # whole file of the standard location is ignored
+      mtr_warning("$err; ignoring $file");
       next;
     }
-    for my $group ($config->groups())
+    for my $entry ($config->entries())
     {
-      # Match group names case-insensitively, like libmariadb's find_type()
-      next unless $group->name() =~ /^(?:$group_re)$/i;
-      # Skip commented-out (#...) options: a "#suite=..." line in the config
-      # is a comment, not an MTR option (it would become an invalid "--#...").
-      push @opts, map { $_->option() }
-                  grep { $_->name() !~ /^#/ } $group->options();
+      my ($group, $option, $from)= @$entry;
+      # Match group names case-insensitively, like find_type() in mysys
+      next unless $group =~ /^(?:$group_re)$/i;
+      # mtr-config-only (-M) may be set inside [mtr] itself; it is a
+      # directive, not a pass-through option, so consume it here.
+      if ($option->name() =~ /^mtr[-_]config[-_]only$/)
+      {
+        my $v= $option->value();
+        if (defined $v and $v !~ /^(?:0|1|off|on|false|true)$/i)
+        {
+          my $err= "$from: mtr-config-only in [$group] takes no value or ".
+                   "0/1/off/on/false/true, not '$v'";
+          mtr_error($err) if $explicit;
+          mtr_warning("$err; ignoring it");
+          next;
+        }
+        # The command line --mtr-config-only takes precedence
+        $mtr_config_only= (not defined $v or $v =~ /^(?:1|on|true)$/i)
+          unless $args->{mtr_config_only};
+        next;
+      }
+      # A line of dashes alone would be passed on as "--", which ends the
+      # options, also the command line ones
+      mtr_error("$from: '". $option->name(). "' in the [$group] group is ".
+                "not an option name")
+        if $option->name() =~ /^-*$/;
+      # A one-letter name is passed on as a long option (--c), and long
+      # option names are matched ignoring case, so 'c' and 'C' would get
+      # to the same option
+      mtr_error("$from: one-letter option '". $option->name(). "' in the ".
+                "[$group] group is not supported, use the long option name")
+        if $option->name() =~ /^(?:--)?.$/;
+      # '_' and '-' are the same in an option name, as in my.cnf
+      (my $opt= $option->option()) =~ s/^(--[^=]*)/$1 =~ tr|_|-|r/e;
+      # The marker between these options and the command line ones
+      mtr_error("$from: '". $option->name(). "' in the [$group] group is ".
+                "not an option name")
+        if $opt eq '---end-of-config---';
+      push @opts, $opt;
+      $config_option_file{$opt}= $from;
+      $config_option_group{$opt}= $group;
     }
+  }
+
+  # --mtr-config-only (-M): the --defaults-file / --defaults-extra-file we just
+  # read for [mtr] must not also reach the main option table, where they are
+  # the server config template options (though nothing uses the values
+  # collected there as a template at present), so drop them from @ARGV before
+  # the main GetOptions sees them.
+  if ($mtr_config_only)
+  {
+    # Only the full names, as in get_defaults_options(): an abbreviation
+    # must reach the check after the main GetOptions
+    my $getopt_config= Getopt::Long::Configure(qw(no_auto_abbrev no_ignore_case));
+    Getopt::Long::GetOptionsFromArray(
+      \@ARGV,
+      'defaults-file=s'       => sub {},
+      'defaults-extra-file=s' => sub {});
+    Getopt::Long::Configure($getopt_config);
   }
 
   # --print-defaults: show the [mtr] options picked up from config, then exit
@@ -1485,6 +1576,8 @@ sub command_line_setup {
   #    command-line --defaults-file/--defaults-extra-file overrides the
   #    corresponding MTR_CONFIG / MTR_CONFIG_EXTRA environment variable.
   my $defaults= get_defaults_options();
+  my %cmdline_file= (defaults_file => $defaults->{conf_file},
+                     defaults_extra_file => $defaults->{extra_file});
   $defaults->{conf_file}  //= $ENV{MTR_CONFIG};
   $defaults->{extra_file} //= $ENV{MTR_CONFIG_EXTRA};
   $defaults->{groups}= ['mtr'];
@@ -1493,8 +1586,70 @@ sub command_line_setup {
   # 2. Fix options (that take an optional argument and *only* after = sign)
   @ARGV = My::CoreDump::fix_options(My::Debugger::fix_options(@ARGV));
 
+  # The names of the options (lowercase, like Getopt::Long matches them)
+  my %needs_value;
+  for my $spec (keys %options)
+  {
+    my ($names, $type)= $spec =~ /^([^=:!+]+)(.*)$/;
+    for my $name (split /\|/, $names)
+    {
+      $needs_value{lc $name}= ($type =~ /^=/ ? 1 : 0);
+      # The negated forms of a '!' option
+      $needs_value{lc "no$name"}= $needs_value{lc "no-$name"}= 0
+        if $type eq '!';
+    }
+  }
+
+  # An [mtr] option that needs a value but has none would take the next
+  # option as its value, so stop on it before GetOptions
+  {
+    my @names= keys %needs_value;
+    my %debugger_options= My::Debugger::options();
+    my %debugger_option= map { (s/=s$//r, 1) } keys %debugger_options;
+    for my $arg (@ARGV)
+    {
+      last if $arg eq '---end-of-config---';
+      next unless $arg =~ /^--?([^=]+)$/;
+      my $name= lc $1;
+      # Getopt::Long also takes a unique abbreviation
+      my @match= exists $needs_value{$name} ?
+                 ($name) : grep { index($_, $name) == 0 } @names;
+      next unless @match == 1 and $needs_value{$match[0]};
+      if ($debugger_option{$match[0]})
+      {
+        # The value of a debugger option is optional. fix_options() above
+        # added it only to an option with the exact name; add it also to an
+        # abbreviated one and to one in another letter case
+        $arg= "--$match[0]=;";
+        next;
+      }
+      mtr_error("$config_option_file{$arg}: option '$name' in the ".
+                "[$config_option_group{$arg}] group needs a value");
+    }
+  }
+
   # 3. Run GetOptions() on the merged config (config file + command-line)
   GetOptions(%options) or usage("Can't read options");
+  # The main option table takes an abbreviated --defaults-file /
+  # --defaults-extra-file, or one from the [mtr] group, which the defaults
+  # pre-pass did not read as an option file. Only the value Getopt::Long
+  # keeps is checked: one overridden by a later one of the same option is not.
+  for my $name (keys %cmdline_file)
+  {
+    no strict 'refs';
+    my $value= ${"mtr_cases::$name"};
+    (my $option= $name) =~ tr/_/-/;
+    next unless defined $value and ($cmdline_file{$name} // '') ne $value;
+    # The [mtr] entry may be abbreviated or in another letter case
+    my ($entry)= grep { /^--([^=]+)=\Q$value\E$/ and
+                        index($option, lc $1) == 0 } keys %config_option_file;
+    mtr_error("$config_option_file{$entry}: $option in the ".
+              "[$config_option_group{$entry}] group is not read as an",
+              "option file: give --$option on the command line")
+      if $entry;
+    mtr_error("--$option='$value' was not read as an option file: give it",
+              "on the command line with its full name");
+  }
   usage("") if $opt_usage;
   list_options(\%options) if $opt_list_options;
 
@@ -1666,16 +1821,8 @@ sub command_line_setup {
     }
   }
 
-  # load_defaults() unconditionally prepends the "---end-of-config---" marker
-  # between the [mtr] config options and the command line.  If it is gone now,
-  # a value-requiring option in the [mtr] section was written without a value
-  # and Getopt::Long consumed the marker as its value; report that instead
-  # of misattributing a later error.
-  mtr_error("A value-less option in the [mtr] config file consumed the",
-            "config/command-line separator - check the [mtr] section for an",
-            "option that requires a value but was given none")
-    unless grep { /^---end-of-config---$/ } @ARGV;
   my $opt_source= 'config file';
+  my $after_dashes;
   foreach my $arg ( @ARGV )
   {
     if ( $arg =~ /^--skip-/ )
@@ -1687,6 +1834,7 @@ sub command_line_setup {
       # It is an effect of setting 'pass_through' in option processing
       # that the lone '--' separating options from arguments survives,
       # simply ignore it.
+      $after_dashes= 1;
     }
     elsif ( $arg =~ /^---end-of-config---$/ )
     {
@@ -1694,13 +1842,32 @@ sub command_line_setup {
     }
     elsif ( $arg =~ /^-/ )
     {
+      my $in= '';
       if ($opt_source eq 'config file')
       {
-        # strip leading dashes and any =value, leaving the option name
-        $arg =~ s/^-+//;
-        $arg =~ s/=.*//s;
+        $in= " in the [$config_option_group{$arg}] group of ".
+             $config_option_file{$arg} if $config_option_file{$arg};
+        # A known option left over has a wrong value (Getopt::Long also takes
+        # a unique abbreviation)
+        my ($name, $value)= $arg =~ /^--([^=]*)(?:=(.*))?$/s;
+        my @match= exists $needs_value{lc $name} ? (lc $name) :
+                   grep { index($_, lc $name) == 0 } keys %needs_value;
+        if (defined $value and @match == 1)
+        {
+          usage("Config file option \"$name\"$in takes no value")
+            unless $needs_value{$match[0]};
+          usage("Wrong value \"$value\" of config file option \"$name\"$in");
+        }
+        $arg= $name;
       }
-      usage("Invalid ${opt_source} option \"${arg}\"");
+      # get_defaults_options() takes -M only when it is the first of the
+      # one-letter options joined in an argument (-Mv, not -vM). After the
+      # lone '--' no option is taken, so an -M there was not joined.
+      usage("Invalid command-line option \"-M\": joined with other ".
+            "one-letter options, it must be the first one")
+        if $arg =~ /^-M/ and $opt_source eq 'command-line' and
+           not $after_dashes;
+      usage("Invalid ${opt_source} option \"${arg}\"$in");
     }
     else
     {
@@ -6272,6 +6439,8 @@ Options to control what engine/variation to run:
                         \$MARIADB_GROUP_SUFFIX, \$MYSQL_GROUP_SUFFIX)
   no-defaults           Read no option files
   print-defaults        Print the options read from the option files and exit
+  mtr-config-only, M    Do not pass --defaults-file / --defaults-extra-file on
+                        as the config template options
   combination=<opt>     Use at least twice to run tests with specified
                         options to mysqld
   dry-run               Don't run any tests, print the list of tests
