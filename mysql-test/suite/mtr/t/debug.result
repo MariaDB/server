@@ -38,3 +38,28 @@ Using suites: mtr
 No tests to run...
 # the wrapper that mysqltest gets
 wrap=[xterm -title exec -e gdb --args]
+#### --terminal ####
+# no value
+mysql-test-run: *** ERROR: --terminal (or [mtr] terminal) requires a value, as --terminal=TEMPLATE
+# empty value
+Invalid command-line option "--terminal="
+# unbalanced quote
+mysql-test-run: *** ERROR: Malformed terminal template (--terminal or [mtr] terminal=): xterm -e '{command}
+# no {command}
+mysql-test-run: *** ERROR: Terminal template (--terminal or [mtr] terminal=) must have {command} as a separate word: xterm -e
+# no {command}, terminal debugger of the server
+mysql-test-run: *** ERROR: Terminal template (--terminal or [mtr] terminal=) must have {command} as a separate word: xterm -e
+# no {command}, from the MTR_TERM variable
+mysql-test-run: *** ERROR: Terminal template ($MTR_TERM) must have {command} as a separate word: xterm -e
+# --terminal takes precedence over the MTR_TERM variable
+Using suites: mtr
+No tests to run...
+# no {command}, terminal debugger of the client
+mysql-test-run: *** ERROR: Terminal template (--terminal or [mtr] terminal=) must have {command} as a separate word: xterm -e
+# {command} alone
+Using suites: mtr
+No tests to run...
+# {command} is not the last word
+mysql-test-run: *** ERROR: --exec-gdb: {command} must be the last word of the terminal template (--terminal or [mtr] terminal=), not quoted: xterm -e {command} -hold
+# the wrapper is made from the template
+wrap=[myterm -T exec -e gdb --args]
