@@ -2,6 +2,7 @@
 #   * --tail-lines on the result of a failed test (suite/mtr/misc.tail)
 #   * --exec-<debugger> and where mysqltest puts MYSQLTEST_EXEC_WRAP
 #   * --terminal template checks
+#   * --exit-line stopping a test before a given line (mtr.single)
 --source feat.inc
 
 # misc.tail has a result file, so mysqltest shows the last lines of the
@@ -117,6 +118,81 @@ EOF
 
 --echo # the wrapper is made from the template
 --exec $CHILD "--terminal=myterm -T {title} -e {command}" --exec-gdb mtr/misc.wrap 2>&1 | grep -o "wrap=\[[^]]*\]"
+
+# mtr/t/single.test has its only command, "select 1", at line 5
+--echo #### --exit-line ####
+
+--echo # stop before line 5: nothing is executed
+--exec $CHILD --exit-line=5 mtr.single > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no command at or after line 6: the whole test is run
+--exec $CHILD --exit-line=6 mtr.single > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# --dry-run, so that a broken check cannot overwrite single.result
+--echo # --record would truncate the result file
+--exec $CHILD -l 5 --record --dry-run mtr.single > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+# misc.leftover leaves a table behind when it is stopped at line 5, which
+# the check of the test case would report
+--echo # the check of the test case is turned off
+--exec $CHILD --exit-line=5 mtr/misc.leftover > $TAIL_OUT 2>&1 || true
+--exec grep -c "misc.leftover  *[[] pass " $TAIL_OUT || true
+--exec grep -cE "check of the test case|Check of testcase failed" $TAIL_OUT || true
+
+--write_file $CONF_DIR/exit_if.test
+select 1 as before_if;
+if (0)
+{
+  select 2 as in_false_if;
+}
+select 3 as after_if;
+EOF
+
+--echo # the line is in a false if block: the test stops there
+--exec $MYSQL_TEST --exit-line=4 < $CONF_DIR/exit_if.test 2>&1 || true
+
+--write_file $CONF_DIR/exit_inc.inc
+# the command of this file is at line 4, which is after the exit line
+
+
+select 4 as in_source;
+EOF
+
+--write_file $CONF_DIR/exit_src.test
+select 1 as before_source;
+--source $MYSQLTEST_VARDIR/tmp/mtrconf/exit_inc.inc
+select 3 as after_source;
+EOF
+
+--echo # the lines of a sourced file are not counted
+--exec $MYSQL_TEST --exit-line=3 < $CONF_DIR/exit_src.test 2>&1 || true
+
+--write_file $CONF_DIR/exit_multi.test
+select 1 as one;
+select 2
+  as two;
+select 3 as three;
+EOF
+
+--echo # the line is inside a command: the test stops at the next one
+--exec $MYSQL_TEST --exit-line=3 < $CONF_DIR/exit_multi.test 2>&1 || true
+
+--write_file $CONF_DIR/exit_parse.test
+select 1 as before_disable_parsing;
+--disable_parsing
+select 2 as not_parsed;
+--enable_parsing
+select 5 as after_enable_parsing;
+EOF
+
+--echo # stop where the parsing is disabled
+--exec $MYSQL_TEST --exit-line=4 < $CONF_DIR/exit_parse.test 2>&1 || true
 
 --remove_file $TAIL_OUT
 --exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child

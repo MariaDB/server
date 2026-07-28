@@ -196,6 +196,13 @@ static uint my_end_arg= 0;
 /* Number of lines of the result to include in failure report */
 static uint opt_tail_lines= 0;
 
+/*
+  Stop the test before the first command at or after this line of the test
+  file (0 = off).
+*/
+static uint opt_exit_line= 0;
+static my_bool exit_line_reached= 0;
+
 static uint opt_connect_timeout= 0;
 static uint opt_wait_for_pos_timeout= 0;
 static const  uint default_wait_for_pos_timeout= 300;
@@ -10286,6 +10293,13 @@ static struct my_option my_long_options[] =
   {"debug-info", 0, "Print some debug info at exit.",
    &debug_info_flag, &debug_info_flag,
    0, GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
+  {"exit-line", 'l',
+   "Stop the test before executing the first command at or after this line "
+   "of the test file. Unlike an --exit directive placed there, it also stops "
+   "inside a false if block or a skipped while body. Lines of sourced files "
+   "do not count.",
+   &opt_exit_line, &opt_exit_line, 0,
+   GET_UINT, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"host", 'h', "Connect to host.", &opt_host, &opt_host, 0,
    GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"prologue", 0, "Include SQL before each test case.", &opt_prologue,
@@ -13329,6 +13343,24 @@ int main(int argc, char **argv)
   {
     my_bool ok_to_do;
     int current_line_inc = 1, processed = 0;
+
+    /*
+      --exit-line: stop before the first command at or after this line of
+      the top-level test file.  This is checked before the command is
+      interpreted, so unlike an --exit directive it also fires inside a false
+      if block or a skipped while body.  Gated to the main file so that line
+      numbers of sourced files do not trigger it.
+    */
+    if (opt_exit_line && cur_file == file_stack &&
+        start_lineno >= opt_exit_line)
+    {
+      fprintf(stderr, "mysqltest: --exit-line=%u: test stopped at line %u\n",
+              opt_exit_line, start_lineno);
+      exit_line_reached= 1;
+      abort_flag= 1;
+      break;
+    }
+
     if (command->type == Q_UNKNOWN || command->type == Q_COMMENT_WITH_COMMAND)
       get_command_type(command);
 
@@ -13845,7 +13877,8 @@ int main(int argc, char **argv)
   start_lineno= 0;
   verbose_msg("... Done processing test commands.");
 
-  if (parsing_disabled)
+  /* An early stop by --exit-line may leave parsing disabled. */
+  if (parsing_disabled && !exit_line_reached)
     die("Test ended with parsing disabled");
 
   /*
