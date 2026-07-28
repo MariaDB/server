@@ -245,6 +245,7 @@ our $opt_staging_run= 0;
 
 our @opt_combinations;
 our $opt_comb_sel;
+our $opt_exit_line;
 
 our @opt_extra_mysqld_opt;
 our @opt_mysqld_envs;
@@ -1659,6 +1660,7 @@ sub command_line_setup {
 	                \$config_comb_sel : \$opt_comb_sel;
 	       $$sel= $_[1];
 	     },
+	     'exit-line|l=i'            => \$opt_exit_line,
              'experimental=s'           => \@opt_experimentals,
              'staging-run'              => \$opt_staging_run,
 
@@ -2283,6 +2285,14 @@ sub command_line_setup {
     mtr_error("Will not run in record mode". ($in ? " (--record$in)" : "").
               " without a specific test case");
   }
+
+  # --exit-line stops the test early, so --record would overwrite the result
+  # file with a truncated one
+  mtr_error("--exit-line". config_where('exit-line'). " cannot be used with ".
+            "--record". config_where('record'))
+    if $opt_exit_line and $opt_record;
+  # A test stopped before its cleanup would fail the check for side effects
+  $opt_check_testcases= 0 if $opt_exit_line;
 
   if ( $opt_record ) {
     # Use only one worker with --record
@@ -6672,6 +6682,10 @@ sub start_mysqltest ($) {
   # Number of lines of resut to include in failure report
   mtr_add_arg($args, "--tail-lines=%d", $opt_tail_lines);
 
+  # Stop the test before the first command at or after this line
+  mtr_add_arg($args, "--exit-line=%d", $opt_exit_line)
+    if $opt_exit_line;
+
   if ( defined $tinfo->{'result_file'} ) {
     mtr_add_arg($args, "--result-file=%s", $tinfo->{'result_file'});
   }
@@ -6931,6 +6945,9 @@ Options for test case authoring
   record TESTNAME       (Re)genereate the result file for TESTNAME
   check-testcases       Check testcases for sideeffects
   mark-progress         Log line number and elapsed time to <testname>.progress
+  exit-line=N, l=N      Stop the test before the first command at or after
+                        line N of the test file (not of sourced files). Not
+                        allowed with --record; turns off --check-testcases
 
 Options that pass on options (these may be repeated)
 

@@ -178,6 +178,8 @@ ERROR: --print-core=custom:<code> in the [mtr] group of CONFDIR/value10.cnf:2 ne
 ERROR: Terminal template (--terminal in the [mtr] group of CONFDIR/value11.cnf:2) must have {command} as a separate word: xterm -e
 # suite-timeout=0
 ERROR: Invalid value '0' supplied for option --suite-timeout in the [mtr] group of CONFDIR/value12.cnf:2
+# negative value of an option with a one-letter alias
+ERROR: --exit-line in the [mtr] group of CONFDIR/value13.cnf:2 doesn't accept a negative value
 # user-args without --start
 ERROR: --user-args in the [mtr] group of CONFDIR/value14.cnf:2 only valid with --start options
 # wait-all without --start

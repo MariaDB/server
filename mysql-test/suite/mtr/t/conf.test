@@ -623,6 +623,15 @@ EOF
 --replace_regex $NORM
 --exec grep -o "ERROR: .*" $TAIL_OUT
 
+--write_file $CONF_DIR/value13.cnf
+[mtr]
+exit-line=-1
+EOF
+--echo # negative value of an option with a one-letter alias
+--exec $CHILD_ENV $CHILD_NOCORE --defaults-file=$CONF_DIR/value13.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--exec grep -o "ERROR: .*" $TAIL_OUT
+
 --write_file $CONF_DIR/value14.cnf
 [mtr]
 user-args
