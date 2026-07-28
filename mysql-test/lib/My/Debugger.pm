@@ -171,7 +171,8 @@ sub do_args($$$$$) {
   if ($v->{script}) {
     ::mtr_tonewfile($vars{script}, subst($v->{script}, %vars)."\n".$script);
   } elsif ($script) {
-    mtr_error "$k is not using a script file, nowhere to write the script \n---\n$script\n---";
+    mtr_error "--$opt". ::config_where($opt). ": $k is not using a script ".
+              "file, nowhere to write the script\n---\n$script\n---";
   }
 
   my $options = subst($v->{options}, %vars);
@@ -201,6 +202,13 @@ sub fix_options(@) {
   map { $_ . (/^--($re)$/ and '=;') } @_;
 }
 
+# The options named in an error message, sorted, each with its place in the
+# [mtr] group when it comes from there
+sub option_list
+{
+  return join(", ", map { "--$_". ::config_where($_) } sort @_);
+}
+
 sub pre_setup() {
   my $used;
   my $interactive;
@@ -208,7 +216,8 @@ sub pre_setup() {
   my %client_options;
   my %boot_options;
 
-  my $embedded= $::opt_embedded_server ? ' with --embedded' : '';
+  my $embedded= $::opt_embedded_server ?
+                ' with --embedded'. ::config_where('embedded-server') : '';
 
   for my $k (keys %debuggers) {
     for my $opt ($k, "manual-$k", "boot-$k", "client-$k") {
@@ -238,18 +247,17 @@ sub pre_setup() {
   }
 
   if ((keys %options) > 1) {
-    mtr_error "Multiple debuggers specified: ",
-        join (" ", map { "--$_" } keys %options);
+    mtr_error "Multiple debuggers specified:", option_list(keys %options);
   }
 
   if ((keys %boot_options) > 1) {
-    mtr_error "Multiple boot debuggers specified: ",
-        join (" ", map { "--$_" } keys %boot_options);
+    mtr_error "Multiple boot debuggers specified:",
+        option_list(keys %boot_options);
   }
 
   if ((keys %client_options) > 1) {
-    mtr_error "Multiple client debuggers specified$embedded: ",
-        join (" ", map { "--$_" } keys %client_options);
+    mtr_error "Multiple client debuggers specified$embedded:",
+        option_list(keys %client_options);
   }
 
   $debugger= (keys %options)[0];
@@ -258,7 +266,10 @@ sub pre_setup() {
 
   if ($used) {
     $ENV{ASAN_OPTIONS}= 'abort_on_error=1:'.($ENV{ASAN_OPTIONS} || '');
-    ::mtr_error("Can't use --extern when using debugger") if $ENV{USE_RUNNING_SERVER};
+    my %given= map { ($_ => 1) } keys %options, keys %boot_options,
+                                 keys %client_options;
+    ::mtr_error("Can't use --extern". ::config_where('extern'). " with",
+                option_list(keys %given)) if $ENV{USE_RUNNING_SERVER};
 
     $::opt_retry= 1;
     $::opt_retry_failure= 1;

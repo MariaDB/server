@@ -128,6 +128,13 @@ if (!IS_WINDOWS)
 }
 
 sub options() { %opts }
+
+# The place of --print-method in the [mtr] group, for an error message; the
+# option does not exist on Windows
+sub print_method_where()
+{
+  return IS_WINDOWS ? '' : ::config_where('print-method');
+}
 sub help() { $help }
 
 # --print-core or -C without a value means 'short'. Giving it the value
@@ -191,8 +198,9 @@ sub pre_setup() {
     if not defined $config{print_core};
   $config{print_core}= 'short'
     if $config{print_core} eq '';
-  mtr_error "--print-core=custom:<code> needs gdb, ".
-    "print method is $config{print_method}"
+  mtr_error "--print-core=custom:<code>". ::config_where('print-core').
+    " needs gdb, print method is $config{print_method}".
+    print_method_where()
     if $config{print_core} =~ m/^custom(:|$)/ and not custom_allowed();
   # If the user has specified custom:<code> we fill appropriate print_format
   # and that will be used automatically
@@ -203,11 +211,14 @@ sub pre_setup() {
       $config{print_method} => $1
     };
   } elsif ($config{print_core} eq 'custom') {
-    mtr_error "--print-core=custom needs gdb commands: custom:<code>";
+    mtr_error "--print-core=custom". ::config_where('print-core').
+      " needs gdb commands: custom:<code>";
   }
-  mtr_error "Wrong value for --print-core: $config{print_core}"
+  mtr_error "Wrong value '$config{print_core}' for --print-core".
+    ::config_where('print-core')
     if not exists $print_formats{$config{print_core}};
-  mtr_error "Wrong value for --print-method: $config{print_method}"
+  mtr_error "Wrong value '$config{print_method}' for --print-method".
+    print_method_where()
     if not exists $print_methods{$config{print_method}};
 
   mtr_debug(Data::Dumper->Dump(
