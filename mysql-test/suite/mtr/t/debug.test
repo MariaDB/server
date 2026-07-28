@@ -1,6 +1,7 @@
 # MDEV-30281 - debugging options of a child mariadb-test-run.pl:
 #   * --tail-lines on the result of a failed test (suite/mtr/misc.tail)
 #   * --exec-<debugger> and where mysqltest puts MYSQLTEST_EXEC_WRAP
+#   * --terminal template checks
 --source feat.inc
 
 # misc.tail has a result file, so mysqltest shows the last lines of the
@@ -61,6 +62,61 @@ EOF
 # misc.wrap fails with the value of MYSQLTEST_EXEC_WRAP in its message
 --echo # the wrapper that mysqltest gets
 --exec $CHILD_CONF --defaults-file=$CONF_DIR/execabbr.cnf mtr/misc.wrap 2>&1 | grep -o "wrap=\[[^]]*\]"
+
+--echo #### --terminal ####
+
+--echo # no value
+--exec $CHILD --terminal --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # empty value
+--exec $CHILD --terminal= --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # unbalanced quote
+--exec $CHILD "--terminal=xterm -e '{command}" --gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}
+--exec $CHILD "--terminal=xterm -e" --exec-gdb --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}, terminal debugger of the server
+--exec $CHILD "--terminal=xterm -e" --gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}, from the MTR_TERM variable
+--exec $CHILD_ENV MTR_TERM="xterm -e" $CHILD_CMD --no-defaults --gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --terminal takes precedence over the MTR_TERM variable
+--exec $CHILD_ENV MTR_TERM="xterm -e" $CHILD_CMD --no-defaults --terminal={command} --exec-gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # no {command}, terminal debugger of the client
+--exec $CHILD "--terminal=xterm -e" --client-gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # {command} alone
+--exec $CHILD "--terminal={command}" --exec-gdb --do-test=no_such_test --suite=mtr > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # {command} is not the last word
+--exec $CHILD "--terminal=xterm -e {command} -hold" --exec-gdb --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # the wrapper is made from the template
+--exec $CHILD "--terminal=myterm -T {title} -e {command}" --exec-gdb mtr/misc.wrap 2>&1 | grep -o "wrap=\[[^]]*\]"
 
 --remove_file $TAIL_OUT
 --exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child

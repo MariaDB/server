@@ -3,6 +3,7 @@ package My::Debugger;
 use strict;
 use warnings;
 use Text::Wrap;
+use Text::ParseWords;
 use Cwd;
 use My::Platform;
 use mtr_report;
@@ -20,8 +21,10 @@ use mtr_report;
 #       command file. If the first command starts from '-' it'll
 #       be for a command line, not for a command file.
 #
-# 2. terminal to use: xterm
-#       TODO MTR_TERM="xterm -title {title} -e {command}"
+# 2. terminal to run gdb, lldb, dbx and valgdb in: configurable via the
+#    --terminal option or the $MTR_TERM environment variable (default
+#    "xterm -title {title} -e {command}").  {title} is the window title,
+#    {command} the debugger invocation.
 #
 # 3. debugger combinations are *not allowed*
 #       (thus no --valgrind --gdb)
@@ -116,6 +119,7 @@ my %opt_vals;
 my $debugger;
 my $boot_debugger;
 my $client_debugger;
+my $opt_terminal;
 
 my $help = "\n\nOptions for running debuggers\n\n";
 
@@ -139,6 +143,65 @@ for my $k (sort keys %debuggers) {
   register_opt "exec-", $k, "Run every mysqltest --exec command (only its ".
                             "first simple command)"
     if $v->{exec};
+}
+
+# Terminal emulator used to run interactive ({term}) debuggers.  The template
+# understands two placeholders: {title} (window title) and {command} (the
+# debugger invocation).  --terminal takes precedence over $MTR_TERM; the
+# default reproduces the former hard-coded xterm behaviour.
+$opts{"terminal=s"} = \$opt_terminal;
+$help .= wrap(sprintf("  %-23s", "terminal=TEMPL"), ' 'x25,
+              "Terminal to run gdb, lldb, dbx and valgdb in, with {title} ".
+              "and {command} ".
+              "placeholders (default 'xterm -title {title} -e {command}', ".
+              "also from \$MTR_TERM)\n");
+
+# Where the terminal template comes from, for error messages
+sub term_source()
+{
+  return $opt_terminal ? '--terminal or [mtr] terminal=' :
+         $ENV{MTR_TERM} ? '$MTR_TERM' : 'default';
+}
+
+sub term_template()
+{
+  my $t= $opt_terminal || $ENV{MTR_TERM} ||
+         'xterm -title {title} -e {command}';
+  my $from= term_source();
+  my @words= shellwords($t);
+  mtr_error "Malformed terminal template ($from): $t" unless @words;
+  # Without a {command} word the terminal would start, but not the debugger
+  mtr_error "Terminal template ($from) must have {command} as a separate ".
+            "word: $t"
+    unless grep { $_ eq '{command}' } @words;
+  return $t;
+}
+
+# Expand the terminal template into an argv list that runs @cmd (the debugger
+# and its arguments) in a window titled $title.  {command} expands to the
+# words of @cmd; {title} is substituted textually within any word.
+sub term_argv($@)
+{
+  my $title= shift;
+  my @cmd= @_;
+  my $templ= term_template();
+  # Honour shell-style quoting: the argv is exec'd directly (no shell), so a
+  # quoted argument in the template must become a single argv element.
+  my @words= shellwords($templ);
+  my @argv;
+  for my $word (@words)
+  {
+    if ($word eq '{command}')
+    {
+      push @argv, @cmd;
+    }
+    else
+    {
+      $word =~ s/\{title\}/$title/g;
+      push @argv, $word;
+    }
+  }
+  return @argv;
 }
 
 sub subst($%) {
@@ -188,8 +251,9 @@ sub do_args($$$$$) {
     print "$run $options\n";
     $$exe= undef; # Indicate the exe should not be started
   } elsif ($v->{term}) {
-    unshift @$$args, '-title', $type, '-e', $run;
-    $$exe = 'xterm';
+    my @argv= term_argv($type, $run, @$$args);
+    $$exe = shift @argv;
+    @$$args = @argv;
   } else {
     $$exe = $run;
   }
@@ -212,6 +276,11 @@ sub pre_setup() {
   my %options;
   my %client_options;
   my %boot_options;
+
+  # fix_options() turns a bare --terminal into --terminal=;
+  mtr_error "--terminal (or [mtr] terminal) requires a value, as ".
+            "--terminal=TEMPLATE"
+    if defined $opt_terminal and $opt_terminal eq ';';
 
   my $embedded= $::opt_embedded_server ? ' with --embedded' : '';
 
@@ -261,6 +330,14 @@ sub pre_setup() {
   $boot_debugger= (keys %boot_options)[0];
   $client_debugger= (keys %client_options)[0];
 
+  # Reject a bad terminal template before any server starts, not when the
+  # debugger is started (a manual-<debugger> is not run in a terminal)
+  for my $opt (grep { defined and !/^manual-/ }
+               $debugger, $boot_debugger, $client_debugger) {
+    (my $k= $opt) =~ s/^(?:boot|client)-//;
+    term_template() if $debuggers{$k}->{term};
+  }
+
   # --exec-<debugger>: wrap every mysqltest '--exec' command line by exporting
   # MYSQLTEST_EXEC_WRAP, which do_exec() injects after any leading NAME=VALUE
   # assignments.  Independent of the mysqld/client/boot debuggers above.
@@ -293,7 +370,18 @@ sub pre_setup() {
     }
     my $wrap= $v->{exec};
     $ENV{_RR_TRACE_DIR}= "$::opt_vardir/log" if $k eq 'rr';
-    $wrap= "xterm -title exec -e $wrap" if $v->{term};
+    if ($v->{term}) {
+      # Here the wrapper is a shell string that do_exec() prepends before the
+      # tool, so expand the template textually; {command} must be last for the
+      # tool to end up as an argument of the debugger.
+      my $t= term_template();
+      mtr_error "--exec-$k: {command} must be the last word of the terminal ".
+                "template (".term_source()."), not quoted: $t"
+        unless $t =~ /(?:^|\s)\{command\}\s*$/;
+      $t =~ s/\{title\}/exec/g;
+      $t =~ s/\{command\}/$wrap/;
+      $wrap= $t;
+    }
     $ENV{MYSQLTEST_EXEC_WRAP}= $wrap;
     $used= 1;
     $interactive ||= $v->{term};

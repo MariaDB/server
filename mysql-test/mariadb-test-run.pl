@@ -1761,9 +1761,11 @@ sub command_line_setup {
       next unless @match == 1 and $needs_value{$match[0]};
       if ($debugger_option{$match[0]})
       {
-        # The value of a debugger option is optional. fix_options() above
-        # added it only to an option with the exact name; add it also to an
-        # abbreviated one and to one in another letter case
+        # The value of a debugger option is optional (a --terminal without
+        # one is rejected later, by My::Debugger::pre_setup()).
+        # My::Debugger::fix_options() above added it only to an option with
+        # the exact name; add it also to an abbreviated one and to one in
+        # another letter case
         $arg= "--$match[0]=;";
         next;
       }
