@@ -63,3 +63,42 @@ No tests to run...
 mysql-test-run: *** ERROR: --exec-gdb: {command} must be the last word of the terminal template (--terminal or [mtr] terminal=), not quoted: xterm -e {command} -hold
 # the wrapper is made from the template
 wrap=[myterm -T exec -e gdb --args]
+#### --exit-line ####
+# stop before line 5: nothing is executed
+mtr.single                               [ fail ]
+mysqltest: --exit-line=5: test stopped at line 5
+mysqltest: No queries executed but non-empty result file found!
+# no command at or after line 6: the whole test is run
+mtr.single                               [ pass ]
+# --record would truncate the result file
+mysql-test-run: *** ERROR: --exit-line cannot be used with --record
+# the check of the test case is turned off
+1
+0
+# the line is in a false if block: the test stops there
+mysqltest: --exit-line=4: test stopped at line 4
+select 1 as before_if;
+before_if
+1
+# the lines of a sourced file are not counted
+mysqltest: --exit-line=3: test stopped at line 3
+select 1 as before_source;
+before_source
+1
+select 4 as in_source;
+in_source
+4
+# the line is inside a command: the test stops at the next one
+mysqltest: --exit-line=3: test stopped at line 4
+select 1 as one;
+one
+1
+select 2
+as two;
+two
+2
+# stop where the parsing is disabled
+mysqltest: --exit-line=4: test stopped at line 4
+select 1 as before_disable_parsing;
+before_disable_parsing
+1
