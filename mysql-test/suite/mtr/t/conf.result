@@ -2,3 +2,5 @@
 mysql-test-run: *** ERROR: Invalid parallel value 'x', use 'auto' or a positive number
 # POSIXLY_CORRECT is set: an option after a test name
 mtr.single
+# missing include file in a test .cnf template
+CONFDIR/template_noinc.cnf:2: include file 'no_such_file.cnf' does not exist

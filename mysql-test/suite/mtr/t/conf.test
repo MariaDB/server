@@ -1,5 +1,5 @@
 # MDEV-30281 - options of a child mariadb-test-run.pl: a wrong --parallel
-# value; POSIXLY_CORRECT
+# value; POSIXLY_CORRECT; an error in a test .cnf file
 --source feat.inc
 
 --echo # wrong --parallel value
@@ -12,6 +12,15 @@
 --echo # POSIXLY_CORRECT is set: an option after a test name
 --exec $CHILD_ENV POSIXLY_CORRECT=1 HOME="$HOME" $CHILD_CMD mtr.single --dry-run > $TAIL_OUT 2>&1 || true
 --exec grep -oE "^mtr.single|Invalid command-line option.*" $TAIL_OUT
+
+--write_file $CONF_DIR/template_noinc.cnf
+[mysqld]
+!include no_such_file.cnf
+EOF
+
+--echo # missing include file in a test .cnf template
+--replace_regex $NORM
+--exec perl -I$MYSQL_TEST_DIR/lib -MMy::Config -e 'My::Config->new(shift)' $CONF_DIR/template_noinc.cnf 2>&1 || true
 
 --remove_file $TAIL_OUT
 --exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child
