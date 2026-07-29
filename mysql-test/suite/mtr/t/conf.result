@@ -4,3 +4,5 @@ mysql-test-run: *** ERROR: Invalid parallel value 'x', use 'auto' or a positive 
 mtr.single
 # missing include file in a test .cnf template
 CONFDIR/template_noinc.cnf:2: include file 'no_such_file.cnf' does not exist
+# include cycle in a test .cnf template
+CONFDIR/template_cycle.cnf:2: maximum include depth reached at '!include template_cycle.cnf'

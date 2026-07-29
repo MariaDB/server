@@ -254,8 +254,11 @@ use File::Basename;
 #
 # Array of arrays
 #
+# $level is the include depth, 0 for the top file.
+#
 sub new {
-  my ($class, $path)= @_;
+  my ($class, $path, $level)= @_;
+  $level//= 0;
   my $group_name= undef;
 
   my $self= bless { groups => [
@@ -295,6 +298,11 @@ sub new {
       next;
     }
 
+    # Stop include cycles, like my_load_defaults() does
+    elsif ( $line =~ /^\!/ and $level >= 10 ) {
+      die "$path:$.: maximum include depth reached at '$line'\n";
+    }
+
     # !include <filename>
     elsif ( $line =~ /^\!include\s*(.*?)\s*$/ ) {
       my $include_file_name= dirname($path)."/".$1;
@@ -307,7 +315,7 @@ sub new {
       die "$path:$.: include file '$include_file_name' does not exist\n"
 	unless -f $include_file_name;
 
-      $self->append(My::Config->new($include_file_name));
+      $self->append(My::Config->new($include_file_name, $level + 1));
     }
 
     # <option>
