@@ -1168,7 +1168,11 @@ sub command_line_setup {
 
   # Read the command line options
   # Note: Keep list in sync with usage at end of this file
-  Getopt::Long::Configure("pass_through");
+  # "permute" and "auto_abbrev" are the defaults, but not when POSIXLY_CORRECT
+  # is set: then the parsing would stop at the first argument that is not an
+  # option of the table (a test name), and abbreviated options would not be
+  # taken
+  Getopt::Long::Configure("pass_through", "permute", "auto_abbrev");
   my %options=(
              # Control what engine/variation to run
              'embedded-server'          => \$opt_embedded_server,
