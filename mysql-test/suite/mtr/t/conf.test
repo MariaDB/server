@@ -1,0 +1,11 @@
+# MDEV-30281 - options of a child mariadb-test-run.pl: a wrong --parallel
+# value
+--source feat.inc
+
+--echo # wrong --parallel value
+--exec $CHILD --parallel=x --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--remove_file $TAIL_OUT
+--exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child

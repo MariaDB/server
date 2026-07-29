@@ -1,0 +1,2 @@
+# wrong --parallel value
+mysql-test-run: *** ERROR: Invalid parallel value 'x', use 'auto' or a positive number
