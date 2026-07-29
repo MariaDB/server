@@ -1,11 +1,17 @@
 # MDEV-30281 - options of a child mariadb-test-run.pl: a wrong --parallel
-# value
+# value; POSIXLY_CORRECT
 --source feat.inc
 
 --echo # wrong --parallel value
 --exec $CHILD --parallel=x --do-test=no_such_test > $TAIL_OUT 2>&1 || true
 --replace_regex $NORM
 --source include/grep.inc
+
+# With POSIXLY_CORRECT Getopt::Long would stop reading the options at the
+# first test name
+--echo # POSIXLY_CORRECT is set: an option after a test name
+--exec $CHILD_ENV POSIXLY_CORRECT=1 HOME="$HOME" $CHILD_CMD mtr.single --dry-run > $TAIL_OUT 2>&1 || true
+--exec grep -oE "^mtr.single|Invalid command-line option.*" $TAIL_OUT
 
 --remove_file $TAIL_OUT
 --exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child

@@ -1,2 +1,4 @@
 # wrong --parallel value
 mysql-test-run: *** ERROR: Invalid parallel value 'x', use 'auto' or a positive number
+# POSIXLY_CORRECT is set: an option after a test name
+mtr.single
