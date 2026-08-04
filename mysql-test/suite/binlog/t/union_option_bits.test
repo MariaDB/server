@@ -1,0 +1,34 @@
+--source include/have_binlog_format_statement.inc
+create table base_1 (a int);
+create table base_2 (a int);
+create table base_3 (a int);
+delimiter //;
+create function f2() returns int
+begin
+  insert into base_3 values (3);
+  return 2;
+end//
+create procedure p2(use_dynamic int)
+begin
+  if use_dynamic then
+    prepare stmt from 'insert into base_2 values (2)';
+    execute stmt;
+  else
+    insert into base_2 values (f2());
+  end if;
+end//
+create function f1() returns int
+begin
+  call p2(0);
+  return 10;
+end//
+delimiter ;//
+set @a= f1();
+select * from base_2;
+select * from base_3;
+--source include/show_binlog_events.inc
+drop function f1;
+drop function f2;
+drop procedure p2;
+drop table base_1, base_2, base_3;
+

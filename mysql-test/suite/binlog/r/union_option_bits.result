@@ -1,0 +1,66 @@
+create table base_1 (a int);
+create table base_2 (a int);
+create table base_3 (a int);
+create function f2() returns int
+begin
+insert into base_3 values (3);
+return 2;
+end//
+create procedure p2(use_dynamic int)
+begin
+if use_dynamic then
+prepare stmt from 'insert into base_2 values (2)';
+execute stmt;
+else
+insert into base_2 values (f2());
+end if;
+end//
+create function f1() returns int
+begin
+call p2(0);
+return 10;
+end//
+set @a= f1();
+select * from base_2;
+a
+2
+select * from base_3;
+a
+3
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create table base_1 (a int)
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create table base_2 (a int)
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create table base_3 (a int)
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f2`() RETURNS int(11)
+begin
+insert into base_3 values (3);
+return 2;
+end
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` PROCEDURE `p2`(use_dynamic int)
+begin
+if use_dynamic then
+prepare stmt from 'insert into base_2 values (2)';
+execute stmt;
+else
+insert into base_2 values (f2());
+end if;
+end
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f1`() RETURNS int(11)
+begin
+call p2(0);
+return 10;
+end
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; insert into base_2 values (f2())
+master-bin.000001	#	Query	#	#	COMMIT
+drop function f1;
+drop function f2;
+drop procedure p2;
+drop table base_1, base_2, base_3;

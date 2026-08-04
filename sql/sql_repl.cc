@@ -816,19 +816,20 @@ bool purge_error_message(THD* thd, int res)
 */
 bool purge_master_logs(THD* thd, const char* to_log)
 {
-  if (!mysql_bin_log.is_open())
+  MDL_ticket *ticket;
+  int res;
+
+  if (!thd->binlog_ready_no_wsrep())
   {
     my_ok(thd);
     return FALSE;
   }
 
-  MDL_ticket *ticket;
   if (!(ticket= thd->mdl_context.MDL_ACQUIRE_LOCK(
           MDL_key::BACKUP, "", "", MDL_BACKUP_START,
           MDL_EXPLICIT, thd->variables.lock_wait_timeout)))
     return TRUE;
 
-  int res;
   if (!opt_binlog_engine_hton)
   {
     char search_file_name[FN_REFLEN];
@@ -875,7 +876,7 @@ bool purge_master_logs(THD* thd, const char* to_log)
 */
 bool purge_master_logs_before_date(THD* thd, time_t purge_time)
 {
-  if (!mysql_bin_log.is_open())
+  if (!thd->binlog_ready_no_wsrep())
   {
     my_ok(thd);
     return 0;
