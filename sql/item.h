@@ -1795,24 +1795,27 @@ public:
 
   /*
     Returns true if this item can be calculated during
-    value_depends_on_sql_mode()
+    value_depends_on_sql_mode().
+
+    Expensive items are excluded to avoid extra evaluations during
+    generated column validation. Dependencies that could be removed based
+    on an expensive item's value are conservatively retained. Currently,
+    only expressions containing Item_func_ai_embed can reach this method
+    as expensive items.
+
+    AI_EMBED() is marked expensive to avoid unnecessary service requests,
+    which can be slow and incur charges. We allow it in generated columns
+    for maximum convenience.
   */
   bool value_depends_on_sql_mode_const_item()
   {
-    /*
-      Currently we use value_depends_on_sql_mode() only for virtual
-      column expressions. They should not contain any expensive items.
-      If we ever get a crash on the assert below, it means
-      check_vcol_func_processor() is badly implemented for this item.
-    */
-    DBUG_ASSERT(!is_expensive());
     /*
       It should return const_item() actually.
       But for some reasons Item_field::const_item() returns true
       at value_depends_on_sql_mode() call time.
       This should be checked and fixed.
     */
-    return basic_const_item();
+    return !is_expensive() && basic_const_item();
   }
   virtual Sql_mode_dependency value_depends_on_sql_mode() const
   {

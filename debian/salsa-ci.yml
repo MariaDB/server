@@ -9,6 +9,7 @@ variables:
   BUILT_PACKAGES: "libmariadb-dev libmariadb-dev-compat libmariadb3
     libmariadbd19t64 libmariadbd-dev mariadb-common mariadb-client-core
     mariadb-client mariadb-server-core mariadb-server mariadb-backup
+    mariadb-plugin-ai-embed
     mariadb-plugin-connect mariadb-plugin-s3 mariadb-plugin-rocksdb
     mariadb-plugin-oqgraph mariadb-plugin-mroonga mariadb-plugin-spider
     mariadb-plugin-gssapi-server mariadb-plugin-gssapi-client

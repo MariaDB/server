@@ -1,0 +1,53 @@
+source include/have_query_cache.inc;
+source include/no_protocol.inc;
+source mock_servers.inc;
+
+set @saved_query_cache_size=@@global.query_cache_size;
+set @saved_global_query_cache_type=@@global.query_cache_type;
+set @saved_session_query_cache_type=@@session.query_cache_type;
+set global query_cache_size=1024*1024;
+set global query_cache_type=ON;
+set session query_cache_type=ON;
+
+create table t1 (doc varchar(20)) engine=MyISAM;
+insert t1 values ('a');
+
+# Explicit AI_EMBED calls must be evaluated on every query.
+set @hits_before=(select variable_value from information_schema.global_status where variable_name='Qcache_hits');
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+select hex(ai_embed(doc, 'mock/ada')) from t1;
+select hex(ai_embed(doc, 'mock/ada')) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select variable_value-@hits_before as cache_hits from information_schema.global_status where variable_name='Qcache_hits';
+
+# Known incorrect behavior: SQL_CACHE overrides AI_EMBED's cache prohibition.
+# MDEV-41568 - SQL_CACHE overrides the cache prohibition for RAND() and similar functions
+set session query_cache_type=DEMAND;
+set @hits_before=(select variable_value from information_schema.global_status where variable_name='Qcache_hits');
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+select SQL_CACHE hex(ai_embed(doc, 'mock/ada')) from t1;
+select SQL_CACHE hex(ai_embed(doc, 'mock/ada')) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select variable_value-@hits_before as cache_hits from information_schema.global_status where variable_name='Qcache_hits';
+
+drop table t1;
+
+# Known incorrect behavior: calls through VIRTUAL columns are cached.
+# MDEV-41567 - Query cache *still* makes virtual column function RAND() non-random
+set session query_cache_type=ON;
+create table t1 (doc varchar(20),
+                 embedding vector(2) as (ai_embed(doc, 'mock/ada')) virtual) engine=MyISAM;
+insert t1 (doc) values ('a');
+set @hits_before=(select variable_value from information_schema.global_status where variable_name='Qcache_hits');
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+select hex(embedding) from t1;
+select hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select variable_value-@hits_before as cache_hits from information_schema.global_status where variable_name='Qcache_hits';
+
+drop table t1;
+set session query_cache_type=@saved_session_query_cache_type;
+set global query_cache_size=@saved_query_cache_size;
+set global query_cache_type=@saved_global_query_cache_type;
+
+source drop_servers.inc;

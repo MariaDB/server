@@ -1,0 +1,28 @@
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+set @vectors_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_vectors_generated');
+select hex(ai_embed('a', 'mock/ada'));
+hex(ai_embed('a', 'mock/ada'))
+0000803F0000803F
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+1
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+vectors_generated
+1
+select ai_embed('http_error_without_message', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400)
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+2
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+vectors_generated
+1
+select ai_embed(NULL, 'mock/ada');
+ai_embed(NULL, 'mock/ada')
+NULL
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+3
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+vectors_generated
+1

@@ -1,0 +1,41 @@
+include/master-slave.inc
+[connection master]
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+connection slave;
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+connection master;
+create table t1 (id int primary key, embedding vector(2));
+insert into t1 values (1, ai_embed('abc', 'mock/ada'));
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+1
+select id, hex(embedding) from t1;
+id	hex(embedding)
+1	0000803F00004040
+connection slave;
+select id, hex(embedding) from t1;
+id	hex(embedding)
+1	0000803F00004040
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+0
+connection master;
+update t1 set embedding=ai_embed('abbc', 'mock/ada') where id=1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+2
+select id, hex(embedding) from t1;
+id	hex(embedding)
+1	0000803F00008040
+connection slave;
+select id, hex(embedding) from t1;
+id	hex(embedding)
+1	0000803F00008040
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+0
+connection master;
+drop table t1;
+connection slave;
+connection master;
+include/rpl_end.inc

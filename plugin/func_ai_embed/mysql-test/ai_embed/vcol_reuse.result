@@ -1,0 +1,75 @@
+connect con1, localhost, root;
+create table t1 (id int primary key, doc varchar(10),
+embedding vector(2) as (ai_embed(doc, 'mock/ada')) stored);
+insert t1 (id, doc) values (1, 'a');
+disconnect con1;
+connection default;
+# Reuse the context after its previous connection has disconnected.
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+set @vectors_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_vectors_generated');
+set @opened_tables=(select variable_value from information_schema.session_status where variable_name='Opened_tables');
+insert t1 (id, doc) values (2, 'a');
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+1
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+vectors_generated
+1
+update t1 set doc='b' where id=2;
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 400)
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+2
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+vectors_generated
+1
+select doc, hex(embedding) from t1 where id=2;
+doc	hex(embedding)
+a	0000803F0000803F
+update t1 set doc='ab' where id=2;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+3
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+vectors_generated
+2
+select doc, hex(embedding) from t1 where id=2;
+doc	hex(embedding)
+ab	0000803F00000040
+# KILL uses the current connection after reusing a cached context.
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+set @vectors_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_vectors_generated');
+set debug_sync='ai_embed_check_killed SIGNAL callback WAIT_FOR killed';
+update t1 set doc='abc' where id=2;
+connect con1, localhost, root;
+set debug_sync='now WAIT_FOR callback';
+kill query $connection_id;
+set debug_sync='now SIGNAL killed';
+disconnect con1;
+connection default;
+ERROR 70100: Query execution was interrupted
+set debug_sync='RESET';
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+1
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+vectors_generated
+0
+select doc, hex(embedding) from t1 where id=2;
+doc	hex(embedding)
+ab	0000803F00000040
+update t1 set doc='abc' where id=2;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+calls
+2
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+vectors_generated
+1
+select id, doc, hex(embedding) from t1 order by id;
+id	doc	hex(embedding)
+1	a	0000803F0000803F
+2	abc	0000803F00004040
+select variable_value-@opened_tables as opened_tables from information_schema.session_status where variable_name='Opened_tables';
+opened_tables
+0
+drop table t1;

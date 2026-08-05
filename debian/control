@@ -1332,6 +1332,16 @@ Description: Snappy compression support in the server and storage engines
  Note that these affect InnoDB and Mroonga only;
  RocksDB still uses the compression algorithms from its own library
 
+Package: mariadb-plugin-ai-embed
+Architecture: any
+Depends:
+ mariadb-server (= ${server:Version}),
+ ${misc:Depends},
+ ${shlibs:Depends},
+Description: AI_EMBED function for MariaDB
+ This plugin provides the AI_EMBED() SQL function to generate vector
+ embeddings using external embedding services.
+
 Package: mariadb-plugin-videx
 Architecture: any
 Depends:
