@@ -6719,6 +6719,208 @@ public:
 };
 
 
+/*
+  Database names collected by get_acl_databases_for_user().
+  Names are copied into fixed buffers, so collecting them under the
+  privilege locks allocates nothing.
+*/
+class Acl_db_name_collector
+{
+public:
+  uint count= 0;
+  /*
+    Internal schemas and the current database raise it: they do not count
+    against ACL_DB_LIST_MAX
+  */
+  uint limit= ACL_DB_LIST_MAX;
+  char names[ACL_DB_LIST_MAX + ACL_INTERNAL_SCHEMAS + 1][SAFE_NAME_LEN + 1];
+
+  /* Return true when the name does not fit and the caller must fall back. */
+  bool add(const char *db)
+  {
+    for (uint i= 0; i < count; i++)
+      if (!strcmp(names[i], db))
+        return false;
+    if (count == limit || strlen(db) > SAFE_NAME_LEN)
+      return true;
+    strmov(names[count++], db);
+    return false;
+  }
+};
+
+
+/*
+  Copy a mysql.db database name without its escapes.
+  Return false when it has an unescaped wildcard or does not fit.
+*/
+static bool acl_db_exact_name(const char *db, char *to, size_t to_size)
+{
+  char *end= to + to_size - 1;
+  for (const char *s= db; *s; s++)
+  {
+    if (*s == wild_many || *s == wild_one)
+      return false;
+    if (*s == wild_prefix && s[1])
+      s++;
+    if (to == end)
+      return false;
+    *to++= *s;
+  }
+  *to= '\0';
+  return true;
+}
+
+
+/*
+  Add the databases of the mysql.db rows of one user name; acl_dbs is sorted
+  by user name. Return true when the caller must fall back.
+*/
+static bool collect_acl_dbs_of(const char *user, const Security_context *sctx,
+                               bool match_host, Acl_db_name_collector *found)
+{
+  char exact[SAFE_NAME_LEN + 1];
+  size_t len= acl_dbs.elements();
+  if (!len)
+    return false;
+  for (size_t i= find_first_user(acl_dbs.front(), len, user); i < len; i++)
+  {
+    ACL_DB *acl_db= &acl_dbs.at(i);
+    if (strcmp(acl_db->get_username(), user))
+      break;
+    if (acl_db->access.is_empty() ||
+        (match_host && !compare_hostname(&acl_db->host, sctx->host, sctx->ip)))
+      continue;
+    if (!acl_db->db || !acl_db_exact_name(acl_db->db, exact, sizeof(exact)) ||
+        found->add(exact))
+      return true;
+  }
+  return false;
+}
+
+
+/* The checks find_files() makes on an entry of the data directory */
+static bool acl_db_dir_exists(const char *db)
+{
+  char path[FN_REFLEN + 1];
+  MY_STAT stat_info;
+  if (db_name_is_in_ignore_db_dirs_list(db))
+    return false;
+  size_t len= build_table_filename(path, sizeof(path) - 1, db, "", "", 0);
+  if (len && path[len - 1] == FN_LIBCHAR)
+    path[len - 1]= 0;
+  return my_stat(path, &stat_info, MYF(0)) && MY_S_ISDIR(stat_info.st_mode);
+}
+
+
+/*
+  Add the databases of the table or routine grants check_grant_db() or,
+  for PUBLIC, check_grant() may use for this user. Return true when the
+  caller must fall back.
+*/
+static bool collect_grant_dbs(HASH *hash, const Security_context *sctx,
+                              Acl_db_name_collector *found)
+{
+  for (uint i= 0; i < hash->records; i++)
+  {
+    GRANT_NAME *grant= (GRANT_NAME*) my_hash_element(hash, i);
+    bool applies=
+      (!strcmp(grant->user, sctx->priv_user) &&
+       compare_hostname(&grant->host, sctx->host, sctx->ip)) ||
+      (sctx->priv_role[0] && !strcmp(grant->user, sctx->priv_role) &&
+       (!grant->host.hostname || !grant->host.hostname[0])) ||
+      (acl_public && !strcmp(grant->user, public_name.str));
+    if (applies && found->add(grant->db))
+      return true;
+  }
+  return false;
+}
+
+
+static bool collect_internal_schemas(Acl_db_name_collector *found);
+
+
+/*
+  List the existing databases that can show the current user a database
+  in SHOW DATABASES / I_S.SCHEMATA, or a table in I_S.TABLES and the other
+  tables get_all_tables() fills.
+
+  The list may hold databases the user cannot see: fill_schema_schemata()
+  and get_all_tables() still check every database and table. It must not
+  miss one, so any grant that is a pattern, and more than ACL_DB_LIST_MAX
+  names, make the caller scan the data directory instead.
+
+  @param      with_routines  routine grants count: they show a database
+                             in SCHEMATA, but no table
+  @param[out] names  array of the names, allocated on thd->mem_root
+  @param[out] count  its length
+*/
+enum_acl_db_list get_acl_databases_for_user(THD *thd, LEX_CSTRING **names,
+                                            uint *count, bool with_routines)
+{
+  Security_context *sctx= thd->security_ctx;
+  Acl_db_name_collector found;
+  bool fallback;
+
+  /*
+    Grant names are lowercased, directory names keep their case. With
+    lower_case_table_names=1 the list gives the lowercase name the server
+    uses for a database. A mixed-case directory, which only exists when
+    it was made outside the server, is then not listed on a case-sensitive
+    file system, where it cannot be used, and is listed in lowercase on a
+    case-insensitive one, where the directory scan gives its own case.
+  */
+  if (lower_case_table_names == 2)
+    return ACL_DB_LIST_FALLBACK;
+
+  mysql_rwlock_rdlock(&LOCK_grant);
+  /* The rows acl_get_all3() may use: the user, anonymous, role, PUBLIC */
+  mysql_mutex_lock(&acl_cache->lock);
+  fallback= collect_acl_dbs_of(sctx->priv_user, sctx, true, &found) ||
+            collect_acl_dbs_of("", sctx, true, &found) ||
+            (sctx->priv_role[0] &&
+             collect_acl_dbs_of(sctx->priv_role, sctx, false, &found)) ||
+            (acl_public &&
+             collect_acl_dbs_of(public_name.str, sctx, false, &found));
+  mysql_mutex_unlock(&acl_cache->lock);
+  fallback= fallback ||
+            collect_grant_dbs(&column_priv_hash, sctx, &found) ||
+            (with_routines &&
+             (collect_grant_dbs(&proc_priv_hash, sctx, &found) ||
+              collect_grant_dbs(&func_priv_hash, sctx, &found) ||
+              collect_grant_dbs(&package_spec_priv_hash, sctx, &found) ||
+              collect_grant_dbs(&package_body_priv_hash, sctx, &found))) ||
+            collect_internal_schemas(&found);
+  mysql_rwlock_unlock(&LOCK_grant);
+  /*
+    check_access() uses the privileges cached at USE for the current
+    database, which may be gone from the grants by now
+  */
+  if (!fallback && thd->db.str)
+  {
+    found.limit++;
+    fallback= found.add(thd->db.str);
+  }
+  if (fallback)
+    return ACL_DB_LIST_FALLBACK;
+
+  /* Grants outlive DROP DATABASE and may name a database never created */
+  if (!(*names= (LEX_CSTRING*) thd->alloc(sizeof(LEX_CSTRING) *
+                                         (found.count + 1))))
+    return ACL_DB_LIST_ERROR;
+  *count= 0;
+  for (uint i= 0; i < found.count; i++)
+  {
+    if (!acl_db_dir_exists(found.names[i]))
+      continue;
+    LEX_CSTRING *name= &(*names)[(*count)++];
+    name->length= strlen(found.names[i]);
+    if (!(name->str= thd->strmake(found.names[i], name->length)))
+      return ACL_DB_LIST_ERROR;
+  }
+  return ACL_DB_LIST_OK;
+}
+
+
 access_t GRANT_INFO::all_privilege()
 {
   return merge_with_parent(
@@ -15723,7 +15925,7 @@ struct ACL_internal_schema_registry_entry
   This can be reused later for:
   - mysql
 */
-static ACL_internal_schema_registry_entry registry_array[2];
+static ACL_internal_schema_registry_entry registry_array[ACL_INTERNAL_SCHEMAS];
 static uint m_registry_array_size= 0;
 
 /**
@@ -15741,6 +15943,27 @@ void ACL_internal_schema_registry::register_schema
   registry_array[m_registry_array_size].m_access= access;
   m_registry_array_size++;
 }
+
+
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+/*
+  Add the schemas, such as performance_schema, that show some tables to
+  every user. Return true when the caller must fall back.
+*/
+static bool collect_internal_schemas(Acl_db_name_collector *found)
+{
+  for (uint i= 0; i < m_registry_array_size; i++)
+  {
+    if (is_infoschema_db(&registry_array[i].m_name))
+      continue;
+    found->limit++;
+    if (found->add(registry_array[i].m_name.str))
+      return true;
+  }
+  return false;
+}
+#endif
+
 
 /**
   Search per internal schema ACL by name.
