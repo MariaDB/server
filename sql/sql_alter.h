@@ -539,8 +539,8 @@ public:
   {
     Table_name table;
     Table_name altered_table;
-    Lex_cstring col_name;
-    Lex_cstring new_name;
+    Lex_ident_column col_name;
+    Lex_ident_column new_name;
     // NB: "operator<" is required for std::set
     bool operator< (const FK_rename_col &rhs) const
     {
@@ -566,6 +566,14 @@ public:
     Table_name ref;
     const FK_info *fk;
   };
+  struct FK_rule34_check
+  {
+    Table_name table_name;
+    Lex_ident_column col;
+    Lex_ident_column altered_col;
+    const FK_info *fk;
+    bool prohibit_null; // true: rule 3, prohibit NULL; false: rule 4, prohibit NOT NULL
+  };
   /* Fields already renamed by fk_prepare_rename() in this ALTER */
   mbd::set<const Lex_ident_column *> fk_renamed_fields;
   mbd::vector<FK_add_new> fk_added; /* can contain self-refs */
@@ -580,6 +588,7 @@ public:
   mbd::vector<FK_drop_old> fk_dropped;
   mbd::vector<Table_name> fk_renamed_table;
   mbd::vector<Table_name> rk_renamed_table;
+  mbd::vector<FK_rule34_check> fk_rule34_check;
   /** FK list prepared by mysql_prepare_create_table() */
   FK_list            foreign_keys;
   /**
