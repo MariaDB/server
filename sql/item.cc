@@ -12549,10 +12549,10 @@ static void dbug_dump_nested_join_to_str(String *out, const NESTED_JOIN *nj,
   dbug_join_indent(out, depth + 1);
   out->append("nest_type:       ", 17);
   dbug_str_append_uint(out, nj->nest_type);
-  if (nj->nest_type & JOIN_OP_NEST)
-    out->append(" (JOIN_OP_NEST)", 15);
-  if (nj->nest_type & REBALANCED_NEST)
-    out->append(" (REBALANCED_NEST)", 18);
+  if (nj->nest_type == NESTED_JOIN_OPERAND)
+    out->append(" (NESTED_JOIN_OPERAND)", 22);
+  if (nj->rebalanced)
+    out->append(" (rebalanced)", 13);
   out->append('\n');
   dbug_join_indent(out, depth + 1);
   out->append("nj_map:          ", 17);
