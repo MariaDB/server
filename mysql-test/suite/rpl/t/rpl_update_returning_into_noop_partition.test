@@ -1,0 +1,329 @@
+--source include/have_partition.inc
+--source include/have_innodb.inc
+# --ps-protocol prepares the statements, which creates the partitions that
+# are due without writing them to the binary log (MDEV-43149). The prepared
+# statements are tested in this test, with no partition due.
+--source include/no_protocol.inc
+--source include/master-slave.inc
+
+--disable_query_log
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+--enable_query_log
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (10),(20),(30);
+--sync_slave_with_master
+
+--connection master
+DELIMITER $$;
+--error ER_TOO_MANY_ROWS
+BEGIN NOT ATOMIC
+  DECLARE va INT;
+  UPDATE t1 SET a=a+1 RETURNING a INTO va;
+END;
+$$
+DELIMITER ;$$
+SELECT * FROM t1;
+--sync_slave_with_master
+SELECT * FROM t1;
+
+--connection master
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va INT;
+  UPDATE t1 SET a=a+1 WHERE a=30 RETURNING a INTO va; -- Set 30 to 31
+  INSERT INTO t1 VALUES (va); -- Make sure the value of 'v' is 31
+END;
+$$
+DELIMITER ;$$
+SELECT * FROM t1;
+--sync_slave_with_master
+SELECT * FROM t1;
+
+--connection master
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-42797 UPDATE ... RETURNING ... INTO leaves an auto-created
+--echo # history partition on the master only
+--echo #
+--echo # The statements match no rows, and create the partitions.
+--echo # The text of the statement is written to the binary log, with
+--echo # the INTO clause replaced by INTO NULL, as the slave does not have
+--echo # the variable. The master and the slave have the same partitions.
+--echo #
+
+--connection master
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 01:00:00');
+CREATE TABLE t2 (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t2 VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 02:00:01');
+DELIMITER $$;
+CREATE PROCEDURE p2()
+BEGIN
+  DECLARE v INT;
+  UPDATE t2 SET a=2 WHERE 1=0 RETURNING a INTO v;
+END$$
+CREATE PROCEDURE p3()
+BEGIN
+  DECLARE v INT;
+  UPDATE t2 SET a=2 WHERE a=5 RETURNING a INTO v;
+END$$
+DELIMITER ;$$
+CALL p2();
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+--sync_slave_with_master
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+--connection master
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 04:00:01');
+CALL p3();
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+--sync_slave_with_master
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+--connection master
+SET timestamp= DEFAULT;
+DROP PROCEDURE p2;
+DROP PROCEDURE p3;
+DROP TABLE t2;
+
+--echo #
+--echo # MDEV-43058 UPDATE ... RETURNING ... INTO matching no rows on a
+--echo # RANGE COLUMNS INTERVAL table creates partitions on the primary only
+--echo #
+--echo # The statement is written to the binary log as a statement text,
+--echo # so the primary and the replica have the same partitions.
+--echo #
+
+--connection master
+SET timestamp= UNIX_TIMESTAMP('2026-05-02 00:00:00');
+CREATE TABLE t4 (c DATETIME, b INT) ENGINE=InnoDB
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+INSERT INTO t4 VALUES ('2026-04-10', 1);
+--sync_slave_with_master
+--connection master
+SET timestamp= UNIX_TIMESTAMP('2026-05-06 00:00:00');
+UPDATE t4 SET b=b+1 WHERE b=99 RETURNING b INTO @b;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+--sync_slave_with_master
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+--connection master
+SET timestamp= DEFAULT;
+DROP TABLE t4;
+
+--echo #
+--echo # MDEV-43183 A function with UPDATE ... RETURNING ... INTO of a
+--echo # SYSTEM_TIME AUTO table creates the history partition
+--echo #
+--echo # The statement of the function matches no rows. It is written to
+--echo # the binary log as a statement, with INTO NULL, and the slave
+--echo # creates the partition.
+--echo #
+
+--connection master
+CREATE TABLE t5 (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t5 VALUES (1);
+UPDATE t5 SET a=a+1;
+UPDATE t5 SET a=a+1;
+DELIMITER $$;
+CREATE FUNCTION f5() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE t5 SET a=a+1 WHERE a=99 RETURNING a INTO v;
+  RETURN 1;
+END$$
+DELIMITER ;$$
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_name) FROM information_schema.partitions WHERE table_name='t5'
+--let $label= partitions before
+--source include/rpl_compare_query.inc
+SELECT f5();
+--let $label= partitions after the first call
+--source include/rpl_compare_query.inc
+SELECT f5();
+--let $label= partitions after the second call
+--source include/rpl_compare_query.inc
+DROP FUNCTION f5;
+DROP TABLE t5;
+
+--echo #
+--echo # MDEV-43183 The other ways to call the function: SET, DO and CALL
+--echo #
+--connection master
+DELIMITER $$;
+CREATE FUNCTION f5() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE t5 SET a=a+1 WHERE a=99 RETURNING a INTO v;
+  RETURN 1;
+END$$
+CREATE PROCEDURE p5()
+BEGIN
+  DECLARE x INT;
+  SET x= f5();
+END$$
+DELIMITER ;$$
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_name) FROM information_schema.partitions WHERE table_name='t5'
+--let $i= 1
+while ($i <= 3)
+{
+  --connection master
+  CREATE TABLE t5 (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+    PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+  INSERT INTO t5 VALUES (1);
+  UPDATE t5 SET a=a+1;
+  UPDATE t5 SET a=a+1;
+  --disable_result_log
+  if ($i == 1)
+  {
+    --let $label= partitions after SET @x= f5()
+    SET @x= f5();
+  }
+  if ($i == 2)
+  {
+    --let $label= partitions after DO f5()
+    DO f5();
+  }
+  if ($i == 3)
+  {
+    --let $label= partitions after CALL p5()
+    CALL p5();
+  }
+  --enable_result_log
+  --source include/rpl_compare_query.inc
+  --connection master
+  DROP TABLE t5;
+  --inc $i
+}
+DROP PROCEDURE p5;
+DROP FUNCTION f5;
+
+--echo #
+--echo # MDEV-43191 A zero-row UPDATE ... RETURNING ... INTO of a table without
+--echo # partitions in a routine, after a statement of the routine has created
+--echo # a partition
+--echo #
+
+--connection master
+CREATE TABLE t6 (a INT, b INT) ENGINE=InnoDB;
+INSERT INTO t6 VALUES (1,1);
+CREATE TABLE au (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO au VALUES (1);
+UPDATE au SET a=a+1;
+UPDATE au SET a=a+1;
+DELIMITER $$;
+CREATE PROCEDURE p6()
+BEGIN
+  DECLARE v INT;
+  UPDATE au SET a=a+1;
+  UPDATE t6 SET b=b+1 WHERE a=99 RETURNING b INTO v;
+  SELECT 'reached', v;
+END$$
+DELIMITER ;$$
+CALL p6();
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_name) FROM information_schema.partitions WHERE table_name='au'
+--let $label= partitions of au
+--source include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b) FROM t6
+--let $label= t6
+--source include/rpl_compare_query.inc
+DROP PROCEDURE p6;
+DROP TABLE t6, au;
+
+--echo #
+--echo # MDEV-43191 The statement that created the partition is in a called
+--echo # function, a prepared statement, or EXECUTE IMMEDIATE
+--echo #
+--connection master
+CREATE TABLE t6 (a INT, b INT) ENGINE=InnoDB;
+INSERT INTO t6 VALUES (1,1);
+CREATE TABLE au (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO au VALUES (1);
+UPDATE au SET a=a+1;
+UPDATE au SET a=a+1;
+DELIMITER $$;
+CREATE FUNCTION fa() RETURNS INT
+BEGIN
+  UPDATE au SET a=a+1;
+  RETURN 1;
+END$$
+CREATE PROCEDURE pf()
+BEGIN
+  DECLARE v INT;
+  DECLARE x INT;
+  SET x= fa();
+  UPDATE t6 SET b=b+1 WHERE a=99 RETURNING b INTO v;
+  SELECT 'reached via a function', v;
+END$$
+CREATE PROCEDURE pp()
+BEGIN
+  DECLARE v INT;
+  PREPARE s FROM 'UPDATE au SET a=a+1';
+  EXECUTE s;
+  DEALLOCATE PREPARE s;
+  UPDATE t6 SET b=b+1 WHERE a=99 RETURNING b INTO v;
+  SELECT 'reached via PREPARE', v;
+END$$
+CREATE PROCEDURE pe()
+BEGIN
+  DECLARE v INT;
+  EXECUTE IMMEDIATE 'UPDATE au SET a=a+1';
+  UPDATE t6 SET b=b+1 WHERE a=99 RETURNING b INTO v;
+  SELECT 'reached via EXECUTE IMMEDIATE', v;
+END$$
+DELIMITER ;$$
+CALL pf();
+CALL pp();
+CALL pe();
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_name) FROM information_schema.partitions WHERE table_name='au'
+--let $label= partitions of au
+--source include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b) FROM t6
+--let $label= t6
+--source include/rpl_compare_query.inc
+DROP PROCEDURE pf;
+DROP PROCEDURE pp;
+DROP PROCEDURE pe;
+DROP FUNCTION fa;
+DROP TABLE t6, au;
+
+--echo #
+--echo # MDEV-43184 PREPARE of UPDATE ... RETURNING ... INTO on a RANGE
+--echo # COLUMNS INTERVAL table
+--echo #
+--echo # No partition is due, as PREPARE does not write them to the binary log
+--echo # (MDEV-43149).
+--echo #
+
+--connection master
+SET timestamp= UNIX_TIMESTAMP('2026-05-02 00:00:00');
+CREATE TABLE t7 (c DATETIME, b INT) ENGINE=InnoDB
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2026-05-02'));
+INSERT INTO t7 VALUES ('2026-04-10', 1);
+PREPARE s FROM 'UPDATE t7 SET b=b+1 WHERE b=99 RETURNING b INTO @b';
+EXECUTE s;
+PREPARE s2 FROM 'UPDATE t7 SET b=b+1 WHERE b=1 RETURNING b INTO @b';
+EXECUTE s2;
+SELECT @b;
+DEALLOCATE PREPARE s;
+DEALLOCATE PREPARE s2;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(b) FROM t7
+--let $label= data
+--source include/rpl_compare_query.inc
+--let $q= SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t7'
+--let $label= partitions
+--source include/rpl_compare_query.inc
+DROP TABLE t7;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

@@ -1,0 +1,413 @@
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# Subqueries in UPDATE .. RETURNING .. INTO. An IN or =ANY subquery at
+# the AND-top-level of WHERE can be converted to a semi-join, which
+# makes the statement a multi-table UPDATE. Such a statement is
+# rejected. The other subqueries are not.
+#
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT);
+CREATE TABLE t2 (a INT);
+INSERT INTO t1 VALUES (1,0),(2,0),(3,0);
+INSERT INTO t2 VALUES (1),(5);
+#
+# Subqueries that are rejected: they can be converted to a semi-join
+#
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a+1 FROM t2) RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE t1 SET b=b+1 WHERE a=2 AND a = ANY (SELECT 2 FROM t2) RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE t1 SET b=b+1 WHERE a=2 AND (a,b) IN (SELECT 2,0 FROM t2) RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# Correlated
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT t2.a+1 FROM t2 WHERE t2.a=t1.a-1)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# With a derived table
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT x FROM (SELECT 2 AS x FROM t2) d)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# With GROUP BY, which the optimizer removes
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 FROM t2 GROUP BY a)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# With a window function, which does not prevent the conversion
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT ROW_NUMBER() OVER () FROM t2)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# With JSON_TABLE
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT x FROM
+JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE t1 SET b=b+1 WHERE a=2 AND a = ANY (SELECT x FROM
+JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# With a table value constructor, which is wrapped into a derived table
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (VALUES (1),(2)) RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT * FROM (VALUES (1),(2)) v)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# In nested AND, and two subqueries
+UPDATE t1 SET b=b+1 WHERE b>=0 AND (a>0 AND a IN (SELECT a+1 FROM t2))
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a+1 FROM t2)
+AND b IN (SELECT 0 FROM t2)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# The left side is an expression
+UPDATE t1 SET b=b+1 WHERE a=2 AND ABS(a) IN (SELECT a+1 FROM t2)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# A CTE
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN
+(WITH r AS (SELECT 1 AS n UNION SELECT 2) SELECT n FROM r)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# A subquery inside a subquery
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 FROM t2 WHERE a IN (SELECT 1))
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# Not converted by the optimizer, but it is not told from the text:
+# HAVING
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 FROM t2 GROUP BY a HAVING a>0)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# LIMIT in the subquery is not supported for IN
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 FROM t2 LIMIT 1)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'
+# The updated table is used in a subquery
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a FROM t1) RETURNING b INTO @x;
+ERROR HY000: Table 't1' is specified twice, both as a target for 'UPDATE' and as a separate source for data
+UPDATE t1 SET b=b+1 WHERE a=2 AND a=(SELECT MAX(a) FROM t1) RETURNING b INTO @x;
+ERROR HY000: Table 't1' is specified twice, both as a target for 'UPDATE' and as a separate source for data
+UPDATE t1 SET b=(SELECT MAX(a) FROM t1) WHERE a=2 RETURNING b INTO @x;
+ERROR HY000: Table 't1' is specified twice, both as a target for 'UPDATE' and as a separate source for data
+# The updated table is used in a subquery through a view
+CREATE VIEW v1 AS SELECT a FROM t1;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a=(SELECT MAX(a) FROM v1)
+RETURNING b INTO @x;
+ERROR HY000: The definition of table 'v1' prevents operation UPDATE on table 't1'
+DROP VIEW v1;
+SELECT * FROM t1 ORDER BY a;
+a	b
+1	0
+2	0
+3	0
+#
+# Subqueries that are allowed
+#
+SET @x= NULL;
+# NOT IN
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a NOT IN (SELECT a FROM t2) RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+# IN under OR
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND (a IN (SELECT a FROM t2) OR b>=0)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+# IN with UNION
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 UNION SELECT 7)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+# IN without tables
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2) RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+# IN with an aggregate function and no GROUP BY
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a+4 IN (SELECT SUM(a) FROM t2)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+# JSON_TABLE: NOT IN, IN under OR, a scalar subquery, SET and RETURNING
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a NOT IN (SELECT x FROM
+JSON_TABLE('[1,5]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND (a IN (SELECT x FROM
+JSON_TABLE('[1,5]', '$[*]' COLUMNS (x INT PATH '$')) jt) OR b>=0)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a=(SELECT MAX(x) FROM
+JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=(SELECT MAX(x) FROM
+JSON_TABLE('[1,20]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+WHERE a=2 RETURNING b INTO @x;
+SELECT @x;
+@x
+20
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 RETURNING (SELECT MAX(x) FROM
+JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) jt) INTO @x;
+SELECT @x;
+@x
+2
+# Correlated EXISTS and NOT EXISTS
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a=t1.a-1)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a=t1.a)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+# <> ALL, <> ANY, = ALL, < ANY
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a <> ALL (SELECT a FROM t2)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a <> ANY (SELECT a FROM t2)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a = ALL (SELECT 2 FROM t2)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a < ANY (SELECT a FROM t2)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+# An IN subquery without tables that calls a function
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT JSON_VALUE('[2]', '$[0]'))
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+# An IN list is not converted to an IN subquery (it would make the
+# statement multi-table), also with a low in_predicate_conversion_threshold
+SET @save_threshold= @@in_predicate_conversion_threshold;
+SET in_predicate_conversion_threshold=2;
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (1,2,3) RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a NOT IN (5,6,7) RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND (a,a) IN ((1,1),(2,2),(3,3))
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+SET STATEMENT in_predicate_conversion_threshold=2 FOR
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (1,2,3) RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+SET in_predicate_conversion_threshold= @save_threshold;
+# A function that reads the updated table
+CREATE FUNCTION f_max_a() RETURNS INT RETURN (SELECT MAX(a) FROM t1);
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a<=f_max_a() RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+DROP FUNCTION f_max_a;
+# > ANY and < ALL are not converted
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a > ANY (SELECT a FROM t2) RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a < ALL (SELECT a+3 FROM t2)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+# EXISTS and a scalar subquery
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND EXISTS (SELECT 1 FROM t2) RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a > (SELECT MIN(a) FROM t2)
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+# IN in a view, which is merged into the UPDATE
+CREATE VIEW v_in AS SELECT a, b FROM t1 WHERE a IN (SELECT a FROM t2);
+UPDATE v_in SET b=b+1 RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+DROP VIEW v_in;
+# IN in SET and in RETURNING
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=(a IN (SELECT a FROM t2)) + 10 WHERE a=2 RETURNING b INTO @x;
+SELECT @x;
+@x
+10
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 RETURNING (a IN (SELECT 2 FROM t2)) INTO @x;
+SELECT @x;
+@x
+1
+# ORDER BY .. LIMIT: the statement is not converted to multi-table
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a IN (SELECT a+1 FROM t2) ORDER BY a LIMIT 1
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a FROM t1) ORDER BY a LIMIT 1
+RETURNING b INTO @x;
+SELECT @x;
+@x
+1
+# The updated table in a subquery works with ORDER BY .. LIMIT
+UPDATE t1 SET b=0;
+UPDATE t1 SET b=b+1 WHERE a=(SELECT MAX(a) FROM t1) ORDER BY a LIMIT 1
+RETURNING a INTO @x;
+SELECT @x;
+@x
+3
+SELECT * FROM t1 ORDER BY a;
+a	b
+1	0
+2	0
+3	1
+#
+# The same statements are executed again: a prepared statement and
+# a stored procedure. The subquery is wrapped by Item_in_optimizer
+# after the first execution.
+#
+UPDATE t1 SET b=0;
+PREPARE s_not_in FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a NOT IN (SELECT a FROM t2) RETURNING b INTO @x';
+PREPARE s_union FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 UNION SELECT 7) RETURNING b INTO @x';
+PREPARE s_notab FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2) RETURNING b INTO @x';
+PREPARE s_sum FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a+4 IN (SELECT SUM(a) FROM t2) RETURNING b INTO @x';
+PREPARE s_any FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a > ANY (SELECT a FROM t2) RETURNING b INTO @x';
+PREPARE s_limit FROM 'UPDATE t1 SET b=b+1 WHERE a IN (SELECT a+1 FROM t2) ORDER BY a LIMIT 1 RETURNING b INTO @x';
+# A rejected statement is rejected when it is prepared
+PREPARE s_in FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a+1 FROM t2) RETURNING b INTO @x';
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+EXECUTE s_not_in;
+EXECUTE s_union;
+EXECUTE s_notab;
+EXECUTE s_sum;
+EXECUTE s_any;
+EXECUTE s_limit;
+EXECUTE s_not_in;
+EXECUTE s_union;
+EXECUTE s_notab;
+EXECUTE s_sum;
+EXECUTE s_any;
+EXECUTE s_limit;
+EXECUTE s_not_in;
+EXECUTE s_union;
+EXECUTE s_notab;
+EXECUTE s_sum;
+EXECUTE s_any;
+EXECUTE s_limit;
+SELECT * FROM t1 ORDER BY a;
+a	b
+1	0
+2	18
+3	0
+DEALLOCATE PREPARE s_not_in;
+DEALLOCATE PREPARE s_union;
+DEALLOCATE PREPARE s_notab;
+DEALLOCATE PREPARE s_sum;
+DEALLOCATE PREPARE s_any;
+DEALLOCATE PREPARE s_limit;
+UPDATE t1 SET b=0;
+CREATE PROCEDURE p_sum()
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a+4 IN (SELECT SUM(a) FROM t2)
+RETURNING b INTO v;
+SELECT v;
+END;
+$$
+CREATE PROCEDURE p_notab()
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2) RETURNING b INTO v;
+SELECT v;
+END;
+$$
+CALL p_sum();
+v
+1
+CALL p_sum();
+v
+2
+CALL p_notab();
+v
+3
+CALL p_notab();
+v
+4
+DROP PROCEDURE p_sum;
+DROP PROCEDURE p_notab;
+SELECT * FROM t1 ORDER BY a;
+a	b
+1	0
+2	4
+3	0
+# A rejected statement in a stored procedure is rejected on every call
+CREATE PROCEDURE p_in()
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a+1 FROM t2)
+RETURNING b INTO v;
+END;
+$$
+CALL p_in();
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+CALL p_in();
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+DROP PROCEDURE p_in;
+DROP TABLE t1, t2;
+# End of 13.3 tests

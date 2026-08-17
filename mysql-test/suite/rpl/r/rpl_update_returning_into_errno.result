@@ -1,0 +1,503 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# The assignment to an SP variable fails on the master (e.g. 300 for
+# a TINYINT variable in the strict mode). The slave has no such
+# variable. The statement is written to the binary log with
+# INTO NULL and RAISE_ERROR(N, ...) as the last item of the RETURNING
+# list, so the slave stops the statement at the same row with
+# the same error, and goes on.
+#
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+CREATE PROCEDURE p_tiny(id_arg INT)
+BEGIN
+DECLARE v TINYINT;
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_vc(id_arg INT)
+BEGIN
+DECLARE v VARCHAR(3);
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 'abcdef' INTO v;
+END;
+$$
+CREATE PROCEDURE p_dec(id_arg INT)
+BEGIN
+DECLARE v DECIMAL(5,2);
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 12345.5 INTO v;
+END;
+$$
+CREATE PROCEDURE p_row(id_arg INT)
+BEGIN
+DECLARE r ROW (x TINYINT, y INT);
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 300, 1 INTO r;
+END;
+$$
+CREATE PROCEDURE p_field(id_arg INT)
+BEGIN
+DECLARE r ROW (x TINYINT, y INT);
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 300 INTO r.x;
+END;
+$$
+CREATE FUNCTION f_err() RETURNS INT
+BEGIN
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=4242;
+RETURN 1;
+END;
+$$
+CREATE PROCEDURE p_func_err(id_arg INT)
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING f_err() INTO v;
+END;
+$$
+CREATE PROCEDURE p_ok(id_arg INT)
+BEGIN
+DECLARE v TINYINT;
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 100 INTO v;
+END;
+$$
+connection master;
+#
+# InnoDB, a table without partitions
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,10),(2,20);
+SET sql_mode='STRICT_ALL_TABLES';
+# p_tiny, one row
+CALL p_tiny(1);
+Got one of the listed errors
+# p_tiny, two rows
+CALL p_tiny(0);
+Got one of the listed errors
+# p_vc, one row
+CALL p_vc(1);
+Got one of the listed errors
+# p_vc, two rows
+CALL p_vc(0);
+Got one of the listed errors
+# p_dec, one row
+CALL p_dec(1);
+Got one of the listed errors
+# p_dec, two rows
+CALL p_dec(0);
+Got one of the listed errors
+# p_row, one row
+CALL p_row(1);
+Got one of the listed errors
+# p_row, two rows
+CALL p_row(0);
+Got one of the listed errors
+# p_field, one row
+CALL p_field(1);
+Got one of the listed errors
+# p_field, two rows
+CALL p_field(0);
+Got one of the listed errors
+SET sql_mode=DEFAULT;
+# An error of the RETURNING list, it is raised for the SP variable
+CALL p_func_err(1);
+ERROR 45000: Unhandled user-defined exception condition
+CALL p_func_err(0);
+ERROR 45000: Unhandled user-defined exception condition
+# A successful assignment
+CALL p_ok(1);
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1 with InnoDB: 1:11,2:20
+DROP TABLE t1;
+connection master;
+#
+# MyISAM, a table without partitions
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10),(2,20);
+SET sql_mode='STRICT_ALL_TABLES';
+# p_tiny, one row
+CALL p_tiny(1);
+Got one of the listed errors
+# p_tiny, two rows
+CALL p_tiny(0);
+Got one of the listed errors
+# p_vc, one row
+CALL p_vc(1);
+Got one of the listed errors
+# p_vc, two rows
+CALL p_vc(0);
+Got one of the listed errors
+# p_dec, one row
+CALL p_dec(1);
+Got one of the listed errors
+# p_dec, two rows
+CALL p_dec(0);
+Got one of the listed errors
+# p_row, one row
+CALL p_row(1);
+Got one of the listed errors
+# p_row, two rows
+CALL p_row(0);
+Got one of the listed errors
+# p_field, one row
+CALL p_field(1);
+Got one of the listed errors
+# p_field, two rows
+CALL p_field(0);
+Got one of the listed errors
+SET sql_mode=DEFAULT;
+# An error of the RETURNING list, it is raised for the SP variable
+CALL p_func_err(1);
+ERROR 45000: Unhandled user-defined exception condition
+CALL p_func_err(0);
+ERROR 45000: Unhandled user-defined exception condition
+# A successful assignment
+CALL p_ok(1);
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1 with MyISAM: 1:23,2:20
+DROP TABLE t1;
+#
+# The same, and a partition is due: the statement is written to
+# the binary log to create it, even if its table is transactional
+#
+connection master;
+# RANGE COLUMNS INTERVAL, InnoDB
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t1 (c DATE DEFAULT '1999-12-30', id INT, a INT) ENGINE=InnoDB PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO t1 (id, a) VALUES (1,10),(2,20);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+SET sql_mode='STRICT_ALL_TABLES';
+CALL p_tiny(0);
+ERROR 22003: Out of range value for column 'v' at row 1
+SET sql_mode=DEFAULT;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of t1 with InnoDB: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1 with InnoDB: 1:10,2:20
+DROP TABLE t1;
+# SYSTEM_TIME AUTO, InnoDB
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t1 VALUES (1,10),(2,20);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+SET sql_mode='STRICT_ALL_TABLES';
+CALL p_tiny(0);
+ERROR 22003: Out of range value for column 'v' at row 1
+SET sql_mode=DEFAULT;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of t1 with InnoDB: p0,p1,p2,p3,p4,p5,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1 with InnoDB: 1:10,2:20
+DROP TABLE t1;
+connection master;
+# RANGE COLUMNS INTERVAL, MyISAM
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t1 (c DATE DEFAULT '1999-12-30', id INT, a INT) ENGINE=MyISAM PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO t1 (id, a) VALUES (1,10),(2,20);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+SET sql_mode='STRICT_ALL_TABLES';
+CALL p_tiny(0);
+ERROR 22003: Out of range value for column 'v' at row 1
+SET sql_mode=DEFAULT;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of t1 with MyISAM: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1 with MyISAM: 1:11,2:20
+DROP TABLE t1;
+# SYSTEM_TIME AUTO, MyISAM
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t1 VALUES (1,10),(2,20);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+SET sql_mode='STRICT_ALL_TABLES';
+CALL p_tiny(0);
+ERROR 22003: Out of range value for column 'v' at row 1
+SET sql_mode=DEFAULT;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of t1 with MyISAM: p0,p1,p2,p3,p4,p5,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1 with MyISAM: 1:10,1:11,2:20
+DROP TABLE t1;
+#
+# sql_mode=ORACLE has no strict mode, so a value that does not fit
+# an SP variable is truncated with a warning, and nothing is replayed.
+# With ORACLE,STRICT_ALL_TABLES the assignment fails, and the slave
+# gets the same error.
+#
+connection master;
+SET sql_mode='ORACLE,STRICT_ALL_TABLES';
+CREATE PROCEDURE p_os_tiny(id_arg INT) AS
+v TINYINT;
+BEGIN
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_os_vc(id_arg INT) AS
+v VARCHAR(3);
+BEGIN
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 'abcdef' INTO v;
+END;
+$$
+SET sql_mode='ORACLE'
+$$
+CREATE PROCEDURE p_o_tiny(id_arg INT) AS
+v TINYINT;
+BEGIN
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_o_vc(id_arg INT) AS
+v VARCHAR(3);
+BEGIN
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 'abcdef' INTO v;
+END;
+$$
+SET sql_mode=DEFAULT;
+connection master;
+# InnoDB
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,10),(2,20);
+# ORACLE,STRICT_ALL_TABLES
+CALL p_os_tiny(0);
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_os_vc(0);
+ERROR 22001: Data too long for column 'v' at row 1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1 with InnoDB, ORACLE,STRICT_ALL_TABLES: 1:10,2:20
+# ORACLE
+CALL p_o_tiny(1);
+CALL p_o_vc(2);
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1 with InnoDB, ORACLE: 1:11,2:21
+DROP TABLE t1;
+connection master;
+# MyISAM
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10),(2,20);
+# ORACLE,STRICT_ALL_TABLES
+CALL p_os_tiny(0);
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_os_vc(0);
+ERROR 22001: Data too long for column 'v' at row 1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1 with MyISAM, ORACLE,STRICT_ALL_TABLES: 1:12,2:20
+# ORACLE
+CALL p_o_tiny(1);
+CALL p_o_vc(2);
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1 with MyISAM, ORACLE: 1:13,2:21
+DROP TABLE t1;
+connection master;
+DROP PROCEDURE p_os_tiny;
+DROP PROCEDURE p_os_vc;
+DROP PROCEDURE p_o_tiny;
+DROP PROCEDURE p_o_vc;
+connection master;
+DROP PROCEDURE p_tiny;
+DROP PROCEDURE p_vc;
+DROP PROCEDURE p_dec;
+DROP PROCEDURE p_row;
+DROP PROCEDURE p_field;
+DROP PROCEDURE p_ok;
+DROP PROCEDURE p_func_err;
+DROP FUNCTION f_err;
+#
+# MDEV-43539 RAISE_ERROR() with an error that stops the replica, or
+# makes it retry the event
+#
+# The primary writes the error code 0 to the event for 1317, the replica
+# does not execute an event with 1158, and the replica retries an event
+# with 1213 and applies the change of a non-transactional table again.
+# These errors are rejected by RAISE_ERROR(), so the statement fails
+# with the same error on the primary and on the replica, and the replica
+# keeps running.
+#
+connection master;
+CREATE TABLE t_nt (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t_nt VALUES (1,1);
+UPDATE t_nt SET a=a+1 WHERE id=1
+RETURNING a, RAISE_ERROR(1317, 'ER_QUERY_INTERRUPTED') INTO NULL;
+ERROR HY000: Incorrect arguments to RAISE_ERROR
+UPDATE t_nt SET a=a+1 WHERE id=1
+RETURNING a, RAISE_ERROR(1158, 'ER_NET_READ_ERROR') INTO NULL;
+ERROR HY000: Incorrect arguments to RAISE_ERROR
+UPDATE t_nt SET a=a+1 WHERE id=1
+RETURNING a, RAISE_ERROR(1213, 'ER_LOCK_DEADLOCK') INTO NULL;
+ERROR HY000: Incorrect arguments to RAISE_ERROR
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t_nt: 1:4
+# An error that is not rejected is replicated as before
+UPDATE t_nt SET a=a+1 WHERE id=1
+RETURNING a, RAISE_ERROR(1264, 'ER_WARN_DATA_OUT_OF_RANGE') INTO NULL;
+ERROR 22003: ER_WARN_DATA_OUT_OF_RANGE
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t_nt after 1264: 1:5
+connection master;
+DROP TABLE t_nt;
+#
+# MDEV-43538 A lock wait timeout in the RETURNING list of UPDATE ...
+# RETURNING ... INTO of a stored procedure
+#
+# The error is not an error of the assignment to the SP variable, and
+# the replica handles it by itself: it is not replayed by RAISE_ERROR().
+# The replica applies the change of the non-transactional table once,
+# does not retry the event, and keeps running.
+#
+CREATE TABLE t_nt (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t_nt VALUES (1,1);
+CREATE TABLE t_in (id INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t_in VALUES (1,10);
+CREATE FUNCTION f_lock() RETURNS INT
+BEGIN
+DECLARE r INT;
+SELECT b INTO r FROM t_in WHERE id=1 FOR UPDATE;
+RETURN r;
+END
+$$
+CREATE PROCEDURE p_lock()
+BEGIN
+DECLARE v INT;
+UPDATE t_nt SET a=a+1 WHERE id=1 RETURNING f_lock() INTO v;
+END
+$$
+connection slave;
+connect  con_lock,127.0.0.1,root,,test,$MASTER_MYPORT,;
+BEGIN;
+SELECT * FROM t_in WHERE id=1 FOR UPDATE;
+id	b
+1	10
+connection master;
+SET SESSION innodb_lock_wait_timeout= 1;
+CALL p_lock();
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SELECT * FROM t_nt;
+id	a
+1	2
+connection con_lock;
+ROLLBACK;
+disconnect con_lock;
+connection master;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t_nt after a lock wait timeout: 1:2
+connection slave;
+SHOW GLOBAL STATUS LIKE 'Slave_retried_transactions';
+Variable_name	Value
+Slave_retried_transactions	0
+connection master;
+DROP PROCEDURE p_lock;
+DROP FUNCTION f_lock;
+# The errors of the RETURNING list that are raised again by the replica
+# (a division by zero, a subquery with two rows, a failed conversion)
+# are replayed, and the replica gets the same error
+INSERT INTO t_in VALUES (2,20);
+SET sql_mode='STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO';
+CREATE PROCEDURE p_div()
+BEGIN
+DECLARE v INT;
+UPDATE t_nt SET a=a+1 WHERE id=1 RETURNING a/0 INTO v;
+END
+$$
+CREATE PROCEDURE p_sub()
+BEGIN
+DECLARE v INT;
+UPDATE t_nt SET a=a+1 WHERE id=1 RETURNING (SELECT b FROM t_in) INTO v;
+END
+$$
+CREATE PROCEDURE p_cast()
+BEGIN
+DECLARE v INT;
+UPDATE t_nt SET a=a+1 WHERE id=1 RETURNING CAST('x' AS SIGNED) INTO v;
+END
+$$
+SET sql_mode=DEFAULT;
+CALL p_div();
+ERROR 22012: Division by 0
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t_nt after a division by zero: 1:3
+CALL p_sub();
+ERROR 21000: Subquery returns more than 1 row
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t_nt after a subquery with two rows: 1:4
+CALL p_cast();
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t_nt after a failed conversion: 1:5
+DROP PROCEDURE p_div;
+DROP PROCEDURE p_sub;
+DROP PROCEDURE p_cast;
+DROP TABLE t_nt, t_in;
+# End of 13.3 tests
+include/rpl_end.inc

@@ -7613,6 +7613,14 @@ void Type_handler::set_null_if_needed(const Item *item, st_value *value) const
 void Type_handler_null::
        Item_save_in_value(THD *thd, Item *item, st_value *value) const
 {
+  /*
+    An item with the NULL data type is not necessarily a constant, e.g.
+    RAISE_ERROR() or an expression that contains it. Evaluate it to raise
+    the error (MDEV-43634). A constant is NULL: the NULL literal, and
+    a ? placeholder with DEFAULT or IGNORE, which cannot be evaluated.
+  */
+  if (!item->const_item())
+    item->update_null_value();
   value->m_type= DYN_COL_NULL;
 }
 
@@ -7748,6 +7756,19 @@ bool Type_handler_temporal_result::
 bool Type_handler_null::
       Item_send(Item *item, Protocol *protocol, st_value *buf) const
 {
+  /*
+    An expression has the NULL data type if it contains RAISE_ERROR() and
+    nothing of another data type, e.g. CASE WHEN .. THEN RAISE_ERROR(..) END.
+    It is not a constant, and it is evaluated to raise the error.
+    A constant is NULL: the NULL literal, and a ? placeholder with DEFAULT
+    or IGNORE, which cannot be evaluated.
+  */
+  if (!item->const_item())
+  {
+    item->update_null_value();
+    if (unlikely(protocol->thd->is_error()))
+      return true;
+  }
   return protocol->store_null();
 }
 

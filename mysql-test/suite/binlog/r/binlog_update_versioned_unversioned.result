@@ -1,0 +1,43 @@
+#
+# MDEV-39563 UPDATE of a system versioned table that sets only
+# WITHOUT SYSTEM VERSIONING columns
+#
+# No history row is created. A row that has the same values is not
+# changed: it is not counted as changed and no row event is logged,
+# as it is for a table which is not versioned.
+#
+CREATE TABLE t1 (a INT, b INT WITHOUT SYSTEM VERSIONING) WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1),(2,2);
+include/reset_master.inc
+# The same values
+UPDATE t1 SET b=b;
+affected rows: 0
+info: Rows matched: 2  Changed: 0  Inserted: 0  Warnings: 0
+# Different values
+UPDATE t1 SET b=b+10;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Inserted: 0  Warnings: 0
+# A versioned column is set to the same value: a history row is created
+UPDATE t1 SET a=a;
+affected rows: 2
+info: Rows matched: 2  Changed: 2  Inserted: 2  Warnings: 0
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+COUNT(*)
+4
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Annotate_rows	#	#	UPDATE t1 SET b=b+10
+master-bin.000001	#	Table_map	#	#	table_id: # (test.t1)
+master-bin.000001	#	Update_rows_v1	#	#	table_id: # flags: STMT_END_F
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Annotate_rows	#	#	UPDATE t1 SET a=a
+master-bin.000001	#	Table_map	#	#	table_id: # (test.t1)
+master-bin.000001	#	Update_rows_v1	#	#	table_id: #
+master-bin.000001	#	Write_rows_v1	#	#	table_id: #
+master-bin.000001	#	Update_rows_v1	#	#	table_id: #
+master-bin.000001	#	Write_rows_v1	#	#	table_id: # flags: STMT_END_F
+master-bin.000001	#	Query	#	#	COMMIT
+DROP TABLE t1;
+# End of 13.3 tests

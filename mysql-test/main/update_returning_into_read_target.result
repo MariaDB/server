@@ -1,0 +1,137 @@
+#
+# MDEV-43636 An SP variable that is an INTO target is read by the
+# statement after it is assigned
+#
+# The primary assigns every target right after its item is evaluated,
+# so a later row (WHERE, SET) or a later item of RETURNING reads the new
+# value. The statement is written to the binary log with the value from
+# before the statement, so a replica reads another value.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,10,0),(2,20,0);
+# Not allowed: WHERE, SET, ORDER BY, subqueries, a later item
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v INT DEFAULT 5;
+UPDATE t1 SET a=a+1 WHERE a > v RETURNING a+100 INTO v;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v INT DEFAULT 5;
+UPDATE t1 SET b=v RETURNING a INTO v;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v INT DEFAULT 5;
+UPDATE t1 SET a=a+1 ORDER BY ABS(a-v) LIMIT 1 RETURNING a INTO v;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v INT DEFAULT 5;
+UPDATE t1 SET a=a+1 WHERE id IN (SELECT id FROM t1 WHERE a > v)
+RETURNING a INTO v;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v, w INT;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING 5, v INTO v, w;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v INT DEFAULT 5;
+UPDATE t1 SET b=(SELECT v) RETURNING a INTO v;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v, w INT;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING 5, (SELECT v) INTO v, w;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+# A ROW variable as the only target: a later item reads a field
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE r ROW (x INT, y INT);
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a, r.x INTO r;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE r ROW (x INT, y INT);
+UPDATE t1 SET a=a+1 WHERE a > r.x RETURNING a, b INTO r;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE r ROW (x INT, y INT);
+UPDATE t1 SET b=r.y RETURNING a, b INTO r;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+# A ROW field as a target, a read of another field of the variable
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE r ROW (x INT, y INT);
+UPDATE t1 SET a=a+1 WHERE a > r.y AND id=1 RETURNING a INTO r.x;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+# An anonymous block: an error when it is executed
+BEGIN NOT ATOMIC
+DECLARE v INT DEFAULT 5;
+UPDATE t1 SET a=a+1 WHERE a > v RETURNING a+100 INTO v;
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+# Allowed: the same item, an earlier item, another variable, a user
+# variable (the replica assigns it as the primary does)
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v, w, x INT DEFAULT 5;
+DECLARE r, r2 ROW (x INT, y INT);
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a+v INTO v;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING v, a INTO w, v;
+UPDATE t1 SET a=a+1 WHERE a > x AND id=2 RETURNING a INTO w;
+UPDATE t1 SET a=a+1 WHERE a > @u AND id=1 RETURNING a INTO @u;
+UPDATE t1 SET a=a+1 WHERE a > (SELECT x) AND id=2 RETURNING a INTO w;
+UPDATE t1 SET a=a+1 WHERE a > (SELECT @u) AND id=1 RETURNING a INTO @u;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING (SELECT v) INTO v;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a, b INTO r;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a+r.x, b INTO r;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a INTO r2.x;
+UPDATE t1 SET a=a+1 WHERE id=1 AND (a > r2.y OR r2.y IS NULL)
+RETURNING a INTO r.x;
+SELECT r.x, r.y, r2.x;
+SELECT v, w;
+END;
+$$
+SET @u= 5;
+CALL p1();
+r.x	r.y	r2.x
+18	0	17
+v	w
+12	22
+SELECT * FROM t1 ORDER BY id;
+id	a	b
+1	18	0
+2	22	0
+SELECT @u;
+@u
+13
+DROP PROCEDURE p1;
+DROP TABLE t1;
+# End of 13.3 tests

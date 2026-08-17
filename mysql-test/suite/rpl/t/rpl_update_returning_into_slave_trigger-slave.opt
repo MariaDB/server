@@ -1,0 +1,3 @@
+--log-slave-updates
+--slave-run-triggers-for-rbr=logging
+--binlog-format=statement

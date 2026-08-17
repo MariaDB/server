@@ -1,0 +1,85 @@
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+call mtr.add_suppression("Unsafe statement written to the binary log");
+
+--echo #
+--echo # MDEV-43638 The INTO targets are replaced with NULL one by one, as
+--echo # an executable comment can be in the INTO clause: more cases
+--echo #
+
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,1,300), (2,2,0);
+
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+
+--echo # The statement is parsed again after the text is rewritten: the table
+--echo # is changed after the first execution. The assignment fails, and
+--echo # the handler goes on
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE v1 INT;
+  DECLARE v2 TINYINT;
+  DECLARE i INT DEFAULT 0;
+  DECLARE CONTINUE HANDLER FOR 1264 SET @errors= IFNULL(@errors,0) + 1;
+  WHILE i < 3 DO
+    UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b /*M!100000 INTO v1 */,v2;
+    ALTER TABLE t1 FORCE;
+    SET i= i+1;
+  END WHILE;
+END;
+$$
+DELIMITER ;$$
+SELECT @errors;
+
+--echo # A ROW variable is the only target, and the assignment of a field fails:
+--echo # one NULL is any number of columns, and RAISE_ERROR() has a column
+DELIMITER $$;
+--error ER_WARN_DATA_OUT_OF_RANGE
+BEGIN NOT ATOMIC
+  DECLARE r ROW (x INT, y TINYINT);
+  UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b INTO r /*M!100000 */;
+END;
+$$
+--error ER_WARN_DATA_OUT_OF_RANGE
+BEGIN NOT ATOMIC
+  DECLARE r ROW (x INT, y TINYINT);
+  UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b /*M!100000 INTO r */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # An SP variable is in an executable comment in the RETURNING list
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va, vb, v INT DEFAULT 5;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*M!100000 , v+1 */
+    INTO va /*M!100000 ,vb */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # Dynamic SQL
+EXECUTE IMMEDIATE 'BEGIN NOT ATOMIC DECLARE va, vb INT; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO va */,vb; END';
+
+--echo # Not in a routine: the user variables are replayed as is
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO @x */,@y;
+SELECT @x, @y;
+
+--echo # The statements as they are written to the binary log
+--replace_column 2 # 4 # 5 #
+--replace_regex /GTID [0-9-]+/GTID #-#-#/
+--disable_query_log
+--eval SHOW BINLOG EVENTS FROM $binlog_start
+--enable_query_log
+
+--let $q= SELECT GROUP_CONCAT(id, ':', a, ':', b ORDER BY id) FROM t1
+--let $label= data of t1
+--source suite/rpl/include/rpl_compare_query.inc
+
+--connection master
+DROP TABLE t1;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

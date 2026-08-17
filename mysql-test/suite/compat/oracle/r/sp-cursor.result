@@ -1198,3 +1198,22 @@ pkg.f1()
 1 2
 DROP PACKAGE pkg;
 # End of 11.4 tests
+#
+# MDEV-43634 RAISE_ERROR() in the USING clause of OPEN .. FOR
+#
+# RAISE_ERROR() has the NULL data type. It is evaluated, and not
+# passed as NULL to the cursor.
+#
+CREATE PROCEDURE p1() AS
+cur SYS_REFCURSOR;
+v INT;
+BEGIN
+OPEN cur FOR 'SELECT ? FROM dual' USING RAISE_ERROR(1264, 'x');
+FETCH cur INTO v;
+SELECT 'after OPEN', v;
+END;
+$$
+CALL p1;
+ERROR 22003: x
+DROP PROCEDURE p1;
+# End of 13.3 tests

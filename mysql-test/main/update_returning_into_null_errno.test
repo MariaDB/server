@@ -1,0 +1,197 @@
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # RAISE_ERROR(N, message) as the last item of the RETURNING list of
+--echo # UPDATE .. RETURNING .. INTO NULL raises the error N when the first row
+--echo # is changed. This is how the binary log has a statement if the
+--echo # assignment to an INTO target of a stored routine failed on the master.
+--echo #
+
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10),(2,20);
+INSERT INTO t2 VALUES (1,10),(2,20);
+
+--echo # The error is raised for the first changed row
+--error 1264
+UPDATE t1 SET a=a+1 ORDER BY id
+  RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+  INTO NULL;
+SHOW WARNINGS;
+--echo # A transactional table is rolled back
+SELECT * FROM t1 ORDER BY id;
+
+TRUNCATE TABLE t2;
+INSERT INTO t2 VALUES (1,10),(2,20);
+--echo # A non-transactional table keeps the first changed row only,
+--echo # the second row is not touched
+--error 1264
+UPDATE t2 SET a=a+1 ORDER BY id
+  RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+  INTO NULL;
+SELECT * FROM t2 ORDER BY id;
+
+TRUNCATE TABLE t2;
+INSERT INTO t2 VALUES (1,10),(2,20);
+--echo # The error number gives the SQL state
+--error 9999
+UPDATE t2 SET a=a+1 ORDER BY id LIMIT 1
+  RETURNING a, RAISE_ERROR(9999, 'Error replayed from the binary log')
+  INTO NULL;
+SELECT * FROM t2 ORDER BY id;
+
+--echo # The same with :=
+--error 1264
+UPDATE t2 SET a=a+1 ORDER BY id LIMIT 1
+  RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+  INTO NULL;
+
+--echo # A row that needs no update is not a changed row
+UPDATE t2 SET a=a WHERE id=1
+  RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+  INTO NULL;
+SHOW WARNINGS;
+
+--echo # No rows: no error, the warning of RETURNING..INTO
+UPDATE t2 SET a=a+1 WHERE id=99
+  RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+  INTO NULL;
+SHOW WARNINGS;
+
+TRUNCATE TABLE t2;
+INSERT INTO t2 VALUES (1,10),(2,20);
+--echo # The RETURNING list is evaluated, so its errors and the side effects
+--echo # of its functions are the same as with the INTO targets. The error of
+--echo # the list is raised before the error of the clause
+DELIMITER $$;
+CREATE FUNCTION f_err() RETURNS INT
+BEGIN
+  SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=4242;
+  RETURN 1;
+END
+$$
+CREATE FUNCTION f_count() RETURNS INT
+BEGIN
+  SET @calls= @calls + 1;
+  RETURN 1;
+END
+$$
+DELIMITER ;$$
+--error 4242
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING f_err() INTO NULL;
+--error 4242
+UPDATE t1 SET a=a+1 WHERE id=1
+  RETURNING f_err(), RAISE_ERROR(1264, 'Error replayed from the binary log')
+  INTO NULL;
+SET @calls= 0;
+UPDATE t2 SET a=a WHERE id=1 RETURNING f_count() INTO NULL;
+SELECT @calls;
+--error 1264
+UPDATE t2 SET a=a+1 WHERE id=1
+  RETURNING f_count(), RAISE_ERROR(1264, 'Error replayed from the binary log')
+  INTO NULL;
+SELECT @calls;
+DROP FUNCTION f_err;
+DROP FUNCTION f_count;
+
+--echo # The function is not tied to INTO, see also func_raise_error.test:
+--echo # it raises the error for the first row of the statement
+--error 1264
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING RAISE_ERROR(1264, 'Custom message');
+--error 1264
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING RAISE_ERROR(1264, NULL);
+--echo # It is not a constant: no row, no error
+UPDATE t1 SET a=a+1 WHERE id=99 RETURNING RAISE_ERROR(1264, 'x');
+
+--echo # The data after the statements above
+SELECT * FROM t1 ORDER BY id;
+SELECT * FROM t2 ORDER BY id;
+
+--echo # A prepared statement
+PREPARE s FROM "UPDATE t2 SET a=a+1 WHERE id=2
+  RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+  INTO NULL";
+--error 1264
+EXECUTE s;
+--error 1264
+EXECUTE s;
+DEALLOCATE PREPARE s;
+
+--echo # ANALYZE and EXPLAIN
+--error ER_NOT_ALLOWED_IN_THIS_CONTEXT
+EXPLAIN UPDATE t1 SET a=a+1
+  RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+  INTO NULL;
+--error ER_NOT_ALLOWED_IN_THIS_CONTEXT
+ANALYZE UPDATE t1 SET a=a+1
+  RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+  INTO NULL;
+
+--echo #
+--echo # sql_mode=ORACLE has no strict mode: a value that does not fit an SP
+--echo # variable is truncated with a warning. With ORACLE,STRICT_ALL_TABLES
+--echo # the assignment fails. A procedure runs with the sql_mode it was
+--echo # created with.
+--echo #
+
+CREATE TABLE t3 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+SET sql_mode='ORACLE';
+DELIMITER $$;
+CREATE PROCEDURE p_o_tiny() AS
+  v TINYINT;
+BEGIN
+  UPDATE t3 SET a=a+1 RETURNING 300 INTO v;
+  SELECT v;
+END;
+$$
+CREATE PROCEDURE p_o_vc() AS
+  v VARCHAR(3);
+BEGIN
+  UPDATE t3 SET a=a+1 RETURNING 'abcdef' INTO v;
+  SELECT v;
+END;
+$$
+SET sql_mode='ORACLE,STRICT_ALL_TABLES'
+$$
+CREATE PROCEDURE p_os_tiny() AS
+  v TINYINT;
+BEGIN
+  UPDATE t3 SET a=a+1 RETURNING 300 INTO v;
+  SELECT v;
+END;
+$$
+CREATE PROCEDURE p_os_vc() AS
+  v VARCHAR(3);
+BEGIN
+  UPDATE t3 SET a=a+1 RETURNING 'abcdef' INTO v;
+  SELECT v;
+END;
+$$
+DELIMITER ;$$
+SET sql_mode=DEFAULT;
+INSERT INTO t3 VALUES (1,10);
+--echo # ORACLE
+CALL p_o_tiny();
+CALL p_o_vc();
+SELECT * FROM t3;
+--echo # ORACLE,STRICT_ALL_TABLES
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_os_tiny();
+--error ER_DATA_TOO_LONG
+CALL p_os_vc();
+SELECT * FROM t3;
+--echo # The caller's sql_mode does not matter
+SET sql_mode='ORACLE,STRICT_ALL_TABLES';
+CALL p_o_tiny();
+SET sql_mode=DEFAULT;
+DROP PROCEDURE p_o_tiny;
+DROP PROCEDURE p_o_vc;
+DROP PROCEDURE p_os_tiny;
+DROP PROCEDURE p_os_vc;
+DROP TABLE t3;
+
+DROP TABLE t1, t2;
+
+--echo # End of 13.3 tests

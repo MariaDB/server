@@ -1,0 +1,380 @@
+--source include/have_partition.inc
+--source include/have_innodb.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # The assignment to an SP variable fails on the master (e.g. 300 for
+--echo # a TINYINT variable in the strict mode). The slave has no such
+--echo # variable. The statement is written to the binary log with
+--echo # INTO NULL and RAISE_ERROR(N, ...) as the last item of the RETURNING
+--echo # list, so the slave stops the statement at the same row with
+--echo # the same error, and goes on.
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+--disable_warnings
+
+DELIMITER $$;
+CREATE PROCEDURE p_tiny(id_arg INT)
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_vc(id_arg INT)
+BEGIN
+  DECLARE v VARCHAR(3);
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 'abcdef' INTO v;
+END;
+$$
+CREATE PROCEDURE p_dec(id_arg INT)
+BEGIN
+  DECLARE v DECIMAL(5,2);
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 12345.5 INTO v;
+END;
+$$
+CREATE PROCEDURE p_row(id_arg INT)
+BEGIN
+  DECLARE r ROW (x TINYINT, y INT);
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 300, 1 INTO r;
+END;
+$$
+CREATE PROCEDURE p_field(id_arg INT)
+BEGIN
+  DECLARE r ROW (x TINYINT, y INT);
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 300 INTO r.x;
+END;
+$$
+CREATE FUNCTION f_err() RETURNS INT
+BEGIN
+  SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=4242;
+  RETURN 1;
+END;
+$$
+CREATE PROCEDURE p_func_err(id_arg INT)
+BEGIN
+  DECLARE v INT;
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING f_err() INTO v;
+END;
+$$
+CREATE PROCEDURE p_ok(id_arg INT)
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 100 INTO v;
+END;
+$$
+DELIMITER ;$$
+
+--let $engines= InnoDB MyISAM
+--let $procs= p_tiny p_vc p_dec p_row p_field
+--let $e= 1
+while ($e <= 2)
+{
+  --let $engine= `SELECT ELT($e, 'InnoDB', 'MyISAM')`
+  --connection master
+  --echo #
+  --echo # $engine, a table without partitions
+  --echo #
+  --eval CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=$engine
+  INSERT INTO t1 VALUES (1,10),(2,20);
+  SET sql_mode='STRICT_ALL_TABLES';
+  --let $p= 1
+  while ($p <= 5)
+  {
+    --let $proc= `SELECT ELT($p, 'p_tiny','p_vc','p_dec','p_row','p_field')`
+    --echo # $proc, one row
+    --error ER_WARN_DATA_OUT_OF_RANGE,ER_DATA_TOO_LONG,ER_WARN_DATA_OUT_OF_RANGE
+    --eval CALL $proc(1)
+    --echo # $proc, two rows
+    --error ER_WARN_DATA_OUT_OF_RANGE,ER_DATA_TOO_LONG,ER_WARN_DATA_OUT_OF_RANGE
+    --eval CALL $proc(0)
+    --inc $p
+  }
+  SET sql_mode=DEFAULT;
+  --echo # An error of the RETURNING list, it is raised for the SP variable
+  --error 4242
+  CALL p_func_err(1);
+  --error 4242
+  CALL p_func_err(0);
+  --echo # A successful assignment
+  CALL p_ok(1);
+  --let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id) FROM t1
+  --let $label= data of t1 with $engine
+  --source suite/rpl/include/rpl_compare_query.inc
+  DROP TABLE t1;
+  --inc $e
+}
+
+--echo #
+--echo # The same, and a partition is due: the statement is written to
+--echo # the binary log to create it, even if its table is transactional
+--echo #
+
+--let $e= 1
+while ($e <= 2)
+{
+  --let $engine= `SELECT ELT($e, 'InnoDB', 'MyISAM')`
+  --connection master
+  --echo # RANGE COLUMNS INTERVAL, $engine
+  SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+  --eval CREATE TABLE t1 (c DATE DEFAULT '1999-12-30', id INT, a INT) ENGINE=$engine PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY (PARTITION p0 VALUES LESS THAN ('2000-01-01'))
+  INSERT INTO t1 (id, a) VALUES (1,10),(2,20);
+  SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+  SET sql_mode='STRICT_ALL_TABLES';
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  CALL p_tiny(0);
+  SET sql_mode=DEFAULT;
+  SET timestamp= DEFAULT;
+  --let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='t1'
+  --let $label= partitions of t1 with $engine
+  --source suite/rpl/include/rpl_compare_query.inc
+  --let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id) FROM t1
+  --let $label= data of t1 with $engine
+  --source suite/rpl/include/rpl_compare_query.inc
+  DROP TABLE t1;
+
+  --echo # SYSTEM_TIME AUTO, $engine
+  SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+  --eval CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=$engine WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO
+  INSERT INTO t1 VALUES (1,10),(2,20);
+  SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+  SET sql_mode='STRICT_ALL_TABLES';
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  CALL p_tiny(0);
+  SET sql_mode=DEFAULT;
+  SET timestamp= DEFAULT;
+  --let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='t1'
+  --let $label= partitions of t1 with $engine
+  --source suite/rpl/include/rpl_compare_query.inc
+  --let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id, a) FROM t1 FOR SYSTEM_TIME ALL
+  --let $label= data of t1 with $engine
+  --source suite/rpl/include/rpl_compare_query.inc
+  DROP TABLE t1;
+  --inc $e
+}
+
+--echo #
+--echo # sql_mode=ORACLE has no strict mode, so a value that does not fit
+--echo # an SP variable is truncated with a warning, and nothing is replayed.
+--echo # With ORACLE,STRICT_ALL_TABLES the assignment fails, and the slave
+--echo # gets the same error.
+--echo #
+
+--connection master
+SET sql_mode='ORACLE,STRICT_ALL_TABLES';
+DELIMITER $$;
+CREATE PROCEDURE p_os_tiny(id_arg INT) AS
+  v TINYINT;
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_os_vc(id_arg INT) AS
+  v VARCHAR(3);
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 'abcdef' INTO v;
+END;
+$$
+SET sql_mode='ORACLE'
+$$
+CREATE PROCEDURE p_o_tiny(id_arg INT) AS
+  v TINYINT;
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_o_vc(id_arg INT) AS
+  v VARCHAR(3);
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 'abcdef' INTO v;
+END;
+$$
+DELIMITER ;$$
+SET sql_mode=DEFAULT;
+
+--let $e= 1
+while ($e <= 2)
+{
+  --let $engine= `SELECT ELT($e, 'InnoDB', 'MyISAM')`
+  --connection master
+  --echo # $engine
+  --eval CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=$engine
+  INSERT INTO t1 VALUES (1,10),(2,20);
+  --echo # ORACLE,STRICT_ALL_TABLES
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  CALL p_os_tiny(0);
+  --error ER_DATA_TOO_LONG
+  CALL p_os_vc(0);
+  --let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id) FROM t1
+  --let $label= data of t1 with $engine, ORACLE,STRICT_ALL_TABLES
+  --source suite/rpl/include/rpl_compare_query.inc
+  --echo # ORACLE
+  CALL p_o_tiny(1);
+  CALL p_o_vc(2);
+  --let $label= data of t1 with $engine, ORACLE
+  --source suite/rpl/include/rpl_compare_query.inc
+  DROP TABLE t1;
+  --inc $e
+}
+
+--connection master
+DROP PROCEDURE p_os_tiny;
+DROP PROCEDURE p_os_vc;
+DROP PROCEDURE p_o_tiny;
+DROP PROCEDURE p_o_vc;
+--connection master
+DROP PROCEDURE p_tiny;
+DROP PROCEDURE p_vc;
+DROP PROCEDURE p_dec;
+DROP PROCEDURE p_row;
+DROP PROCEDURE p_field;
+DROP PROCEDURE p_ok;
+DROP PROCEDURE p_func_err;
+DROP FUNCTION f_err;
+
+--echo #
+--echo # MDEV-43539 RAISE_ERROR() with an error that stops the replica, or
+--echo # makes it retry the event
+--echo #
+--echo # The primary writes the error code 0 to the event for 1317, the replica
+--echo # does not execute an event with 1158, and the replica retries an event
+--echo # with 1213 and applies the change of a non-transactional table again.
+--echo # These errors are rejected by RAISE_ERROR(), so the statement fails
+--echo # with the same error on the primary and on the replica, and the replica
+--echo # keeps running.
+--echo #
+
+--connection master
+CREATE TABLE t_nt (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t_nt VALUES (1,1);
+--error ER_WRONG_ARGUMENTS
+UPDATE t_nt SET a=a+1 WHERE id=1
+  RETURNING a, RAISE_ERROR(1317, 'ER_QUERY_INTERRUPTED') INTO NULL;
+--error ER_WRONG_ARGUMENTS
+UPDATE t_nt SET a=a+1 WHERE id=1
+  RETURNING a, RAISE_ERROR(1158, 'ER_NET_READ_ERROR') INTO NULL;
+--error ER_WRONG_ARGUMENTS
+UPDATE t_nt SET a=a+1 WHERE id=1
+  RETURNING a, RAISE_ERROR(1213, 'ER_LOCK_DEADLOCK') INTO NULL;
+--let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id) FROM t_nt
+--let $label= data of t_nt
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # An error that is not rejected is replicated as before
+--error 1264
+UPDATE t_nt SET a=a+1 WHERE id=1
+  RETURNING a, RAISE_ERROR(1264, 'ER_WARN_DATA_OUT_OF_RANGE') INTO NULL;
+--let $label= data of t_nt after 1264
+--source suite/rpl/include/rpl_compare_query.inc
+--connection master
+DROP TABLE t_nt;
+
+--echo #
+--echo # MDEV-43538 A lock wait timeout in the RETURNING list of UPDATE ...
+--echo # RETURNING ... INTO of a stored procedure
+--echo #
+--echo # The error is not an error of the assignment to the SP variable, and
+--echo # the replica handles it by itself: it is not replayed by RAISE_ERROR().
+--echo # The replica applies the change of the non-transactional table once,
+--echo # does not retry the event, and keeps running.
+--echo #
+
+CREATE TABLE t_nt (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t_nt VALUES (1,1);
+CREATE TABLE t_in (id INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t_in VALUES (1,10);
+DELIMITER $$;
+CREATE FUNCTION f_lock() RETURNS INT
+BEGIN
+  DECLARE r INT;
+  SELECT b INTO r FROM t_in WHERE id=1 FOR UPDATE;
+  RETURN r;
+END
+$$
+CREATE PROCEDURE p_lock()
+BEGIN
+  DECLARE v INT;
+  UPDATE t_nt SET a=a+1 WHERE id=1 RETURNING f_lock() INTO v;
+END
+$$
+DELIMITER ;$$
+--sync_slave_with_master
+--connect (con_lock,127.0.0.1,root,,test,$MASTER_MYPORT,)
+BEGIN;
+SELECT * FROM t_in WHERE id=1 FOR UPDATE;
+--connection master
+SET SESSION innodb_lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+CALL p_lock();
+SELECT * FROM t_nt;
+--connection con_lock
+ROLLBACK;
+--disconnect con_lock
+--connection master
+--let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id) FROM t_nt
+--let $label= data of t_nt after a lock wait timeout
+--source suite/rpl/include/rpl_compare_query.inc
+--connection slave
+SHOW GLOBAL STATUS LIKE 'Slave_retried_transactions';
+--connection master
+DROP PROCEDURE p_lock;
+DROP FUNCTION f_lock;
+
+--echo # The errors of the RETURNING list that are raised again by the replica
+--echo # (a division by zero, a subquery with two rows, a failed conversion)
+--echo # are replayed, and the replica gets the same error
+INSERT INTO t_in VALUES (2,20);
+SET sql_mode='STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO';
+DELIMITER $$;
+CREATE PROCEDURE p_div()
+BEGIN
+  DECLARE v INT;
+  UPDATE t_nt SET a=a+1 WHERE id=1 RETURNING a/0 INTO v;
+END
+$$
+CREATE PROCEDURE p_sub()
+BEGIN
+  DECLARE v INT;
+  UPDATE t_nt SET a=a+1 WHERE id=1 RETURNING (SELECT b FROM t_in) INTO v;
+END
+$$
+CREATE PROCEDURE p_cast()
+BEGIN
+  DECLARE v INT;
+  UPDATE t_nt SET a=a+1 WHERE id=1 RETURNING CAST('x' AS SIGNED) INTO v;
+END
+$$
+DELIMITER ;$$
+SET sql_mode=DEFAULT;
+--error ER_DIVISION_BY_ZERO
+CALL p_div();
+--let $label= data of t_nt after a division by zero
+--source suite/rpl/include/rpl_compare_query.inc
+--error ER_SUBQUERY_NO_1_ROW
+CALL p_sub();
+--let $label= data of t_nt after a subquery with two rows
+--source suite/rpl/include/rpl_compare_query.inc
+--error 0,ER_TRUNCATED_WRONG_VALUE
+CALL p_cast();
+--let $label= data of t_nt after a failed conversion
+--source suite/rpl/include/rpl_compare_query.inc
+DROP PROCEDURE p_div;
+DROP PROCEDURE p_sub;
+DROP PROCEDURE p_cast;
+DROP TABLE t_nt, t_in;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

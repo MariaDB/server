@@ -1,0 +1,104 @@
+SET sql_mode=ORACLE;
+#
+# MDEV-43636 An SP variable that is an INTO target is read by the
+# statement after it is assigned
+#
+# An associative array element is a part of its variable.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT);
+INSERT INTO t1 VALUES (1,10,0),(2,20,0);
+# Not allowed: a read of an element in WHERE, SET, a later item
+CREATE PROCEDURE p1 AS
+TYPE assoc_t IS TABLE OF NUMBER INDEX BY INTEGER;
+a0 assoc_t;
+BEGIN
+a0(1):= 5;
+UPDATE t1 SET a=a+1 WHERE a > a0(1) RETURNING a INTO a0(1);
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1 AS
+TYPE assoc_t IS TABLE OF NUMBER INDEX BY INTEGER;
+a0 assoc_t;
+BEGIN
+a0(1):= 5;
+UPDATE t1 SET b=a0(2) RETURNING a INTO a0(1);
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1 AS
+TYPE assoc_t IS TABLE OF NUMBER INDEX BY INTEGER;
+a0 assoc_t;
+BEGIN
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a, a0(1) INTO a0(1), a0(2);
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1 AS
+TYPE assoc_t IS TABLE OF NUMBER INDEX BY INTEGER;
+a0 assoc_t;
+BEGIN
+UPDATE t1 SET a=a+1 WHERE id IN (SELECT id FROM t1 WHERE a > a0(1))
+RETURNING a INTO a0(1);
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+# Not allowed: a method of the array in WHERE or in a later item
+CREATE PROCEDURE p1 AS
+TYPE assoc_t IS TABLE OF NUMBER INDEX BY INTEGER;
+a0 assoc_t;
+BEGIN
+UPDATE t1 SET a=a+1 WHERE a > a0.COUNT*25 RETURNING a INTO a0(1);
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1 AS
+TYPE assoc_t IS TABLE OF NUMBER INDEX BY INTEGER;
+a0 assoc_t;
+BEGIN
+UPDATE t1 SET a=a+1 WHERE a > IF(a0.EXISTS(1), 25, 0) RETURNING a INTO a0(1);
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1 AS
+TYPE assoc_t IS TABLE OF NUMBER INDEX BY INTEGER;
+a0 assoc_t;
+BEGIN
+UPDATE t1 SET b=a0.FIRST RETURNING a INTO a0(1);
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+CREATE PROCEDURE p1 AS
+TYPE assoc_t IS TABLE OF NUMBER INDEX BY INTEGER;
+a0 assoc_t;
+BEGIN
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a, a0.COUNT INTO a0(1), a0(2);
+END;
+$$
+ERROR 42000: This version of MariaDB doesn't yet support 'an SP variable that is an INTO target and is read by the statement after it is assigned'
+# Allowed: the same item, an earlier item, another array
+CREATE PROCEDURE p1 AS
+TYPE assoc_t IS TABLE OF NUMBER INDEX BY INTEGER;
+a0 assoc_t;
+a1 assoc_t;
+BEGIN
+a0(1):= 5;
+a1(1):= 5;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a+a0(1) INTO a0(1);
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a0(1), a INTO a1(2), a0(1);
+UPDATE t1 SET a=a+1 WHERE a > a1(1) AND id=2 RETURNING a INTO a0(2);
+UPDATE t1 SET a=a+1 WHERE a > a1.COUNT AND id=2 RETURNING a INTO a0(2);
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a0.COUNT INTO a0(1);
+SELECT a0(1), a0(2), a1(2) FROM DUAL;
+END;
+$$
+CALL p1;
+a0(1)	a0(2)	a1(2)
+2	22	16
+SELECT * FROM t1 ORDER BY id;
+id	a	b
+1	13	0
+2	22	0
+DROP PROCEDURE p1;
+DROP TABLE t1;
+# End of 13.3 tests

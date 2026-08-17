@@ -1061,3 +1061,26 @@ SELECT COLUMN_JSON(COLUMN_CREATE(1, '0.123456789012345678901234567890123456789' 
 SELECT COLUMN_CHECK(COLUMN_CREATE(1, 0.1234567890123456789012345678901234567890123456789 AS decimal)) AS ex;
 
 --echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # A value of COLUMN_CREATE() with the NULL data type is evaluated, if it
+--echo # is not a constant, e.g. RAISE_ERROR(). A constant is NULL: the NULL
+--echo # literal, and a placeholder with DEFAULT or IGNORE.
+--echo #
+
+--error 1264
+SELECT COLUMN_CREATE('a', RAISE_ERROR(1264, 'Dynamic column'));
+--error 1264
+SELECT COLUMN_CREATE('a', 1, 'b', RAISE_ERROR(1264, 'Dynamic column'));
+--error 1264
+SELECT COLUMN_CREATE('a', CASE WHEN 1 THEN RAISE_ERROR(1264, 'CASE') END);
+SELECT HEX(COLUMN_CREATE('a', NULL));
+PREPARE stmt FROM "SELECT HEX(COLUMN_CREATE('a', ?))";
+EXECUTE stmt USING NULL;
+EXECUTE stmt USING DEFAULT;
+EXECUTE stmt USING IGNORE;
+DEALLOCATE PREPARE stmt;
+
+--echo # End of 13.3 tests

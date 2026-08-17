@@ -1,0 +1,193 @@
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# A statement of a stored routine is written to the binary log with
+# INTO NULL instead of the SP variables. If the assignment to an SP
+# variable failed, RAISE_ERROR(N, ...) is added as the last item of
+# the RETURNING list, so the slave raises the same error for the first
+# row, as the master.
+#
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+CREATE TABLE t_my (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+CREATE TABLE t_in (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t_my VALUES (1,10),(2,20);
+INSERT INTO t_in VALUES (1,10),(2,20);
+CREATE PROCEDURE p_my(n TINYINT)
+BEGIN
+DECLARE v TINYINT;
+UPDATE t_my SET a=a+1 WHERE id=1 RETURNING n INTO v;
+END;
+$$
+CREATE PROCEDURE p_my_all()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t_my SET a=a+1 ORDER BY id RETURNING 5 INTO v;
+END;
+$$
+CREATE PROCEDURE p_my_big()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t_my SET a=a+1 WHERE id=1 RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_in_big()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t_in SET a=a+1 WHERE id=1 RETURNING 300 INTO v;
+END;
+$$
+CREATE FUNCTION f_err() RETURNS INT
+BEGIN
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=4242;
+RETURN 1;
+END;
+$$
+CREATE PROCEDURE p_func_err()
+BEGIN
+DECLARE v INT;
+UPDATE t_my SET a=a+1 WHERE id=1 RETURNING f_err() INTO v;
+END;
+$$
+CREATE PROCEDURE p_user_var()
+BEGIN
+UPDATE t_my SET a=a+1 WHERE id=1 RETURNING a INTO @x;
+END;
+$$
+RESET MASTER;
+SET sql_mode='STRICT_ALL_TABLES';
+# A non-transactional table keeps the changed row, so the statement is
+# written, with the error
+CALL p_my_big();
+ERROR 22003: Out of range value for column 'v' at row 1
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t_my SET a=a+1 WHERE id=1 RETURNING 300, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL
+master-bin.000001	#	Query	#	#	COMMIT
+# A transactional table is rolled back: nothing is written
+RESET MASTER;
+CALL p_in_big();
+ERROR 22003: Out of range value for column 'v' at row 1
+include/show_binlog_events.inc
+# A successful assignment, and another error: INTO NULL only
+RESET MASTER;
+CALL p_my(5);
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+CALL p_my_all();
+ERROR 42000: Result consisted of more than one row
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t_my SET a=a+1 WHERE id=1 RETURNING  NAME_CONST('n',5) INTO NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t_my SET a=a+1 ORDER BY id RETURNING 5 INTO NULL
+master-bin.000001	#	Query	#	#	COMMIT
+# An error of the RETURNING list is raised while the value is assigned
+# to the SP variable, it is the number of the error of the clause
+RESET MASTER;
+CALL p_func_err();
+ERROR 45000: Unhandled user-defined exception condition
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t_my SET a=a+1 WHERE id=1 RETURNING f_err(), RAISE_ERROR(4242, 'Error replayed from the binary log') INTO NULL
+master-bin.000001	#	Query	#	#	COMMIT
+# A user variable is written as it is, and it cannot fail
+RESET MASTER;
+CALL p_user_var();
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t_my SET a=a+1 WHERE id=1 RETURNING a INTO @x
+master-bin.000001	#	Query	#	#	COMMIT
+# A transactional table, and the statement creates a partition: it is
+# written to create it, with the error
+SET sql_mode=DEFAULT;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t_p (c DATE DEFAULT '1999-12-30', id INT, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO t_p (id, a) VALUES (1,10);
+CREATE PROCEDURE p_part()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t_p SET a=a+1 RETURNING 300 INTO v;
+END;
+$$
+RESET MASTER;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+SET sql_mode='STRICT_ALL_TABLES';
+CALL p_part();
+ERROR 22003: Out of range value for column 'v' at row 1
+SET sql_mode=DEFAULT;
+SET timestamp= DEFAULT;
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t_p SET a=a+1 RETURNING 300, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL
+master-bin.000001	#	Query	#	#	ROLLBACK
+DROP PROCEDURE p_part;
+DROP PROCEDURE p_my_big;
+DROP PROCEDURE p_in_big;
+DROP PROCEDURE p_user_var;
+DROP PROCEDURE p_my_all;
+DROP PROCEDURE p_func_err;
+DROP FUNCTION f_err;
+DROP PROCEDURE p_my;
+DROP TABLE t_p, t_in, t_my;
+#
+# The binary log is replayed with mysqlbinlog and the client. The server
+# has no SP variables of the statements, and the statement with the error
+# fails for the first row as on the master. The client goes on (--force)
+#
+CREATE TABLE t_rep (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t_rep VALUES (1,10),(2,20);
+CREATE PROCEDURE p_rep_big()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t_rep SET a=a+1 ORDER BY id RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_rep_ok()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t_rep SET a=a+10 WHERE id=2 RETURNING 5 INTO v;
+END;
+$$
+RESET MASTER;
+FLUSH BINARY LOGS;
+SET sql_mode='STRICT_ALL_TABLES';
+# The first row is changed, and the second is not
+CALL p_rep_big();
+ERROR 22003: Out of range value for column 'v' at row 1
+SET sql_mode=DEFAULT;
+CALL p_rep_ok();
+SELECT * FROM t_rep ORDER BY id;
+id	a
+1	11
+2	30
+FLUSH BINARY LOGS;
+# Restore the data, and replay the binary log
+UPDATE t_rep SET a=id*10;
+SELECT * FROM t_rep ORDER BY id;
+id	a
+1	10
+2	20
+# The statements are in the second binary log file
+# The replay raised the error of the clause, and only it
+FOUND 1 /ERROR 1264 .* Error replayed from the binary log/ in binlog_update_returning_into_errno.out
+FOUND 1 /ERROR [0-9]+ \(/ in binlog_update_returning_into_errno.out
+# The same data as on the original server: the first row has the error
+# of the statement, and the second statement is replayed
+SELECT * FROM t_rep ORDER BY id;
+id	a
+1	11
+2	30
+DROP PROCEDURE p_rep_big;
+DROP PROCEDURE p_rep_ok;
+DROP TABLE t_rep;
+# End of 13.3 tests

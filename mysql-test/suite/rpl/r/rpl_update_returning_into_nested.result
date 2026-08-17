@@ -1,0 +1,56 @@
+include/master-slave.inc
+[connection master]
+call mtr.add_suppression("Unsafe statement written to the binary log");
+#
+# MDEV-43638 The offset of INTO NULL in the text that is written to the
+# binary log is not lost when a statement is executed inside another
+# statement
+#
+# The RETURNING list of the outer UPDATE calls a function, and
+# the function has an UPDATE .. RETURNING .. INTO of its own. Then the
+# assignment to a target of the outer UPDATE fails. RAISE_ERROR() is
+# added to the statement of the outer UPDATE, before its INTO NULL.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+CREATE TABLE t2 (id INT PRIMARY KEY, b INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,300);
+INSERT INTO t2 VALUES (1,10);
+CREATE FUNCTION f(i INT) RETURNS INT
+BEGIN
+DECLARE w INT;
+UPDATE t2 SET b=b+1 WHERE id=i RETURNING b INTO w;
+RETURN w;
+END
+$$
+CREATE PROCEDURE p()
+BEGIN
+DECLARE v1 INT;
+DECLARE v2 TINYINT;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING f(1), a /* c */ INTO v1, v2 -- c
+;
+END
+$$
+CALL p();
+ERROR 22003: Out of range value for column 'v2' at row 1
+# The statement of the outer UPDATE is written with RAISE_ERROR()
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 WHERE id=1 RETURNING f(1), a /* c */, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL -- c
+
+master-bin.000001	#	Query	#	#	COMMIT
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1: 1:301
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t2: 1:11
+connection master;
+DROP PROCEDURE p;
+DROP FUNCTION f;
+DROP TABLE t1, t2;
+# End of 13.3 tests
+include/rpl_end.inc

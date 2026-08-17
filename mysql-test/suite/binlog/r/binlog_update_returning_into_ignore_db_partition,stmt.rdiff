@@ -1,0 +1,11 @@
+--- binlog_update_returning_into_ignore_db_partition.result	2026-12-13 20:51:21.121985217 +0400
++++ binlog_update_returning_into_ignore_db_partition.reject	2026-12-14 20:22:06.627713318 +0400
+@@ -37,6 +37,8 @@
+ PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+ INSERT INTO t1 VALUES (1);
+ UPDATE t1 SET a=a+1 RETURNING a INTO @a;
++Warnings:
++Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+ SELECT a, @a FROM t1;
+ a	@a
+ 2	2

@@ -1,0 +1,121 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# MDEV-43188 A partition that becomes due during the call of a stored
+# function is not created by a statement of the function, as its tables
+# are already open and locked (the prelocked mode). The statement that
+# called the function creates the partitions that are due when it opens
+# its tables, and a later statement creates the others. The master and
+# the slave have the same partitions after that.
+#
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+# SYSTEM_TIME AUTO
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t1 (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t1 VALUES (1);
+# RANGE COLUMNS INTERVAL
+CREATE TABLE t2 (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO t2 VALUES ('1999-12-30', 1);
+CREATE FUNCTION f1() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+RETURN v;
+END;
+$$
+CREATE FUNCTION f2() RETURNS INT
+BEGIN
+DECLARE v INT;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE t2 SET a=a+1 RETURNING a INTO v;
+RETURN v;
+END;
+$$
+# The partitions are due after the start of the statement
+SELECT f1();
+f1()
+3
+# t1 after f1(): p0,pn
+SELECT f2();
+f2()
+2
+# t2 after f2(): p0,p1
+# The next statements create the partitions
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE t1 SET a=a+1;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE t2 SET a=a+1;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of t1: p0,p1,p2,p3,p4,p5,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of t2: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1: 4
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t2: 3
+# The same functions in prepared statements. No partition is due,
+# as PREPARE does not write them to the binary log (MDEV-43149)
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+PREPARE stmt1 FROM 'SELECT f1()';
+EXECUTE stmt1;
+f1()
+6
+EXECUTE stmt1;
+f1()
+8
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+PREPARE stmt2 FROM 'SELECT f2()';
+EXECUTE stmt2;
+f2()
+4
+EXECUTE stmt2;
+f2()
+5
+DEALLOCATE PREPARE stmt1;
+DEALLOCATE PREPARE stmt2;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of t1: p0,p1,p2,p3,p4,p5,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of t2: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1: 8
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t2: 5
+DROP FUNCTION f1;
+DROP FUNCTION f2;
+DROP TABLE t1, t2;
+# End of 13.3 tests
+include/rpl_end.inc

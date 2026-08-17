@@ -1,0 +1,145 @@
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+call mtr.add_suppression("Unsafe statement written to the binary log");
+
+--echo #
+--echo # MDEV-43638 UPDATE ... RETURNING ... INTO inside an executable comment
+--echo # in an anonymous block is written to the binary log with the comment
+--echo # not closed
+--echo #
+--echo # An anonymous block is not stored, so the text of its statements has
+--echo # the executable comments. The INTO clause (from INTO to the end of
+--echo # the last target) is replaced with INTO NULL in the binary log. The
+--echo # text after the last target is not replaced, e.g. the end of
+--echo # an executable comment that has INTO.
+--echo #
+
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,300,0), (2,1,0);
+
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+
+--echo # INTO is inside a comment, the comment ends after the targets
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va, vb INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*M!100000 INTO va */;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*!10000 INTO va*/;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*!10000 INTO va,vb*/;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The same, for a version and for an older version: the whole INTO
+--echo # clause is in one comment, and the targets are not in two comments
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va, vb INT;
+  UPDATE t1 SET b=b+1 WHERE id=2
+    RETURNING a,b /*M!100000 INTO va,vb */ /*!!100000 INTO va */;
+  UPDATE t1 SET b=b+1 WHERE id=2
+    RETURNING a,b /*M!100000 INTO va,vb */ /*!!100000 ,vb */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # A comment inside the targets, and text after the targets
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va, vb INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b INTO va /* c */, vb;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b INTO va, vb /* c */ ;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b INTO va, vb -- c
+  ;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*M!100000 INTO `va` */ ;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b INTO va, vb /*M!100000 */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # No blank after INTO, many blanks, and INTO in lower case: the INTO
+--echo # clause is written as INTO NULL
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a INTO`va`;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a into     va;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a INTO /* c */ va;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The reversed executable comment
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*!!999999 INTO va */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The targets are user variables: the statement is written as it is
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*M!100000 INTO @u */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # An SP variable and a user variable
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,a /*M!100000 INTO va,@u */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The comment is for a newer version, it is ignored: no INTO, b is
+--echo # an item of RETURNING
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*!999999 INTO va */, b;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The assignment fails: the error is replayed inside the comment
+DELIMITER $$;
+--error ER_WARN_DATA_OUT_OF_RANGE
+BEGIN NOT ATOMIC
+  DECLARE v TINYINT;
+  UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a /*M!100000 INTO v */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The assignment fails, and there is text after the targets
+DELIMITER $$;
+--error ER_WARN_DATA_OUT_OF_RANGE
+BEGIN NOT ATOMIC
+  DECLARE v TINYINT;
+  UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a INTO v /* c */ ;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The statements as they are written to the binary log
+--replace_column 2 # 4 # 5 #
+--replace_regex /GTID [0-9-]+/GTID #-#-#/
+--disable_query_log
+--eval SHOW BINLOG EVENTS FROM $binlog_start
+--enable_query_log
+
+--let $q= SELECT GROUP_CONCAT(id, ':', a, ':', b ORDER BY id) FROM t1
+--let $label= data of t1
+--source suite/rpl/include/rpl_compare_query.inc
+
+--connection master
+DROP TABLE t1;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

@@ -630,7 +630,8 @@ Query_tables_list::binlog_stmt_unsafe_errcode[BINLOG_STMT_UNSAFE_COUNT] =
     non-GA release.
   */
   ER_BINLOG_UNSAFE_SYSTEM_VARIABLE,
-  ER_BINLOG_UNSAFE_SKIP_LOCKED
+  ER_BINLOG_UNSAFE_SKIP_LOCKED,
+  ER_BINLOG_UNSAFE_CLAUSE_UNPREDICTABLE_ROWS
 };
 
 
@@ -862,6 +863,7 @@ Lex_input_stream::reset(char *buffer, size_t length)
   ignore_kill= false;
   stopped_on_kill= false;
   in_comment=NO_COMMENT;
+  m_exec_comment_events= 0;
   m_underscore_cs= NULL;
   m_cpp_ptr= m_cpp_buf;
 }
@@ -2574,6 +2576,7 @@ int Lex_input_stream::lex_one_token(YYSTYPE *yylval, THD *thd)
             /* Accept 'M' 'm' 'm' 'd' 'd' */
             yySkipn(length);
             /* Expand the content of the special comment as real code */
+            m_exec_comment_events++;
             set_echo(TRUE);
             state=MY_LEX_START;
             break;  /* Do not treat contents as a comment.  */
@@ -2624,6 +2627,7 @@ int Lex_input_stream::lex_one_token(YYSTYPE *yylval, THD *thd)
         else
         {
           /* Not a version comment. */
+          m_exec_comment_events++;
           state=MY_LEX_START;
           set_echo(TRUE);
           break;
@@ -2678,6 +2682,8 @@ int Lex_input_stream::lex_one_token(YYSTYPE *yylval, THD *thd)
         /* Accept '*' '/', with the proper echo */
         set_echo(in_comment == PRESERVE_COMMENT);
         yySkipn(2);
+        if (in_comment == DISCARD_COMMENT)
+          m_exec_comment_events++;
         /* And start recording the tokens again */
         set_echo(TRUE);
         in_comment= NO_COMMENT;
@@ -9560,6 +9566,118 @@ my_var *LEX::create_outvar_lvalue_function(THD *thd,
 }
 
 
+/*
+  Set the position of an INTO target in the text of the statement,
+  from start to end.
+*/
+static my_var *set_outvar_position(THD *thd, sp_head *sphead, my_var *var,
+                                   const char *start, const char *end)
+{
+  if (var)
+  {
+    const Query_fragment pos(thd, sphead, start, end);
+    var->set_position(pos.pos(), pos.length());
+  }
+  return var;
+}
+
+
+static my_var *new_outvar_user(THD *thd, const LEX *lex,
+                               const LEX_CSTRING &name)
+{
+  if (unlikely(!name.length))
+  {
+    thd->parse_error();
+    return NULL;
+  }
+  return lex->result ? new (thd->mem_root) my_var_user(&name) : NULL;
+}
+
+
+my_var *LEX::create_outvar_user(THD *thd, const char *at_pos,
+                                const Lex_ident_cli_st &name)
+{
+  const Lex_ident_sys sys_name(thd, &name);
+  if (unlikely(sys_name.is_null()))
+    return NULL;
+  return set_outvar_position(thd, sphead,
+                             new_outvar_user(thd, this, sys_name),
+                             at_pos, name.end());
+}
+
+
+my_var *LEX::create_outvar_user_hostname(THD *thd, const char *at_pos,
+                                         const LEX_CSTRING &name)
+{
+  return set_outvar_position(thd, sphead, new_outvar_user(thd, this, name),
+                             at_pos, at_pos + 1 + name.length);
+}
+
+
+my_var *LEX::create_outvar_user_string(THD *thd, const LEX_CSTRING &name)
+{
+  if (unlikely(is_update_command()))
+  {
+    thd->parse_error();
+    return NULL;
+  }
+  return new_outvar_user(thd, this, name);
+}
+
+
+my_var *LEX::create_outvar(THD *thd, const Lex_ident_cli_st &name)
+{
+  const Lex_ident_sys sys_name(thd, &name);
+  if (unlikely(sys_name.is_null()))
+    return NULL;
+  return set_outvar_position(thd, sphead, create_outvar(thd, sys_name),
+                             name.pos(), name.end());
+}
+
+
+my_var *LEX::create_outvar_string(THD *thd, const LEX_CSTRING &name)
+{
+  if (unlikely(is_update_command()))
+  {
+    thd->parse_error();
+    return NULL;
+  }
+  return create_outvar(thd, Lex_ident_sys(name));
+}
+
+
+my_var *LEX::create_outvar(THD *thd, const Lex_ident_cli_st &var_name,
+                           const Lex_ident_cli_st &field_name)
+{
+  const Lex_ident_sys sys_var_name(thd, &var_name);
+  const Lex_ident_sys sys_field_name(thd, &field_name);
+  if (unlikely(sys_var_name.is_null() || sys_field_name.is_null()))
+    return NULL;
+  return set_outvar_position(thd, sphead,
+                             create_outvar(thd, sys_var_name, sys_field_name),
+                             var_name.pos(), field_name.end());
+}
+
+
+my_var *LEX::create_outvar_lvalue_function(THD *thd,
+                                           const Lex_ident_cli_st &name,
+                                           Item *key, const char *end,
+                                           const Lex_ident_cli_st &opt_member)
+{
+  const Lex_ident_sys sys_name(thd, &name);
+  const Lex_ident_sys field= opt_member.str ?
+                             Lex_ident_sys(thd, &opt_member) :
+                             Lex_ident_sys();
+  if (unlikely(sys_name.is_null() || (opt_member.str && field.is_null())))
+    return NULL;
+  return set_outvar_position(thd, sphead,
+                             create_outvar_lvalue_function(thd, sys_name,
+                                                           key, field),
+                             name.pos(), opt_member.str ? opt_member.end() :
+                                                          end);
+}
+
+
 Item *LEX::create_item_func_nextval(THD *thd, Table_ident *table_ident)
 {
   TABLE_LIST *table;
@@ -14575,6 +14693,73 @@ LEX::parse_optimizer_hints(const Lex_comment_st &hints_str)
 
   // Hints were not empty and were parsed without errors
   return {false, new (thd->mem_root) Optimizer_hint_parser_output(std::move(hints))};
+}
+
+
+/**
+  The name of the RETURNING..INTO clause of the current statement,
+  for the "not supported yet" error of the statements that have no
+  Sql_cmd_xxx yet (INSERT, REPLACE). It consists of SQL keywords only,
+  so it needs no translation.
+*/
+const char *LEX::unsupported_returning_into_name() const
+{
+  switch (sql_command) {
+  case SQLCOM_INSERT:
+  case SQLCOM_INSERT_SELECT:
+    return "INSERT..RETURNING..INTO";
+  case SQLCOM_REPLACE:
+  case SQLCOM_REPLACE_SELECT:
+    return "REPLACE..RETURNING..INTO";
+  default:
+    DBUG_ASSERT(0);
+    return "RETURNING..INTO";
+  }
+}
+
+
+bool LEX::set_returning_into_result(select_dumpvar *res)
+{
+  if (analyze_stmt || describe)
+  {
+    // ANALYZE and EXPLAIN
+    my_error(ER_NOT_ALLOWED_IN_THIS_CONTEXT, MYF(0), "RETURNING..INTO");
+    return true;
+  }
+  DBUG_ASSERT(res);
+  Sql_cmd_dml *dml= dynamic_cast<Sql_cmd_dml*>(m_sql_cmd);
+  if (!dml)
+  {
+    // REPLACE, INSERT have no Sql_cmd_xxx yet
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), unsupported_returning_into_name());
+    return true;
+  }
+  // UPDATE, DELETE (their Sql_cmd_xxx is created before RETURNING)
+  if (dml->set_returning_into_result(res))
+    return true;
+  /*
+    Check the number of the targets now, before the tables are opened:
+    opening can create an AUTO partition, which is not written to
+    the binary log if the statement then fails. A wildcard (*) is
+    expanded when the table is known, select_dumpvar::prepare()
+    checks that case.
+  */
+  if (!returning()->with_wild_returning &&
+      res->check_target_count_early(returning()->returning_list.elements,
+                                    false))
+    return true;
+  /*
+    RETURNING..INTO accepts a single row. If a second row is found,
+    the first one is already updated. The statement is rolled back by
+    a transactional table, but a non-transactional table keeps the row,
+    and which row is the first one depends on the order of the scan,
+    like in UPDATE..LIMIT. ORDER BY does not make it safe: it is not
+    unique unless it covers a unique key, and like for LIMIT the server
+    does not check it. THD::decide_logging_format() ignores this mark if
+    the statement does not write a non-transactional table.
+  */
+  set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_RETURNING_INTO);
+  return false;
 }
 
 

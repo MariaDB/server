@@ -1777,3 +1777,28 @@ INSERT INTO t1 SELECT seq,CONCAT('::',seq) FROM seq_0_to_31;
 DROP TABLE t1;
 
 --echo # End of 11.8 tests
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # RAISE_ERROR() has the NULL data type, and INET6 has a native format
+--echo #
+
+--error 1264
+SELECT RAISE_ERROR(1264, CAST('::1' AS INET6));
+--error 1264
+SELECT CAST(RAISE_ERROR(1264, 'CAST') AS INET6);
+CREATE TABLE t1 (id INT PRIMARY KEY, a INET6 NULL);
+INSERT INTO t1 VALUES (1, '::1');
+--echo # Assignment to a column, the row is not changed
+--error 1264
+UPDATE t1 SET a= RAISE_ERROR(1264, 'SET');
+--error 1264
+INSERT INTO t1 (id, a) VALUES (2, RAISE_ERROR(1264, 'INSERT'));
+--echo # Comparison with a column, the column is not NULL
+--error 1264
+SELECT id FROM t1 WHERE a = RAISE_ERROR(1264, 'comparison');
+SELECT * FROM t1;
+DROP TABLE t1;
+
+--echo # End of 13.3 tests

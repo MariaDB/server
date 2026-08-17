@@ -21,15 +21,6 @@
 #include "sp_rcontext.h"
 #include "sql_signal.h"
 
-/*
-  The parser accepts any error code (desired)
-  The runtime internally supports any error code (desired)
-  The client server protocol is limited to 16 bits error codes (restriction),
-  and the value of 65535 is reserved for progress reporting.
-  Enforcing the 65534 limit in the runtime until the protocol can change.
-*/
-#define MAX_MYSQL_ERRNO 65534
-
 const LEX_CSTRING Diag_condition_item_names[]=
 {
   { STRING_WITH_LEN("CLASS_ORIGIN") },

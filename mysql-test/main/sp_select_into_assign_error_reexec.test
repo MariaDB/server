@@ -1,0 +1,97 @@
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # select_dumpvar is shared by SELECT .. INTO and UPDATE .. RETURNING
+--echo # .. INTO. It remembers the error of a failed assignment to an SP
+--echo # variable. The same statement is executed again (in a loop, a
+--echo # cursor loop, a trigger, a prepared anonymous block) and the error
+--echo # of the previous execution must not be seen by the next one.
+--echo #
+
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1),(2),(3);
+CREATE TABLE t2 (b INT);
+
+SET sql_mode='STRICT_ALL_TABLES';
+DELIMITER $$;
+CREATE PROCEDURE p_loop()
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  DECLARE v TINYINT;
+  DECLARE CONTINUE HANDLER FOR 1264 SET @f= CONCAT(@f, i, ' ');
+  WHILE i < 4 DO
+    SELECT IF(i % 2, 100, 300) INTO v;
+    SELECT IF(i % 2, 100, 300) INTO v FROM t1 LIMIT 1;
+    SET i= i + 1;
+  END WHILE;
+END;
+$$
+CREATE PROCEDURE p_cursor()
+BEGIN
+  DECLARE done INT DEFAULT 0;
+  DECLARE x INT DEFAULT 0;
+  DECLARE v TINYINT;
+  DECLARE c CURSOR FOR SELECT a FROM t1;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET done= 1;
+  DECLARE CONTINUE HANDLER FOR 1264 SET @f= CONCAT(@f, 'e', x, ' ');
+  OPEN c;
+  REPEAT
+    FETCH c INTO x;
+    IF NOT done THEN
+      SELECT IF(x % 2, 300, 100) INTO v;
+    END IF;
+  UNTIL done END REPEAT;
+  CLOSE c;
+END;
+$$
+CREATE TRIGGER tr BEFORE INSERT ON t2 FOR EACH ROW
+BEGIN
+  DECLARE v TINYINT;
+  DECLARE CONTINUE HANDLER FOR 1264 SET @f= CONCAT(@f, 't', NEW.b, ' ');
+  SELECT NEW.b INTO v;
+END;
+$$
+DELIMITER ;$$
+
+--echo # A loop, the procedure is called twice
+SET @f= '';
+CALL p_loop();
+CALL p_loop();
+SELECT @f;
+
+--echo # A cursor loop, the procedure is called twice
+SET @f= '';
+CALL p_cursor();
+CALL p_cursor();
+SELECT @f;
+
+--echo # A trigger, run for every inserted row
+SET @f= '';
+INSERT INTO t2 VALUES (300),(1),(300),(2);
+SELECT @f;
+SET sql_mode=DEFAULT;
+
+--echo # A prepared anonymous block, executed three times
+SET sql_mode='STRICT_ALL_TABLES';
+PREPARE s FROM 'BEGIN NOT ATOMIC
+  DECLARE v TINYINT;
+  DECLARE CONTINUE HANDLER FOR 1264 SET @f= CONCAT(@f, ''h '');
+  SELECT ? INTO v;
+END';
+SET sql_mode=DEFAULT;
+SET @f= '';
+SET @x= 300;
+EXECUTE s USING @x;
+SET @x= 1;
+EXECUTE s USING @x;
+SET @x= 300;
+EXECUTE s USING @x;
+SELECT @f;
+DEALLOCATE PREPARE s;
+
+DROP PROCEDURE p_loop;
+DROP PROCEDURE p_cursor;
+DROP TRIGGER tr;
+DROP TABLE t1, t2;
+
+--echo # End of 13.3 tests

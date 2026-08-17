@@ -1,0 +1,140 @@
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+call mtr.add_suppression("Unsafe statement written to the binary log");
+
+--echo #
+--echo # MDEV-43638 An executable comment that has one end in the INTO clause,
+--echo # and the other end outside of it
+--echo #
+--echo # The INTO clause (from INTO to the end of the last target) is replaced
+--echo # with INTO NULL in the binary log. If an executable comment can be in
+--echo # the clause, the clause is not replaced as a whole, as the comment can
+--echo # have only one end in it. Every target is replaced with NULL on its
+--echo # own, and the rest of the statement is not changed.
+--echo #
+
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,300,0), (2,1,0);
+
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+
+--echo # The comment has INTO, and ends in the clause, after the first target
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va, vb INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO va */,vb;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO va ,*/vb;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The comment starts in the clause, and ends after the last target
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va, vb INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b INTO va /*M!100000 ,vb */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The targets are in two comments
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va, vb INT;
+  UPDATE t1 SET b=b+1 WHERE id=2
+    RETURNING a,b /*M!100000 INTO va */ /*M!100000 ,vb */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The reversed form, and a comment without the version
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va, vb INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*!!999999 INTO va */,vb;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*! INTO va ,*/vb;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The first target is just after INTO: a blank is added after INTO
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va, vb INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*M!100000 INTO`va` */;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO@u ,vb */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # Other comments after the clause are kept
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va, vb INT;
+  UPDATE t1 SET b=b+1 WHERE id=2
+    RETURNING a,b /*M!100000 INTO va */,vb /*M!100000 */ /* c */ ;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The comment is for a newer version, it is ignored: there is no INTO,
+--echo # and vb is the alias of b
+DELIMITER $$;
+--disable_result_log
+BEGIN NOT ATOMIC
+  DECLARE va INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*!999999 INTO va ,*/vb;
+END;
+$$
+--enable_result_log
+DELIMITER ;$$
+
+--echo # The assignment fails: the error is replayed before INTO
+DELIMITER $$;
+--error ER_WARN_DATA_OUT_OF_RANGE
+BEGIN NOT ATOMIC
+  DECLARE v TINYINT;
+  DECLARE w INT;
+  UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b /*M!100000 INTO v */,w;
+END;
+$$
+--error ER_WARN_DATA_OUT_OF_RANGE
+BEGIN NOT ATOMIC
+  DECLARE v TINYINT;
+  DECLARE w INT;
+  UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b INTO v /*M!100000 ,w */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # A stored procedure is stored without the executable comments
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE va, vb INT;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO va */,vb;
+  UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b INTO va /*M!100000 ,vb */;
+END;
+$$
+DELIMITER ;$$
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # The statements as they are written to the binary log
+--replace_column 2 # 4 # 5 #
+--replace_regex /GTID [0-9-]+/GTID #-#-#/
+--disable_query_log
+--eval SHOW BINLOG EVENTS FROM $binlog_start
+--enable_query_log
+
+--let $q= SELECT GROUP_CONCAT(id, ':', a, ':', b ORDER BY id) FROM t1
+--let $label= data of t1
+--source suite/rpl/include/rpl_compare_query.inc
+
+--connection master
+DROP TABLE t1;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

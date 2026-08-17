@@ -1,0 +1,223 @@
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# RAISE_ERROR(N, message) as the last item of the RETURNING list of
+# UPDATE .. RETURNING .. INTO NULL raises the error N when the first row
+# is changed. This is how the binary log has a statement if the
+# assignment to an INTO target of a stored routine failed on the master.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10),(2,20);
+INSERT INTO t2 VALUES (1,10),(2,20);
+# The error is raised for the first changed row
+UPDATE t1 SET a=a+1 ORDER BY id
+RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+INTO NULL;
+ERROR 22003: Error replayed from the binary log
+SHOW WARNINGS;
+Level	Code	Message
+Error	1264	Error replayed from the binary log
+# A transactional table is rolled back
+SELECT * FROM t1 ORDER BY id;
+id	a
+1	10
+2	20
+TRUNCATE TABLE t2;
+INSERT INTO t2 VALUES (1,10),(2,20);
+# A non-transactional table keeps the first changed row only,
+# the second row is not touched
+UPDATE t2 SET a=a+1 ORDER BY id
+RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+INTO NULL;
+ERROR 22003: Error replayed from the binary log
+SELECT * FROM t2 ORDER BY id;
+id	a
+1	11
+2	20
+TRUNCATE TABLE t2;
+INSERT INTO t2 VALUES (1,10),(2,20);
+# The error number gives the SQL state
+UPDATE t2 SET a=a+1 ORDER BY id LIMIT 1
+RETURNING a, RAISE_ERROR(9999, 'Error replayed from the binary log')
+INTO NULL;
+ERROR HY000: Error replayed from the binary log
+SELECT * FROM t2 ORDER BY id;
+id	a
+1	11
+2	20
+# The same with :=
+UPDATE t2 SET a=a+1 ORDER BY id LIMIT 1
+RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+INTO NULL;
+ERROR 22003: Error replayed from the binary log
+# A row that needs no update is not a changed row
+UPDATE t2 SET a=a WHERE id=1
+RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+INTO NULL;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1329	No data - zero rows fetched, selected, or processed
+# No rows: no error, the warning of RETURNING..INTO
+UPDATE t2 SET a=a+1 WHERE id=99
+RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+INTO NULL;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1329	No data - zero rows fetched, selected, or processed
+TRUNCATE TABLE t2;
+INSERT INTO t2 VALUES (1,10),(2,20);
+# The RETURNING list is evaluated, so its errors and the side effects
+# of its functions are the same as with the INTO targets. The error of
+# the list is raised before the error of the clause
+CREATE FUNCTION f_err() RETURNS INT
+BEGIN
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=4242;
+RETURN 1;
+END
+$$
+CREATE FUNCTION f_count() RETURNS INT
+BEGIN
+SET @calls= @calls + 1;
+RETURN 1;
+END
+$$
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING f_err() INTO NULL;
+ERROR 45000: Unhandled user-defined exception condition
+UPDATE t1 SET a=a+1 WHERE id=1
+RETURNING f_err(), RAISE_ERROR(1264, 'Error replayed from the binary log')
+INTO NULL;
+ERROR 45000: Unhandled user-defined exception condition
+SET @calls= 0;
+UPDATE t2 SET a=a WHERE id=1 RETURNING f_count() INTO NULL;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SELECT @calls;
+@calls
+0
+UPDATE t2 SET a=a+1 WHERE id=1
+RETURNING f_count(), RAISE_ERROR(1264, 'Error replayed from the binary log')
+INTO NULL;
+ERROR 22003: Error replayed from the binary log
+SELECT @calls;
+@calls
+1
+DROP FUNCTION f_err;
+DROP FUNCTION f_count;
+# The function is not tied to INTO, see also func_raise_error.test:
+# it raises the error for the first row of the statement
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING RAISE_ERROR(1264, 'Custom message');
+ERROR 22003: Custom message
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING RAISE_ERROR(1264, NULL);
+ERROR 22003: Error raised by RAISE_ERROR()
+# It is not a constant: no row, no error
+UPDATE t1 SET a=a+1 WHERE id=99 RETURNING RAISE_ERROR(1264, 'x');
+RAISE_ERROR(1264, 'x')
+# The data after the statements above
+SELECT * FROM t1 ORDER BY id;
+id	a
+1	10
+2	20
+SELECT * FROM t2 ORDER BY id;
+id	a
+1	11
+2	20
+# A prepared statement
+PREPARE s FROM "UPDATE t2 SET a=a+1 WHERE id=2
+  RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+  INTO NULL";
+EXECUTE s;
+ERROR 22003: Error replayed from the binary log
+EXECUTE s;
+ERROR 22003: Error replayed from the binary log
+DEALLOCATE PREPARE s;
+# ANALYZE and EXPLAIN
+EXPLAIN UPDATE t1 SET a=a+1
+RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+INTO NULL;
+ERROR HY000: 'RETURNING..INTO' is not allowed in this context
+ANALYZE UPDATE t1 SET a=a+1
+RETURNING a, RAISE_ERROR(1264, 'Error replayed from the binary log')
+INTO NULL;
+ERROR HY000: 'RETURNING..INTO' is not allowed in this context
+#
+# sql_mode=ORACLE has no strict mode: a value that does not fit an SP
+# variable is truncated with a warning. With ORACLE,STRICT_ALL_TABLES
+# the assignment fails. A procedure runs with the sql_mode it was
+# created with.
+#
+CREATE TABLE t3 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+SET sql_mode='ORACLE';
+CREATE PROCEDURE p_o_tiny() AS
+v TINYINT;
+BEGIN
+UPDATE t3 SET a=a+1 RETURNING 300 INTO v;
+SELECT v;
+END;
+$$
+CREATE PROCEDURE p_o_vc() AS
+v VARCHAR(3);
+BEGIN
+UPDATE t3 SET a=a+1 RETURNING 'abcdef' INTO v;
+SELECT v;
+END;
+$$
+SET sql_mode='ORACLE,STRICT_ALL_TABLES'
+$$
+CREATE PROCEDURE p_os_tiny() AS
+v TINYINT;
+BEGIN
+UPDATE t3 SET a=a+1 RETURNING 300 INTO v;
+SELECT v;
+END;
+$$
+CREATE PROCEDURE p_os_vc() AS
+v VARCHAR(3);
+BEGIN
+UPDATE t3 SET a=a+1 RETURNING 'abcdef' INTO v;
+SELECT v;
+END;
+$$
+SET sql_mode=DEFAULT;
+INSERT INTO t3 VALUES (1,10);
+# ORACLE
+CALL p_o_tiny();
+v
+127
+Warnings:
+Warning	1264	Out of range value for column 'v' at row 1
+CALL p_o_vc();
+v
+abc
+Warnings:
+Warning	1265	Data truncated for column 'v' at row 1
+SELECT * FROM t3;
+id	a
+1	12
+# ORACLE,STRICT_ALL_TABLES
+CALL p_os_tiny();
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_os_vc();
+ERROR 22001: Data too long for column 'v' at row 1
+SELECT * FROM t3;
+id	a
+1	14
+# The caller's sql_mode does not matter
+SET sql_mode='ORACLE,STRICT_ALL_TABLES';
+CALL p_o_tiny();
+v
+127
+Warnings:
+Warning	1264	Out of range value for column 'v' at row 1
+SET sql_mode=DEFAULT;
+DROP PROCEDURE p_o_tiny;
+DROP PROCEDURE p_o_vc;
+DROP PROCEDURE p_os_tiny;
+DROP PROCEDURE p_os_vc;
+DROP TABLE t3;
+DROP TABLE t1, t2;
+# End of 13.3 tests

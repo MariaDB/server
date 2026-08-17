@@ -1,0 +1,44 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-43181 The reverse case: the master has binlog_format=MIXED, and
+# the slave has binlog_format=STATEMENT and the binary log of its own
+# updates
+#
+# The partitions that are due are created by every statement that
+# writes the table, on both servers, whatever the binlog format is.
+#
+# master: MIXED
+connection slave;
+# slave: STATEMENT, log_slave_updates=1
+connection master;
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC RETURN x+1;
+INSERT INTO t VALUES (1);
+UPDATE t SET a=f(a);
+UPDATE t SET a=f(a);
+UPDATE t SET a=f(a);
+UPDATE t SET a=f(a);
+UPDATE t SET a=a+1;
+UPDATE t SET a=a+1;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions: p0:1,p1:1,p2:1,p3:1,p4:1,p5:1,pn:1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# rows in p0: 1
+ALTER TABLE t DROP PARTITION p0;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# rows after DROP PARTITION p0: 6
+DROP TABLE t;
+DROP FUNCTION f;
+# End of 13.3 tests
+include/rpl_end.inc

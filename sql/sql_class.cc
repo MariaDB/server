@@ -1874,6 +1874,7 @@ void THD::reset_for_reuse()
   client_capabilities= 0;
   peer_port= 0;
   query_name_consts= 0;                         // Safety
+  returning_into_log.reset();                   // Safety
   abort_on_warning= 0;
   free_connection_done= 0;
   m_command= COM_CONNECT;
@@ -4290,29 +4291,59 @@ int select_exists_subselect::send_data(List<Item> &items)
 
 int select_dumpvar::prepare(List<Item> &list, SELECT_LEX_UNIT *u)
 {
-  my_var_sp *mvsp;
   unit= u;
   m_var_sp_row= NULL;
+  DBUG_ASSERT(m_failed_assign_errno == 0);
 
-  if (var_list.elements == 1 &&
-      (mvsp= var_list.head()->get_my_var_sp()))
+  bool assign_as_row;
+  if (check_target_count(list.elements, false, &assign_as_row))
+    return true;
+  if (assign_as_row)
+    m_var_sp_row= const_cast<List<my_var>&>(var_list).head()->get_my_var_sp();
+  return false;
+}
+
+
+bool select_dumpvar::check_target_count(uint item_count, bool early,
+                                        bool *assign_as_row) const
+{
+  *assign_as_row= false;
+  if (m_discard)
   {
-    bool assign_as_row= false;
-    if (mvsp->check_assignability(thd, list, &assign_as_row))
-      goto error;
-    if (assign_as_row)
-      m_var_sp_row= mvsp;
-    return 0;
+    if (m_discard_count > 1 && m_discard_count != item_count)
+    {
+      my_message(ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT,
+                 ER_THD(thd, ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT), MYF(0));
+      return true;
+    }
+    return false;
   }
-
-  // SELECT INTO variable list
-  if (var_list.elements == list.elements)
-    return 0;
-
-error:
+  my_var_sp *mvsp;
+  if (var_list.elements == 1 &&
+      (mvsp= const_cast<List<my_var>&>(var_list).head()->get_my_var_sp()))
+  {
+    if (early && !thd->spcont)
+      return false;
+    if (!mvsp->check_assignability(thd, item_count, assign_as_row))
+      return false;
+  }
+  else if (var_list.elements == item_count)
+    return false;
   my_message(ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT,
              ER_THD(thd, ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT), MYF(0));
-  return 1;
+  return true;
+}
+
+
+bool select_dumpvar::check_target_count_early(uint item_count,
+                                              bool sp_context) const
+{
+  bool assign_as_row;
+  /* A single SP variable is checked only if sp_context is true */
+  if (!sp_context && var_list.elements == 1 &&
+      const_cast<List<my_var>&>(var_list).head()->get_my_var_sp())
+    return false;
+  return check_target_count(item_count, true, &assign_as_row);
 }
 
 
@@ -4326,6 +4357,7 @@ bool select_dumpvar::check_simple_select() const
 void select_dumpvar::reset_for_next_ps_execution()
 {
   row_count= 0;
+  m_failed_assign_errno= 0;
 }
 
 
@@ -4818,6 +4850,29 @@ bool select_dumpvar::send_data_to_var_list(List<Item> &items)
 }
 
 
+/**
+  INTO NULL: nothing is assigned.
+
+  The items are evaluated, as an assignment does it: the errors and
+  the side effects of the RETURNING list are the same as with the INTO
+  targets. An error of an item, e.g. of RAISE_ERROR() as the last item,
+  fails the statement.
+
+  @returns true on error, false on success
+*/
+bool select_dumpvar::send_data_discard(List<Item> &items)
+{
+  List_iterator_fast<Item> it(items);
+  for (Item *item; (item= it++); )
+  {
+    item->update_null_value();
+    if (unlikely(thd->is_error()))
+      return true;
+  }
+  return false;
+}
+
+
 int select_dumpvar::send_data(List<Item> &items)
 {
   DBUG_ENTER("select_dumpvar::send_data");
@@ -4827,13 +4882,18 @@ int select_dumpvar::send_data(List<Item> &items)
     my_message(ER_TOO_MANY_ROWS, ER_THD(thd, ER_TOO_MANY_ROWS), MYF(0));
     DBUG_RETURN(1);
   }
-  if (m_var_sp_row)
+  if (m_discard)
   {
-    if (m_var_sp_row->set_row(thd, items))
+    if (send_data_discard(items))
       DBUG_RETURN(1);
   }
-  else if (send_data_to_var_list(items))
+  else if (m_var_sp_row ? m_var_sp_row->set_row(thd, items) :
+                          send_data_to_var_list(items))
+  {
+    m_failed_assign_errno= thd->is_error() ?
+                           thd->get_stmt_da()->sql_errno() : 0;
     DBUG_RETURN(1);
+  }
 
   thd->server_status|= SERVER_STATUS_RETURNED_ROW;
   DBUG_RETURN(thd->is_error());
@@ -6387,6 +6447,8 @@ void THD::reset_sub_statement_state(Sub_statement_state *backup,
   backup->first_successful_insert_id_in_cur_stmt= 
     first_successful_insert_id_in_cur_stmt;
   backup->do_union= binlog_evt_union.do_union;
+  backup->returning_into_log= returning_into_log;
+  returning_into_log.reset();
   store_slow_query_state(backup);
 
   if ((!lex->requires_prelocking() || is_update_query(lex->sql_command)) &&
@@ -6480,6 +6542,7 @@ void THD::restore_sub_statement_state(Sub_statement_state *backup)
     backup->first_successful_insert_id_in_cur_stmt;
   limit_found_rows= backup->limit_found_rows;
   client_capabilities= backup->client_capabilities;
+  returning_into_log= backup->returning_into_log;
 
   /* Restore statistic needed for slow log */
   add_slow_query_state(backup);
@@ -6931,6 +6994,55 @@ void start_new_trans::restore_old_transaction()
 
 
 /**
+  The explanation of an unsafe statement type, for the %s parameter of
+  ER_BINLOG_UNSAFE_STATEMENT, ER_BINLOG_UNSAFE_AND_STMT_ENGINE, etc.
+  The message of BINLOG_STMT_UNSAFE_RETURNING_INTO
+  (ER_BINLOG_UNSAFE_CLAUSE_UNPREDICTABLE_ROWS) has a parameter, which is
+  substituted. The other messages have no parameter.
+*/
+class Binlog_unsafe_explanation: private CharBuffer<MYSQL_ERRMSG_SIZE>
+{
+  /*
+    The message itself, if it has no parameter. In this case the message
+    is not copied to the buffer, and ptr() returns this pointer.
+  */
+  const char *m_no_param;
+public:
+  /**
+    @param thd          Client thread, to get the message in the client
+                        language. If nullptr, ER() is used, i.e. the language
+                        of current_thd.
+    @param unsafe_type  The type of unsafety, an element of
+                        LEX::enum_binlog_stmt_unsafe.
+  */
+  Binlog_unsafe_explanation(THD *thd, int unsafe_type)
+   :m_no_param(nullptr)
+  {
+    DBUG_ASSERT(unsafe_type >= 0 &&
+                unsafe_type < LEX::BINLOG_STMT_UNSAFE_COUNT);
+    const int errcode= LEX::binlog_stmt_unsafe_errcode[unsafe_type];
+    const char *fmt= thd ? ER_THD(thd, errcode) : ER(errcode);
+    switch (unsafe_type) {
+    case LEX::BINLOG_STMT_UNSAFE_RETURNING_INTO:
+      // The message has a parameter: the name of the unsafe clause
+      m_length= my_snprintf(m_buff, max_data_size() + 1, fmt,
+                            "RETURNING..INTO");
+      break;
+    default:
+      // A message with a parameter needs its own case above
+      DBUG_ASSERT(!strchr(fmt, '%'));
+      m_no_param= fmt;
+      break;
+    }
+  }
+  const char *ptr() const
+  {
+    return m_no_param ? m_no_param : CharBuffer<MYSQL_ERRMSG_SIZE>::ptr();
+  }
+};
+
+
+/**
   Decide on logging format to use for the statement and issue errors
   or warnings as needed.  The decision depends on the following
   parameters:
@@ -7334,6 +7446,15 @@ int THD::decide_logging_format(TABLE_LIST *tables)
       prev_access_table= table;
     }
 
+    /*
+      RETURNING..INTO is unsafe only if a second row leaves the first one
+      updated, i.e. if a non-transactional table is written, see
+      LEX::set_returning_into_result().
+    */
+    if (lex->is_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_RETURNING_INTO) &&
+        !lex->stmt_accessed_table(LEX::STMT_WRITES_NON_TRANS_TABLE))
+      lex->unset_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_RETURNING_INTO);
+
     if (binlog_format != BINLOG_FORMAT_ROW)
     {
       /*
@@ -7364,6 +7485,10 @@ int THD::decide_logging_format(TABLE_LIST *tables)
           has_auto_increment_write_tables_not_first)
         lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_AUTOINC_COLUMNS);
     }
+
+    /* Pretend that all tables use engines limited to statement logging */
+    DBUG_EXECUTE_IF("binlog_stmt_only_engine",
+                    flags_write_all_set&= ~HA_BINLOG_ROW_CAPABLE;);
 
     DBUG_PRINT("info", ("flags_write_all_set: 0x%llx", flags_write_all_set));
     DBUG_PRINT("info", ("flags_write_some_set: 0x%llx", flags_write_some_set));
@@ -7439,8 +7564,7 @@ int THD::decide_logging_format(TABLE_LIST *tables)
              unsafe_type++)
           if (unsafe_flags & (1 << unsafe_type))
             my_error((error= ER_BINLOG_UNSAFE_AND_STMT_ENGINE), MYF(0),
-                     ER_THD(this,
-                            LEX::binlog_stmt_unsafe_errcode[unsafe_type]));
+                     Binlog_unsafe_explanation(this, unsafe_type).ptr());
       }
       /* log in statement format! */
     }
@@ -7694,6 +7818,27 @@ bool THD::binlog_table_should_be_logged(const LEX_CSTRING *db)
           (variables.option_bits & OPTION_BIN_LOG) &&
           (wsrep_binlog_format(variables.binlog_format) != BINLOG_FORMAT_STMT ||
            binlog_filter->db_ok(db->str)));
+}
+
+
+/**
+  Check if creation of automatically created partitions is to be skipped
+  by the current statement.
+
+  A statement executed inside a stored function or a trigger has its tables
+  already open and locked, and cannot reopen them to add partitions.
+  The statement which called the routine creates the partitions which are
+  due when it opens its tables, but a partition can become due during
+  the call. It is created by a later statement, like in the case of
+  a lock wait timeout (MDEV-23642, MDEV-43188).
+
+  @retval true   the partitions are not to be created
+*/
+
+bool THD::skip_auto_partition_creation() const
+{
+  return locked_tables_mode == LTM_PRELOCKED ||
+         locked_tables_mode == LTM_PRELOCKED_UNDER_LOCK_TABLES;
 }
 
 /* Declare in unnamed namespace. */
@@ -8120,6 +8265,10 @@ int THD::binlog_flush_pending_rows_event(bool stmt_end, bool is_transactional)
 /*
   DML that doesn't change the table normally is not logged,
   but it needs to be logged if it auto-created a partition as a side effect.
+
+  The text of UPDATE..RETURNING..INTO is written with INTO NULL, if a target
+  is not a user variable, see Returning_into. So a slave can
+  execute it, and creates the same partitions.
 */
 bool THD::binlog_for_noop_dml(bool transactional_table)
 {
@@ -8200,7 +8349,7 @@ static void print_unsafe_warning_to_log(THD *thd, int unsafe_type, char* buf,
 {
   DBUG_ENTER("print_unsafe_warning_in_log");
   snprintf(buf, buf_size, ER_THD(thd, ER_BINLOG_UNSAFE_STATEMENT),
-           ER_THD(thd, LEX::binlog_stmt_unsafe_errcode[unsafe_type]));
+           Binlog_unsafe_explanation(thd, unsafe_type).ptr());
   sql_print_warning(ER_DEFAULT(ER_MESSAGE_AND_STATEMENT), buf, query);
   DBUG_VOID_RETURN;
 }
@@ -8268,7 +8417,8 @@ static bool protect_against_unsafe_warning_flood(int unsafe_type)
       {
         unsafe_warning_suppression_active[unsafe_type]= 1;
         sql_print_information("Suppressing warnings of type '%s' for up to %d seconds because of flooding",
-                              ER(LEX::binlog_stmt_unsafe_errcode[unsafe_type]),
+                              Binlog_unsafe_explanation(nullptr,
+                                                        unsafe_type).ptr(),
                               LIMIT_UNSAFE_WARNING_ACTIVATION_TIMEOUT);
       }
       else
@@ -8339,7 +8489,7 @@ void THD::issue_unsafe_warnings()
       push_warning_printf(this, Sql_condition::WARN_LEVEL_NOTE,
                           ER_BINLOG_UNSAFE_STATEMENT,
                           ER_THD(this, ER_BINLOG_UNSAFE_STATEMENT),
-                          ER_THD(this, LEX::binlog_stmt_unsafe_errcode[unsafe_type]));
+                          Binlog_unsafe_explanation(this, unsafe_type).ptr());
       if (global_system_variables.log_warnings > 0 &&
           !protect_against_unsafe_warning_flood(unsafe_type))
         print_unsafe_warning_to_log(this, unsafe_type, buf,

@@ -532,6 +532,12 @@ class Rewritable_query_parameter
 
   virtual ~Rewritable_query_parameter() = default;
 
+  void set_position(uint pos_in_q, uint len_in_q)
+  {
+    pos_in_query= pos_in_q;
+    len_in_query= len_in_q;
+  }
+
   virtual bool append_for_log(THD *thd, String *str) = 0;
 };
 
@@ -555,9 +561,18 @@ public:
 
   bool append(Rewritable_query_parameter *p)
   {
+    /*
+      The parameter is in the text that a previous parameter has already
+      replaced, e.g. an SP variable in the index of an INTO target, which
+      is replaced as a part of the INTO clause. This is possible for
+      the elements of an associative array: INTO arr(k).
+    */
+    if ((size_t) p->pos_in_query < from)
+      return false;
     if (copy_up_to(p->pos_in_query) || p->append_for_log(thd, dst))
       return true;
     from= p->pos_in_query + p->len_in_query;
+    DBUG_ASSERT(from <= src_len);
     return false;
   }
 
@@ -2724,6 +2739,13 @@ public:
 
   virtual const Item_const *get_item_const() const { return NULL; }
   virtual Item_splocal *get_item_splocal() { return 0; }
+  /**
+    Check if the item reads the SP variable at the address: the variable
+    itself, its ROW field or its element, or a method of it (e.g.
+    an associative array method).
+  */
+  virtual bool reads_variable(const sp_rcontext_addr &addr) const
+  { return false; }
   virtual Rewritable_query_parameter *get_rewritable_query_parameter()
   { return 0; }
 
@@ -3435,6 +3457,16 @@ private:
 
 public:
   Item_splocal *get_item_splocal() override { return this; }
+
+  /*
+    A ROW field and an element of an associative array have the address of
+    their variable.
+  */
+  bool reads_variable(const sp_rcontext_addr &addr) const override
+  {
+    return m_rcontext_handler == addr.rcontext_handler() &&
+           m_var_idx == addr.offset();
+  }
 
   /*
     Return true if the item is a part of its SP variable (e.g. a ROW field,

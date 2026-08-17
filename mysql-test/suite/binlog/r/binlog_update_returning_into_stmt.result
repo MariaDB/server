@@ -1,0 +1,680 @@
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# In the statement format the statement text is written to the binary
+# log. An INTO target which is not a user variable is written as
+# INTO NULL, as a slave does not have it.
+#
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+include/reset_master.inc
+#
+# A direct statement and a prepared statement
+#
+CREATE TABLE t1 (a INT, b VARCHAR(10));
+INSERT INTO t1 VALUES (10,'b10');
+UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+PREPARE stmt FROM 'UPDATE t1 SET a=a+1 RETURNING a INTO @a1';
+EXECUTE stmt;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+DEALLOCATE PREPARE stmt;
+DROP TABLE t1;
+#
+# MDEV-41260 Misleading message text "uses a LIMIT clause" after Update Returning Into
+#
+# The warning "Unsafe statement" is about RETURNING..INTO, not LIMIT.
+# The table is not transactional, so a second row would leave
+# the first one updated.
+#
+CREATE TABLE t1 (a INT, b VARCHAR(10));
+INSERT INTO t1 VALUES (10,'b10');
+CREATE PROCEDURE p1()
+UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+CALL p1;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+SHOW WARNINGS;
+Level	Code	Message
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+DROP PROCEDURE p1;
+DROP TABLE t1;
+#
+# ORDER BY does not make RETURNING..INTO safe: it is not unique
+# unless it covers a unique key, and the server does not check that.
+# The statement is unsafe because of RETURNING..INTO if it writes
+# a non-transactional table, and not if the table is transactional.
+# The LIMIT clause is unsafe on its own in both cases.
+#
+CREATE TABLE t1 (a INT, b VARCHAR(10)) ENGINE=MyISAM;
+CREATE TABLE t2 (a INT, b VARCHAR(10)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (10,'b10');
+INSERT INTO t2 VALUES (10,'b10');
+CREATE PROCEDURE p1()
+UPDATE t1 SET a=a+1 ORDER BY a LIMIT 1 RETURNING a INTO @a;
+CREATE PROCEDURE p2()
+UPDATE t2 SET a=a+1 ORDER BY a LIMIT 1 RETURNING a INTO @a;
+CALL p1;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses a LIMIT clause. This is unsafe because the set of rows included cannot be predicted
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+SHOW WARNINGS;
+Level	Code	Message
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses a LIMIT clause. This is unsafe because the set of rows included cannot be predicted
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+CALL p2;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses a LIMIT clause. This is unsafe because the set of rows included cannot be predicted
+SHOW WARNINGS;
+Level	Code	Message
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses a LIMIT clause. This is unsafe because the set of rows included cannot be predicted
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+DROP TABLE t1, t2;
+#
+# A stored function or a trigger is executed by the slave from
+# its own definition, so the calling statement is written as it is.
+#
+CREATE TABLE t1 (a INT, b VARCHAR(10));
+INSERT INTO t1 VALUES (10,'b10');
+CREATE TABLE t2 (a INT);
+CREATE FUNCTION f1() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+RETURN v;
+END;
+$$
+# The function has a side effect, --ps-protocol would run it twice
+SELECT f1();
+f1()
+11
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+# The same, a prepared statement
+PREPARE stmt_ps FROM 'SELECT f1()';
+EXECUTE stmt_ps;
+f1()
+12
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+DEALLOCATE PREPARE stmt_ps;
+INSERT INTO t2 VALUES (f1());
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+# A function which does not execute UPDATE..RETURNING..INTO is unsafe
+# too: it is known when the function is created
+CREATE FUNCTION f2(c INT) RETURNS INT
+BEGIN
+DECLARE v INT DEFAULT 0;
+IF c THEN
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+END IF;
+RETURN v;
+END;
+$$
+SELECT f2(0);
+f2(0)
+0
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+CREATE TRIGGER tr1 BEFORE INSERT ON t2 FOR EACH ROW
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+END;
+$$
+INSERT INTO t2 VALUES (1);
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+SELECT * FROM t1;
+a	b
+14	b10
+SELECT * FROM t2;
+a
+13
+1
+DROP TRIGGER tr1;
+DROP FUNCTION f1;
+DROP FUNCTION f2;
+DROP TABLE t2, t1;
+#
+# MDEV-42968 UPDATE ... RETURNING ... INTO in a stored function which
+# is an argument of CALL
+#
+# The function is executed as a part of CALL, and it is logged
+# as a statement.
+#
+CREATE TABLE t1 (a INT, b VARCHAR(10));
+INSERT INTO t1 VALUES (10,'b10');
+CREATE FUNCTION f1() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+RETURN v;
+END;
+$$
+CREATE FUNCTION f2(c INT) RETURNS INT
+BEGIN
+DECLARE v INT DEFAULT 0;
+IF c THEN
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+END IF;
+RETURN v;
+END;
+$$
+CREATE PROCEDURE p2(x INT) SELECT x;
+CALL p2(f1());
+x
+11
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+CALL p2(f2(0));
+x
+0
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+SELECT * FROM t1;
+a	b
+11	b10
+DROP PROCEDURE p2;
+DROP FUNCTION f1;
+DROP FUNCTION f2;
+DROP TABLE t1;
+#
+# MDEV-42970 UPDATE ... RETURNING ... INTO with binlog_format=STATEMENT
+# for a table with AUTO history partitions
+#
+# The partition is created when the table is opened, and the statement
+# is written to the binary log, so the slave creates it too.
+#
+CREATE TABLE t1 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t1 VALUES (1);
+UPDATE t1 SET a=a+1;
+UPDATE t1 SET a=a+1;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t1';
+COUNT(*)
+3
+UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t1';
+COUNT(*)
+4
+SELECT a FROM t1;
+a
+4
+DROP TABLE t1;
+#
+# MDEV-43053 UPDATE of a SYSTEM_TIME AUTO table calling a function with
+# RETURNING ... INTO
+#
+# The statement is written as a statement. The slave calls the function,
+# and creates the history partition.
+#
+CREATE TABLE t3 (b INT);
+CREATE TABLE t4 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t4 VALUES (1);
+UPDATE t4 SET a=a+1;
+UPDATE t4 SET a=a+1;
+CREATE FUNCTION f3() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t3 SET b=b+1 RETURNING b INTO v;
+RETURN v;
+END;
+$$
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+COUNT(*)
+3
+UPDATE t4 SET a=f3();
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+COUNT(*)
+4
+UPDATE t4 SET a=a+1;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+COUNT(*)
+5
+DROP FUNCTION f3;
+DROP TABLE t3, t4;
+#
+# MDEV-43058 The same for a RANGE COLUMNS INTERVAL table
+#
+SET timestamp= UNIX_TIMESTAMP('2026-05-02 00:00:00');
+CREATE TABLE t5 (c DATETIME, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-30'));
+INSERT INTO t5 VALUES ('2026-04-10', 1);
+CREATE TABLE t6 (b INT);
+INSERT INTO t6 VALUES (0);
+CREATE FUNCTION f4() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t6 SET b=b+1 RETURNING b INTO v;
+RETURN v;
+END;
+$$
+SET timestamp= UNIX_TIMESTAMP('2026-05-04 00:00:00');
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t5';
+COUNT(*)
+4
+UPDATE t5 SET a=a+1 WHERE a=99 RETURNING a INTO @a;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+UPDATE t5 SET a=f4();
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t5';
+COUNT(*)
+6
+UPDATE t5 SET a=a WHERE a=99;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t5';
+COUNT(*)
+6
+SET timestamp= DEFAULT;
+DROP FUNCTION f4;
+DROP TABLE t5, t6;
+#
+# A function that updates an AUTO partitioned table, called when
+# a partition is due. The statement of the function cannot create
+# the partition, as its tables are open and cannot be reopened
+# (it crashed on a reopen of the tables).
+#
+CREATE TABLE t7 (a INT, b INT) WITH SYSTEM VERSIONING ENGINE=InnoDB
+PARTITION BY SYSTEM_TIME LIMIT 2 AUTO;
+INSERT INTO t7 VALUES (1,1),(2,2);
+UPDATE t7 SET a=a+1;
+UPDATE t7 SET a=a+1;
+CREATE FUNCTION f5() RETURNS INT
+BEGIN
+UPDATE t7 SET a=a+1;
+RETURN 1;
+END;
+$$
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t7';
+COUNT(*)
+3
+SET @r= f5();
+SET @r= f5();
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t7';
+COUNT(*)
+5
+# A statement without a function creates the partition
+UPDATE t7 SET a=a+1;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t7';
+COUNT(*)
+6
+SELECT a, b FROM t7;
+a	b
+6	1
+7	2
+DROP FUNCTION f5;
+DROP TABLE t7;
+#
+# LOCK TABLES and CREATE VIEW cannot execute DML. They are written
+# as statements, like the statements which execute a trigger or
+# a function with RETURNING..INTO.
+#
+CREATE TABLE t8 (a INT) ENGINE=InnoDB;
+CREATE TABLE t9 (x INT) ENGINE=InnoDB;
+INSERT INTO t8 VALUES (1);
+INSERT INTO t9 VALUES (0);
+CREATE TRIGGER tr8 BEFORE UPDATE ON t8 FOR EACH ROW
+BEGIN
+DECLARE v INT;
+UPDATE t9 SET x=x+1 RETURNING x INTO v;
+END;
+$$
+CREATE FUNCTION f8() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t9 SET x=x+1 RETURNING x INTO v;
+RETURN v;
+END;
+$$
+LOCK TABLES t8 WRITE;
+UPDATE t8 SET a=a+1;
+UNLOCK TABLES;
+CREATE VIEW v8 AS SELECT f8() AS c;
+# The function has a side effect, --ps-protocol would run it twice
+SELECT * FROM v8;
+c
+2
+# The same, a prepared statement
+PREPARE stmt_ps FROM 'SELECT * FROM v8';
+EXECUTE stmt_ps;
+c
+3
+DEALLOCATE PREPARE stmt_ps;
+DROP VIEW v8;
+# EXPLAIN executes nothing, ANALYZE does
+EXPLAIN SELECT f8();
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+EXPLAIN UPDATE t8 SET a=a+1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t8	ALL	NULL	NULL	NULL	NULL	1	
+ANALYZE SELECT f8();
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	r_rows	filtered	r_filtered	Extra
+1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+# The same, a prepared statement
+PREPARE stmt_ps FROM 'ANALYZE SELECT f8()';
+EXECUTE stmt_ps;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	r_rows	filtered	r_filtered	Extra
+1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+DEALLOCATE PREPARE stmt_ps;
+UPDATE t8 SET a=a+1;
+SELECT * FROM t8;
+a
+3
+SELECT * FROM t9;
+x
+6
+DROP FUNCTION f8;
+DROP TABLE t8, t9;
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t1 (a INT, b VARCHAR(10))
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t1 VALUES (10,'b10')
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 RETURNING a INTO @a
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 RETURNING a INTO @a1
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t1` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t1 (a INT, b VARCHAR(10))
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t1 VALUES (10,'b10')
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` PROCEDURE `p1`()
+UPDATE t1 SET a=a+1 RETURNING a INTO @a
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 RETURNING a INTO @a
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP PROCEDURE p1
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t1` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t1 (a INT, b VARCHAR(10)) ENGINE=MyISAM
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t2 (a INT, b VARCHAR(10)) ENGINE=InnoDB
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t1 VALUES (10,'b10')
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t2 VALUES (10,'b10')
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` PROCEDURE `p1`()
+UPDATE t1 SET a=a+1 ORDER BY a LIMIT 1 RETURNING a INTO @a
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` PROCEDURE `p2`()
+UPDATE t2 SET a=a+1 ORDER BY a LIMIT 1 RETURNING a INTO @a
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 ORDER BY a LIMIT 1 RETURNING a INTO @a
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t2 SET a=a+1 ORDER BY a LIMIT 1 RETURNING a INTO @a
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP PROCEDURE p1
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP PROCEDURE p2
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t1`,`t2` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t1 (a INT, b VARCHAR(10))
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t1 VALUES (10,'b10')
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t2 (a INT)
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f1`() RETURNS int(11)
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+RETURN v;
+END
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f1`()
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f1`()
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t2 VALUES (f1())
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f2`(c INT) RETURNS int(11)
+BEGIN
+DECLARE v INT DEFAULT 0;
+IF c THEN
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+END IF;
+RETURN v;
+END
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` TRIGGER tr1 BEFORE INSERT ON t2 FOR EACH ROW
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+END
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t2 VALUES (1)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TRIGGER tr1
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f1
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f2
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t2`,`t1` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t1 (a INT, b VARCHAR(10))
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t1 VALUES (10,'b10')
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f1`() RETURNS int(11)
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+RETURN v;
+END
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f2`(c INT) RETURNS int(11)
+BEGIN
+DECLARE v INT DEFAULT 0;
+IF c THEN
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+END IF;
+RETURN v;
+END
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` PROCEDURE `p2`(x INT)
+SELECT x
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f1`()
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP PROCEDURE p2
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f1
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f2
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t1` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t1 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t1 VALUES (1)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 RETURNING a INTO @a
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t1` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t3 (b INT)
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t4 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t4 VALUES (1)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t4 SET a=a+1
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t4 SET a=a+1
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f3`() RETURNS int(11)
+BEGIN
+DECLARE v INT;
+UPDATE t3 SET b=b+1 RETURNING b INTO v;
+RETURN v;
+END
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t4 SET a=f3()
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t4 SET a=a+1
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f3
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t3`,`t4` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t5 (c DATETIME, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-30'))
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t5 VALUES ('2026-04-10', 1)
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t6 (b INT)
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t6 VALUES (0)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f4`() RETURNS int(11)
+BEGIN
+DECLARE v INT;
+UPDATE t6 SET b=b+1 RETURNING b INTO v;
+RETURN v;
+END
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t5 SET a=a+1 WHERE a=99 RETURNING a INTO @a
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t5 SET a=f4()
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t5 SET a=a WHERE a=99
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f4
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t5`,`t6` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t7 (a INT, b INT) WITH SYSTEM VERSIONING ENGINE=InnoDB
+PARTITION BY SYSTEM_TIME LIMIT 2 AUTO
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t7 VALUES (1,1),(2,2)
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t7 SET a=a+1
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t7 SET a=a+1
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f5`() RETURNS int(11)
+BEGIN
+UPDATE t7 SET a=a+1;
+RETURN 1;
+END
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f5`()
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f5`()
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t7 SET a=a+1
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f5
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t7` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t8 (a INT) ENGINE=InnoDB
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t9 (x INT) ENGINE=InnoDB
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t8 VALUES (1)
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t9 VALUES (0)
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` TRIGGER tr8 BEFORE UPDATE ON t8 FOR EACH ROW
+BEGIN
+DECLARE v INT;
+UPDATE t9 SET x=x+1 RETURNING x INTO v;
+END
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f8`() RETURNS int(11)
+BEGIN
+DECLARE v INT;
+UPDATE t9 SET x=x+1 RETURNING x INTO v;
+RETURN v;
+END
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t8 SET a=a+1
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v8` AS SELECT f8() AS c
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f8`()
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f8`()
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP VIEW v8
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f8`()
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; SELECT `test`.`f8`()
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t8 SET a=a+1
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f8
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t8`,`t9` /* generated by server */
+# End of 13.3 tests

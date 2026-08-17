@@ -4701,6 +4701,66 @@ void item_func_sleep_free(void)
 }
 
 
+/*
+  The first argument is an integer error code. Strings, DECIMAL, DOUBLE
+  and temporal values are not accepted, so that a string as the first
+  argument can be given another meaning later, as in IBM DB2:
+  RAISE_ERROR(five_character_sqlstate, message).
+  An untyped argument (the NULL literal, a ? placeholder before its value
+  is known) is accepted. It is checked when the function is evaluated.
+*/
+bool Item_func_raise_error::check_code_type() const
+{
+  const Type_handler *handler= args[0]->type_handler();
+  if (handler->cmp_type() == INT_RESULT || handler == &type_handler_null)
+    return false;
+  my_error(ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION, MYF(0),
+           handler->name().ptr(), func_name());
+  return true;
+}
+
+
+void Item_func_raise_error::raise_error()
+{
+  DBUG_ASSERT(fixed());
+  null_value= true;
+  const longlong code= args[0]->val_int();
+  /*
+    A statement written to the binary log must not fail with an error that
+    the primary does not write to the event, that the replica does not
+    execute an event with, or that makes the replica retry the event, which
+    applies a change of a non-transactional table again (MDEV-43539).
+  */
+  if (args[0]->null_value || !Sql_state_errno::is_valid_binlog_user_errno(code))
+  {
+    my_error(ER_WRONG_ARGUMENTS, MYF(0), "RAISE_ERROR");
+    return;
+  }
+  StringBuffer<MYSQL_ERRMSG_SIZE> buffer;
+  String *msg= args[1]->val_str(&buffer);
+  /*
+    Raise the condition directly, like SIGNAL does, rather than with
+    my_printf_error(): my_message_sql() asserts that a message does not
+    end with a newline, while SIGNAL and RAISE_ERROR() allow it
+    (MDEV-43635). The empty SQLSTATE makes raise_condition() derive it
+    from the error number, as my_message_sql() does.
+  */
+  THD *thd= current_thd;
+  if (!msg || args[1]->null_value || !msg->length())
+  {
+    /* An error must have a message */
+    thd->raise_condition((uint) code, "\0\0\0\0\0",
+                         Sql_condition::WARN_LEVEL_ERROR,
+                         "Error raised by RAISE_ERROR()");
+    return;
+  }
+  /* The message can be in any character set, e.g. ucs2 or utf32 */
+  ErrConvString text(msg);
+  thd->raise_condition((uint) code, "\0\0\0\0\0",
+                       Sql_condition::WARN_LEVEL_ERROR, text.ptr());
+}
+
+
 /** This function is just used to create tests with time gaps. */
 
 longlong Item_func_sleep::val_int()

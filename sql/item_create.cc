@@ -2385,6 +2385,19 @@ protected:
 };
 
 
+class Create_func_raise_error : public Create_func_arg2
+{
+public:
+  Item *create_2_arg(THD *thd, Item *arg1, Item *arg2) override;
+
+  static Create_func_raise_error s_singleton;
+
+protected:
+  Create_func_raise_error() = default;
+  ~Create_func_raise_error() override = default;
+};
+
+
 class Create_func_soundex : public Create_func_arg1
 {
 public:
@@ -5769,6 +5782,17 @@ Create_func_sleep::create_1_arg(THD *thd, Item *arg1)
 }
 
 
+Create_func_raise_error Create_func_raise_error::s_singleton;
+
+Item*
+Create_func_raise_error::create_2_arg(THD *thd, Item *arg1, Item *arg2)
+{
+  /* The error is raised for every row, the result must not be cached */
+  thd->lex->uncacheable(UNCACHEABLE_SIDEEFFECT);
+  return new (thd->mem_root) Item_func_raise_error(thd, arg1, arg2);
+}
+
+
 Create_func_soundex Create_func_soundex::s_singleton;
 
 Item*
@@ -6521,6 +6545,7 @@ const Native_func_registry func_array[] =
   { { STRING_WITH_LEN("REGEXP_REPLACE") }, BUILDER(Create_func_regexp_replace)},
   { { STRING_WITH_LEN("REGEXP_SUBSTR") }, BUILDER(Create_func_regexp_substr)},
   { { STRING_WITH_LEN("RADIANS") }, BUILDER(Create_func_radians)},
+  { { STRING_WITH_LEN("RAISE_ERROR") }, BUILDER(Create_func_raise_error)},
   { { STRING_WITH_LEN("RAND") }, BUILDER(Create_func_rand)},
   { { STRING_WITH_LEN("RELEASE_ALL_LOCKS") },
       BUILDER(Create_func_release_all_locks)},

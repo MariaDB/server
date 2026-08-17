@@ -1,0 +1,62 @@
+--source include/have_log_bin.inc
+--source include/have_binlog_format_statement.inc
+
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # The INTO targets of a statement of a stored routine are replaced with
+--echo # NULL in the binary log. The replaced text is found by the parser: it
+--echo # ends at the end of the last target. The text after it is kept (see
+--echo # MDEV-43638). Test what can follow the targets: spaces, comments,
+--echo # a new line. The statements are also parsed again after the table is
+--echo # changed, and are in a trigger and in an anonymous block.
+--echo #
+
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+CREATE TABLE t2 (x INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10),(2,20);
+
+DELIMITER $$;
+CREATE PROCEDURE p_tail(id_arg INT)
+BEGIN
+  DECLARE v INT;
+  UPDATE t1 SET a=a+1 WHERE id=id_arg ORDER BY id RETURNING a INTO v   /* c1 */  ;
+  UPDATE t1 SET a=a+1 WHERE id=id_arg ORDER BY id RETURNING a INTO v -- c2
+  ;
+  UPDATE t1 SET a=a+1 WHERE id=id_arg ORDER BY id RETURNING a INTO v
+  ;
+  UPDATE t1 SET a=a+1 WHERE id=id_arg ORDER BY id RETURNING a INTO v;
+END;
+$$
+CREATE TRIGGER tr BEFORE INSERT ON t2 FOR EACH ROW
+BEGIN
+  DECLARE v INT;
+  UPDATE t1 SET a=a+1 WHERE id=1 ORDER BY id RETURNING a INTO v;
+END;
+$$
+DELIMITER ;$$
+
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+CALL p_tail(1);
+--echo # The table is changed, so the statements are parsed again
+ALTER TABLE t1 ADD COLUMN c INT;
+CALL p_tail(2);
+INSERT INTO t2 VALUES (3);
+--echo # An anonymous block
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE w INT;
+  UPDATE t1 SET a=a+1 WHERE id=2 ORDER BY id RETURNING a INTO w;
+END;
+$$
+DELIMITER ;$$
+--source include/show_binlog_events.inc
+SELECT * FROM t1 ORDER BY id;
+
+DROP TRIGGER tr;
+DROP PROCEDURE p_tail;
+DROP TABLE t1, t2;
+
+--echo # End of 13.3 tests
