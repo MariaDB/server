@@ -1,0 +1,73 @@
+--source include/have_log_bin.inc
+--source include/have_binlog_format_mixed.inc
+--source include/have_partition.inc
+
+--echo #
+--echo # MDEV-42715 Failed UPDATE ... RETURNING keeps the row change on MyISAM
+--echo # but loses its history row, FOR PORTION OF remainders and binlog event
+--echo #
+--echo # When sending the RETURNING row fails, the row is already updated
+--echo # in a non-transactional table. The statement has to be completed for
+--echo # this row: the history row, the FOR PORTION OF remainders,
+--echo # the AFTER UPDATE triggers and the binary log.
+--echo #
+
+CREATE TABLE t2 (x INT) ENGINE=MyISAM;
+INSERT INTO t2 VALUES (1),(2);
+
+--echo # History row, an error in the RETURNING list, INTO and plain
+CREATE TABLE t1 (a INT) ENGINE=MyISAM WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1);
+--error ER_SUBQUERY_NO_1_ROW
+UPDATE t1 SET a=2 RETURNING (SELECT x FROM t2) INTO @v;
+SELECT a FROM t1 FOR SYSTEM_TIME ALL ORDER BY a;
+--error ER_SUBQUERY_NO_1_ROW
+UPDATE t1 SET a=3 RETURNING (SELECT x FROM t2);
+SELECT a FROM t1 FOR SYSTEM_TIME ALL ORDER BY a;
+DROP TABLE t1;
+
+--echo # History row, a failed assignment to an INTO target
+CREATE TABLE t1 (a INT) ENGINE=MyISAM WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1);
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t1 SET a=1000 RETURNING a INTO v;
+END$$
+DELIMITER ;$$
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p1();
+SELECT a FROM t1 FOR SYSTEM_TIME ALL ORDER BY a;
+DROP PROCEDURE p1;
+DROP TABLE t1;
+
+--echo # FOR PORTION OF remainders
+CREATE TABLE t1 (id INT, s DATE, e DATE, PERIOD FOR p(s,e)) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,'2000-01-01','2001-01-01');
+--error ER_SUBQUERY_NO_1_ROW
+UPDATE t1 FOR PORTION OF p FROM '2000-03-01' TO '2000-04-01' SET id=2
+  RETURNING (SELECT x FROM t2) INTO @v;
+SELECT * FROM t1 ORDER BY s;
+DROP TABLE t1;
+
+--echo # AFTER UPDATE trigger
+CREATE TABLE t1 (a INT) ENGINE=MyISAM;
+CREATE TABLE t3 (a INT) ENGINE=MyISAM;
+CREATE TRIGGER tr1 AFTER UPDATE ON t1 FOR EACH ROW INSERT INTO t3 VALUES (NEW.a);
+INSERT INTO t1 VALUES (1);
+--error ER_SUBQUERY_NO_1_ROW
+UPDATE t1 SET a=2 RETURNING (SELECT x FROM t2) INTO @v;
+SELECT * FROM t1;
+SELECT * FROM t3;
+DROP TABLE t1, t3;
+
+--echo # Binary log
+CREATE TABLE t1 (a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1);
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+--error ER_SUBQUERY_NO_1_ROW
+UPDATE t1 SET a=2 RETURNING (SELECT x FROM t2);
+SELECT * FROM t1;
+--source include/show_binlog_events.inc
+DROP TABLE t1, t2;

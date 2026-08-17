@@ -1,0 +1,80 @@
+#
+# MDEV-39563 UPDATE ... RETURNING ... INTO: the INTO targets that were
+# assigned before the statement fails keep their values
+#
+# The row is assigned when it is changed. If the statement fails
+# afterwards, the statement is rolled back on a transactional table,
+# but the variables are not rolled back, as it is with
+# SELECT .. INTO and with ER_TOO_MANY_ROWS.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,10),(2,20);
+# An error in the RETURNING list: the division by zero is an error
+# in UPDATE, and only a warning in SELECT
+SET @x='keep', @y='keep';
+UPDATE t1 SET b=b+1 WHERE id=1 RETURNING b/0 INTO @x;
+ERROR 22012: Division by 0
+SELECT @x;
+@x
+NULL
+SELECT id, b FROM t1 ORDER BY id;
+id	b
+1	10
+2	20
+# The first target is assigned before the second one fails
+SET @x='keep', @y='keep';
+UPDATE t1 SET b=b+1 WHERE id=1 RETURNING b, b/0 INTO @y, @x;
+ERROR 22012: Division by 0
+SELECT @y, @x;
+@y	@x
+11	NULL
+SELECT id, b FROM t1 ORDER BY id;
+id	b
+1	10
+2	20
+# The same with SELECT .. INTO, which has a warning and no error
+SET @x='keep', @y='keep';
+SELECT 1, 1/0 INTO @y, @x;
+Warnings:
+Warning	1365	Division by 0
+SELECT @y, @x;
+@y	@x
+1	NULL
+# An error of a trigger on the second row: the first row is assigned
+CREATE TRIGGER tr1 BEFORE UPDATE ON t1 FOR EACH ROW
+BEGIN
+IF NEW.id=2 THEN
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='row 2';
+END IF;
+END;
+$$
+SET @x='keep';
+UPDATE t1 SET b=b+1 RETURNING id INTO @x;
+ERROR 45000: row 2
+SELECT @x;
+@x
+1
+SELECT id, b FROM t1 ORDER BY id;
+id	b
+1	10
+2	20
+DROP TRIGGER tr1;
+# A ROW variable, an error on its second field
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE r ROW (a INT, b INT);
+DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'handler' AS h, r.a, r.b;
+SET r.a=-1, r.b=-1;
+UPDATE t1 SET b=b+1 WHERE id=1 RETURNING id, 'x' INTO r.a, r.b;
+END;
+$$
+CALL p1();
+h	r.a	r.b
+handler	1	NULL
+SELECT id, b FROM t1 ORDER BY id;
+id	b
+1	10
+2	20
+DROP PROCEDURE p1;
+DROP TABLE t1;
+# End of 13.3 tests

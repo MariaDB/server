@@ -1,0 +1,47 @@
+--source include/have_innodb.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 UPDATE ... RETURNING ... INTO in a trigger of a slave
+--echo # which uses binlog_format=STATEMENT and applies a row event
+--echo #
+--echo # The master uses the row format. The trigger of the slave is executed
+--echo # when the slave applies the row event, and its statements are logged
+--echo # in the row format.
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+CREATE TABLE tl (a INT, v INT) ENGINE=InnoDB;
+CREATE TABLE tv (a INT PRIMARY KEY, b INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1),(2,2);
+INSERT INTO tv VALUES (1,1),(2,2);
+--sync_slave_with_master
+
+--connection slave
+DELIMITER $$;
+CREATE TRIGGER tr_s AFTER UPDATE ON t1 FOR EACH ROW
+BEGIN
+  DECLARE v INT;
+  UPDATE tv SET b=b+100 WHERE a=NEW.a RETURNING b INTO v;
+  INSERT INTO tl VALUES (NEW.a, v);
+END;
+$$
+DELIMITER ;$$
+
+--connection master
+UPDATE t1 SET b=b+1 WHERE a=1;
+UPDATE t1 SET b=b+1;
+--sync_slave_with_master
+SELECT * FROM t1 ORDER BY a;
+SELECT * FROM tl ORDER BY a, v;
+SELECT * FROM tv ORDER BY a;
+--echo # The slave SQL thread is running
+--let $status_items= Slave_SQL_Running
+--source include/show_slave_status.inc
+
+--connection slave
+DROP TRIGGER tr_s;
+--connection master
+DROP TABLE t1, tl, tv;
+--sync_slave_with_master
+--source include/rpl_end.inc

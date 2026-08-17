@@ -8709,8 +8709,8 @@ static inline bool is_remembered_blob(const Field *field, bool with_stored)
   overwrite the buffers that a saved record points to.
 
   Used by InnoDB when it computes virtual fields for its internal records,
-  by handler::check_duplicate_long_entry_key(), TABLE::delete_row(),
-  vers_insert_history_row() and TABLE::period_make_insert().
+  by handler::check_duplicate_long_entry_key(), TABLE::delete_row() and
+  vers_insert_history_row().
 
   @param with_stored  Also move the values of stored generated blob fields.
                       blob_storage must hold s->virtual_fields values, else
@@ -8751,6 +8751,122 @@ void TABLE::restore_blob_values(String *blob_storage, bool with_stored)
       blob->value.free();
       memcpy((void*) &blob->value, (void*) blob_storage, sizeof(blob->value));
       blob_storage++;
+    }
+  }
+}
+
+
+/**
+  Compare record[0] and record[1] as cmp_record() does, but the data of
+  a field which is NULL in both records is not significant: an engine
+  can fill it from the default record, and an assignment can leave it
+  zeroed.
+
+  It matters when the server has to know if a row is changed before it
+  calls the engine, e.g. UPDATE..RETURNING..INTO has to raise
+  ER_TOO_MANY_ROWS before it updates the second changed row. When
+  the engine decides, it returns HA_ERR_RECORD_IS_THE_SAME for a row with
+  the same NULL bits and values, and a false "changed" is harmless.
+
+  It can be used only if the whole record can be compared
+  (TABLE_SHARE::can_cmp_whole_record).
+
+  @retval false  the records are equal
+  @retval true   the records differ
+*/
+
+bool TABLE::cmp_record_ignoring_null_data() const
+{
+  DBUG_ASSERT(s->can_cmp_whole_record);
+  if (!cmp_record(this, record[1]))
+    return false;
+  /*
+    The records differ. If there are no nullable columns the difference
+    is real. Otherwise it can be only in the data of NULL fields: compare
+    the NULL bits, and then the data of the fields which are not NULL.
+  */
+  if (!s->null_fields)
+    return true;
+  if (memcmp(null_flags, null_flags + s->rec_buff_length,
+             s->null_bytes_for_compare))
+    return true;
+  for (Field **ptr= field; *ptr; ptr++)
+  {
+    Field *fld= *ptr;
+    if (fld->real_maybe_null() && fld->is_null_in_record(record[0]))
+      continue;
+    if (fld->cmp_binary_offset(s->rec_buff_length))
+      return true;
+  }
+  return false;
+}
+
+
+/*
+  Move Field_blob::value of all blob fields, normal and generated (virtual
+  and stored), into blob_storage, leaving value empty. Unlike
+  remember_blob_values(), this also covers normal blob fields.
+
+  Used by TABLE::period_make_insert(): a row saved with store_record()
+  points to the blob buffers of Field_blob::value, and a BEFORE INSERT
+  trigger that assigns a blob frees the buffer that the saved row uses.
+
+  A table with BEFORE triggers has a copy of every NOT NULL field in
+  Table_triggers_list::nullable_fields() (it can be set to NULL by
+  a trigger). The assignments of the UPDATE and of the triggers are done
+  through the copy, and the copy has its own Field_blob::value. So the values
+  of these copies are moved too.
+
+  @param blob_storage  must hold 2 * s->blob_fields values
+*/
+
+void TABLE::remember_all_blob_values(String *blob_storage)
+{
+  for (uint i= 0; i < s->blob_fields; i++)
+  {
+    Field_blob *blob= (Field_blob*) field[s->blob_field[i]];
+    memcpy((void*) &blob_storage[i], (void*) &blob->value,
+           sizeof(blob->value));
+    blob->value.release();
+
+    /* The value of the copy, or an empty value if there is no copy */
+    Field_blob *copy= blob;
+    if (triggers && triggers->nullable_fields())
+      copy= (Field_blob*) triggers->nullable_fields()[s->blob_field[i]];
+    String *saved= &blob_storage[s->blob_fields + i];
+    if (copy != blob)
+    {
+      memcpy((void*) saved, (void*) &copy->value, sizeof(copy->value));
+      copy->value.release();
+    }
+    else
+      bzero((void*) saved, sizeof(*saved));
+  }
+}
+
+
+/*
+  Free what was put into Field_blob::value since remember_all_blob_values()
+  and move the stored values back
+*/
+
+void TABLE::restore_all_blob_values(String *blob_storage)
+{
+  for (uint i= 0; i < s->blob_fields; i++)
+  {
+    Field_blob *blob= (Field_blob*) field[s->blob_field[i]];
+    blob->value.free();
+    memcpy((void*) &blob->value, (void*) &blob_storage[i],
+           sizeof(blob->value));
+
+    Field_blob *copy= blob;
+    if (triggers && triggers->nullable_fields())
+      copy= (Field_blob*) triggers->nullable_fields()[s->blob_field[i]];
+    if (copy != blob)
+    {
+      copy->value.free();
+      memcpy((void*) &copy->value, (void*) &blob_storage[s->blob_fields + i],
+             sizeof(copy->value));
     }
   }
 }
@@ -9844,14 +9960,15 @@ int TABLE::period_make_insert(Item *src, Field *dst)
   store_record(this, record[1]);
   /*
     update_generated_fields() computes generated blobs into
-    Field_blob::value, which may hold the generated blobs of the row saved by
-    the caller (the new row of UPDATE FOR PORTION OF in record[2]). Keep them
-    while the inserted row is in record[0].
+    Field_blob::value, and a BEFORE INSERT trigger may assign any blob. Both
+    can overwrite the buffers that the row saved by the caller (the new row
+    of UPDATE FOR PORTION OF in record[2]) points to. Keep the values of all
+    blobs while the inserted row is in record[0].
   */
-  if (vfield)
+  if (s->blob_fields)
   {
-    blob_storage= (String *) alloca(sizeof(String) * s->virtual_fields);
-    remember_blob_values(blob_storage, true);
+    blob_storage= (String *) alloca(sizeof(String) * 2 * s->blob_fields);
+    remember_all_blob_values(blob_storage);
   }
   int res= src->save_in_field(dst, true);
 
@@ -9868,9 +9985,19 @@ int TABLE::period_make_insert(Item *src, Field *dst)
 
   if (trg_skip_row)
   {
+    if (blob_storage)
+      restore_all_blob_values(blob_storage);
     restore_record(this, record[1]);
     return false;
   }
+
+  /*
+    Re-calculate virtual fields to cater for cases when base columns are
+    updated by the trigger, like fill_record_n_invoke_before_triggers()
+    does for a plain INSERT.
+  */
+  if (likely(!res) && triggers && vfield)
+    res= update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
 
   if (likely(!res))
     res = file->ha_write_row(record[0]);
@@ -9880,7 +10007,7 @@ int TABLE::period_make_insert(Item *src, Field *dst)
                                     TRG_ACTION_AFTER, true, nullptr);
 
   if (blob_storage)
-    restore_blob_values(blob_storage, true);
+    restore_all_blob_values(blob_storage);
   restore_record(this, record[1]);
   if (res)
     file->restore_auto_increment(prev_insert_id);
@@ -10436,6 +10563,24 @@ static inline bool derived_table_optimization_done(TABLE_LIST *table)
   return derived &&
       (derived->is_excluded() ||
        table->is_materialized_derived());
+}
+
+
+/**
+  Check if this is a view over several tables, directly or through
+  other views, using the view definition.
+  TABLE_LIST::is_multitable() is set by init_derived(), which is called
+  after the tables are opened.
+*/
+
+bool TABLE_LIST::is_multi_table_view() const
+{
+  if (!is_view() || !view)
+    return false;
+  const SELECT_LEX *select= view->first_select_lex();
+  const TABLE_LIST *first= select->table_list.first;
+  return select->table_list.elements > 1 ||
+         (first && first->is_multi_table_view());
 }
 
 

@@ -1,0 +1,263 @@
+--source include/have_log_bin.inc
+--source include/have_binlog_format_statement.inc
+--source include/have_partition.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # In the statement format the statement text is written to the binary
+--echo # log. An INTO target which is not a user variable is written as
+--echo # INTO NULL, as a slave does not have it.
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+
+--source include/reset_master.inc
+
+CREATE TABLE t1 (a INT, b VARCHAR(10));
+INSERT INTO t1 VALUES (10,'b10');
+UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+
+PREPARE stmt FROM 'UPDATE t1 SET a=a+1 RETURNING a INTO @a1';
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+--echo #
+--echo # MDEV-41260 Misleading message text "uses a LIMIT clause" after Update Returning Into
+--echo #
+--echo # The warning "Unsafe statement" is about RETURNING..INTO, not LIMIT.
+--echo # The table is not transactional, so a second row would leave
+--echo # the first one updated.
+--echo #
+
+CREATE PROCEDURE p1()
+  UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+CALL p1;
+SHOW WARNINGS;
+DROP PROCEDURE p1;
+
+--echo #
+--echo # A stored function or a trigger is executed by the slave from
+--echo # its own definition, so the calling statement is written as it is.
+--echo #
+
+CREATE TABLE t2 (a INT);
+DELIMITER $$;
+CREATE FUNCTION f1() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE t1 SET a=a+1 RETURNING a INTO v;
+  RETURN v;
+END;
+$$
+DELIMITER ;$$
+SELECT f1();
+INSERT INTO t2 VALUES (f1());
+
+--echo # A function which does not execute UPDATE..RETURNING..INTO is unsafe
+--echo # too: it is known when the function is created
+DELIMITER $$;
+CREATE FUNCTION f2(c INT) RETURNS INT
+BEGIN
+  DECLARE v INT DEFAULT 0;
+  IF c THEN
+    UPDATE t1 SET a=a+1 RETURNING a INTO v;
+  END IF;
+  RETURN v;
+END;
+$$
+DELIMITER ;$$
+SELECT f2(0);
+
+DELIMITER $$;
+CREATE TRIGGER tr1 BEFORE INSERT ON t2 FOR EACH ROW
+BEGIN
+  DECLARE v INT;
+  UPDATE t1 SET a=a+1 RETURNING a INTO v;
+END;
+$$
+DELIMITER ;$$
+INSERT INTO t2 VALUES (1);
+
+SELECT * FROM t1;
+SELECT * FROM t2;
+DROP TRIGGER tr1;
+
+--echo #
+--echo # MDEV-42968 UPDATE ... RETURNING ... INTO in a stored function which
+--echo # is an argument of CALL
+--echo #
+--echo # The function is executed as a part of CALL, and it is logged
+--echo # as a statement.
+--echo #
+
+CREATE PROCEDURE p2(x INT) SELECT x;
+CALL p2(f1());
+CALL p2(f2(0));
+SELECT * FROM t1;
+DROP PROCEDURE p2;
+
+DROP FUNCTION f1;
+DROP FUNCTION f2;
+DROP TABLE t2;
+
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-42970 UPDATE ... RETURNING ... INTO with binlog_format=STATEMENT
+--echo # for a table with AUTO history partitions
+--echo #
+--echo # The partition is created when the table is opened, and the statement
+--echo # is written to the binary log, so the slave creates it too.
+--echo #
+
+CREATE TABLE t1 (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t1 VALUES (1);
+UPDATE t1 SET a=a+1;
+UPDATE t1 SET a=a+1;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t1';
+UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t1';
+SELECT a FROM t1;
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-43053 UPDATE of a SYSTEM_TIME AUTO table calling a function with
+--echo # RETURNING ... INTO
+--echo #
+--echo # The statement is written as a statement. The slave calls the function,
+--echo # and creates the history partition.
+--echo #
+
+CREATE TABLE t3 (b INT);
+CREATE TABLE t4 (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t4 VALUES (1);
+UPDATE t4 SET a=a+1;
+UPDATE t4 SET a=a+1;
+DELIMITER $$;
+CREATE FUNCTION f3() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE t3 SET b=b+1 RETURNING b INTO v;
+  RETURN v;
+END;
+$$
+DELIMITER ;$$
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+UPDATE t4 SET a=f3();
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+UPDATE t4 SET a=a+1;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+DROP FUNCTION f3;
+DROP TABLE t3, t4;
+
+--echo #
+--echo # MDEV-43058 The same for a RANGE COLUMNS INTERVAL table
+--echo #
+
+SET timestamp= UNIX_TIMESTAMP('2026-05-02 00:00:00');
+CREATE TABLE t5 (c DATETIME, a INT) ENGINE=InnoDB
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2026-04-30'));
+INSERT INTO t5 VALUES ('2026-04-10', 1);
+CREATE TABLE t6 (b INT);
+INSERT INTO t6 VALUES (0);
+DELIMITER $$;
+CREATE FUNCTION f4() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE t6 SET b=b+1 RETURNING b INTO v;
+  RETURN v;
+END;
+$$
+DELIMITER ;$$
+SET timestamp= UNIX_TIMESTAMP('2026-05-04 00:00:00');
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t5';
+UPDATE t5 SET a=a+1 WHERE a=99 RETURNING a INTO @a;
+UPDATE t5 SET a=f4();
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t5';
+UPDATE t5 SET a=a WHERE a=99;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t5';
+SET timestamp= DEFAULT;
+DROP FUNCTION f4;
+DROP TABLE t5, t6;
+
+--echo #
+--echo # A function that updates an AUTO partitioned table, called when
+--echo # a partition is due. The statement of the function cannot create
+--echo # the partition, as its tables are open and cannot be reopened
+--echo # (it crashed on a reopen of the tables).
+--echo #
+
+CREATE TABLE t7 (a INT, b INT) WITH SYSTEM VERSIONING ENGINE=InnoDB
+  PARTITION BY SYSTEM_TIME LIMIT 2 AUTO;
+INSERT INTO t7 VALUES (1,1),(2,2);
+UPDATE t7 SET a=a+1;
+UPDATE t7 SET a=a+1;
+DELIMITER $$;
+CREATE FUNCTION f5() RETURNS INT
+BEGIN
+  UPDATE t7 SET a=a+1;
+  RETURN 1;
+END;
+$$
+DELIMITER ;$$
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t7';
+SET @r= f5();
+SET @r= f5();
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t7';
+--echo # A statement without a function creates the partition
+UPDATE t7 SET a=a+1;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t7';
+SELECT a, b FROM t7;
+DROP FUNCTION f5;
+DROP TABLE t7;
+
+--echo #
+--echo # LOCK TABLES and CREATE VIEW cannot execute DML. They are written
+--echo # as statements, like the statements which execute a trigger or
+--echo # a function with RETURNING..INTO.
+--echo #
+
+CREATE TABLE t8 (a INT) ENGINE=InnoDB;
+CREATE TABLE t9 (x INT) ENGINE=InnoDB;
+INSERT INTO t8 VALUES (1);
+INSERT INTO t9 VALUES (0);
+DELIMITER $$;
+CREATE TRIGGER tr8 BEFORE UPDATE ON t8 FOR EACH ROW
+BEGIN
+  DECLARE v INT;
+  UPDATE t9 SET x=x+1 RETURNING x INTO v;
+END;
+$$
+CREATE FUNCTION f8() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE t9 SET x=x+1 RETURNING x INTO v;
+  RETURN v;
+END;
+$$
+DELIMITER ;$$
+LOCK TABLES t8 WRITE;
+UPDATE t8 SET a=a+1;
+UNLOCK TABLES;
+CREATE VIEW v8 AS SELECT f8() AS c;
+SELECT * FROM v8;
+DROP VIEW v8;
+--echo # EXPLAIN executes nothing, ANALYZE does
+EXPLAIN SELECT f8();
+EXPLAIN UPDATE t8 SET a=a+1;
+ANALYZE SELECT f8();
+UPDATE t8 SET a=a+1;
+SELECT * FROM t8;
+SELECT * FROM t9;
+DROP FUNCTION f8;
+DROP TABLE t8, t9;
+
+--let $binlog_file = LAST
+source include/show_binlog_events.inc;
+
+--echo # End of 13.3 tests

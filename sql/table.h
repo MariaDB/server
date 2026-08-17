@@ -1966,7 +1966,10 @@ public:
   void move_fields(Field **ptr, const uchar *to, const uchar *from);
   void remember_blob_values(String *blob_storage, bool with_stored= false);
   void restore_blob_values(String *blob_storage, bool with_stored= false);
+  void remember_all_blob_values(String *blob_storage);
+  void restore_all_blob_values(String *blob_storage);
   void free_blob_values(String *blob_storage, bool with_stored);
+  bool cmp_record_ignoring_null_data() const;
 
   uint actual_n_key_parts(KEY *keyinfo);
   ulong actual_key_flags(KEY *keyinfo);
@@ -3445,6 +3448,13 @@ struct TABLE_LIST
   {
     derived_type|= DTYPE_MULTITABLE;
   }
+  /**
+    Check if this is a view over several tables, directly or through
+    other views, using the view definition.
+    is_multitable() is set by init_derived(), which is called after
+    the tables are opened.
+  */
+  bool is_multi_table_view() const;
   void reset_const_table();
   bool handle_derived(LEX *lex, uint phases);
 

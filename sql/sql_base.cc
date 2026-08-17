@@ -1887,6 +1887,19 @@ bool TABLE::vers_switch_partition(THD *thd, TABLE_LIST *table_list,
     return true;
   if (ot_ctx->vers_create_count)
   {
+    if (thd->skip_auto_partition_creation(s))
+    {
+      ot_ctx->vers_create_count= 0;
+      return false;
+    }
+    /* Do not create a partition if the statement fails on INTO anyway */
+    if (Sql_cmd_update *upd=
+          dynamic_cast<Sql_cmd_update*>(thd->lex->m_sql_cmd))
+    {
+      if (upd->check_returning_into_before_partition_creation(
+                 thd, table_list, table))
+        return true;
+    }
     Open_table_context::enum_open_table_action action;
     TABLE_LIST *table_arg;
     mysql_mutex_lock(&table->s->LOCK_share);
@@ -5305,7 +5318,22 @@ bool DML_prelocking_strategy::handle_routine(THD *thd,
                                             &prelocking_ctx->query_tables_last,
                                             rt->belong_to_view);
   }
-  sp->propagate_attributes(prelocking_ctx);
+  if (rt == (Sroutine_hash_entry*)prelocking_ctx->sroutines_list.first &&
+      rt->mdl_request.key.mdl_namespace() == MDL_key::PROCEDURE)
+  {
+    /*
+      The statements of the procedure called directly by CALL are written
+      to the binary log one by one when they are executed, and each of them
+      is checked then. So RETURNING..INTO, which is unsafe for a statement
+      that updates a non-transactional table, must not make CALL itself
+      unsafe. A stored function in the parameter list is executed as a part
+      of CALL, so it makes CALL unsafe as usual (MDEV-42968).
+    */
+    prelocking_ctx->set_stmt_unsafe_flags(
+      sp->get_unsafe_flags() & ~(1U << LEX::BINLOG_STMT_UNSAFE_RETURNING_INTO));
+  }
+  else
+    sp->propagate_attributes(prelocking_ctx);
   return FALSE;
 }
 
@@ -8758,6 +8786,21 @@ int setup_returning_fields(THD* thd, TABLE_LIST* table_list)
                        thd->lex->returning()->returning_list,
                        MARK_COLUMNS_READ, NULL, NULL, 0,
                        THD_WHERE::RETURNING);
+  if (!res)
+  {
+    /*
+      A field of a view which is expanded from '*' is already fixed when
+      setup_fields() is called, and the column usage is not applied to it.
+      If the underlying column was fixed earlier, e.g. it is assigned in
+      the SET clause of UPDATE, it is not marked as read, but its value is
+      read when the row is assigned to the RETURNING..INTO targets.
+      Mark the fields of the RETURNING list as read.
+    */
+    List_iterator<Item> it(thd->lex->returning()->returning_list);
+    Item *item;
+    while ((item= it++))
+      item->walk(&Item::register_field_in_read_map, table_list->table, 0);
+  }
 
   table_list->table->grant= *saved_grant;
   thd->is_setting_returning= false;

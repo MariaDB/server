@@ -1,0 +1,109 @@
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # RETURNING ... INTO NULL discards the returned row. The statement
+--echo # is written to the binary log in this form, when an INTO target is
+--echo # not a user variable, as a slave does not have it.
+--echo #
+
+CREATE TABLE t1 (a INT, b VARCHAR(10)) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT, b VARCHAR(10)) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,'b1'),(2,'b2');
+INSERT INTO t2 VALUES (1,'b1'),(2,'b2');
+SET @x= 'unchanged';
+
+--echo # One row is updated and discarded, the user variable is not changed
+UPDATE t1 SET a=a+10 WHERE a=1 RETURNING a INTO NULL;
+SELECT @x;
+SELECT * FROM t1 ORDER BY a;
+
+--echo # Several columns
+UPDATE t1 SET a=a+10 WHERE a=2 RETURNING a, b INTO NULL;
+SELECT * FROM t1 ORDER BY a;
+
+--echo # No rows
+UPDATE t1 SET a=a+10 WHERE a=99 RETURNING a INTO NULL;
+SELECT * FROM t1 ORDER BY a;
+
+--echo # DELETE is not supported
+--error ER_NOT_SUPPORTED_YET
+DELETE FROM t1 WHERE a=11 RETURNING a, b INTO NULL;
+
+--echo #
+--echo # More than one row is an error, like for variables
+--echo #
+INSERT INTO t1 VALUES (1,'c1'),(2,'c2');
+--error ER_TOO_MANY_ROWS
+UPDATE t1 SET b=CONCAT(b,'+') ORDER BY a RETURNING a INTO NULL;
+--echo # InnoDB rolled the statement back
+SELECT * FROM t1 ORDER BY a, b;
+--echo # MyISAM keeps the first row
+--error ER_TOO_MANY_ROWS
+UPDATE t2 SET b=CONCAT(b,'+') ORDER BY a RETURNING a INTO NULL;
+SELECT * FROM t2 ORDER BY a;
+
+--echo #
+--echo # A routine, a trigger, a prepared statement
+--echo #
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE b='c1' RETURNING a INTO NULL;
+END;
+$$
+CREATE FUNCTION f1() RETURNS INT
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE b='c1' RETURNING a INTO NULL;
+  RETURN 1;
+END;
+$$
+CREATE TABLE t3 (x INT) ENGINE=InnoDB;
+CREATE TRIGGER tr1 AFTER INSERT ON t3 FOR EACH ROW
+  UPDATE t1 SET a=a+1 WHERE b='c1' RETURNING a INTO NULL;
+$$
+DELIMITER ;$$
+CALL p1();
+SELECT f1();
+INSERT INTO t3 VALUES (1);
+PREPARE stmt FROM 'UPDATE t1 SET a=a+1 WHERE b=''c1'' RETURNING a INTO NULL';
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+SELECT * FROM t1 ORDER BY a, b;
+DROP TRIGGER tr1;
+DROP PROCEDURE p1;
+DROP FUNCTION f1;
+DROP TABLE t3;
+
+--echo #
+--echo # Not allowed
+--echo #
+--echo # One NULL, not a list
+--error ER_PARSE_ERROR
+UPDATE t1 SET a=a+1 WHERE a=1 RETURNING a INTO NULL, NULL;
+--echo # NULL with a variable
+--error ER_PARSE_ERROR
+UPDATE t1 SET a=a+1 WHERE a=1 RETURNING a INTO @x, NULL;
+--echo # SELECT .. INTO NULL
+--error ER_PARSE_ERROR
+SELECT a FROM t1 LIMIT 1 INTO NULL;
+--echo # INSERT and REPLACE
+--error ER_NOT_SUPPORTED_YET
+INSERT INTO t1 VALUES (7,'x') RETURNING a INTO NULL;
+--error ER_NOT_SUPPORTED_YET
+REPLACE INTO t1 VALUES (7,'x') RETURNING a INTO NULL;
+--echo # EXPLAIN and ANALYZE
+--error ER_NOT_ALLOWED_IN_THIS_CONTEXT
+EXPLAIN UPDATE t1 SET a=a+1 WHERE a=1 RETURNING a INTO NULL;
+--error ER_NOT_ALLOWED_IN_THIS_CONTEXT
+ANALYZE UPDATE t1 SET a=a+1 WHERE a=1 RETURNING a INTO NULL;
+--echo # IGNORE
+--error ER_NOT_SUPPORTED_YET
+UPDATE IGNORE t1 SET a=a+1 WHERE a=1 RETURNING a INTO NULL;
+
+SELECT * FROM t1 ORDER BY a, b;
+DROP TABLE t1, t2;
+
+--echo # End of 13.3 tests

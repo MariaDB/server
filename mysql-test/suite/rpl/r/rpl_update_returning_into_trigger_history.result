@@ -1,0 +1,89 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# UPDATE..RETURNING..INTO in a trigger on a table with automatically
+# created history partitions (PARTITION BY SYSTEM_TIME .. AUTO).
+# The partitions and the data must be the same on the master and on
+# the slave.
+#
+# The ROW format is not tested: the slave does not get the partitions
+# which a trigger creates, with or without RETURNING..INTO (MDEV-43292).
+#
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+CREATE TABLE s_h (a INT) ENGINE=InnoDB;
+CREATE TRIGGER trg_h AFTER INSERT ON s_h FOR EACH ROW
+BEGIN
+DECLARE v INT;
+IF NEW.a = 1 THEN
+UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+ELSEIF NEW.a = 2 THEN
+UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO v;
+ELSEIF NEW.a = 3 THEN
+UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+ELSE
+UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO v;
+END IF;
+END;
+$$
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+INSERT INTO s_h VALUES (1);
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# trigger, user variable, no rows: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:0,pn:1 | 1
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+INSERT INTO s_h VALUES (2);
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# trigger, local variable, no rows: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:0,pn:1 | 1
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+INSERT INTO s_h VALUES (3);
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# trigger, user variable, one row: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:1,pn:1 | 1,2
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+INSERT INTO s_h VALUES (4);
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# trigger, local variable, one row: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:1,pn:1 | 1,2
+DROP TABLE h;
+DROP TRIGGER trg_h;
+DROP TABLE s_h;
+# End of 13.3 tests
+include/rpl_end.inc

@@ -1,0 +1,41 @@
+--source include/have_log_bin.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_mixed.inc
+
+call mtr.add_suppression("Unsafe statement written to the binary log");
+
+--echo #
+--echo # MDEV-39563 ROWNUM() in DELETE is unsafe for the statement format,
+--echo # as it is in UPDATE
+--echo #
+--echo # The number of a row depends on the order of reading, so the slave
+--echo # can number the rows differently.
+--echo #
+
+CREATE TABLE t1 (a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1),(2),(3),(4);
+
+--echo # STATEMENT format: a note is raised
+SET binlog_format=STATEMENT;
+DELETE FROM t1 WHERE ROWNUM() <= 1;
+SHOW WARNINGS;
+DELETE FROM t1 WHERE a=2 RETURNING a, ROWNUM();
+SHOW WARNINGS;
+UPDATE t1 SET a=a+10 WHERE ROWNUM() <= 1;
+SHOW WARNINGS;
+
+--echo # MIXED format: the statement is logged in the row format
+SET binlog_format=MIXED;
+--source include/reset_master.inc
+DELETE FROM t1 WHERE ROWNUM() <= 1;
+--source include/show_binlog_events.inc
+
+--echo # Without ROWNUM() DELETE is logged as a statement
+--source include/reset_master.inc
+DELETE FROM t1 WHERE a=4;
+--source include/show_binlog_events.inc
+
+SELECT * FROM t1 ORDER BY a;
+DROP TABLE t1;
+
+--echo # End of 13.3 tests

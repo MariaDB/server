@@ -1,0 +1,84 @@
+#
+# MDEV-42715 Failed UPDATE ... RETURNING keeps the row change on MyISAM
+# but loses its history row, FOR PORTION OF remainders and binlog event
+#
+# When sending the RETURNING row fails, the row is already updated
+# in a non-transactional table. The statement has to be completed for
+# this row: the history row, the FOR PORTION OF remainders,
+# the AFTER UPDATE triggers and the binary log.
+#
+CREATE TABLE t2 (x INT) ENGINE=MyISAM;
+INSERT INTO t2 VALUES (1),(2);
+# History row, an error in the RETURNING list, INTO and plain
+CREATE TABLE t1 (a INT) ENGINE=MyISAM WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1);
+UPDATE t1 SET a=2 RETURNING (SELECT x FROM t2) INTO @v;
+ERROR 21000: Subquery returns more than 1 row
+SELECT a FROM t1 FOR SYSTEM_TIME ALL ORDER BY a;
+a
+1
+2
+UPDATE t1 SET a=3 RETURNING (SELECT x FROM t2);
+ERROR 21000: Subquery returns more than 1 row
+SELECT a FROM t1 FOR SYSTEM_TIME ALL ORDER BY a;
+a
+1
+2
+3
+DROP TABLE t1;
+# History row, a failed assignment to an INTO target
+CREATE TABLE t1 (a INT) ENGINE=MyISAM WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1);
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t1 SET a=1000 RETURNING a INTO v;
+END$$
+CALL p1();
+ERROR 22003: Out of range value for column 'v' at row 1
+SELECT a FROM t1 FOR SYSTEM_TIME ALL ORDER BY a;
+a
+1
+1000
+DROP PROCEDURE p1;
+DROP TABLE t1;
+# FOR PORTION OF remainders
+CREATE TABLE t1 (id INT, s DATE, e DATE, PERIOD FOR p(s,e)) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,'2000-01-01','2001-01-01');
+UPDATE t1 FOR PORTION OF p FROM '2000-03-01' TO '2000-04-01' SET id=2
+RETURNING (SELECT x FROM t2) INTO @v;
+ERROR 21000: Subquery returns more than 1 row
+SELECT * FROM t1 ORDER BY s;
+id	s	e
+1	2000-01-01	2000-03-01
+2	2000-03-01	2000-04-01
+1	2000-04-01	2001-01-01
+DROP TABLE t1;
+# AFTER UPDATE trigger
+CREATE TABLE t1 (a INT) ENGINE=MyISAM;
+CREATE TABLE t3 (a INT) ENGINE=MyISAM;
+CREATE TRIGGER tr1 AFTER UPDATE ON t1 FOR EACH ROW INSERT INTO t3 VALUES (NEW.a);
+INSERT INTO t1 VALUES (1);
+UPDATE t1 SET a=2 RETURNING (SELECT x FROM t2) INTO @v;
+ERROR 21000: Subquery returns more than 1 row
+SELECT * FROM t1;
+a
+2
+SELECT * FROM t3;
+a
+2
+DROP TABLE t1, t3;
+# Binary log
+CREATE TABLE t1 (a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1);
+UPDATE t1 SET a=2 RETURNING (SELECT x FROM t2);
+ERROR 21000: Subquery returns more than 1 row
+SELECT * FROM t1;
+a
+2
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=2 RETURNING (SELECT x FROM t2)
+master-bin.000001	#	Query	#	#	COMMIT
+DROP TABLE t1, t2;

@@ -1,0 +1,55 @@
+#
+# MDEV-39563 UPDATE ... RETURNING ... INTO: a row that needs no update
+# is not counted as a changed row because of the data of a NULL column
+#
+# An engine can fill a NULL column of the old row from the default
+# record, and an assignment can leave the data of the new NULL value
+# different, but a row with NULL in the column before and after is
+# not changed.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, s1 VARCHAR(12) DEFAULT 'd');
+INSERT INTO t1 VALUES (2,'abcdefghijkl'),(35,NULL);
+# Plain RETURNING returns one row
+UPDATE t1 SET s1=LEFT(s1,2) RETURNING id;
+id
+2
+UPDATE t1 SET s1='abcdefghijkl' WHERE id=2;
+SET @a= -1;
+# One row is changed: it is assigned
+UPDATE t1 SET s1=LEFT(s1,2) RETURNING id INTO @a;
+SELECT @a;
+@a
+2
+SELECT * FROM t1;
+id	s1
+2	ab
+35	NULL
+DROP TABLE t1;
+CREATE TABLE t1 (id INT PRIMARY KEY, i1 INT DEFAULT 5, d1 DECIMAL(10,2) DEFAULT 1.5,
+e1 ENUM('a','b') DEFAULT 'a');
+INSERT INTO t1 VALUES (1,1,1.25,'b'),(2,NULL,NULL,NULL),(3,NULL,NULL,NULL);
+SET @a= -1;
+# The 2nd and the 3rd row have NULL, which stays NULL
+UPDATE t1 SET i1=i1*0, d1=d1*0, e1=NULL WHERE id < 3 RETURNING id INTO @a;
+SELECT @a;
+@a
+1
+SELECT * FROM t1 ORDER BY id;
+id	i1	d1	e1
+1	0	0.00	NULL
+2	NULL	NULL	NULL
+3	NULL	NULL	NULL
+# Two rows are changed
+UPDATE t1 SET i1=7 WHERE id > 1 RETURNING id INTO @a;
+ERROR 42000: Result consisted of more than one row
+# No row is changed (the row of a non-transactional table is restored)
+UPDATE t1 SET i1=NULL WHERE id=2;
+SET @a= -1;
+UPDATE t1 SET i1=NULL, d1=NULL, e1=NULL WHERE id > 1 RETURNING id INTO @a;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SELECT @a;
+@a
+-1
+DROP TABLE t1;
+# End of 13.3 tests
