@@ -1,0 +1,54 @@
+#
+# MDEV-43195 CREATE VIEW, CHECK TABLE, LOCK TABLES and mariadb-dump
+# fail with the binlog_format=STATEMENT error in the ROW and MIXED
+# formats when a function or a trigger uses RETURNING..INTO
+#
+# These statements do not execute the function and the trigger.
+# Their statement format is forced to STATEMENT, but they cannot
+# execute DML, so they must not fail because of the function or
+# the trigger.
+#
+CREATE TABLE t2 (b INT);
+INSERT INTO t2 VALUES (1);
+CREATE TABLE t3 (c INT);
+INSERT INTO t3 VALUES (1);
+CREATE TABLE tt (a INT);
+CREATE FUNCTION f() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t2 SET b=b+1 RETURNING b INTO v;
+RETURN v;
+END;
+$$
+CREATE TRIGGER tr BEFORE UPDATE ON tt FOR EACH ROW
+BEGIN
+DECLARE v INT;
+UPDATE t2 SET b=b+1 RETURNING b INTO v;
+END;
+$$
+# CREATE VIEW, CREATE OR REPLACE VIEW, ALTER VIEW
+CREATE VIEW v AS SELECT f() AS x FROM t3;
+CREATE OR REPLACE VIEW v AS SELECT f() AS x FROM t3;
+ALTER VIEW v AS SELECT f() AS x, c FROM t3;
+# A view over a view
+CREATE VIEW v2 AS SELECT x FROM v;
+# CHECK TABLE
+CHECK TABLE v, v2;
+Table	Op	Msg_type	Msg_text
+test.v	check	status	OK
+test.v2	check	status	OK
+# LOCK TABLES
+LOCK TABLES v READ;
+UNLOCK TABLES;
+LOCK TABLES tt WRITE;
+UNLOCK TABLES;
+# mariadb-dump locks the tables
+FOUND 1 /CREATE.*TRIGGER/ in dump43195.sql
+# The function and the trigger were not executed
+SELECT * FROM t2;
+b
+1
+DROP VIEW v2, v;
+DROP FUNCTION f;
+DROP TABLE t2, t3, tt;
+# End of 13.3 tests

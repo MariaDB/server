@@ -1,0 +1,301 @@
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # Subqueries in UPDATE .. RETURNING .. INTO. An IN or =ANY subquery at
+--echo # the AND-top-level of WHERE can be converted to a semi-join, which
+--echo # makes the statement a multi-table UPDATE. Such a statement is
+--echo # rejected. The other subqueries are not.
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT);
+CREATE TABLE t2 (a INT);
+INSERT INTO t1 VALUES (1,0),(2,0),(3,0);
+INSERT INTO t2 VALUES (1),(5);
+
+--echo #
+--echo # Subqueries that are rejected: they can be converted to a semi-join
+--echo #
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a+1 FROM t2) RETURNING b INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a = ANY (SELECT 2 FROM t2) RETURNING b INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND (a,b) IN (SELECT 2,0 FROM t2) RETURNING b INTO @x;
+--echo # Correlated
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT t2.a+1 FROM t2 WHERE t2.a=t1.a-1)
+  RETURNING b INTO @x;
+--echo # With a derived table
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT x FROM (SELECT 2 AS x FROM t2) d)
+  RETURNING b INTO @x;
+--echo # With GROUP BY, which the optimizer removes
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 FROM t2 GROUP BY a)
+  RETURNING b INTO @x;
+--echo # With a window function, which does not prevent the conversion
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT ROW_NUMBER() OVER () FROM t2)
+  RETURNING b INTO @x;
+--echo # With JSON_TABLE
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT x FROM
+  JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+  RETURNING b INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a = ANY (SELECT x FROM
+  JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+  RETURNING b INTO @x;
+--echo # With a table value constructor, which is wrapped into a derived table
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (VALUES (1),(2)) RETURNING b INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT * FROM (VALUES (1),(2)) v)
+  RETURNING b INTO @x;
+--echo # In nested AND, and two subqueries
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE b>=0 AND (a>0 AND a IN (SELECT a+1 FROM t2))
+  RETURNING b INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a+1 FROM t2)
+  AND b IN (SELECT 0 FROM t2)
+  RETURNING b INTO @x;
+--echo # The left side is an expression
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND ABS(a) IN (SELECT a+1 FROM t2)
+  RETURNING b INTO @x;
+# A recursive CTE is not used here: a rejection before the statement is
+# prepared leaves the memory of a recursive CTE unfreed (MDEV-43439).
+--echo # A CTE
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN
+  (WITH r AS (SELECT 1 AS n UNION SELECT 2) SELECT n FROM r)
+  RETURNING b INTO @x;
+--echo # A subquery inside a subquery
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 FROM t2 WHERE a IN (SELECT 1))
+  RETURNING b INTO @x;
+--echo # Not converted by the optimizer, but it is not told from the text:
+--echo # HAVING
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 FROM t2 GROUP BY a HAVING a>0)
+  RETURNING b INTO @x;
+--echo # LIMIT in the subquery is not supported for IN
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 FROM t2 LIMIT 1)
+  RETURNING b INTO @x;
+--echo # The updated table is used in a subquery
+--error ER_UPDATE_TABLE_USED
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a FROM t1) RETURNING b INTO @x;
+--error ER_UPDATE_TABLE_USED
+UPDATE t1 SET b=b+1 WHERE a=2 AND a=(SELECT MAX(a) FROM t1) RETURNING b INTO @x;
+--error ER_UPDATE_TABLE_USED
+UPDATE t1 SET b=(SELECT MAX(a) FROM t1) WHERE a=2 RETURNING b INTO @x;
+--echo # The updated table is used in a subquery through a view
+CREATE VIEW v1 AS SELECT a FROM t1;
+--error ER_VIEW_PREVENT_UPDATE
+UPDATE t1 SET b=b+1 WHERE a=2 AND a=(SELECT MAX(a) FROM v1)
+  RETURNING b INTO @x;
+DROP VIEW v1;
+SELECT * FROM t1 ORDER BY a;
+
+--echo #
+--echo # Subqueries that are allowed
+--echo #
+SET @x= NULL;
+--echo # NOT IN
+UPDATE t1 SET b=b+1 WHERE a=2 AND a NOT IN (SELECT a FROM t2) RETURNING b INTO @x;
+SELECT @x;
+--echo # IN under OR
+UPDATE t1 SET b=b+1 WHERE a=2 AND (a IN (SELECT a FROM t2) OR b>=0)
+  RETURNING b INTO @x;
+SELECT @x;
+--echo # IN with UNION
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 UNION SELECT 7)
+  RETURNING b INTO @x;
+SELECT @x;
+--echo # IN without tables
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2) RETURNING b INTO @x;
+SELECT @x;
+--echo # IN with an aggregate function and no GROUP BY
+UPDATE t1 SET b=b+1 WHERE a=2 AND a+4 IN (SELECT SUM(a) FROM t2)
+  RETURNING b INTO @x;
+SELECT @x;
+--echo # JSON_TABLE: NOT IN, IN under OR, a scalar subquery, SET and RETURNING
+UPDATE t1 SET b=b+1 WHERE a=2 AND a NOT IN (SELECT x FROM
+  JSON_TABLE('[1,5]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+  RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 AND (a IN (SELECT x FROM
+  JSON_TABLE('[1,5]', '$[*]' COLUMNS (x INT PATH '$')) jt) OR b>=0)
+  RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a=(SELECT MAX(x) FROM
+  JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+  RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=(SELECT MAX(x) FROM
+  JSON_TABLE('[1,20]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+  WHERE a=2 RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 RETURNING (SELECT MAX(x) FROM
+  JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) jt) INTO @x;
+SELECT @x;
+--echo # Correlated EXISTS and NOT EXISTS
+UPDATE t1 SET b=b+1 WHERE a=2 AND EXISTS (SELECT 1 FROM t2 WHERE t2.a=t1.a-1)
+  RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 AND NOT EXISTS (SELECT 1 FROM t2 WHERE t2.a=t1.a)
+  RETURNING b INTO @x;
+SELECT @x;
+--echo # <> ALL, <> ANY, = ALL, < ANY
+UPDATE t1 SET b=b+1 WHERE a=2 AND a <> ALL (SELECT a FROM t2)
+  RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a <> ANY (SELECT a FROM t2)
+  RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a = ALL (SELECT 2 FROM t2)
+  RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a < ANY (SELECT a FROM t2)
+  RETURNING b INTO @x;
+SELECT @x;
+--echo # An IN subquery without tables that calls a function
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT JSON_VALUE('[2]', '$[0]'))
+  RETURNING b INTO @x;
+SELECT @x;
+--echo # An IN list is not converted to an IN subquery (it would make the
+--echo # statement multi-table), also with a low in_predicate_conversion_threshold
+SET @save_threshold= @@in_predicate_conversion_threshold;
+SET in_predicate_conversion_threshold=2;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (1,2,3) RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a NOT IN (5,6,7) RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 AND (a,a) IN ((1,1),(2,2),(3,3))
+  RETURNING b INTO @x;
+SELECT @x;
+SET STATEMENT in_predicate_conversion_threshold=2 FOR
+  UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (1,2,3) RETURNING b INTO @x;
+SELECT @x;
+SET in_predicate_conversion_threshold= @save_threshold;
+--echo # A function that reads the updated table
+CREATE FUNCTION f_max_a() RETURNS INT RETURN (SELECT MAX(a) FROM t1);
+UPDATE t1 SET b=b+1 WHERE a=2 AND a<=f_max_a() RETURNING b INTO @x;
+SELECT @x;
+DROP FUNCTION f_max_a;
+--echo # > ANY and < ALL are not converted
+UPDATE t1 SET b=b+1 WHERE a=2 AND a > ANY (SELECT a FROM t2) RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a < ALL (SELECT a+3 FROM t2)
+  RETURNING b INTO @x;
+SELECT @x;
+--echo # EXISTS and a scalar subquery
+UPDATE t1 SET b=b+1 WHERE a=2 AND EXISTS (SELECT 1 FROM t2) RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a > (SELECT MIN(a) FROM t2)
+  RETURNING b INTO @x;
+SELECT @x;
+--echo # IN in a view, which is merged into the UPDATE
+CREATE VIEW v_in AS SELECT a, b FROM t1 WHERE a IN (SELECT a FROM t2);
+UPDATE v_in SET b=b+1 RETURNING b INTO @x;
+SELECT @x;
+DROP VIEW v_in;
+--echo # IN in SET and in RETURNING
+UPDATE t1 SET b=(a IN (SELECT a FROM t2)) + 10 WHERE a=2 RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 RETURNING (a IN (SELECT 2 FROM t2)) INTO @x;
+SELECT @x;
+--echo # ORDER BY .. LIMIT: the statement is not converted to multi-table
+UPDATE t1 SET b=b+1 WHERE a IN (SELECT a+1 FROM t2) ORDER BY a LIMIT 1
+  RETURNING b INTO @x;
+SELECT @x;
+UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a FROM t1) ORDER BY a LIMIT 1
+  RETURNING b INTO @x;
+SELECT @x;
+--echo # The updated table in a subquery works with ORDER BY .. LIMIT
+UPDATE t1 SET b=b+1 WHERE a=(SELECT MAX(a) FROM t1) ORDER BY a LIMIT 1
+  RETURNING a INTO @x;
+SELECT @x;
+SELECT * FROM t1 ORDER BY a;
+
+--echo #
+--echo # The same statements are executed again: a prepared statement and
+--echo # a stored procedure. The subquery is wrapped by Item_in_optimizer
+--echo # after the first execution.
+--echo #
+UPDATE t1 SET b=0;
+PREPARE s_not_in FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a NOT IN (SELECT a FROM t2) RETURNING b INTO @x';
+PREPARE s_union FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2 UNION SELECT 7) RETURNING b INTO @x';
+PREPARE s_notab FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2) RETURNING b INTO @x';
+PREPARE s_sum FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a+4 IN (SELECT SUM(a) FROM t2) RETURNING b INTO @x';
+PREPARE s_any FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a > ANY (SELECT a FROM t2) RETURNING b INTO @x';
+PREPARE s_limit FROM 'UPDATE t1 SET b=b+1 WHERE a IN (SELECT a+1 FROM t2) ORDER BY a LIMIT 1 RETURNING b INTO @x';
+--echo # A rejected statement is rejected when it is prepared
+--error ER_NOT_SUPPORTED_YET
+PREPARE s_in FROM 'UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a+1 FROM t2) RETURNING b INTO @x';
+--let $i= 1
+while ($i <= 3)
+{
+  EXECUTE s_not_in;
+  EXECUTE s_union;
+  EXECUTE s_notab;
+  EXECUTE s_sum;
+  EXECUTE s_any;
+  EXECUTE s_limit;
+  --inc $i
+}
+SELECT * FROM t1 ORDER BY a;
+DEALLOCATE PREPARE s_not_in;
+DEALLOCATE PREPARE s_union;
+DEALLOCATE PREPARE s_notab;
+DEALLOCATE PREPARE s_sum;
+DEALLOCATE PREPARE s_any;
+DEALLOCATE PREPARE s_limit;
+
+UPDATE t1 SET b=0;
+DELIMITER $$;
+CREATE PROCEDURE p_sum()
+BEGIN
+  DECLARE v INT;
+  UPDATE t1 SET b=b+1 WHERE a=2 AND a+4 IN (SELECT SUM(a) FROM t2)
+    RETURNING b INTO v;
+  SELECT v;
+END;
+$$
+CREATE PROCEDURE p_notab()
+BEGIN
+  DECLARE v INT;
+  UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT 2) RETURNING b INTO v;
+  SELECT v;
+END;
+$$
+DELIMITER ;$$
+CALL p_sum();
+CALL p_sum();
+CALL p_notab();
+CALL p_notab();
+DROP PROCEDURE p_sum;
+DROP PROCEDURE p_notab;
+SELECT * FROM t1 ORDER BY a;
+
+--echo # A rejected statement in a stored procedure is rejected on every call
+DELIMITER $$;
+CREATE PROCEDURE p_in()
+BEGIN
+  DECLARE v INT;
+  UPDATE t1 SET b=b+1 WHERE a=2 AND a IN (SELECT a+1 FROM t2)
+    RETURNING b INTO v;
+END;
+$$
+DELIMITER ;$$
+--error ER_NOT_SUPPORTED_YET
+CALL p_in();
+--error ER_NOT_SUPPORTED_YET
+CALL p_in();
+DROP PROCEDURE p_in;
+
+DROP TABLE t1, t2;
+
+--echo # End of 13.3 tests

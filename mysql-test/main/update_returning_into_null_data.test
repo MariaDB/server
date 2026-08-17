@@ -1,0 +1,45 @@
+--source include/have_innodb.inc
+
+# See update_returning_into_null_data.combinations for the storage engines
+
+--echo #
+--echo # MDEV-39563 UPDATE ... RETURNING ... INTO: a row that needs no update
+--echo # is not counted as a changed row because of the data of a NULL column
+--echo #
+--echo # An engine can fill a NULL column of the old row from the default
+--echo # record, and an assignment can leave the data of the new NULL value
+--echo # different, but a row with NULL in the column before and after is
+--echo # not changed.
+--echo #
+
+CREATE TABLE t1 (id INT PRIMARY KEY, s1 VARCHAR(12) DEFAULT 'd');
+INSERT INTO t1 VALUES (2,'abcdefghijkl'),(35,NULL);
+--echo # Plain RETURNING returns one row
+UPDATE t1 SET s1=LEFT(s1,2) RETURNING id;
+UPDATE t1 SET s1='abcdefghijkl' WHERE id=2;
+SET @a= -1;
+--echo # One row is changed: it is assigned
+UPDATE t1 SET s1=LEFT(s1,2) RETURNING id INTO @a;
+SELECT @a;
+SELECT * FROM t1;
+DROP TABLE t1;
+
+CREATE TABLE t1 (id INT PRIMARY KEY, i1 INT DEFAULT 5, d1 DECIMAL(10,2) DEFAULT 1.5,
+                 e1 ENUM('a','b') DEFAULT 'a');
+INSERT INTO t1 VALUES (1,1,1.25,'b'),(2,NULL,NULL,NULL),(3,NULL,NULL,NULL);
+SET @a= -1;
+--echo # The 2nd and the 3rd row have NULL, which stays NULL
+UPDATE t1 SET i1=i1*0, d1=d1*0, e1=NULL WHERE id < 3 RETURNING id INTO @a;
+SELECT @a;
+SELECT * FROM t1 ORDER BY id;
+--echo # Two rows are changed
+--error ER_TOO_MANY_ROWS
+UPDATE t1 SET i1=7 WHERE id > 1 RETURNING id INTO @a;
+--echo # No row is changed (the row of a non-transactional table is restored)
+UPDATE t1 SET i1=NULL WHERE id=2;
+SET @a= -1;
+UPDATE t1 SET i1=NULL, d1=NULL, e1=NULL WHERE id > 1 RETURNING id INTO @a;
+SELECT @a;
+DROP TABLE t1;
+
+--echo # End of 13.3 tests

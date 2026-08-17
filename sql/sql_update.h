@@ -46,15 +46,46 @@ class Sql_cmd_update final : public Sql_cmd_dml
 {
 public:
   ha_rows found{0}, updated{0};
-  Sql_cmd_update(bool multitable_arg)
-    : orig_multitable(multitable_arg), multitable(multitable_arg),
-     returning_result(nullptr), save_protocol(nullptr)
+  Sql_cmd_update(LEX *lex_arg, bool multitable_arg)
+    :Sql_cmd_dml(lex_arg),
+     multitable(multitable_arg),
+     m_with_old_value_items(false),
+     m_returning_into(nullptr), returning_result(nullptr),
+     save_protocol(nullptr)
   {}
 
-  enum_sql_command sql_command_code() const override
-  {
-    return orig_multitable ? SQLCOM_UPDATE_MULTI : SQLCOM_UPDATE;
-  }
+  bool returns_result_set() const override;
+
+  bool set_returning_into_result(select_dumpvar *res) override;
+  /*
+    Check the statement before an AUTO partition of the updated table
+    is created, so that a statement which fails later does not leave
+    a partition on the primary only: the number of the INTO targets
+    against RETURNING *, and the statements that are rejected as
+    multi-table UPDATE.
+    @returns true (and raises an error) if the statement is rejected
+  */
+  bool check_returning_into_before_partition_creation(
+         THD *thd, TABLE_LIST *table_list, const TABLE *table);
+  /*
+    Reject a statement that updates a table with AUTO partitions and uses
+    a view in a subquery. Such a view can refer to the updated table, which
+    makes the statement a multi-table UPDATE. It is not known before
+    the view is opened, and opening it comes after the AUTO partitions are
+    created. It is checked every time the table is opened, not only when
+    a partition is due, so the result does not depend on the time.
+    @returns true (and raises an error) if the statement is rejected
+  */
+  bool check_returning_into_views_with_auto_partitions(
+         THD *thd, const TABLE_LIST *table_list);
+  /*
+    Check if the WHERE clause has a subquery that can make the statement
+    a multi-table UPDATE (now: an IN or =ANY subquery that can be converted
+    to a semi-join, at the AND-top-level). It is a syntactic check, so it
+    can reject a statement that the optimizer would not convert, and it does
+    not depend on optimizer_switch.
+  */
+  bool returning_into_where_may_make_multitable(THD *thd) const;
 
   DML_prelocking_strategy *get_dml_prelocking_strategy() override
   {
@@ -67,11 +98,21 @@ public:
 
   void set_as_multitable() { multitable= true; }
 
+  void set_with_old_value_items() { m_with_old_value_items= true; }
+
   void get_dml_stat (ha_rows &found, ha_rows &changed) override
   {
 
      found= this->found;
      changed= this->updated;
+  }
+
+  /**
+    @brief Check if the statement has RETURNING with INTO
+  */
+  bool with_returning_into() const override
+  {
+    return m_returning_into != nullptr;
   }
 
 protected:
@@ -97,8 +138,12 @@ private:
   */
   bool update_single_table(THD *thd);
 
-  /* Original value of the 'multitable' flag set by constructor */
-  const bool orig_multitable;
+  /**
+    @brief Send OK for a single-table update that has no rows to process
+           (e.g. no partitions used, an impossible WHERE, an empty table)
+    @returns true on error, false on success
+  */
+  bool send_ok_no_matching_records(THD *thd);
 
   /*
     True if the statement is a multi-table update or converted to such.
@@ -106,6 +151,24 @@ private:
     is supposed to be converted to multi-table update.
   */
   bool multitable;
+
+  bool m_with_old_value_items; // Has OLD_VALUE(col)
+
+  /*
+    The RETURNING..INTO target list. It is created by the parser, is owned
+    by LEX::result and is the same for all executions of a prepared statement
+    or a routine. Its state (e.g. the row counter) is reset for every
+    execution by reinit_stmt_before_use(). NULL if there is no INTO.
+    It never sends the OK packet (disable_my_ok_calls()): this is done by
+    Sql_cmd_update, with the "Rows matched" info.
+  */
+  select_dumpvar *m_returning_into;
+
+  /*
+    The result of RETURNING for the current execution:
+    m_returning_into, or select_send/select_send_analyze, which are created
+    for every execution. It is valid only during execute_inner().
+  */
   select_result *returning_result;
 
   /* The prelocking strategy used when opening the used tables */

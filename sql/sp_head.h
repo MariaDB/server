@@ -1039,6 +1039,8 @@ public:
     DBUG_VOID_RETURN;
   }
 
+  uint32 get_unsafe_flags() const { return unsafe_flags; }
+
   sp_pcontext *get_parse_context() { return m_pcont; }
 
   /*

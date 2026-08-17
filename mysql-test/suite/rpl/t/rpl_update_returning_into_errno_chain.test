@@ -1,0 +1,187 @@
+--source include/have_binlog_format_statement.inc
+--source include/have_partition.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # The assignment to an SP variable fails on the master. The statement is
+--echo # written to the binary log with INTO NULL SET MYSQL_ERRNO=N, the slave
+--echo # writes it to its own binary log as it is, and a slave of the slave
+--echo # raises the same error for the first row and goes on.
+--echo #
+--echo # server_1 -> server_2 -> server_3
+--echo #
+
+--let $rpl_topology= 1->2->3
+--source include/rpl_init.inc
+
+--connection server_1
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+--disable_warnings
+
+DELIMITER $$;
+CREATE PROCEDURE p_tiny(id_arg INT)
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_vc(id_arg INT)
+BEGIN
+  DECLARE v VARCHAR(3);
+  UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+    RETURNING 'abcdef' INTO v;
+END;
+$$
+DELIMITER ;$$
+
+--let $engine_no= 1
+while ($engine_no <= 2)
+{
+  --connection server_1
+  --let $engine= `SELECT ELT($engine_no, 'MyISAM', 'InnoDB')`
+  --echo # $engine
+  --eval CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=$engine
+  INSERT INTO t1 VALUES (1,10),(2,20);
+  SET sql_mode='STRICT_ALL_TABLES';
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  CALL p_tiny(1);
+  --error ER_WARN_DATA_OUT_OF_RANGE
+  CALL p_tiny(0);
+  --error ER_DATA_TOO_LONG
+  CALL p_vc(1);
+  --error ER_DATA_TOO_LONG
+  CALL p_vc(0);
+  SET sql_mode=DEFAULT;
+  --source include/rpl_sync.inc
+  --let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id) FROM t1
+  --let $rpl_connection_name= server_1
+  --source include/rpl_connection.inc
+  --let $d1= `$q`
+  --let $rpl_connection_name= server_2
+  --source include/rpl_connection.inc
+  --let $d2= `$q`
+  --let $rpl_connection_name= server_3
+  --source include/rpl_connection.inc
+  --let $d3= `$q`
+  --let $same= `SELECT '$d1' = '$d2' AND '$d2' = '$d3'`
+  if ($same)
+  {
+    --echo # data of t1 with $engine: $d1, the same on the three servers
+  }
+  if (!$same)
+  {
+    --echo # data of t1 with $engine: DIFFERENT, $d1, $d2, $d3
+  }
+  --connection server_1
+  DROP TABLE t1;
+  --source include/rpl_sync.inc
+  --inc $engine_no
+}
+
+--echo #
+--echo # A partition is due. The table is not transactional, so the changed
+--echo # row stays and the statement is written to the binary log of every
+--echo # server, and creates the partitions
+--echo #
+
+--connection server_1
+DELIMITER $$;
+CREATE PROCEDURE p_part()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t1 SET a=a+1 RETURNING 300 INTO v;
+END;
+$$
+DELIMITER ;$$
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t1 (c DATE DEFAULT '1999-12-30', id INT, a INT) ENGINE=MyISAM
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO t1 (id, a) VALUES (1,10);
+--source include/rpl_sync.inc
+--let $rpl_connection_name= server_1
+--source include/rpl_connection.inc
+--let $pos1= query_get_value(SHOW MASTER STATUS, Position, 1)
+--let $rpl_connection_name= server_2
+--source include/rpl_connection.inc
+--let $pos2= query_get_value(SHOW MASTER STATUS, Position, 1)
+--let $rpl_connection_name= server_3
+--source include/rpl_connection.inc
+--let $pos3= query_get_value(SHOW MASTER STATUS, Position, 1)
+--connection server_1
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+SET sql_mode='STRICT_ALL_TABLES';
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_part();
+SET sql_mode=DEFAULT;
+SET timestamp= DEFAULT;
+--source include/rpl_sync.inc
+
+--echo # The binary log of every server has the statement with the error
+--echo # server_1
+--let $rpl_connection_name= server_1
+--source include/rpl_connection.inc
+--let $binlog_start= $pos1
+--source include/show_binlog_events.inc
+--echo # server_2
+--let $rpl_connection_name= server_2
+--source include/rpl_connection.inc
+--let $binlog_start= $pos2
+--source include/show_binlog_events.inc
+--echo # server_3
+--let $rpl_connection_name= server_3
+--source include/rpl_connection.inc
+--let $binlog_start= $pos3
+--source include/show_binlog_events.inc
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='t1'
+--let $rpl_connection_name= server_1
+--source include/rpl_connection.inc
+--let $p1= `$q`
+--let $rpl_connection_name= server_2
+--source include/rpl_connection.inc
+--let $p2= `$q`
+--let $rpl_connection_name= server_3
+--source include/rpl_connection.inc
+--let $p3= `$q`
+--let $same= `SELECT '$p1' = '$p2' AND '$p2' = '$p3'`
+if ($same)
+{
+  --echo # partitions of t1: $p1, the same on the three servers
+}
+if (!$same)
+{
+  --echo # partitions of t1: DIFFERENT, $p1, $p2, $p3
+}
+--let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id) FROM t1
+--let $rpl_connection_name= server_1
+--source include/rpl_connection.inc
+--let $d1= `$q`
+--let $rpl_connection_name= server_2
+--source include/rpl_connection.inc
+--let $d2= `$q`
+--let $rpl_connection_name= server_3
+--source include/rpl_connection.inc
+--let $d3= `$q`
+--let $same= `SELECT '$d1' = '$d2' AND '$d2' = '$d3'`
+if ($same)
+{
+  --echo # data of t1: $d1, the same on the three servers
+}
+if (!$same)
+{
+  --echo # data of t1: DIFFERENT, $d1, $d2, $d3
+}
+
+--connection server_1
+DROP TABLE t1;
+DROP PROCEDURE p_part;
+DROP PROCEDURE p_tiny;
+DROP PROCEDURE p_vc;
+--source include/rpl_sync.inc
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

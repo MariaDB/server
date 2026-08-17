@@ -525,9 +525,15 @@ class Rewritable_query_parameter
 
   bool limit_clause_param;
 
+  /*
+    The parameter replaces everything up to the end of the statement text,
+    len_in_query is not used. See Item_returning_into_clause.
+  */
+  bool until_end_of_query;
+
   Rewritable_query_parameter(uint pos_in_q= 0, uint len_in_q= 0)
     : pos_in_query(pos_in_q), len_in_query(len_in_q),
-      limit_clause_param(false)
+      limit_clause_param(false), until_end_of_query(false)
   { }
 
   virtual ~Rewritable_query_parameter() = default;
@@ -555,9 +561,17 @@ public:
 
   bool append(Rewritable_query_parameter *p)
   {
+    /*
+      The parameter is in the text that a previous parameter has already
+      replaced, e.g. an SP variable in the index of an INTO target, which
+      is replaced as a part of the INTO clause. This is possible for
+      the elements of an associative array: INTO arr(k).
+    */
+    if ((size_t) p->pos_in_query < from)
+      return false;
     if (copy_up_to(p->pos_in_query) || p->append_for_log(thd, dst))
       return true;
-    from= p->pos_in_query + p->len_in_query;
+    from= p->until_end_of_query ? src_len : p->pos_in_query + p->len_in_query;
     return false;
   }
 
@@ -4364,6 +4378,37 @@ public:
   static List<Item> *make_as_item_list(THD *thd);
 protected:
   ITEM_SHALLOW_COPY(Item_join_operator_plus)
+};
+
+
+/**
+  The INTO clause of UPDATE..RETURNING..INTO in a stored routine.
+
+  A statement of a stored routine is written to the binary log as its
+  text, with the SP variables replaced by NAME_CONST() calls, see
+  subst_spvars(). The INTO targets are not values, and the slave does not have
+  them (or has no such SP variables). If a target is not a user variable,
+  the clause is replaced with INTO NULL for the binary log, which makes
+  the slave execute the statement with the same checks as the master
+  (a single row), and discard the row.
+  The clause is the last one in the statement, so it replaces
+  the text up to the end of the statement.
+*/
+class Item_returning_into_clause :public Item_null,
+                                  public Rewritable_query_parameter
+{
+public:
+  Item_returning_into_clause(THD *thd, uint pos_in_q)
+    :Item_null(thd), Rewritable_query_parameter(pos_in_q, 0)
+  { until_end_of_query= true; }
+  Rewritable_query_parameter *get_rewritable_query_parameter() override
+  { return this; }
+  bool append_for_log(THD *, String *str) override
+  { return str->append(STRING_WITH_LEN(" NULL")); }
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_returning_into_clause>(thd, this); }
+  Item *deep_copy(THD *thd) const override
+  { return shallow_copy_with_checks(thd); }
 };
 
 

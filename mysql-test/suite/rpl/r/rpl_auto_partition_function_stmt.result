@@ -1,0 +1,316 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-39563 Statements with stored functions on tables with
+# automatically created partitions, binlog_format=STATEMENT
+#
+# A statement which calls a stored function creates the partitions
+# which are due, like a statement without a function. The statement
+# is written to the binary log, and the slave creates the partitions.
+#
+#
+# MDEV-43179 A stored function which writes a SYSTEM_TIME AUTO table
+# when a history partition is due
+#
+# The tables of a function are open, and cannot be reopened to add
+# the partition. It is created by the next statement.
+#
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 2 AUTO PARTITIONS 2;
+INSERT INTO t VALUES (1),(2),(3);
+UPDATE t SET a=a+1;
+CREATE FUNCTION w() RETURNS INT
+BEGIN
+UPDATE t SET a=a+1;
+RETURN 1;
+END$$
+SELECT w();
+w()
+1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions after the function: p0:3,p1:3,pn:3
+UPDATE t SET a=a+1;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions after the next statement: p0:3,p1:3,p2:3,pn:3
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1,2,2,3,3,3,4,4,4,5,5,6
+DROP FUNCTION w;
+DROP TABLE t;
+#
+# MDEV-43179 The other ways to call the function: SET, DO, CALL, a trigger,
+# and an Aria table
+#
+CREATE FUNCTION w() RETURNS INT
+BEGIN
+UPDATE t SET a=a+1;
+RETURN 1;
+END$$
+CREATE PROCEDURE pw()
+BEGIN
+DECLARE x INT;
+SET x= w();
+END$$
+CREATE TABLE tt (b INT) ENGINE=InnoDB;
+CREATE TRIGGER trg BEFORE INSERT ON tt FOR EACH ROW SET @y= w();
+connection master;
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME LIMIT 2 AUTO PARTITIONS 2;
+INSERT INTO t VALUES (1),(2),(3);
+UPDATE t SET a=a+1;
+SET @x= w();
+connection master;
+connection slave;
+connection slave;
+connection master;
+# SET @x= w(): p0:3,p1:3,pn:3
+connection master;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# SET @x= w(), data: 1,2,2,3,3,3,4,4,5
+DROP TABLE t;
+connection master;
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME LIMIT 2 AUTO PARTITIONS 2;
+INSERT INTO t VALUES (1),(2),(3);
+UPDATE t SET a=a+1;
+DO w();
+connection master;
+connection slave;
+connection slave;
+connection master;
+# DO w(): p0:3,p1:3,pn:3
+connection master;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# DO w(), data: 1,2,2,3,3,3,4,4,5
+DROP TABLE t;
+connection master;
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME LIMIT 2 AUTO PARTITIONS 2;
+INSERT INTO t VALUES (1),(2),(3);
+UPDATE t SET a=a+1;
+CALL pw();
+connection master;
+connection slave;
+connection slave;
+connection master;
+# CALL pw(): p0:3,p1:3,pn:3
+connection master;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# CALL pw(), data: 1,2,2,3,3,3,4,4,5
+DROP TABLE t;
+connection master;
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME LIMIT 2 AUTO PARTITIONS 2;
+INSERT INTO t VALUES (1),(2),(3);
+UPDATE t SET a=a+1;
+INSERT INTO tt VALUES (1);
+connection master;
+connection slave;
+connection slave;
+connection master;
+# a trigger: p0:3,p1:3,pn:3
+connection master;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# a trigger, data: 1,2,2,3,3,3,4,4,5
+DROP TABLE t;
+connection master;
+CREATE TABLE t (a INT) ENGINE=Aria WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME LIMIT 2 AUTO PARTITIONS 2;
+INSERT INTO t VALUES (1),(2),(3);
+UPDATE t SET a=a+1;
+SELECT w();
+connection master;
+connection slave;
+connection slave;
+connection master;
+# SELECT w(), Aria: p0:3,p1:3,pn:3
+connection master;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# SELECT w(), Aria, data: 1,2,2,3,3,3,4,4,5
+DROP TABLE t;
+DROP TRIGGER trg;
+DROP TABLE tt;
+DROP PROCEDURE pw;
+DROP FUNCTION w;
+#
+# MDEV-43180 INSERT calling a stored function on a RANGE COLUMNS
+# INTERVAL table
+#
+# The row needs the partition, so it is created by the statement.
+#
+SET timestamp= UNIX_TIMESTAMP('2026-04-25 00:00:00');
+CREATE TABLE t1 (c DATE, d INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 1;
+SET timestamp= UNIX_TIMESTAMP('2026-05-25 00:00:00');
+INSERT INTO t1 VALUES ('2026-05-24', f());
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# rows: 1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions: 37
+DROP TABLE t1;
+DROP FUNCTION f;
+#
+# MDEV-43180 The other statements: INSERT .. SELECT, UPDATE with
+# the function in WHERE, a prepared INSERT that is executed twice, and
+# a built-in function instead of the stored function
+#
+CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 1;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2026-04-25 00:00:00');
+CREATE TABLE t1 (c DATE, d INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+CREATE TABLE s (c DATE, d INT) ENGINE=InnoDB;
+INSERT INTO s VALUES ('2026-05-24', 5);
+INSERT INTO t1 VALUES ('2026-04-10', 1);
+SET timestamp= UNIX_TIMESTAMP('2026-05-25 00:00:00');
+INSERT INTO t1 SELECT c, f() FROM s;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# INSERT .. SELECT, rows: 1,1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions: 37
+connection master;
+DROP TABLE t1, s;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2026-04-25 00:00:00');
+CREATE TABLE t1 (c DATE, d INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+CREATE TABLE s (c DATE, d INT) ENGINE=InnoDB;
+INSERT INTO s VALUES ('2026-05-24', 5);
+INSERT INTO t1 VALUES ('2026-04-10', 1);
+SET timestamp= UNIX_TIMESTAMP('2026-05-25 00:00:00');
+UPDATE t1 SET d=d+1 WHERE d=f();
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# UPDATE with f() in WHERE, rows: 2
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions: 37
+connection master;
+DROP TABLE t1, s;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2026-04-25 00:00:00');
+CREATE TABLE t1 (c DATE, d INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+CREATE TABLE s (c DATE, d INT) ENGINE=InnoDB;
+INSERT INTO s VALUES ('2026-05-24', 5);
+INSERT INTO t1 VALUES ('2026-04-10', 1);
+SET timestamp= UNIX_TIMESTAMP('2026-05-25 00:00:00');
+PREPARE p FROM 'INSERT INTO t1 VALUES (''2026-05-24'', f())';
+EXECUTE p;
+EXECUTE p;
+DEALLOCATE PREPARE p;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# prepared INSERT, executed twice, rows: 1,1,1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions: 37
+connection master;
+DROP TABLE t1, s;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2026-04-25 00:00:00');
+CREATE TABLE t1 (c DATE, d INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+CREATE TABLE s (c DATE, d INT) ENGINE=InnoDB;
+INSERT INTO s VALUES ('2026-05-24', 5);
+INSERT INTO t1 VALUES ('2026-04-10', 1);
+SET timestamp= UNIX_TIMESTAMP('2026-05-25 00:00:00');
+INSERT INTO t1 VALUES ('2026-05-24', ABS(-1));
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# INSERT with a built-in function, rows: 1,1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions: 37
+connection master;
+DROP TABLE t1, s;
+DROP FUNCTION f;
+#
+# MDEV-43182 FOR SYSTEM_TIME AS OF after a function wrote the table
+# when a history partition was due
+#
+# The history rows are written to the partition of their time, so
+# they are found by FOR SYSTEM_TIME AS OF.
+#
+CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 7;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t VALUES (1),(2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 07:30:00');
+UPDATE t SET a=f();
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 07:40:00');
+UPDATE t SET a=a+1;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions: p0:0,p1:0,p2:0,p3:0,p4:0,p5:0,p6:0,p7:4,pn:2
+connection master;
+connection slave;
+connection slave;
+connection master;
+# rows at 07:15: 1,2
+connection master;
+connection slave;
+connection slave;
+connection master;
+# rows between 07:10 and 07:20: 1,2
+DROP TABLE t;
+DROP FUNCTION f;
+# End of 13.3 tests
+include/rpl_end.inc

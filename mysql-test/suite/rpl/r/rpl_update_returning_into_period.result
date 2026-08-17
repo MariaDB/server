@@ -1,0 +1,170 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# UPDATE FOR PORTION OF .. RETURNING .. INTO is replicated, in every
+# binary log format. The leftover portions that the statement inserts,
+# and the rows that are kept or rolled back after an error, must be
+# the same on the master and on the slave.
+#
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+CREATE PROCEDURE p_ok(id_arg INT)
+BEGIN
+DECLARE i, v INT;
+UPDATE t FOR PORTION OF p FROM '2020-03-01' TO '2020-04-01'
+    SET v=v+1 WHERE id=id_arg OR id_arg=0 RETURNING id, v INTO i, v;
+END;
+$$
+CREATE PROCEDURE p_big(id_arg INT)
+BEGIN
+DECLARE v TINYINT;
+UPDATE t FOR PORTION OF p FROM '2020-05-01' TO '2020-06-01'
+    SET v=v+1 WHERE id=id_arg OR id_arg=0 RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_rows(id_arg INT)
+BEGIN
+DECLARE i, v INT;
+UPDATE t FOR PORTION OF p FROM '2020-07-01' TO '2020-08-01'
+    SET v=v+1 WHERE id=id_arg OR id_arg=0 RETURNING id, v INTO i, v;
+END;
+$$
+connection master;
+#
+# InnoDB
+#
+CREATE TABLE t (id INT, s DATE, e DATE, v INT, PERIOD FOR p(s,e)) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,'2020-01-01','2020-12-31',10),
+(2,'2020-01-01','2020-12-31',20);
+# User variable targets, one row
+UPDATE t FOR PORTION OF p FROM '2020-02-01' TO '2020-02-10'
+    SET v=v+1 WHERE id=1 RETURNING id, v INTO @i, @v;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-12-31:10,2:2020-01-01:2020-12-31:20
+connection master;
+# SP variable targets, one row
+CALL p_ok(2);
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-12-31:10,2:2020-01-01:2020-03-01:20,2:2020-04-01:2020-12-31:20
+connection master;
+# No rows
+UPDATE t FOR PORTION OF p FROM '2021-03-01' TO '2021-04-01'
+    SET v=v+1 RETURNING id, v INTO @i, @v;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-12-31:10,2:2020-01-01:2020-03-01:20,2:2020-04-01:2020-12-31:20
+connection master;
+# Two rows, user variables
+UPDATE t FOR PORTION OF p FROM '2020-06-01' TO '2020-06-10'
+    SET v=v+1 RETURNING id, v INTO @i, @v;
+ERROR 42000: Result consisted of more than one row
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-12-31:10,2:2020-01-01:2020-03-01:20,2:2020-04-01:2020-12-31:20
+connection master;
+# Two rows, SP variables
+CALL p_rows(0);
+ERROR 42000: Result consisted of more than one row
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-12-31:10,2:2020-01-01:2020-03-01:20,2:2020-04-01:2020-12-31:20
+connection master;
+# The assignment to an SP variable fails, one row and two rows
+SET sql_mode='STRICT_ALL_TABLES';
+CALL p_big(1);
+ERROR 22003: Out of range value for column 'v' at row 4
+CALL p_big(0);
+ERROR 22003: Out of range value for column 'v' at row 4
+SET sql_mode=DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-12-31:10,2:2020-01-01:2020-03-01:20,2:2020-04-01:2020-12-31:20
+connection master;
+DROP TABLE t;
+connection master;
+#
+# MyISAM
+#
+CREATE TABLE t (id INT, s DATE, e DATE, v INT, PERIOD FOR p(s,e)) ENGINE=MyISAM;
+INSERT INTO t VALUES (1,'2020-01-01','2020-12-31',10),
+(2,'2020-01-01','2020-12-31',20);
+# User variable targets, one row
+UPDATE t FOR PORTION OF p FROM '2020-02-01' TO '2020-02-10'
+    SET v=v+1 WHERE id=1 RETURNING id, v INTO @i, @v;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-12-31:10,2:2020-01-01:2020-12-31:20
+connection master;
+# SP variable targets, one row
+CALL p_ok(2);
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-12-31:10,2:2020-01-01:2020-03-01:20,2:2020-04-01:2020-12-31:20
+connection master;
+# No rows
+UPDATE t FOR PORTION OF p FROM '2021-03-01' TO '2021-04-01'
+    SET v=v+1 RETURNING id, v INTO @i, @v;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-12-31:10,2:2020-01-01:2020-03-01:20,2:2020-04-01:2020-12-31:20
+connection master;
+# Two rows, user variables
+UPDATE t FOR PORTION OF p FROM '2020-06-01' TO '2020-06-10'
+    SET v=v+1 RETURNING id, v INTO @i, @v;
+ERROR 42000: Result consisted of more than one row
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-06-01:10,1:2020-06-01:2020-06-10:11,1:2020-06-10:2020-12-31:10,2:2020-01-01:2020-03-01:20,2:2020-04-01:2020-12-31:20
+connection master;
+# Two rows, SP variables
+CALL p_rows(0);
+ERROR 42000: Result consisted of more than one row
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-06-01:10,1:2020-06-01:2020-06-10:11,1:2020-06-10:2020-12-31:10,2:2020-01-01:2020-03-01:20,2:2020-04-01:2020-07-01:20,2:2020-08-01:2020-12-31:20
+connection master;
+# The assignment to an SP variable fails, one row and two rows
+SET sql_mode='STRICT_ALL_TABLES';
+CALL p_big(1);
+ERROR 22003: Out of range value for column 'v' at row 7
+CALL p_big(0);
+ERROR 22003: Out of range value for column 'v' at row 9
+SET sql_mode=DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 1:2020-01-01:2020-02-01:10,1:2020-02-01:2020-02-10:11,1:2020-02-10:2020-05-01:10,1:2020-06-01:2020-06-10:11,1:2020-06-10:2020-12-31:10,2:2020-01-01:2020-03-01:20,2:2020-04-01:2020-05-01:20,2:2020-06-01:2020-07-01:20,2:2020-08-01:2020-12-31:20
+connection master;
+DROP TABLE t;
+connection master;
+DROP PROCEDURE p_ok;
+DROP PROCEDURE p_big;
+DROP PROCEDURE p_rows;
+# End of 13.3 tests
+include/rpl_end.inc

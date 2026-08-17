@@ -1,0 +1,210 @@
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# UPDATE .. RETURNING .. INTO NULL SET MYSQL_ERRNO=N raises the error N
+# when the first row is changed, instead of discarding the row.
+# This is how the binary log has a statement if the assignment to
+# an INTO target of a stored routine failed on the master.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10),(2,20);
+INSERT INTO t2 VALUES (1,10),(2,20);
+# The error is raised for the first changed row
+UPDATE t1 SET a=a+1 ORDER BY id RETURNING a INTO NULL SET MYSQL_ERRNO=1264;
+ERROR 22003: Error replayed from the binary log
+SHOW WARNINGS;
+Level	Code	Message
+Error	1264	Error replayed from the binary log
+# A transactional table is rolled back
+SELECT * FROM t1 ORDER BY id;
+id	a
+1	10
+2	20
+# A non-transactional table keeps the first changed row only,
+# the second row is not touched
+UPDATE t2 SET a=a+1 ORDER BY id RETURNING a INTO NULL SET MYSQL_ERRNO=1264;
+ERROR 22003: Error replayed from the binary log
+SELECT * FROM t2 ORDER BY id;
+id	a
+1	11
+2	20
+# The error number gives the SQL state
+UPDATE t2 SET a=a+1 ORDER BY id LIMIT 1 RETURNING a INTO NULL
+SET MYSQL_ERRNO=9999;
+ERROR HY000: Error replayed from the binary log
+SELECT * FROM t2 ORDER BY id;
+id	a
+1	12
+2	20
+# The same with :=
+UPDATE t2 SET a=a+1 ORDER BY id LIMIT 1 RETURNING a INTO NULL
+SET MYSQL_ERRNO:=1264;
+ERROR 22003: Error replayed from the binary log
+# A row that needs no update is not a changed row
+UPDATE t2 SET a=a WHERE id=1 RETURNING a INTO NULL SET MYSQL_ERRNO=1264;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1329	No data - zero rows fetched, selected, or processed
+# No rows: no error, the warning of RETURNING..INTO
+UPDATE t2 SET a=a+1 WHERE id=99 RETURNING a INTO NULL SET MYSQL_ERRNO=1264;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1329	No data - zero rows fetched, selected, or processed
+# The RETURNING list is evaluated, so its errors and the side effects
+# of its functions are the same as with the INTO targets. The error of
+# the list is raised before the error of the clause
+CREATE FUNCTION f_err() RETURNS INT
+BEGIN
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=4242;
+RETURN 1;
+END
+$$
+CREATE FUNCTION f_count() RETURNS INT
+BEGIN
+SET @calls= @calls + 1;
+RETURN 1;
+END
+$$
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING f_err() INTO NULL;
+ERROR 45000: Unhandled user-defined exception condition
+UPDATE t1 SET a=a+1 WHERE id=1
+RETURNING f_err() INTO NULL SET MYSQL_ERRNO=1264;
+ERROR 45000: Unhandled user-defined exception condition
+SET @calls= 0;
+UPDATE t2 SET a=a WHERE id=1 RETURNING f_count() INTO NULL;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SELECT @calls;
+@calls
+0
+UPDATE t2 SET a=a+1 WHERE id=1
+RETURNING f_count() INTO NULL SET MYSQL_ERRNO=1264;
+ERROR 22003: Error replayed from the binary log
+SELECT @calls;
+@calls
+1
+DROP FUNCTION f_err;
+DROP FUNCTION f_count;
+# The number must be from 1 to 65534
+UPDATE t1 SET a=a+1 RETURNING a INTO NULL SET MYSQL_ERRNO=0;
+ERROR 42000: Variable 'MYSQL_ERRNO' can't be set to the value of '0'
+UPDATE t1 SET a=a+1 RETURNING a INTO NULL SET MYSQL_ERRNO=65535;
+ERROR 42000: Variable 'MYSQL_ERRNO' can't be set to the value of '65535'
+UPDATE t1 SET a=a+1 RETURNING a INTO NULL SET MYSQL_ERRNO=70000;
+ERROR 42000: Variable 'MYSQL_ERRNO' can't be set to the value of '70000'
+UPDATE t1 SET a=a+1 RETURNING a INTO NULL SET MYSQL_ERRNO=-1;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '-1' at line 1
+UPDATE t1 SET a=a+1 RETURNING a INTO NULL SET MYSQL_ERRNO=NULL;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'NULL' at line 1
+# Only INTO NULL has the clause
+UPDATE t1 SET a=a+1 RETURNING a INTO @a SET MYSQL_ERRNO=1264;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'SET MYSQL_ERRNO=1264' at line 1
+UPDATE t1 SET a=a+1 RETURNING a SET MYSQL_ERRNO=1264;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'SET MYSQL_ERRNO=1264' at line 1
+UPDATE t1 SET a=a+1 RETURNING a INTO NULL SET MESSAGE_TEXT='x';
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'MESSAGE_TEXT='x'' at line 1
+SELECT a INTO NULL SET MYSQL_ERRNO=1264 FROM t1;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'NULL SET MYSQL_ERRNO=1264 FROM t1' at line 1
+# The data after the statements above
+SELECT * FROM t1 ORDER BY id;
+id	a
+1	10
+2	20
+SELECT * FROM t2 ORDER BY id;
+id	a
+1	14
+2	20
+# A prepared statement
+PREPARE s FROM 'UPDATE t2 SET a=a+1 WHERE id=2 RETURNING a INTO NULL SET MYSQL_ERRNO=1264';
+EXECUTE s;
+ERROR 22003: Error replayed from the binary log
+EXECUTE s;
+ERROR 22003: Error replayed from the binary log
+DEALLOCATE PREPARE s;
+# ANALYZE and EXPLAIN
+EXPLAIN UPDATE t1 SET a=a+1 RETURNING a INTO NULL SET MYSQL_ERRNO=1264;
+ERROR HY000: 'RETURNING..INTO' is not allowed in this context
+ANALYZE UPDATE t1 SET a=a+1 RETURNING a INTO NULL SET MYSQL_ERRNO=1264;
+ERROR HY000: 'RETURNING..INTO' is not allowed in this context
+#
+# sql_mode=ORACLE has no strict mode: a value that does not fit an SP
+# variable is truncated with a warning. With ORACLE,STRICT_ALL_TABLES
+# the assignment fails. A procedure runs with the sql_mode it was
+# created with.
+#
+CREATE TABLE t3 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+SET sql_mode='ORACLE';
+CREATE PROCEDURE p_o_tiny() AS
+v TINYINT;
+BEGIN
+UPDATE t3 SET a=a+1 RETURNING 300 INTO v;
+SELECT v;
+END;
+$$
+CREATE PROCEDURE p_o_vc() AS
+v VARCHAR(3);
+BEGIN
+UPDATE t3 SET a=a+1 RETURNING 'abcdef' INTO v;
+SELECT v;
+END;
+$$
+SET sql_mode='ORACLE,STRICT_ALL_TABLES'
+$$
+CREATE PROCEDURE p_os_tiny() AS
+v TINYINT;
+BEGIN
+UPDATE t3 SET a=a+1 RETURNING 300 INTO v;
+SELECT v;
+END;
+$$
+CREATE PROCEDURE p_os_vc() AS
+v VARCHAR(3);
+BEGIN
+UPDATE t3 SET a=a+1 RETURNING 'abcdef' INTO v;
+SELECT v;
+END;
+$$
+SET sql_mode=DEFAULT;
+INSERT INTO t3 VALUES (1,10);
+# ORACLE
+CALL p_o_tiny();
+v
+127
+Warnings:
+Warning	1264	Out of range value for column 'v' at row 1
+CALL p_o_vc();
+v
+abc
+Warnings:
+Warning	1265	Data truncated for column 'v' at row 1
+SELECT * FROM t3;
+id	a
+1	12
+# ORACLE,STRICT_ALL_TABLES
+CALL p_os_tiny();
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_os_vc();
+ERROR 22001: Data too long for column 'v' at row 1
+SELECT * FROM t3;
+id	a
+1	14
+# The caller's sql_mode does not matter
+SET sql_mode='ORACLE,STRICT_ALL_TABLES';
+CALL p_o_tiny();
+v
+127
+Warnings:
+Warning	1264	Out of range value for column 'v' at row 1
+SET sql_mode=DEFAULT;
+DROP PROCEDURE p_o_tiny;
+DROP PROCEDURE p_o_vc;
+DROP PROCEDURE p_os_tiny;
+DROP PROCEDURE p_os_vc;
+DROP TABLE t3;
+DROP TABLE t1, t2;
+# End of 13.3 tests

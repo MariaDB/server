@@ -1605,7 +1605,7 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
         grant_ident
 
 %type <ulong_num>
-        ulong_num real_ulong_num merge_insert_types
+        ulong_num real_ulong_num merge_insert_types opt_into_null_errno
         ws_nweights
         ws_level_flag_desc ws_level_flag_reverse ws_level_flags
         opt_ws_levels ws_level_list ws_level_list_item ws_level_number
@@ -1934,7 +1934,10 @@ rule:
         handler_rkey_function handler_read_or_scan
         single_multi opt_wild
         opt_and
-        select_var_list select_var_list_init help
+        select_var_list select_var_list_init
+        into_destination_select_var_list_init
+        opt_into_select_var_list_init
+        help
         opt_extended_describe shutdown
         opt_format_json
         prepare execute deallocate
@@ -10095,6 +10098,16 @@ expr:
               my_error(ER_WRONG_USAGE, MYF(0), "OLD_VALUE", "non-UPDATE");
               MYSQL_YYABORT;
             }
+            Sql_cmd_update *update= dynamic_cast<Sql_cmd_update*>(
+                                                                lex->m_sql_cmd);
+            DBUG_ASSERT(update);
+            /*
+              OLD_VALUE() cannot be used in RETURNING..INTO, but it can be
+              used in the other clauses. The outermost SELECT is still
+              in RETURNING while its subqueries are parsed.
+            */
+            if (lex->first_select_lex()->parsing_place == IN_RETURNING)
+              update->set_with_old_value_items();
             $$= new (thd->mem_root)
                                 Item_old_field(thd,
                                                &lex->current_select->context,
@@ -14135,10 +14148,71 @@ into_destination:
                 MYSQL_YYABORT;
             }
           }
-        | select_var_list_init
+        | into_destination_select_var_list_init
+        ;
+
+into_destination_select_var_list_init:
+          select_var_list_init
           {
             Lex->uncacheable(UNCACHEABLE_SIDEEFFECT);
             status_var_increment(thd->status_var.feature_into_variable);
+          }
+        ;
+
+opt_into_select_var_list_init:
+          /* empty */ { }
+        | INTO NULL_SYM opt_into_null_errno
+          {
+            /*
+              INTO NULL: discard the row, check that it is a single row.
+              This is how the statement is written to the binary log.
+              INTO NULL SET MYSQL_ERRNO=N raises the error N for the row,
+              this is how the binary log has a statement if the assignment
+              to an INTO target failed on the master.
+            */
+            select_dumpvar *res= new (thd->mem_root) select_dumpvar(thd);
+            if (unlikely(!res))
+              MYSQL_YYABORT;
+            res->m_discard= true;
+            res->m_replay_errno= (uint) $3;
+            Lex->result= res;
+            Lex->uncacheable(UNCACHEABLE_SIDEEFFECT);
+            if (Lex->set_returning_into_result(res))
+              MYSQL_YYABORT;
+          }
+        | INTO into_destination_select_var_list_init
+          {
+            LEX *lex= Lex;
+            select_dumpvar *res= dynamic_cast<select_dumpvar*>(lex->result);
+            if (lex->set_returning_into_result(res))
+              MYSQL_YYABORT;
+            /*
+              A statement of a stored routine is written to the binary log
+              with the INTO clause replaced by INTO NULL, if a target is not
+              a user variable: a slave does not have the SP variables, see
+              Item_returning_into_clause. A user variable is replayed as is.
+            */
+            if (res && lex->sphead && lex->sphead->m_tmp_query &&
+                !res->all_targets_are_user_vars() &&
+                !(new (thd->mem_root)
+                    Item_returning_into_clause(thd,
+                      (uint) ($1.end() - lex->sphead->m_tmp_query))))
+              MYSQL_YYABORT;
+          }
+        ;
+
+opt_into_null_errno:
+          /* empty */ { $$= 0; }
+        | SET MYSQL_ERRNO_SYM equal ulong_num
+          {
+            if (unlikely($4 == 0 || $4 > MAX_MYSQL_ERRNO))
+            {
+              char buf[22];
+              int10_to_str((long) $4, buf, 10);
+              my_error(ER_WRONG_VALUE_FOR_VAR, MYF(0), "MYSQL_ERRNO", buf);
+              MYSQL_YYABORT;
+            }
+            $$= $4;
           }
         ;
 
@@ -14665,17 +14739,19 @@ update:
             Lex->first_select_lex()->master_unit()->set_with_clause($1);
             if ($1)
               $1->attach_to(Lex->first_select_lex());
+            if (!(Lex->m_sql_cmd= new (thd->mem_root) Sql_cmd_update(Lex,
+                                                                     false)))
+              MYSQL_YYABORT;
           }
           opt_low_priority opt_ignore update_table_list
           SET update_list
           {
-            bool is_multiupdate= false;
-            LEX *lex= Lex;
             SELECT_LEX *slex= Lex->first_select_lex();
             if (slex->table_list.elements > 1)
             {
               Lex->sql_command= SQLCOM_UPDATE_MULTI;
-              is_multiupdate= true;
+              DBUG_ASSERT(dynamic_cast<Sql_cmd_update*>(Lex->m_sql_cmd));
+              static_cast<Sql_cmd_update*>(Lex->m_sql_cmd)->set_as_multitable();
             }
             else if (slex->get_table_list()->derived)
             {
@@ -14684,9 +14760,6 @@ update:
                        slex->get_table_list()->alias.str, "UPDATE");
               MYSQL_YYABORT;
             }
-            if (!(lex->m_sql_cmd=
-                  new (thd->mem_root) Sql_cmd_update(is_multiupdate)))
-              MYSQL_YYABORT;
             /*
               In case of multi-update setting write lock for all tables may
               be too pessimistic. We will decrease lock level if possible
@@ -14756,6 +14829,16 @@ delete:
             if (Lex->main_select_push())
               MYSQL_YYABORT;
             mysql_init_delete(lex);
+            /*
+              Create Sql_cmd_delete before RETURNING is parsed, as
+              DELETE..RETURNING..INTO needs it (see
+              LEX::set_returning_into_result()). Multi-table DELETE changes
+              the command and its code later.
+            */
+            lex->sql_command= SQLCOM_DELETE;
+            if (!(lex->m_sql_cmd=
+                  new (thd->mem_root) Sql_cmd_delete(lex, false)))
+              MYSQL_YYABORT;
             lex->ignore= 0;
             lex->first_select_lex()->order_list.empty();
             lex->first_select_lex()->set_optimizer_hints($3);
@@ -14788,10 +14871,6 @@ delete_part2:
           {
             LEX *lex= Lex;
             $2->vers_conditions= lex->vers_conditions;
-            lex->sql_command= SQLCOM_DELETE;
-            if (!(lex->m_sql_cmd=
-                  new (thd->mem_root) Sql_cmd_delete(false)))
-              MYSQL_YYABORT;
             if (lex->check_main_unit_semantics())
               MYSQL_YYABORT;
           }
@@ -14844,13 +14923,8 @@ single_multi:
           delete_limit_clause
           opt_returning
           {
-            LEX *lex= Lex;
             if ($3)
               Select->order_list= *($3);
-            lex->sql_command= SQLCOM_DELETE;
-            if (!(lex->m_sql_cmd=
-                  new (thd->mem_root) Sql_cmd_delete(false)))
-              MYSQL_YYABORT;
             if (Lex->check_main_unit_semantics())
               MYSQL_YYABORT;
           }
@@ -14859,9 +14933,8 @@ single_multi:
           {
             LEX *lex= Lex;
             lex->sql_command= SQLCOM_DELETE_MULTI;
-            if (!(lex->m_sql_cmd=
-                  new (thd->mem_root) Sql_cmd_delete(true)))
-              MYSQL_YYABORT;
+            DBUG_ASSERT(dynamic_cast<Sql_cmd_delete*>(lex->m_sql_cmd));
+            static_cast<Sql_cmd_delete*>(lex->m_sql_cmd)->set_as_multitable();
             mysql_init_multi_delete(Lex);
             YYPS->m_lock_type= TL_READ_DEFAULT;
             YYPS->m_mdl_type= MDL_SHARED_READ;
@@ -14880,9 +14953,8 @@ single_multi:
           {
             LEX *lex= Lex;
             lex->sql_command= SQLCOM_DELETE_MULTI;
-            if (!(lex->m_sql_cmd=
-                  new (thd->mem_root) Sql_cmd_delete(true)))
-              MYSQL_YYABORT;
+            DBUG_ASSERT(dynamic_cast<Sql_cmd_delete*>(lex->m_sql_cmd));
+            static_cast<Sql_cmd_delete*>(lex->m_sql_cmd)->set_as_multitable();
             mysql_init_multi_delete(Lex);
             YYPS->m_lock_type= TL_READ_DEFAULT;
             YYPS->m_mdl_type= MDL_SHARED_READ;
@@ -14951,6 +15023,8 @@ opt_returning:
             std::swap(thd->lex->returning()->returning_list,
                       thd->lex->returning()->item_list);
           }
+          opt_into_select_var_list_init
+          { }
         ;
 
 opt_wild:
@@ -15618,10 +15692,8 @@ describe_command:
         ;
 
 analyze_stmt_command:
-          ANALYZE_SYM opt_format_json explainable_command
-          {
-            Lex->analyze_stmt= true;
-          }
+          ANALYZE_SYM { Lex->analyze_stmt= true; }
+          opt_format_json explainable_command { }
         ;
 
 opt_extended_describe:

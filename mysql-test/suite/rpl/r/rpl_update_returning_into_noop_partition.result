@@ -1,0 +1,377 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (10),(20),(30);
+connection slave;
+connection master;
+BEGIN NOT ATOMIC
+DECLARE va INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO va;
+END;
+$$
+ERROR 42000: Result consisted of more than one row
+SELECT * FROM t1;
+a
+11
+20
+30
+connection slave;
+SELECT * FROM t1;
+a
+11
+20
+30
+connection master;
+BEGIN NOT ATOMIC
+DECLARE va INT;
+UPDATE t1 SET a=a+1 WHERE a=30 RETURNING a INTO va; -- Set 30 to 31
+INSERT INTO t1 VALUES (va); -- Make sure the value of 'v' is 31
+END;
+$$
+SELECT * FROM t1;
+a
+11
+20
+31
+31
+connection slave;
+SELECT * FROM t1;
+a
+11
+20
+31
+31
+connection master;
+DROP TABLE t1;
+#
+# MDEV-42797 UPDATE ... RETURNING ... INTO leaves an auto-created
+# history partition on the master only
+#
+# The statements match no rows, and create the partitions.
+# The text of the statement is written to the binary log, with
+# the INTO clause replaced by INTO NULL, as the slave does not have
+# the variable. The master and the slave have the same partitions.
+#
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 01:00:00');
+CREATE TABLE t2 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t2 VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 02:00:01');
+CREATE PROCEDURE p2()
+BEGIN
+DECLARE v INT;
+UPDATE t2 SET a=2 WHERE 1=0 RETURNING a INTO v;
+END$$
+CREATE PROCEDURE p3()
+BEGIN
+DECLARE v INT;
+UPDATE t2 SET a=2 WHERE a=5 RETURNING a INTO v;
+END$$
+CALL p2();
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+COUNT(*)
+3
+connection slave;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+COUNT(*)
+3
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 04:00:01');
+CALL p3();
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+COUNT(*)
+5
+connection slave;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+COUNT(*)
+5
+connection master;
+SET timestamp= DEFAULT;
+DROP PROCEDURE p2;
+DROP PROCEDURE p3;
+DROP TABLE t2;
+#
+# MDEV-43058 UPDATE ... RETURNING ... INTO matching no rows on a
+# RANGE COLUMNS INTERVAL table creates partitions on the primary only
+#
+# The statement is written to the binary log as a statement text,
+# so the primary and the replica have the same partitions.
+#
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2026-05-02 00:00:00');
+CREATE TABLE t4 (c DATETIME, b INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+INSERT INTO t4 VALUES ('2026-04-10', 1);
+connection slave;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2026-05-06 00:00:00');
+UPDATE t4 SET b=b+1 WHERE b=99 RETURNING b INTO @b;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+COUNT(*)
+18
+connection slave;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+COUNT(*)
+18
+connection master;
+SET timestamp= DEFAULT;
+DROP TABLE t4;
+#
+# MDEV-43183 A function with UPDATE ... RETURNING ... INTO of a
+# SYSTEM_TIME AUTO table creates the history partition
+#
+# The statement of the function matches no rows. It is written to
+# the binary log as a statement, with INTO NULL, and the slave
+# creates the partition.
+#
+connection master;
+CREATE TABLE t5 (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t5 VALUES (1);
+UPDATE t5 SET a=a+1;
+UPDATE t5 SET a=a+1;
+CREATE FUNCTION f5() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t5 SET a=a+1 WHERE a=99 RETURNING a INTO v;
+RETURN 1;
+END$$
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions before: p0,p1,pn
+SELECT f5();
+f5()
+1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions after the first call: p0,p1,p2,pn
+SELECT f5();
+f5()
+1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions after the second call: p0,p1,p2,pn
+DROP FUNCTION f5;
+DROP TABLE t5;
+#
+# MDEV-43183 The other ways to call the function: SET, DO and CALL
+#
+connection master;
+CREATE FUNCTION f5() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t5 SET a=a+1 WHERE a=99 RETURNING a INTO v;
+RETURN 1;
+END$$
+CREATE PROCEDURE p5()
+BEGIN
+DECLARE x INT;
+SET x= f5();
+END$$
+connection master;
+CREATE TABLE t5 (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t5 VALUES (1);
+UPDATE t5 SET a=a+1;
+UPDATE t5 SET a=a+1;
+SET @x= f5();
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions after SET @x= f5(): p0,p1,p2,pn
+connection master;
+DROP TABLE t5;
+connection master;
+CREATE TABLE t5 (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t5 VALUES (1);
+UPDATE t5 SET a=a+1;
+UPDATE t5 SET a=a+1;
+DO f5();
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions after DO f5(): p0,p1,p2,pn
+connection master;
+DROP TABLE t5;
+connection master;
+CREATE TABLE t5 (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t5 VALUES (1);
+UPDATE t5 SET a=a+1;
+UPDATE t5 SET a=a+1;
+CALL p5();
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions after CALL p5(): p0,p1,p2,pn
+connection master;
+DROP TABLE t5;
+DROP PROCEDURE p5;
+DROP FUNCTION f5;
+#
+# MDEV-43191 A zero-row UPDATE ... RETURNING ... INTO of a table without
+# partitions in a routine, after a statement of the routine has created
+# a partition
+#
+connection master;
+CREATE TABLE t6 (a INT, b INT) ENGINE=InnoDB;
+INSERT INTO t6 VALUES (1,1);
+CREATE TABLE au (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO au VALUES (1);
+UPDATE au SET a=a+1;
+UPDATE au SET a=a+1;
+CREATE PROCEDURE p6()
+BEGIN
+DECLARE v INT;
+UPDATE au SET a=a+1;
+UPDATE t6 SET b=b+1 WHERE a=99 RETURNING b INTO v;
+SELECT 'reached', v;
+END$$
+CALL p6();
+reached	v
+reached	NULL
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of au: p0,p1,p2,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# t6: 1:1
+DROP PROCEDURE p6;
+DROP TABLE t6, au;
+#
+# MDEV-43191 The statement that created the partition is in a called
+# function, a prepared statement, or EXECUTE IMMEDIATE
+#
+connection master;
+CREATE TABLE t6 (a INT, b INT) ENGINE=InnoDB;
+INSERT INTO t6 VALUES (1,1);
+CREATE TABLE au (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO au VALUES (1);
+UPDATE au SET a=a+1;
+UPDATE au SET a=a+1;
+CREATE FUNCTION fa() RETURNS INT
+BEGIN
+UPDATE au SET a=a+1;
+RETURN 1;
+END$$
+CREATE PROCEDURE pf()
+BEGIN
+DECLARE v INT;
+DECLARE x INT;
+SET x= fa();
+UPDATE t6 SET b=b+1 WHERE a=99 RETURNING b INTO v;
+SELECT 'reached via a function', v;
+END$$
+CREATE PROCEDURE pp()
+BEGIN
+DECLARE v INT;
+PREPARE s FROM 'UPDATE au SET a=a+1';
+EXECUTE s;
+DEALLOCATE PREPARE s;
+UPDATE t6 SET b=b+1 WHERE a=99 RETURNING b INTO v;
+SELECT 'reached via PREPARE', v;
+END$$
+CREATE PROCEDURE pe()
+BEGIN
+DECLARE v INT;
+EXECUTE IMMEDIATE 'UPDATE au SET a=a+1';
+UPDATE t6 SET b=b+1 WHERE a=99 RETURNING b INTO v;
+SELECT 'reached via EXECUTE IMMEDIATE', v;
+END$$
+CALL pf();
+reached via a function	v
+reached via a function	NULL
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+CALL pp();
+reached via PREPARE	v
+reached via PREPARE	NULL
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+CALL pe();
+reached via EXECUTE IMMEDIATE	v
+reached via EXECUTE IMMEDIATE	NULL
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of au: p0,p1,p2,p3,p4,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# t6: 1:1
+DROP PROCEDURE pf;
+DROP PROCEDURE pp;
+DROP PROCEDURE pe;
+DROP FUNCTION fa;
+DROP TABLE t6, au;
+#
+# MDEV-43184 PREPARE of UPDATE ... RETURNING ... INTO on a RANGE
+# COLUMNS INTERVAL table
+#
+# No partition is due, as PREPARE does not write them to the binary log
+# (MDEV-43149).
+#
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2026-05-02 00:00:00');
+CREATE TABLE t7 (c DATETIME, b INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-05-02'));
+INSERT INTO t7 VALUES ('2026-04-10', 1);
+PREPARE s FROM 'UPDATE t7 SET b=b+1 WHERE b=99 RETURNING b INTO @b';
+EXECUTE s;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+PREPARE s2 FROM 'UPDATE t7 SET b=b+1 WHERE b=1 RETURNING b INTO @b';
+EXECUTE s2;
+SELECT @b;
+@b
+2
+DEALLOCATE PREPARE s;
+DEALLOCATE PREPARE s2;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data: 2
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions: 2
+DROP TABLE t7;
+# End of 13.3 tests
+include/rpl_end.inc

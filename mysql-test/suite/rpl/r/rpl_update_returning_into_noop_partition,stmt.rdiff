@@ -1,0 +1,19 @@
+--- rpl_update_returning_into_noop_partition.result	2026-12-14 18:49:48.714916116 +0400
++++ rpl_update_returning_into_noop_partition.reject	2026-12-14 20:18:18.956611923 +0400
+@@ -31,6 +31,8 @@
+ INSERT INTO t1 VALUES (va); -- Make sure the value of 'v' is 31
+ END;
+ $$
++Warnings:
++Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+ SELECT * FROM t1;
+ a
+ 11
+@@ -86,6 +88,7 @@
+ CALL p3();
+ Warnings:
+ Warning	1329	No data - zero rows fetched, selected, or processed
++Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+ SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+ COUNT(*)
+ 5

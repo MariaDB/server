@@ -1,0 +1,297 @@
+--source include/have_partition.inc
+--source include/have_innodb.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # UPDATE..RETURNING..INTO in a procedure, a function, a trigger and
+--echo # a direct statement, with a user variable and with a local variable
+--echo # as the target, on tables with automatically created partitions.
+--echo # The statement matches no rows, or one row. The partitions and
+--echo # the data must be the same on the master and on the slave, in every
+--echo # binary log format.
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+
+--echo #
+--echo # SYSTEM_TIME INTERVAL 1 HOUR AUTO
+--echo #
+
+CREATE TABLE s_h (a INT) ENGINE=InnoDB;
+DELIMITER $$;
+CREATE FUNCTION f_user_zero_h() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+  RETURN 1;
+END;
+$$
+CREATE FUNCTION f_local_zero_h() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO v;
+  RETURN 1;
+END;
+$$
+CREATE FUNCTION f_user_one_h() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+  RETURN 1;
+END;
+$$
+CREATE FUNCTION f_local_one_h() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO v;
+  RETURN 1;
+END;
+$$
+CREATE PROCEDURE p_zero_h()
+BEGIN
+  DECLARE v INT;
+  UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO v;
+END;
+$$
+CREATE PROCEDURE p_one_h()
+BEGIN
+  DECLARE v INT;
+  UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO v;
+END;
+$$
+CREATE TRIGGER trg_h AFTER INSERT ON s_h FOR EACH ROW
+BEGIN
+  DECLARE v INT;
+  IF NEW.a = 1 THEN
+    UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+  ELSEIF NEW.a = 2 THEN
+    UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO v;
+  ELSEIF NEW.a = 3 THEN
+    UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+  ELSE
+    UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO v;
+  END IF;
+END;
+$$
+DELIMITER ;$$
+
+--let $kind= h
+
+--let $label= direct, user variable, no rows
+--let $stmt= UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO @x
+--source include/rpl_returning_into_case.inc
+
+--let $label= procedure, local variable, no rows
+--let $stmt= CALL p_zero_h()
+--source include/rpl_returning_into_case.inc
+
+--let $label= function, user variable, no rows
+--let $stmt= SELECT f_user_zero_h()
+--source include/rpl_returning_into_case.inc
+
+--let $label= function, local variable, no rows
+--let $stmt= SELECT f_local_zero_h()
+--source include/rpl_returning_into_case.inc
+
+--let $label= direct, user variable, one row
+--let $stmt= UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO @x
+--source include/rpl_returning_into_case.inc
+
+--let $label= procedure, local variable, one row
+--let $stmt= CALL p_one_h()
+--source include/rpl_returning_into_case.inc
+
+--let $label= function, user variable, one row
+--let $stmt= SELECT f_user_one_h()
+--source include/rpl_returning_into_case.inc
+
+--let $label= function, local variable, one row
+--let $stmt= SELECT f_local_one_h()
+--source include/rpl_returning_into_case.inc
+
+DROP TRIGGER trg_h;
+DROP FUNCTION f_user_zero_h;
+DROP FUNCTION f_local_zero_h;
+DROP FUNCTION f_user_one_h;
+DROP FUNCTION f_local_one_h;
+DROP PROCEDURE p_zero_h;
+DROP PROCEDURE p_one_h;
+DROP TABLE s_h;
+
+--echo #
+--echo # RANGE COLUMNS INTERVAL 1 DAY
+--echo #
+
+CREATE TABLE s_r (a INT) ENGINE=InnoDB;
+DELIMITER $$;
+CREATE FUNCTION f_user_zero_r() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+  RETURN 1;
+END;
+$$
+CREATE FUNCTION f_local_zero_r() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO v;
+  RETURN 1;
+END;
+$$
+CREATE FUNCTION f_user_one_r() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+  RETURN 1;
+END;
+$$
+CREATE FUNCTION f_local_one_r() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO v;
+  RETURN 1;
+END;
+$$
+CREATE PROCEDURE p_zero_r()
+BEGIN
+  DECLARE v INT;
+  UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO v;
+END;
+$$
+CREATE PROCEDURE p_one_r()
+BEGIN
+  DECLARE v INT;
+  UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO v;
+END;
+$$
+CREATE TRIGGER trg_r AFTER INSERT ON s_r FOR EACH ROW
+BEGIN
+  DECLARE v INT;
+  IF NEW.a = 1 THEN
+    UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+  ELSEIF NEW.a = 2 THEN
+    UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO v;
+  ELSEIF NEW.a = 3 THEN
+    UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+  ELSE
+    UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO v;
+  END IF;
+END;
+$$
+DELIMITER ;$$
+
+--let $kind= r
+
+--let $label= direct, user variable, no rows
+--let $stmt= UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO @x
+--source include/rpl_returning_into_case.inc
+
+--let $label= procedure, local variable, no rows
+--let $stmt= CALL p_zero_r()
+--source include/rpl_returning_into_case.inc
+
+--let $label= function, user variable, no rows
+--let $stmt= SELECT f_user_zero_r()
+--source include/rpl_returning_into_case.inc
+
+--let $label= function, local variable, no rows
+--let $stmt= SELECT f_local_zero_r()
+--source include/rpl_returning_into_case.inc
+
+--let $label= direct, user variable, one row
+--let $stmt= UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO @x
+--source include/rpl_returning_into_case.inc
+
+--let $label= procedure, local variable, one row
+--let $stmt= CALL p_one_r()
+--source include/rpl_returning_into_case.inc
+
+--let $label= function, user variable, one row
+--let $stmt= SELECT f_user_one_r()
+--source include/rpl_returning_into_case.inc
+
+--let $label= function, local variable, one row
+--let $stmt= SELECT f_local_one_r()
+--source include/rpl_returning_into_case.inc
+
+--let $label= trigger, user variable, no rows
+--let $stmt= INSERT INTO s_r VALUES (1)
+--source include/rpl_returning_into_case.inc
+
+--let $label= trigger, local variable, no rows
+--let $stmt= INSERT INTO s_r VALUES (2)
+--source include/rpl_returning_into_case.inc
+
+--let $label= trigger, user variable, one row
+--let $stmt= INSERT INTO s_r VALUES (3)
+--source include/rpl_returning_into_case.inc
+
+--let $label= trigger, local variable, one row
+--let $stmt= INSERT INTO s_r VALUES (4)
+--source include/rpl_returning_into_case.inc
+
+DROP TRIGGER trg_r;
+DROP FUNCTION f_user_zero_r;
+DROP FUNCTION f_local_zero_r;
+DROP FUNCTION f_user_one_r;
+DROP FUNCTION f_local_one_r;
+DROP PROCEDURE p_zero_r;
+DROP PROCEDURE p_one_r;
+DROP TABLE s_r;
+
+--echo #
+--echo # More than one row: ER_TOO_MANY_ROWS after the first row is changed.
+--echo # A transactional table rolls the statement back, a non-transactional
+--echo # one keeps the first row. ORDER BY makes the first row the same
+--echo # on the master and on the slave.
+--echo #
+
+CREATE TABLE m_innodb (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE m_aria (id INT PRIMARY KEY, v INT) ENGINE=Aria;
+INSERT INTO m_innodb VALUES (1,10),(2,20);
+INSERT INTO m_aria VALUES (1,10),(2,20);
+DELIMITER $$;
+CREATE FUNCTION f_many_innodb() RETURNS INT
+BEGIN
+  DECLARE r INT;
+  UPDATE m_innodb SET v=v+100 ORDER BY id RETURNING v INTO r;
+  RETURN r;
+END;
+$$
+CREATE FUNCTION f_many_aria() RETURNS INT
+BEGIN
+  DECLARE r INT;
+  UPDATE m_aria SET v=v+100 ORDER BY id RETURNING v INTO r;
+  RETURN r;
+END;
+$$
+DELIMITER ;$$
+
+--echo # InnoDB, direct statement
+--error ER_TOO_MANY_ROWS
+UPDATE m_innodb SET v=v+100 ORDER BY id RETURNING v INTO @x;
+--echo # InnoDB, function
+--error ER_TOO_MANY_ROWS
+SELECT f_many_innodb();
+--echo # Aria, direct statement
+--error ER_TOO_MANY_ROWS
+UPDATE m_aria SET v=v+100 ORDER BY id RETURNING v INTO @x;
+--echo # Aria, function
+--error ER_TOO_MANY_ROWS
+SELECT f_many_aria();
+SELECT * FROM m_innodb ORDER BY id;
+SELECT * FROM m_aria ORDER BY id;
+--sync_slave_with_master
+--echo # The slave
+SELECT * FROM m_innodb ORDER BY id;
+SELECT * FROM m_aria ORDER BY id;
+--connection master
+DROP FUNCTION f_many_innodb;
+DROP FUNCTION f_many_aria;
+DROP TABLE m_innodb, m_aria;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

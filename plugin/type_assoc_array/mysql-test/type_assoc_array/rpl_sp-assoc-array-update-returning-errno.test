@@ -1,0 +1,59 @@
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # The assignment to a field of a missing element of an associative array
+--echo # fails on the master, and the statement of the routine is written to the
+--echo # binary log with INTO NULL SET MYSQL_ERRNO=N. The slave has no such
+--echo # array, and it raises the same error for the first row, and goes on.
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+--disable_warnings
+
+SET sql_mode=ORACLE;
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10),(2,20);
+DELIMITER $$;
+CREATE PROCEDURE p_missing AS
+  TYPE rec_t IS RECORD (a INT, b INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+BEGIN
+  UPDATE t1 SET a=a+1 ORDER BY id RETURNING a INTO arr(1).a;
+END;
+$$
+CREATE PROCEDURE p_exists AS
+  TYPE rec_t IS RECORD (a INT, b INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+  rec rec_t;
+BEGIN
+  arr(1):= rec;
+  UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a INTO arr(1).a;
+END;
+$$
+DELIMITER ;$$
+SET sql_mode=DEFAULT;
+
+--echo # A field of a missing element: the first row is changed, then the error
+--error ER_ASSOC_ARRAY_ELEM_NOT_FOUND
+CALL p_missing();
+--let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id) FROM t1
+--let $label= data of t1
+--source suite/rpl/include/rpl_compare_query.inc
+
+--echo # A field of an element that exists
+CALL p_exists();
+--let $label= data of t1
+--source suite/rpl/include/rpl_compare_query.inc
+
+--connection master
+DROP PROCEDURE p_missing;
+DROP PROCEDURE p_exists;
+DROP TABLE t1;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

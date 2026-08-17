@@ -1,0 +1,138 @@
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# The assignment to an SP variable fails on the master. The statement is
+# written to the binary log with INTO NULL SET MYSQL_ERRNO=N, the slave
+# writes it to its own binary log as it is, and a slave of the slave
+# raises the same error for the first row and goes on.
+#
+# server_1 -> server_2 -> server_3
+#
+include/rpl_init.inc [topology=1->2->3]
+connection server_1;
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+CREATE PROCEDURE p_tiny(id_arg INT)
+BEGIN
+DECLARE v TINYINT;
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_vc(id_arg INT)
+BEGIN
+DECLARE v VARCHAR(3);
+UPDATE t1 SET a=a+1 WHERE id=id_arg OR id_arg=0 ORDER BY id
+RETURNING 'abcdef' INTO v;
+END;
+$$
+connection server_1;
+# MyISAM
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10),(2,20);
+SET sql_mode='STRICT_ALL_TABLES';
+CALL p_tiny(1);
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_tiny(0);
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_vc(1);
+ERROR 22001: Data too long for column 'v' at row 1
+CALL p_vc(0);
+ERROR 22001: Data too long for column 'v' at row 1
+SET sql_mode=DEFAULT;
+include/rpl_sync.inc
+[connection server_1]
+[connection server_2]
+[connection server_3]
+# data of t1 with MyISAM: 1:14,2:20, the same on the three servers
+connection server_1;
+DROP TABLE t1;
+include/rpl_sync.inc
+connection server_1;
+# InnoDB
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,10),(2,20);
+SET sql_mode='STRICT_ALL_TABLES';
+CALL p_tiny(1);
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_tiny(0);
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_vc(1);
+ERROR 22001: Data too long for column 'v' at row 1
+CALL p_vc(0);
+ERROR 22001: Data too long for column 'v' at row 1
+SET sql_mode=DEFAULT;
+include/rpl_sync.inc
+[connection server_1]
+[connection server_2]
+[connection server_3]
+# data of t1 with InnoDB: 1:10,2:20, the same on the three servers
+connection server_1;
+DROP TABLE t1;
+include/rpl_sync.inc
+#
+# A partition is due. The table is not transactional, so the changed
+# row stays and the statement is written to the binary log of every
+# server, and creates the partitions
+#
+connection server_1;
+CREATE PROCEDURE p_part()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t1 SET a=a+1 RETURNING 300 INTO v;
+END;
+$$
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t1 (c DATE DEFAULT '1999-12-30', id INT, a INT) ENGINE=MyISAM
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO t1 (id, a) VALUES (1,10);
+include/rpl_sync.inc
+[connection server_1]
+[connection server_2]
+[connection server_3]
+connection server_1;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+SET sql_mode='STRICT_ALL_TABLES';
+CALL p_part();
+ERROR 22003: Out of range value for column 'v' at row 1
+SET sql_mode=DEFAULT;
+SET timestamp= DEFAULT;
+include/rpl_sync.inc
+# The binary log of every server has the statement with the error
+# server_1
+[connection server_1]
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 RETURNING 300 INTO NULL SET MYSQL_ERRNO=1264
+master-bin.000001	#	Query	#	#	COMMIT
+# server_2
+[connection server_2]
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+slave-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+slave-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 RETURNING 300 INTO NULL SET MYSQL_ERRNO=1264
+slave-bin.000001	#	Query	#	#	COMMIT
+# server_3
+[connection server_3]
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 RETURNING 300 INTO NULL SET MYSQL_ERRNO=1264
+master-bin.000001	#	Query	#	#	COMMIT
+[connection server_1]
+[connection server_2]
+[connection server_3]
+# partitions of t1: p0,p1,p2,p3,p4,p5, the same on the three servers
+[connection server_1]
+[connection server_2]
+[connection server_3]
+# data of t1: 1:11, the same on the three servers
+connection server_1;
+DROP TABLE t1;
+DROP PROCEDURE p_part;
+DROP PROCEDURE p_tiny;
+DROP PROCEDURE p_vc;
+include/rpl_sync.inc
+# End of 13.3 tests
+include/rpl_end.inc

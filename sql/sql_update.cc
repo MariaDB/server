@@ -60,7 +60,12 @@
    compare_record(TABLE*).
  */
 bool records_are_comparable(const TABLE *table) {
-  return !table->versioned() &&
+  /*
+    A versioned table is comparable if the statement does not write
+    the versioning columns, i.e. it updates only WITHOUT SYSTEM VERSIONING
+    columns (see TABLE::vers_check_update()).
+  */
+  return !table->versioned_write() &&
           (((table->file->ha_table_flags() & HA_PARTIAL_COLUMN_READ) == 0) ||
            bitmap_is_subset(table->write_set, table->read_set));
 }
@@ -96,10 +101,20 @@ bool compare_record(const TABLE *table)
         if (field->real_maybe_null())
         {
           uchar null_byte_index= (uchar)(field->null_ptr - table->record[0]);
-          
-          if (((table->record[0][null_byte_index]) & field->null_bit) !=
-              ((table->record[1][null_byte_index]) & field->null_bit))
+          uchar null_in_new= (table->record[0][null_byte_index]) &
+                             field->null_bit;
+          uchar null_in_old= (table->record[1][null_byte_index]) &
+                             field->null_bit;
+          if (null_in_new != null_in_old)
             return TRUE;
+          /*
+            The data of a NULL field is not significant: the engine can fill
+            it from the default record, and an assignment can leave it
+            zeroed (MDEV-39563, UPDATE..RETURNING..INTO decides if a row is
+            changed using this function).
+          */
+          if (null_in_new)
+            continue;
         }
         if (field->cmp_binary_offset(table->s->rec_buff_length))
           return TRUE;
@@ -114,7 +129,7 @@ bool compare_record(const TABLE *table)
      field-by-field comparison done above.
   */ 
   if (table->s->can_cmp_whole_record)
-    return cmp_record(table,record[1]);
+    return table->cmp_record_ignoring_null_data();
   /* Compare null bits */
   if (memcmp(table->null_flags,
 	     table->null_flags+table->s->rec_buff_length,
@@ -344,6 +359,34 @@ int cut_fields_for_portion_of_time(THD *thd, TABLE *table,
 }
 
 /**
+  @brief  Append the error of a failed INTO assignment to the logged text
+
+  A statement of a stored routine is written to the binary log with
+  INTO NULL instead of the INTO targets, see Item_returning_into_clause,
+  and INTO is the last clause of the statement. If the assignment to a target
+  failed on the master (e.g. 300 for a TINYINT variable), the slave cannot
+  fail the same way, as it has no targets. SET MYSQL_ERRNO=N makes it raise
+  the same error for the first row, see select_dumpvar::send_data().
+
+  @returns true on error, or if the text does not end with INTO NULL
+*/
+
+static bool append_replay_error(String *dst, const char *query, size_t length,
+                                uint errnum)
+{
+  static const LEX_CSTRING tail= { STRING_WITH_LEN("INTO NULL") };
+  if (length < tail.length ||
+      my_strnncoll(&my_charset_latin1,
+                   (const uchar*) query + length - tail.length, tail.length,
+                   (const uchar*) tail.str, tail.length))
+    return true;
+  return dst->append(query, length) ||
+         dst->append(STRING_WITH_LEN(" SET MYSQL_ERRNO=")) ||
+         dst->append_ulonglong(errnum);
+}
+
+
+/**
   @brief Special handling of single-table updates after prepare phase
 
   @param thd  global context the processed statement
@@ -425,6 +468,12 @@ bool Sql_cmd_update::update_single_table(THD *thd)
     DBUG_RETURN(1);
   }
   
+  /*
+    UPDATE IGNORE..RETURNING..INTO is rejected in
+    Sql_cmd_update::set_returning_into_result(), when it is parsed.
+  */
+  DBUG_ASSERT(!(ignore && with_returning_into()));
+
   table->opt_range_keys.clear_all();
 
   query_plan.select_lex= thd->lex->first_select_lex();
@@ -512,8 +561,7 @@ bool Sql_cmd_update::update_single_table(THD *thd)
       thd->lex->current_select->first_cond_optimization= 0;
     }
 
-    my_ok(thd);				// No matching records
-    DBUG_RETURN(0);
+    DBUG_RETURN(send_ok_no_matching_records(thd));
   }
 #endif
   /* Update the table->file->stats.records number */
@@ -556,8 +604,7 @@ bool Sql_cmd_update::update_single_table(THD *thd)
       thd->lex->current_select->first_cond_optimization= 0;
     }
 
-    my_ok(thd);				// No matching records
-    DBUG_RETURN(0);
+    DBUG_RETURN(send_ok_no_matching_records(thd));
   }
 
   /* If running in safe sql mode, don't allow updates without keys */
@@ -582,6 +629,21 @@ bool Sql_cmd_update::update_single_table(THD *thd)
   else
   {
     table->mark_columns_needed_for_update();
+  }
+
+  /*
+    RETURNING..INTO raises ER_TOO_MANY_ROWS before ha_update_row(), so an
+    unchanged row must be told from a changed one by compare_record().
+    Make the engine read all updated columns (MDEV-42212).
+    This is done here, before any scan is initialized (init_read_record(),
+    filesort), because an engine can choose the columns to read when
+    a scan is started.
+  */
+  if (with_returning_into() &&
+      (table->file->ha_table_flags() & HA_PARTIAL_COLUMN_READ))
+  {
+    bitmap_union(table->read_set, table->write_set);
+    table->file->column_bitmaps_signal(true);
   }
 
   table->update_const_key_parts(conds);
@@ -1001,6 +1063,11 @@ update_begin:
 
   while (!(error=info.read_record()) && !thd->killed)
   {
+    /*
+      No initializer: the goto above jumps into this block.
+      It is set for every row below.
+    */
+    bool send_returning_row;
     explain->tracker.on_record_read();
     thd->inc_examined_row_count();
     if (!select || select->skip_record(thd) > 0)
@@ -1015,6 +1082,7 @@ update_begin:
         cut_fields_for_portion_of_time(thd, table,
                                        table_list->period_conditions);
 
+      send_returning_row= false;
       trg_skip_row= false;
       if (fill_record_n_invoke_before_triggers(thd, table, *fields, *values, 0,
                                                TRG_EVENT_UPDATE,
@@ -1050,6 +1118,17 @@ update_begin:
             error= 1;
             break;
           }
+        }
+        if (updated == 1 && with_returning_into())
+        {
+          /*
+            RETURNING..INTO accepts only one row.
+            A second changed row has been found.
+            Raise the error and break without updating the second record.
+          */
+          error= 1;
+          my_error(ER_TOO_MANY_ROWS, MYF(0));
+          break;
         }
         if (will_batch)
         {
@@ -1093,12 +1172,12 @@ update_begin:
                                             table->record[0]);
         }
 
-        if (likely(!error) && thd->lex->has_returning() &&
-            returning_result->send_data(thd->lex->returning()->returning_list) < 0)
-        {
-          error= 1;
-          break;
-        }
+        /*
+          The RETURNING row is sent below, after the row change is
+          completely processed (the counters, the history row, the
+          FOR PORTION OF remainders and the AFTER triggers), see MDEV-42715.
+        */
+        send_returning_row= likely(!error) && thd->lex->has_returning();
 
         record_was_same= error == HA_ERR_RECORD_IS_THE_SAME;
         if (unlikely(record_was_same))
@@ -1168,6 +1247,30 @@ error:
         error= 1;
 
         break;
+      }
+
+      /*
+        send_data() returns 0 on success, 1 on error (e.g. a failed
+        assignment to an INTO target, or an error in the RETURNING list),
+        and -1 if the row is ignored. On error the row is already updated,
+        and the history row, the remainders and the triggers are done.
+      */
+      if (send_returning_row)
+      {
+        /*
+          ROWNUM() reads updated_or_same, which is already incremented
+          for this row. Make it return the same number as it returns
+          when evaluated before the row change (see MDEV-42795).
+        */
+        updated_or_same--;
+        int send_res= returning_result->send_data(
+                        thd->lex->returning()->returning_list);
+        updated_or_same++;
+        if (send_res != 0)
+        {
+          error= 1;
+          break;
+        }
       }
 
       if (!--limit && using_limit)
@@ -1322,11 +1425,26 @@ update_end:
       else
         errcode= query_error_code(thd, killed_status == NOT_KILLED);
 
-      StatementBinlog stmt_binlog(thd, table->versioned(VERS_TRX_ID) ||
-                                       thd->binlog_need_stmt_format(transactional_table));
+      bool stmt_format= table->versioned(VERS_TRX_ID) ||
+                        thd->binlog_need_stmt_format(transactional_table);
+      StatementBinlog stmt_binlog(thd, stmt_format);
+      String replay_query;
+      const char *log_query= thd->query();
+      size_t log_query_length= thd->query_length();
+      /* A failed assignment to an INTO target is an error of the statement */
+      DBUG_ASSERT(!with_returning_into() ||
+                  !m_returning_into->m_assign_errno || error > 0);
+      if (with_returning_into() && m_returning_into->m_assign_errno &&
+          !append_replay_error(&replay_query, log_query, log_query_length,
+                               m_returning_into->m_assign_errno))
+      {
+        log_query= replay_query.ptr();
+        log_query_length= replay_query.length();
+      }
       if (thd->binlog_query(THD::ROW_QUERY_TYPE,
-                            thd->query(), thd->query_length(),
-                            transactional_table, FALSE, FALSE, errcode) > 0)
+                            log_query, log_query_length,
+                            transactional_table, false, false,
+                            errcode) > 0)
       {
         error=1;				// Rollback update
       }
@@ -1355,6 +1473,19 @@ update_end:
   if (likely(error < 0))
   {
     char buff[MYSQL_ERRMSG_SIZE];
+    bool returning_eof_error= false;
+    if (thd->lex->has_returning())
+    {
+      /*
+        With no rows to process, RETURNING..INTO raises a warning
+        (and not an error), even in the strict mode. It is raised
+        before the info message is built, to be counted in it.
+        For RETURNING without INTO, send_eof() ends the result set.
+        For RETURNING..INTO it does not send OK, it is sent below.
+      */
+      thd->abort_on_warning= 0;
+      returning_eof_error= returning_result->send_eof();
+    }
     if (!table->versioned(VERS_TIMESTAMP) && !table_list->has_period())
       my_snprintf(buff, sizeof(buff), ER_THD(thd, ER_UPDATE_INFO), (ulong) found,
                   (ulong) updated,
@@ -1368,9 +1499,16 @@ update_end:
             id,
             (thd->client_capabilities & CLIENT_FOUND_ROWS) ? found : updated);
 
-    if (thd->lex->has_returning())
-      returning_result->send_eof();
-    else
+    /*
+      The plain RETURNING has sent its result set. OK is sent for UPDATE
+      without RETURNING, and for RETURNING..INTO, unless send_eof() failed.
+      send_eof() fails only if an error is already set (or, for the plain
+      RETURNING, if a wsrep transaction is being aborted). No error is
+      expected here, as the warning of RETURNING..INTO is not an error,
+      so this check only guards against sending OK on top of an error.
+    */
+    if ((!thd->lex->has_returning() || with_returning_into()) &&
+        !returning_eof_error)
       my_ok(thd, (thd->client_capabilities & CLIENT_FOUND_ROWS) ?
                   found : updated, id, buff);
 
@@ -1432,6 +1570,28 @@ produce_explain_and_leave:
   delete select;
   free_underlaid_joins(thd, select_lex);
   DBUG_RETURN((thd->is_error()) ? 1 : 0);
+}
+
+
+bool Sql_cmd_update::send_ok_no_matching_records(THD *thd)
+{
+  if (with_returning_into())
+  {
+    /*
+      UPDATE..RETURNING..INTO with no rows to process: the INTO targets
+      are not changed. send_eof() raises a warning ("No data").
+      The warning must not be an error, even in the strict mode, so do not
+      depend on the caller having reset abort_on_warning.
+      The OK packet sent below has no "Rows matched" info, as for a plain
+      UPDATE with no records to read.
+    */
+    thd->abort_on_warning= 0;
+    // send_eof() fails only if an error is already set: do not send OK then
+    if (returning_result->send_eof())
+      return true;
+  }
+  my_ok(thd);
+  return false;
 }
 
 
@@ -3110,6 +3270,337 @@ bool multi_update::send_eof()
 
 
 /**
+  @brief    Set the RETURNING..INTO target list
+  @returns  true on error, false on success
+*/
+bool Sql_cmd_update::set_returning_into_result(select_dumpvar *res)
+{
+  /*
+    Due to the implementation, OLD_VALUE() in the RETURNING list would
+    return the new value into the INTO target (not the old value), because
+    the old value is read only when the row is sent to the client.
+    Disallow it.
+  */
+  if (m_with_old_value_items)
+  {
+    my_error(ER_WRONG_USAGE, MYF(0), "OLD_VALUE(..)", "RETURNING..INTO");
+    return true;
+  }
+  if (lex->ignore)
+  {
+    /*
+      A row rejected by the engine is ignored, so it is not known before
+      ha_update_row() if the row is a second changed row. It is rejected
+      when the statement is parsed, and not after the table is opened,
+      which can create an AUTO partition that is not written to the binary
+      log if the statement then fails.
+    */
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "UPDATE IGNORE..RETURNING..INTO");
+    return true;
+  }
+  m_returning_into= res;
+  /*
+    The OK packet is sent by this class, as for a plain UPDATE (with
+    the "Rows matched" info, except when there are no records to read).
+    select_dumpvar::send_eof() only raises the warning if there was no data.
+  */
+  res->disable_my_ok_calls();
+  return false;
+}
+
+
+/**
+  @brief  Check if a subquery predicate can make the statement multi-table
+
+  A single-table UPDATE becomes a multi-table UPDATE if the optimizer
+  converts an IN subquery to a semi-join. This is the only such conversion
+  of a subquery that is known now, and the conditions are the ones of
+  check_and_do_in_subquery_rewrites() that can be told before the statement
+  is prepared: an IN or an =ANY predicate, not a UNION, with tables or
+  a table value constructor, and no aggregate functions without GROUP BY
+  and HAVING (window functions do not prevent the conversion). The other
+  conditions are not checked, so this can reject a statement that the
+  optimizer would not convert. If the optimizer gets another way to make
+  an UPDATE multi-table because of a subquery, it has to be checked here
+  as well.
+*/
+
+static bool subquery_may_make_multitable(Item_subselect *subs)
+{
+  Item_subselect::subs_type type= subs->substype();
+  if (type != Item_subselect::IN_SUBS && type != Item_subselect::ANY_SUBS)
+    return false;
+  SELECT_LEX *select= subs->get_select_lex();
+  /*
+    - A single table value constructor (IN (VALUES (1),(2))) is a unit
+      operation without tables, but it is wrapped into a SELECT from
+      a derived table when the subquery is prepared.
+    - A window function sets with_sum_func, but the optimizer converts
+      such a subquery, so it is not a reason to reject the conversion.
+  */
+  const bool single_tvc= select->tvc && !select->next_select();
+  return (!subs->unit->is_unit_op() || single_tvc) &&
+         (select->table_list.elements || single_tvc) &&
+         !(select->with_sum_func && !select->have_window_funcs() &&
+           !select->group_list.elements && !select->having);
+}
+
+
+/**
+  @brief  Check if a condition has a subquery that can make the statement
+          multi-table
+
+  Only the AND-top-level of the condition is checked, as the optimizer
+  converts only such subqueries.
+*/
+
+static bool cond_may_make_multitable(Item *cond)
+{
+  if (!cond)
+    return false;
+  switch (cond->type()) {
+  case Item::COND_ITEM:
+  {
+    Item_cond *cond_item= (Item_cond*) cond;
+    if (cond_item->functype() != Item_func::COND_AND_FUNC)
+      return false;
+    List_iterator_fast<Item> it(*cond_item->argument_list());
+    for (Item *item; (item= it++); )
+    {
+      if (cond_may_make_multitable(item))
+        return true;
+    }
+    return false;
+  }
+  case Item::SUBSELECT_ITEM:
+    return subquery_may_make_multitable((Item_subselect*) cond);
+  case Item::FUNC_ITEM:
+    /*
+      Item_in_optimizer wraps an IN or =ANY subquery when the statement is
+      executed for the first time. Such a statement is executed again as
+      a prepared statement or in a stored routine. The subquery is not
+      checked again: a subquery that can make the statement multi-table
+      is rejected when the statement is prepared, so it cannot be
+      executed and wrapped. The wrapped ones are those that the rule does
+      not match, e.g. an aggregate function without GROUP BY.
+    */
+    return false;
+  default:
+    return false;
+  }
+}
+
+
+bool Sql_cmd_update::returning_into_where_may_make_multitable(THD *thd) const
+{
+  /*
+    optimizer_switch is not checked: the statement can be written to
+    the binary log as the text, and a replica can have a different value.
+  */
+  return cond_may_make_multitable(lex->first_select_lex()->where);
+}
+
+
+/**
+  @brief  Get the number of the columns that RETURNING * has
+
+  @param target      the table or the view that the statement updates
+  @param table_list  the table that is opened
+  @param table       the opened TABLE of table_list
+  @param[out] columns  the number of the columns
+
+  The number is told from the updated table, or from the definition of
+  the view, if the opened table is the only table of the view. The field
+  translation of the view is not set yet, when the tables are opened.
+
+  @returns false if the number cannot be told from the opened table
+*/
+
+static bool returning_into_wildcard_columns(const TABLE_LIST *target,
+                                            const TABLE_LIST *table_list,
+                                            const TABLE *table,
+                                            uint *columns)
+{
+  if (table_list == target && !target->is_view())
+  {
+    *columns= 0;
+    for (uint i= 0; i < table->s->fields; i++)
+    {
+      if (table->s->field[i]->invisible == VISIBLE)
+        (*columns)++;
+    }
+    return true;
+  }
+  if (target && target->is_view() &&
+      table_list->belong_to_view == target &&
+      target->view->first_select_lex()->table_list.elements == 1 &&
+      !target->view->first_select_lex()->with_wild)
+  {
+    *columns= target->view->first_select_lex()->item_list.elements;
+    return true;
+  }
+  return false;
+}
+
+
+static bool table_belongs_to_view(const TABLE_LIST *table,
+                                 const TABLE_LIST *view)
+{
+  for (const TABLE_LIST *tl= table; tl; tl= tl->belong_to_view)
+  {
+    if (tl == view)
+      return true;
+  }
+  return false;
+}
+
+
+/**
+  @brief  Check the number of the INTO targets before a partition is created
+
+  The number of the columns of RETURNING * is known only when the table is
+  open, and the definition of an SP variable (a ROW variable) is known only
+  when the statement is executed. But opening the table can create AUTO
+  partitions. If the statement then fails on a mismatch, nothing is written
+  to the binary log, and the partitions exist on the primary only. So this
+  is called when the table is already open but the partitions are not
+  created yet.
+  A view over several tables is rejected here as a multi-table UPDATE, as
+  in prepare_inner(), so none of its tables gets a partition.
+  The mismatch is not checked here if the number of the columns cannot be
+  told from the opened table: a wildcard qualified with another name. Such
+  a statement fails on the unknown table, not on the number of the columns.
+
+  @returns true (and raises an error) on a mismatch or on a multi-table
+           view
+*/
+bool Sql_cmd_update::check_returning_into_before_partition_creation(
+       THD *thd, TABLE_LIST *table_list, const TABLE *table)
+{
+  if (!m_returning_into)
+    return false;
+  /* The table that the statement updates: a table or a view */
+  TABLE_LIST *target= lex->first_select_lex()->table_list.first;
+  if (target && target->is_multi_table_view())
+  {
+    /*
+      A view over several tables makes the statement a multi-table UPDATE,
+      which does not support RETURNING..INTO, see prepare_inner(). Raise
+      the same error before a partition of any of the tables is created.
+    */
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0),
+             "multi-table UPDATE..RETURNING..INTO");
+    return true;
+  }
+  if (target && !processing_as_multitable_update_prohibited(thd))
+  {
+    /*
+      The same checks as in prepare_inner(): the statement would become
+      a multi-table UPDATE, which does not support RETURNING..INTO.
+    */
+    /*
+      If the target is a view, it is not expanded yet, and the search by its
+      name would not find a table that the view refers to. So search for
+      the table that is opened now, which the view refers to.
+    */
+    TABLE_LIST *updated= table_belongs_to_view(table_list, target) ?
+                         table_list : target;
+    if (TABLE_LIST *dup= unique_table(thd, updated, updated->next_global, 0))
+    {
+      update_non_unique_table_error(target, "UPDATE", dup);
+      return true;
+    }
+    if (returning_into_where_may_make_multitable(thd))
+    {
+      my_error(ER_NOT_SUPPORTED_YET, MYF(0),
+               "multi-table UPDATE..RETURNING..INTO");
+      return true;
+    }
+  }
+  uint visible, count= 0;
+  if (!returning_into_wildcard_columns(target, table_list, table, &visible))
+    return false;
+  List_iterator_fast<Item> it(lex->returning()->returning_list);
+  for (Item *item; (item= it++); )
+  {
+    if (item->type() == Item::FIELD_ITEM &&
+        static_cast<Item_field*>(item)->field_name.str == star_clex_str.str &&
+        !static_cast<Item_field*>(item)->field)
+    {
+      /*
+        A qualified wildcard (t1.*, db.t1.*) is the updated table if its
+        name is the alias of the table. Otherwise the statement fails on
+        the name, and the late check decides.
+      */
+      const Item_field *star= static_cast<Item_field*>(item);
+      if (star->table_name.str &&
+          (!target->alias.streq(star->table_name) ||
+           (star->db_name.str && !target->db.streq(star->db_name))))
+        return false;
+      count+= visible;
+    }
+    else
+      count++;
+  }
+  return m_returning_into->check_target_count_early(count, true);
+}
+
+
+bool Sql_cmd_update::check_returning_into_views_with_auto_partitions(
+       THD *thd, const TABLE_LIST *table_list)
+{
+  if (!m_returning_into)
+    return false;
+  /* The table that the statement updates: a table or a view */
+  const TABLE_LIST *target= lex->first_select_lex()->table_list.first;
+  if (!target || !table_belongs_to_view(table_list, target))
+    return false;
+  for (const TABLE_LIST *tl= target->next_global; tl; tl= tl->next_global)
+  {
+    if (table_belongs_to_view(tl, target))
+      continue;                              // a table of the updated view
+    bool is_view= tl->view != NULL;
+    if (!is_view && !tl->derived && !tl->with && !tl->schema_table &&
+        !tl->table_function && tl->db.str && tl->table_name.str &&
+        !(thd->has_temporary_tables() && thd->find_tmp_table_share(tl)))
+    {
+      /* A table that is not opened yet: check the type of its .frm file */
+      char path[FN_REFLEN + 1];
+      build_table_filename(path, sizeof(path) - 1, tl->db.str,
+                           tl->table_name.str, reg_ext, 0);
+      is_view= dd_frm_is_view(thd, path);
+    }
+    if (is_view)
+    {
+      my_error(ER_NOT_SUPPORTED_YET, MYF(0),
+               "a view in a subquery of UPDATE..RETURNING..INTO "
+               "of a table with AUTO partitions");
+      return true;
+    }
+  }
+  return false;
+}
+
+
+/**
+  @brief Check if this UPDATE statement returns a result set
+*/
+bool Sql_cmd_update::returns_result_set() const
+{
+  DBUG_ASSERT(lex->m_sql_cmd == this);
+  if (lex->describe || lex->analyze_stmt)
+    return true; // E.g. EXPLAIN UPDATE t1 SET a=a+1;
+
+  if (!lex->has_returning())
+    return false; // e.g. UPDATE t1 SET a=a+1;
+
+  if (with_returning_into())
+    return false; // e.g. UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+
+  return true; // e.g. UPDATE t1 SET a=a+1 RETURNING a;
+}
+
+/**
   @brief Check whether conversion to multi-table update is prohibited
 
   @param thd  global context the processed statement
@@ -3217,8 +3708,39 @@ bool Sql_cmd_update::prepare_inner(THD *thd)
       }
       if (!table_list->is_multitable() &&
           !processing_as_multitable_update_prohibited(thd))
+      {
+        /*
+          The statement would be converted to a multi-table UPDATE,
+          which does not support RETURNING..INTO. The reason is that
+          the updated table is also used as a source of data. Raise the
+          error of a plain UPDATE in such a case, as it names the cause.
+          The other conversions are rejected as "not supported yet"
+          in execute_inner().
+        */
+        if (with_returning_into())
+        {
+          DBUG_ASSERT(update_source_table);
+          update_non_unique_table_error(table_list, "UPDATE",
+                                        update_source_table);
+          DBUG_RETURN(true);
+        }
         multitable= true;
+      }
     }
+  }
+
+  if (!multitable && with_returning_into() &&
+      !processing_as_multitable_update_prohibited(thd) &&
+      returning_into_where_may_make_multitable(thd))
+  {
+    /*
+      A subquery can be converted to a semi-join, which makes the statement
+      a multi-table UPDATE. It is rejected as soon as it is found, as it is
+      in check_returning_into_before_partition_creation().
+    */
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0),
+             "multi-table UPDATE..RETURNING..INTO");
+    DBUG_RETURN(TRUE);
   }
 
   if(!multitable)
@@ -3360,26 +3882,73 @@ bool Sql_cmd_update::execute_inner(THD *thd)
   {
     if (lex->has_returning())
     {
-      /* This is UPDATE ... RETURNING.  It will return output to the client */
+      /*
+        This is UPDATE ... RETURNING. Without INTO it returns the output
+        to the client, with INTO it assigns the INTO targets.
+      */
       if (thd->lex->analyze_stmt)
       {
+        /*
+          Queries with INTO clause like:
+            ANALYZE UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+          are rejected earlier, in LEX::set_returning_into_result().
+        */
+        DBUG_ASSERT(!m_returning_into);
         if (!(returning_result= new (thd->mem_root) select_send_analyze(thd)))
         {
           return true;
         }
         save_protocol= thd->protocol;
         thd->protocol= new Protocol_discard(thd);
+        // select_send_analyze::prepare() cannot fail
+        (void) returning_result->prepare(thd->lex->returning()->returning_list,
+                                         NULL);
       }
       else
       {
-        if (!(returning_result= new
-                        (thd->mem_root) select_send(thd)))
+        if (!m_returning_into)
         {
-          return true;
+          // UPDATE t1 SET a=a+1 RETURNING a;
+          if (!(returning_result= new (thd->mem_root) select_send(thd)))
+            return true;
+          // select_send::prepare() cannot fail
+          (void) returning_result->prepare(
+                                         thd->lex->returning()->returning_list,
+                                         NULL);
+        }
+        else
+        {
+          // UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+          // UPDATE t1 SET a=a+1 RETURNING a INTO spvar;
+          DBUG_ASSERT(!lex->describe); // EXPLAIN - rejected earlier
+          returning_result= m_returning_into;
+          /*
+            A statement like:
+              UPDATE t1 SET a=a+1 RETURNING a INTO spvar; -- notice SP variable
+            is written to the binary log with INTO NULL instead of
+            'INTO spvar', as a slave has no such variable, see
+            Item_returning_into_clause. A user variable (@a) is written as is.
+          */
+          /*
+            The below call can fail e.g. in case of a mismatch between the
+            number of columns (i.e. N!=M) in:
+              UPDATE..RETURNING <N expressions> INTO <M targets>
+          */
+          if (returning_result->prepare(thd->lex->returning()->returning_list,
+                                        NULL))
+            return true;
         }
       }
-      if (thd->lex->has_returning())
-        (void) returning_result->prepare(thd->lex->returning()->returning_list, NULL);
+    }
+  }
+  else
+  {
+    // RETURNING INTO is not supported for multi-table UPDATEs
+    if (with_returning_into())
+    {
+      my_error(ER_NOT_SUPPORTED_YET, MYF(0),
+               "multi-table UPDATE..RETURNING..INTO");
+      return true;
     }
   }
 
@@ -3413,6 +3982,12 @@ bool Sql_cmd_update::execute_inner(THD *thd)
       res= thd->lex->explain->send_explain(thd, extended);
     }
   }
+
+  /*
+    returning_result is valid only during an execution: it can point to
+    a select_send or select_send_analyze instance created above.
+  */
+  returning_result= nullptr;
 
   if (result)
   {

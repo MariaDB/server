@@ -17,6 +17,15 @@
 #ifndef SQL_SIGNAL_H
 #define SQL_SIGNAL_H
 
+/*
+  The parser accepts any error code (desired)
+  The runtime internally supports any error code (desired)
+  The client server protocol is limited to 16 bits error codes (restriction),
+  and the value of 65535 is reserved for progress reporting.
+  Enforcing the 65534 limit in the runtime until the protocol can change.
+*/
+#define MAX_MYSQL_ERRNO 65534
+
 /**
   Sql_cmd_common_signal represents the common properties of the
   SIGNAL and RESIGNAL statements.

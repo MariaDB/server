@@ -3938,6 +3938,7 @@ public:
     binlog_table_maps= 0;
   }
   bool binlog_table_should_be_logged(const LEX_CSTRING *db);
+  bool skip_auto_partition_creation(TABLE_SHARE *share) const;
 
   // Accessors and setters of two-phase loggable ALTER binlog properties
   uchar get_binlog_flags_for_alter();
@@ -8138,8 +8139,49 @@ class select_dumpvar :public select_result_interceptor {
   bool send_data_to_var_list(List<Item> &items);
 public:
   List<my_var> var_list;
+  /*
+    INTO NULL: no targets. The row is discarded, but the single row
+    is still checked (ER_TOO_MANY_ROWS). This is how RETURNING..INTO
+    is written to the binary log.
+  */
+  bool m_discard;
+  /*
+    INTO NULL SET MYSQL_ERRNO=N: raise the error N for the first row instead
+    of discarding it. This is how a statement is written to the binary log
+    if the assignment to an INTO target failed on the master: the slave
+    does not have the target and cannot fail the same way, but it has to
+    stop the statement at the same row with the same error.
+  */
+  uint m_replay_errno;
+  /*
+    The error of the assignment to an INTO target that failed in the current
+    execution, or 0.
+  */
+  uint m_assign_errno;
+  /* True if every INTO target is a user variable (@var) */
+  bool all_targets_are_user_vars() const
+  {
+    List_iterator_fast<my_var> it(const_cast<List<my_var>&>(var_list));
+    for (my_var *mv; (mv= it++); )
+    {
+      if (mv->scope != my_var::SESSION_VAR)
+        return false;
+    }
+    return true;
+  }
+  /*
+    Check the number of the INTO targets against the number of the items
+    of a RETURNING list before the tables are opened or before AUTO
+    partitions are created, so a mismatch is found before a partition is
+    created. A single SP variable can be a ROW variable, and its
+    definition is known only when the statement is executed:
+    it is checked if sp_context is true, otherwise it is not checked.
+    @returns true (and raises an error) on a mismatch
+  */
+  bool check_target_count_early(uint item_count, bool sp_context) const;
   select_dumpvar(THD *thd_arg)
-   :select_result_interceptor(thd_arg), row_count(0), m_var_sp_row(NULL)
+   :select_result_interceptor(thd_arg), row_count(0), m_var_sp_row(NULL),
+    m_discard(false), m_replay_errno(0), m_assign_errno(0)
   { var_list.empty(); }
   ~select_dumpvar() = default;
   int prepare(List<Item> &list, SELECT_LEX_UNIT *u) override;

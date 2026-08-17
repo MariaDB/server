@@ -630,7 +630,8 @@ Query_tables_list::binlog_stmt_unsafe_errcode[BINLOG_STMT_UNSAFE_COUNT] =
     non-GA release.
   */
   ER_BINLOG_UNSAFE_SYSTEM_VARIABLE,
-  ER_BINLOG_UNSAFE_SKIP_LOCKED
+  ER_BINLOG_UNSAFE_SKIP_LOCKED,
+  ER_BINLOG_UNSAFE_CLAUSE_UNPREDICTABLE_ROWS
 };
 
 
@@ -14575,6 +14576,72 @@ LEX::parse_optimizer_hints(const Lex_comment_st &hints_str)
 
   // Hints were not empty and were parsed without errors
   return {false, new (thd->mem_root) Optimizer_hint_parser_output(std::move(hints))};
+}
+
+
+/**
+  The name of the RETURNING..INTO clause of the current statement,
+  for the "not supported yet" error of the statements that have no
+  Sql_cmd_xxx yet (INSERT, REPLACE). It consists of SQL keywords only,
+  so it needs no translation.
+*/
+const char *LEX::unsupported_returning_into_name() const
+{
+  switch (sql_command) {
+  case SQLCOM_INSERT:
+  case SQLCOM_INSERT_SELECT:
+    return "INSERT..RETURNING..INTO";
+  case SQLCOM_REPLACE:
+  case SQLCOM_REPLACE_SELECT:
+    return "REPLACE..RETURNING..INTO";
+  default:
+    DBUG_ASSERT(0);
+    return "RETURNING..INTO";
+  }
+}
+
+
+bool LEX::set_returning_into_result(select_dumpvar *res)
+{
+  if (!analyze_stmt && !describe)
+  {
+    DBUG_ASSERT(res);
+    if (Sql_cmd_dml *dml= dynamic_cast<Sql_cmd_dml*>(m_sql_cmd))
+    {
+      // UPDATE, DELETE (their Sql_cmd_xxx is created before RETURNING)
+      if (dml->set_returning_into_result(res))
+        return true;
+      /*
+        Check the number of the targets now, before the tables are opened:
+        opening can create an AUTO partition, which is not written to
+        the binary log if the statement then fails. A wildcard (*) is
+        expanded when the table is known, select_dumpvar::prepare()
+        checks that case.
+      */
+      if (!returning()->with_wild_returning &&
+          res->check_target_count_early(returning()->returning_list.elements,
+                                        false))
+        return true;
+      /*
+        RETURNING..INTO accepts a single row. If a second row is found,
+        the first one is already updated. The statement is rolled back by
+        a transactional table, but a non-transactional table keeps the row,
+        and which row is the first one depends on the order of the scan,
+        like in UPDATE..LIMIT. THD::decide_logging_format() ignores this
+        mark if the statement does not write a non-transactional table.
+      */
+      if (!first_select_lex()->order_list.elements)
+        set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_RETURNING_INTO);
+      return false;
+    }
+    // REPLACE, INSERT have no Sql_cmd_xxx yet
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), unsupported_returning_into_name());
+    return true;
+  }
+
+  // ANALYZE and EXPLAIN
+  my_error(ER_NOT_ALLOWED_IN_THIS_CONTEXT, MYF(0), "RETURNING..INTO");
+  return true;
 }
 
 

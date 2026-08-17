@@ -1,0 +1,86 @@
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # An element of an associative array is the INTO target, and its index
+--echo # uses an SP variable. The index is a part of the INTO clause, which
+--echo # is replaced with INTO NULL in the binary log, so the SP variable is
+--echo # not substituted there.
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10),(2,20);
+
+SET sql_mode='ORACLE,STRICT_ALL_TABLES';
+DELIMITER $$;
+CREATE PROCEDURE p_param(k INT, id_arg INT) AS
+  TYPE assoc_t IS TABLE OF INT INDEX BY INTEGER;
+  arr assoc_t;
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE id=id_arg ORDER BY id RETURNING a INTO arr(k);
+  SELECT arr(k) AS v;
+END;
+$$
+CREATE PROCEDURE p_local(id_arg INT) AS
+  TYPE assoc_t IS TABLE OF INT INDEX BY INTEGER;
+  arr assoc_t;
+  i INT := 7;
+BEGIN
+  UPDATE t1 SET a=a+i WHERE id=id_arg ORDER BY id
+    RETURNING a INTO arr(i + 1);
+  SELECT arr(i + 1) AS v;
+END;
+$$
+CREATE PROCEDURE p_const(id_arg INT) AS
+  TYPE assoc_t IS TABLE OF INT INDEX BY INTEGER;
+  arr assoc_t;
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE id=id_arg ORDER BY id RETURNING a INTO arr(5);
+  SELECT arr(5) AS v;
+END;
+$$
+CREATE PROCEDURE p_varchar_key(key_arg VARCHAR2) AS
+  TYPE assoc_t IS TABLE OF INT INDEX BY VARCHAR2(10);
+  arr assoc_t;
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE id=1 ORDER BY id RETURNING a INTO arr(key_arg);
+  SELECT arr(key_arg) AS v;
+END;
+$$
+CREATE PROCEDURE p_fail(k INT, id_arg INT) AS
+  TYPE assoc_t IS TABLE OF TINYINT INDEX BY INTEGER;
+  arr assoc_t;
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE id=id_arg ORDER BY id RETURNING 300 INTO arr(k);
+END;
+$$
+DELIMITER ;$$
+SET sql_mode=DEFAULT;
+
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+CALL p_param(3, 1);
+CALL p_local(2);
+CALL p_const(1);
+CALL p_varchar_key('key');
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_fail(4, 2);
+--source include/show_binlog_events.inc
+
+--let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id) FROM t1
+--let $label= data of t1
+--source suite/rpl/include/rpl_compare_query.inc
+
+--connection master
+DROP PROCEDURE p_param;
+DROP PROCEDURE p_local;
+DROP PROCEDURE p_const;
+DROP PROCEDURE p_varchar_key;
+DROP PROCEDURE p_fail;
+DROP TABLE t1;
+
+--echo # End of 13.3 tests
+--source include/rpl_end.inc

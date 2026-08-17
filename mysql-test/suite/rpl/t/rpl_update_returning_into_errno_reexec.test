@@ -1,0 +1,75 @@
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # The same UPDATE .. RETURNING .. INTO instruction of a stored
+--echo # procedure is executed several times: an assignment to an SP
+--echo # variable fails in one execution and succeeds in the next one.
+--echo # The error number of a failed assignment must not leak to the
+--echo # statement of the next execution that is written to the binary log.
+--echo #
+
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10),(2,20),(3,30),(4,40);
+
+SET sql_mode='STRICT_ALL_TABLES';
+DELIMITER $$;
+CREATE PROCEDURE p_loop(n INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  DECLARE v TINYINT;
+  DECLARE CONTINUE HANDLER FOR 1264 SET @failed= CONCAT(@failed, i, ' ');
+  SET @failed= '';
+  WHILE i < n DO
+    -- fails for an even i (300 does not fit TINYINT), succeeds for an odd i
+    UPDATE t1 SET a=a+1 WHERE id=i+1 ORDER BY id
+      RETURNING IF(i % 2, 100, 300) INTO v;
+    SET i= i + 1;
+  END WHILE;
+END;
+$$
+DELIMITER ;$$
+SET sql_mode=DEFAULT;
+
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+CALL p_loop(4);
+SELECT @failed;
+--echo # The second call uses the already prepared instruction
+CALL p_loop(3);
+SELECT @failed;
+
+--echo #
+--echo # A prepared statement with an anonymous block: the targets are
+--echo # SP variables of the block, and the statement is executed twice.
+--echo #
+SET sql_mode='STRICT_ALL_TABLES';
+PREPARE s FROM 'BEGIN NOT ATOMIC
+  DECLARE v TINYINT;
+  DECLARE CONTINUE HANDLER FOR 1264 SET @failed= CONCAT(@failed, ''h '');
+  UPDATE t1 SET a=a+1 WHERE id=? ORDER BY id RETURNING ? INTO v;
+END';
+SET sql_mode=DEFAULT;
+SET @failed= '';
+SET @id= 1, @val= 300;
+EXECUTE s USING @id, @val;
+SET @id= 2, @val= 100;
+EXECUTE s USING @id, @val;
+SET @id= 3, @val= 300;
+EXECUTE s USING @id, @val;
+SELECT @failed;
+DEALLOCATE PREPARE s;
+
+--source include/show_binlog_events.inc
+
+--let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id) FROM t1
+--let $label= data of t1
+--source suite/rpl/include/rpl_compare_query.inc
+
+--connection master
+DROP PROCEDURE p_loop;
+DROP TABLE t1;
+
+--echo # End of 13.3 tests
+--source include/rpl_end.inc

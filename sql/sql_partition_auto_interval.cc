@@ -20,6 +20,7 @@
 #include "tztime.h"
 #include "sql_base.h"
 #include "rpl_rli.h"
+#include "sql_update.h"  // class Sql_cmd_update
 
 #ifdef WITH_PARTITION_STORAGE_ENGINE
 /*
@@ -126,11 +127,28 @@ bool TABLE::range_interval_check_partition(THD *thd, TABLE_LIST *table_list,
       return false;
     }
   }
+  if (Sql_cmd_update *upd= dynamic_cast<Sql_cmd_update*>(thd->lex->m_sql_cmd))
+  {
+    if (upd->check_returning_into_views_with_auto_partitions(thd, table_list))
+      return true;
+  }
   if (part_info->range_interval_set_count(
         thd, &ot_ctx->range_interval_create_count))
     return true;
   if (ot_ctx->range_interval_create_count == 0)
     return false;
+  if (thd->skip_auto_partition_creation(s))
+  {
+    ot_ctx->range_interval_create_count= 0;
+    return false;
+  }
+  /* Do not create a partition if the statement fails on INTO anyway */
+  if (Sql_cmd_update *upd= dynamic_cast<Sql_cmd_update*>(thd->lex->m_sql_cmd))
+  {
+    if (upd->check_returning_into_before_partition_creation(thd, table_list,
+                                                            this))
+      return true;
+  }
   ot_ctx->request_backoff_action(
     Open_table_context::OT_ADD_RANGE_INTERVAL_PARTITION, table_list);
   return true;
