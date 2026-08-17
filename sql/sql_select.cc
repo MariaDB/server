@@ -14980,21 +14980,21 @@ bool build_tmp_join_prefix_cond(JOIN *join, JOIN_TAB *last_tab, Item **ret)
 
 /*
   Find the last top level table in the join order that is neither
-  const nor a materialized semijoin nest.  Return its index in
-  join->join_tab, or a value below join->const_tables when no such
-  table exists.
+  const nor the entry standing for a run of other tables.  Return its
+  index in join->join_tab.  A top level that holds nothing but const
+  tables and such entries has no such table, and the count is then
+  returned, a position that no table has.
 */
 
 static uint
 get_last_top_base_tab_idx(const JOIN *join)
 {
-  uint i;
-  for (i= join->top_join_tab_count - 1; i >= join->const_tables; i--)
+  for (uint i= join->top_join_tab_count; i > join->const_tables; i--)
   {
-    if (!join->join_tab[i].has_bush_children())
-      break;
+    if (!join->join_tab[i - 1].has_bush_children())
+      return i - 1;
   }
-  return i;
+  return join->top_join_tab_count;
 }
 
 
@@ -15242,7 +15242,7 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
             row, and its rand() conjuncts are collected here.
           */
           table_map pseudo_bits= OUTER_REF_TABLE_BIT;
-          if (last_top_base_tab_idx < join->const_tables)
+          if (last_top_base_tab_idx == join->top_join_tab_count)
             pseudo_bits= PSEUDO_TABLE_BITS;
           COND *pseudo_cond= make_cond_for_table(thd, cond,
                                                  join->const_table_map |
