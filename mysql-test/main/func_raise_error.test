@@ -1,0 +1,727 @@
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # RAISE_ERROR(error_code, message) raises the error with the given
+--echo # error code and message. UPDATE .. RETURNING .. INTO NULL is written
+--echo # to the binary log with it, if the assignment to an INTO target of
+--echo # a stored routine failed on the master.
+--echo #
+
+--echo # The error code gives the SQLSTATE
+--error 1264
+SELECT RAISE_ERROR(1264, 'Out of range');
+--error 1062
+SELECT RAISE_ERROR(1062, 'Duplicate');
+--error 9999
+SELECT RAISE_ERROR(9999, 'Unknown code');
+--error 1
+SELECT RAISE_ERROR(1, 'The lowest code');
+--error 65534
+SELECT RAISE_ERROR(65534, 'The highest code');
+SHOW WARNINGS;
+
+--echo # An empty or NULL message is replaced with a default one
+--error 1264
+SELECT RAISE_ERROR(1264, '');
+--error 1264
+SELECT RAISE_ERROR(1264, NULL);
+
+--echo # The result of the function is never returned: it is not a constant,
+--echo # it is evaluated for every row, and only for a row
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, s VARCHAR(10)) ENGINE=InnoDB;
+SELECT id, RAISE_ERROR(1264, 'No rows') FROM t1;
+SELECT RAISE_ERROR(1264, 'No rows') FROM t1;
+INSERT INTO t1 VALUES (1, 10, 'one'), (2, 20, 'two');
+--error 1264
+SELECT id, RAISE_ERROR(1264, 'Row') FROM t1;
+SELECT id FROM t1 WHERE a > 100 OR RAISE_ERROR(1264, 'Not evaluated') AND 0;
+--error 1264
+SELECT id FROM t1 WHERE a = 10 OR RAISE_ERROR(1264, 'Evaluated');
+--error 1264
+SELECT id FROM t1 WHERE RAISE_ERROR(1264, 'In WHERE');
+SELECT id, IF(a > 100, RAISE_ERROR(1264, 'Not evaluated'), a) FROM t1;
+--error 1264
+SELECT id, IF(a > 15, RAISE_ERROR(1264, 'Row 2'), a) FROM t1;
+
+--echo #
+--echo # The error code
+--echo #
+
+--echo # The code must be from 1 to 65534
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(0, 'x');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(-1, 'x');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(65535, 'x');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(70000, 'x');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(18446744073709551615, 'x');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(NULL, 'x');
+
+--echo # The errors that a statement written to the binary log must not fail
+--echo # with are rejected (MDEV-43539): the primary writes the error code 0
+--echo # to the event for a kill, the replica does not execute an event with
+--echo # a network error or a timeout, and the replica retries an event with
+--echo # a lock wait timeout or a deadlock
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(1053, 'ER_SERVER_SHUTDOWN');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(1184, 'ER_NEW_ABORTING_CONNECTION');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(1317, 'ER_QUERY_INTERRUPTED');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(1927, 'ER_CONNECTION_KILLED');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(1158, 'ER_NET_READ_ERROR');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(1160, 'ER_NET_ERROR_ON_WRITE');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(1969, 'ER_STATEMENT_TIMEOUT');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(1205, 'ER_LOCK_WAIT_TIMEOUT');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(1213, 'ER_LOCK_DEADLOCK');
+--error ER_WRONG_ARGUMENTS
+SELECT RAISE_ERROR(1614, 'ER_XA_RBDEADLOCK');
+--echo # The errors in the list of the replica that are accepted as the same
+--echo # error on both sides, and the numbers next to the rejected ones, are not
+--echo # rejected
+--error ER_CHECKREAD
+SELECT RAISE_ERROR(1020, 'ER_CHECKREAD');
+--error ER_NET_READ_INTERRUPTED
+SELECT RAISE_ERROR(1159, 'ER_NET_READ_INTERRUPTED');
+--error ER_NET_WRITE_INTERRUPTED
+SELECT RAISE_ERROR(1161, 'ER_NET_WRITE_INTERRUPTED');
+--error ER_CONNECT_TO_FOREIGN_DATA_SOURCE
+SELECT RAISE_ERROR(1429, 'ER_CONNECT_TO_FOREIGN_DATA_SOURCE');
+--error 1052
+SELECT RAISE_ERROR(1052, 'Next to 1053');
+--error 1318
+SELECT RAISE_ERROR(1318, 'Next to 1317');
+
+--echo # The code must be an integer, of any size and signedness. Other types
+--echo # are not accepted, as a string as the first argument is reserved for
+--echo # the SQLSTATE form of the IBM DB2 style RAISE_ERROR(sqlstate, message)
+CREATE TABLE t_int (
+  c_tiny TINYINT, c_small SMALLINT, c_medium MEDIUMINT, c_int INT,
+  c_big BIGINT, c_utiny TINYINT UNSIGNED, c_ubig BIGINT UNSIGNED,
+  c_year YEAR, c_bool BOOLEAN
+);
+INSERT INTO t_int VALUES (100, 1264, 1264, 1264, 1264, 200, 1264, 1999, TRUE);
+--error 100
+SELECT RAISE_ERROR(c_tiny, 'TINYINT') FROM t_int;
+--error 1264
+SELECT RAISE_ERROR(c_small, 'SMALLINT') FROM t_int;
+--error 1264
+SELECT RAISE_ERROR(c_medium, 'MEDIUMINT') FROM t_int;
+--error 1264
+SELECT RAISE_ERROR(c_int, 'INT') FROM t_int;
+--error 1264
+SELECT RAISE_ERROR(c_big, 'BIGINT') FROM t_int;
+--error 200
+SELECT RAISE_ERROR(c_utiny, 'TINYINT UNSIGNED') FROM t_int;
+--error 1264
+SELECT RAISE_ERROR(c_ubig, 'BIGINT UNSIGNED') FROM t_int;
+--error 1999
+SELECT RAISE_ERROR(c_year, 'YEAR') FROM t_int;
+--error 1
+SELECT RAISE_ERROR(c_bool, 'BOOLEAN') FROM t_int;
+--error 1264
+SELECT RAISE_ERROR(CAST(1264 AS UNSIGNED), 'Unsigned');
+--error 1264
+SELECT RAISE_ERROR(CAST(1264 AS SIGNED), 'Signed');
+--error 1264
+SELECT RAISE_ERROR(a + 1254, 'Expression') FROM t1 WHERE id=1;
+SET @code= 1264;
+--error 1264
+SELECT RAISE_ERROR(@code, 'User variable');
+--error 1
+SELECT RAISE_ERROR(TRUE, 'Boolean');
+DROP TABLE t_int;
+
+--echo # Strings, DECIMAL, DOUBLE, hex, bit and temporal values are rejected
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR('1264', 'String');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR('22003', 'Looks like a SQLSTATE');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR('abc', 'Not a number');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(1264.7, 'Decimal');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(CAST(1264 AS DECIMAL(4,0)), 'Decimal without a scale');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(1264.2e0, 'Double');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(0x04F0, 'Hex');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(b'10011110000', 'Bit');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(DATE'2024-01-01', 'Date');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(TIME'10:20:30', 'Time');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(s, 'Column') FROM t1;
+SET @str= '1264', @dec= 1264.5, @dbl= 1264.5e0;
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(@str, 'User variable with a string');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(@dec, 'User variable with a decimal');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(@dbl, 'User variable with a double');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(JSON_VALUE('{"a": 1264}', '$.a'), 'JSON value');
+
+--echo # A row is not a code
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR((1264, 1), 'x');
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(1264, (1, 2));
+
+--echo #
+--echo # The message
+--echo #
+
+--echo # Numbers and temporal values are converted to a string
+--error 1264
+SELECT RAISE_ERROR(1264, 123);
+--error 1264
+SELECT RAISE_ERROR(1264, -123);
+--error 1264
+SELECT RAISE_ERROR(1264, 1.50);
+--error 1264
+SELECT RAISE_ERROR(1264, 1.5e0);
+--error 1264
+SELECT RAISE_ERROR(1264, 18446744073709551615);
+--error 1264
+SELECT RAISE_ERROR(1264, DATE'2024-01-02');
+--error 1264
+SELECT RAISE_ERROR(1264, TIME'10:20:30.5');
+--error 1264
+SELECT RAISE_ERROR(1264, TIMESTAMP'2024-01-02 10:20:30');
+--error 1264
+SELECT RAISE_ERROR(1264, b'101');
+--error 1264
+SELECT RAISE_ERROR(1264, TRUE);
+--error 1264
+SELECT RAISE_ERROR(1264, JSON_OBJECT('a', 1));
+--error 1264
+SELECT RAISE_ERROR(1264, CAST(1.5 AS DECIMAL(5,2)));
+
+--echo # Columns of various types
+CREATE TABLE t2 (
+  c_int INT, c_dec DECIMAL(5,2), c_dbl DOUBLE, c_date DATE, c_time TIME,
+  c_dt DATETIME, c_vc VARCHAR(20), c_text TEXT, c_blob BLOB,
+  c_enum ENUM('e1','e2'), c_set SET('s1','s2'), c_bit BIT(5), c_json JSON
+) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (7, 1.25, 2.5, '2024-01-02', '10:20:30',
+                       '2024-01-02 10:20:30', 'varchar', 'text', 'blob',
+                       'e2', 's1,s2', b'10101', '{"k": "v"}');
+--error 1264
+SELECT RAISE_ERROR(1264, c_int) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_dec) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_dbl) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_date) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_time) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_dt) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_vc) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_text) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_blob) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_enum) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_set) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_bit) FROM t2;
+--error 1264
+SELECT RAISE_ERROR(1264, c_json) FROM t2;
+DROP TABLE t2;
+
+--echo # An expression, a user variable and a subquery
+--error 1264
+SELECT RAISE_ERROR(1264, CONCAT('a', 'b', 1));
+SET @msg= 'User variable';
+--error 1264
+SELECT RAISE_ERROR(1264, @msg);
+--error 1264
+SELECT RAISE_ERROR(1264, (SELECT s FROM t1 WHERE id=2));
+
+--echo # A message longer than the maximum size of an error message is
+--echo # truncated
+DELIMITER $$;
+CREATE PROCEDURE p_long(len INT)
+BEGIN
+  DECLARE EXIT HANDLER FOR 1264
+  BEGIN
+    GET DIAGNOSTICS CONDITION 1 @msg= MESSAGE_TEXT;
+    SELECT LENGTH(@msg) AS message_length, LEFT(@msg, 3) AS message_start;
+  END;
+  SELECT RAISE_ERROR(1264, REPEAT('x', len));
+END;
+$$
+DELIMITER ;$$
+CALL p_long(10);
+CALL p_long(511);
+CALL p_long(512);
+CALL p_long(1000);
+DROP PROCEDURE p_long;
+
+--echo # Types that cannot be returned as a text
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(1264, POINT(1,1));
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+SELECT RAISE_ERROR(1264, VEC_FromText('[1,2]'));
+
+--echo #
+--echo # The result has the NULL data type, as the NULL literal has. It does
+--echo # not change the data type of an expression that contains it, except
+--echo # an unsigned integer in IFNULL, COALESCE, CASE and IF, which gets
+--echo # DECIMAL as with a NULL literal (MDEV-43644)
+--echo #
+
+--disable_view_protocol
+--enable_metadata
+SELECT RAISE_ERROR(1264, 'x') FROM t1 WHERE 0;
+SELECT NULL FROM t1 WHERE 0;
+--disable_metadata
+--enable_view_protocol
+CREATE TABLE t4 AS SELECT RAISE_ERROR(1264, 'x') AS c FROM t1 WHERE 0;
+SHOW CREATE TABLE t4;
+DROP TABLE t4;
+CREATE TABLE t4 AS SELECT
+  IF(a > 100, RAISE_ERROR(1264, 'x'), a) AS c_int,
+  IF(a > 100, RAISE_ERROR(1264, 'x'), 1.5) AS c_dec,
+  IF(a > 100, RAISE_ERROR(1264, 'x'), 1.5e0) AS c_dbl,
+  IF(a > 100, RAISE_ERROR(1264, 'x'), 'str') AS c_str,
+  IF(a > 100, RAISE_ERROR(1264, 'x'), DATE'2024-01-02') AS c_date,
+  CASE WHEN a > 100 THEN RAISE_ERROR(1264, 'x') ELSE a END AS c_case,
+  CASE WHEN a > 100 THEN RAISE_ERROR(1264, 'x') END AS c_case_only
+FROM t1;
+SHOW CREATE TABLE t4;
+SELECT * FROM t4;
+DROP TABLE t4;
+
+--echo # An expression that contains it, and nothing of another data type,
+--echo # has the NULL data type too, and it is evaluated when it is sent
+--error 1264
+SELECT CASE WHEN 1 THEN RAISE_ERROR(1264, 'CASE') END;
+--error 1264
+SELECT CASE WHEN a = 10 THEN RAISE_ERROR(1264, 'CASE') END FROM t1;
+SELECT CASE WHEN a = 99 THEN RAISE_ERROR(1264, 'CASE') END FROM t1;
+--error 1264
+SELECT IF(1, RAISE_ERROR(1264, 'IF'), NULL);
+--error 1264
+SELECT COALESCE(RAISE_ERROR(1264, 'COALESCE'), NULL);
+--error 1264
+SELECT IFNULL(RAISE_ERROR(1264, 'IFNULL'), NULL);
+--error 1264
+SELECT NULLIF(RAISE_ERROR(1264, 'NULLIF'), 1);
+--echo # A NULL literal is sent as before
+SELECT NULL, CASE WHEN 1 THEN NULL END, IF(1, NULL, NULL), COALESCE(NULL, NULL);
+UPDATE t1 SET a=a+1 WHERE id=99
+  RETURNING CASE WHEN a > 0 THEN RAISE_ERROR(1264, 'RETURNING') END;
+--error 1264
+UPDATE t1 SET a=a+1 WHERE id=1
+  RETURNING CASE WHEN a > 0 THEN RAISE_ERROR(1264, 'RETURNING') END;
+--error 1264
+DELETE FROM t1 WHERE id=1
+  RETURNING CASE WHEN 1 THEN RAISE_ERROR(1264, 'RETURNING') END;
+SELECT * FROM t1 ORDER BY id;
+
+--echo # The same data type as the NULL literal in CREATE .. SELECT
+--echo # and in a view
+--error 1264
+CREATE TABLE t4 AS SELECT NULL AS c1, RAISE_ERROR(1264, 'x') AS c2;
+--error ER_NO_SUCH_TABLE
+SHOW CREATE TABLE t4;
+CREATE TABLE t4 AS
+  SELECT NULL AS c1, RAISE_ERROR(1264, 'x') AS c2 FROM DUAL WHERE 0;
+SHOW CREATE TABLE t4;
+SELECT * FROM t4;
+DROP TABLE t4;
+CREATE TABLE t4 AS
+  SELECT NULL AS c1, CASE WHEN 0 THEN RAISE_ERROR(1264, 'x') END AS c2;
+SHOW CREATE TABLE t4;
+SELECT * FROM t4;
+DROP TABLE t4;
+CREATE TABLE t4 AS
+  SELECT NULL AS c1, IF(0, RAISE_ERROR(1264, 'x'), NULL) AS c2;
+SHOW CREATE TABLE t4;
+SELECT * FROM t4;
+DROP TABLE t4;
+CREATE VIEW v1 AS SELECT NULL AS c1, RAISE_ERROR(1264, 'x') AS c2;
+SHOW CREATE VIEW v1;
+--error 1264
+SELECT * FROM v1;
+DROP VIEW v1;
+
+--echo # It is evaluated in the places where a NULL data type is not
+--echo # evaluated by default
+--error 1264
+SELECT 1 IN (RAISE_ERROR(1264, 'IN list'), 2);
+--error 1264
+SELECT id FROM t1 WHERE a IN (1, RAISE_ERROR(1264, 'IN list'), 2);
+--error 1264
+SELECT RAISE_ERROR(1264, 'UNION') UNION SELECT 1;
+--error 1264
+SELECT 1 UNION SELECT RAISE_ERROR(1264, 'UNION');
+--error 1264
+SELECT (SELECT RAISE_ERROR(1264, 'Scalar subquery'));
+--error 1264
+SELECT id FROM t1 WHERE id IN (SELECT RAISE_ERROR(1264, 'IN') FROM t1);
+--error 1264
+SELECT id FROM t1 ORDER BY RAISE_ERROR(1264, 'ORDER BY');
+--error 1264
+SELECT id FROM t1 GROUP BY RAISE_ERROR(1264, 'GROUP BY');
+--error 1264
+SELECT DISTINCT RAISE_ERROR(1264, 'DISTINCT') FROM t1;
+--error 1264
+SELECT id FROM t1 GROUP BY id HAVING RAISE_ERROR(1264, 'HAVING');
+--error 1264
+CREATE TABLE t4 AS SELECT RAISE_ERROR(1264, 'CREATE .. SELECT') FROM t1;
+--error 1264
+INSERT INTO t1 SELECT 3, 3, RAISE_ERROR(1264, 'INSERT .. SELECT') FROM t1;
+--error 1264
+INSERT INTO t1 VALUES (3, 3, RAISE_ERROR(1264, 'INSERT .. VALUES'));
+--error 1264
+UPDATE t1 SET a= RAISE_ERROR(1264, 'UPDATE .. SET');
+SELECT * FROM t1 ORDER BY id;
+--echo # EXISTS does not evaluate the select list, as for any function
+SELECT EXISTS (SELECT RAISE_ERROR(1264, 'EXISTS') FROM t1);
+
+--echo #
+--echo # Aggregate and window functions. COUNT() tests its argument with
+--echo # is_null(), which evaluates the argument
+--echo #
+
+--error 1264
+SELECT COUNT(RAISE_ERROR(1264, 'COUNT')) FROM t1;
+SELECT COUNT(RAISE_ERROR(1264, 'COUNT')) FROM t1 WHERE 0;
+--error 1264
+SELECT COUNT(DISTINCT RAISE_ERROR(1264, 'COUNT DISTINCT')) FROM t1;
+--error 1264
+SELECT COUNT(DISTINCT a, RAISE_ERROR(1264, 'COUNT DISTINCT')) FROM t1;
+--error 1264
+SELECT COUNT(CASE WHEN a > 0 THEN RAISE_ERROR(1264, 'COUNT CASE') END) FROM t1;
+--error 1264
+SELECT COUNT(RAISE_ERROR(1264, 'COUNT OVER')) OVER () FROM t1;
+--error 1264
+SELECT a, COUNT(RAISE_ERROR(1264, 'COUNT GROUP BY')) FROM t1 GROUP BY a;
+--error 1264
+SELECT a FROM t1 GROUP BY a HAVING COUNT(RAISE_ERROR(1264, 'HAVING')) > 0;
+--error 1264
+SELECT SUM(RAISE_ERROR(1264, 'SUM')) FROM t1;
+--error 1264
+SELECT AVG(RAISE_ERROR(1264, 'AVG')) FROM t1;
+--error 1264
+SELECT MIN(RAISE_ERROR(1264, 'MIN')) FROM t1;
+--error 1264
+SELECT MAX(RAISE_ERROR(1264, 'MAX')) FROM t1;
+--error 1264
+SELECT GROUP_CONCAT(RAISE_ERROR(1264, 'GROUP_CONCAT')) FROM t1;
+--error 1264
+SELECT BIT_AND(RAISE_ERROR(1264, 'BIT_AND')) FROM t1;
+--error 1264
+SELECT STD(RAISE_ERROR(1264, 'STD')) FROM t1;
+--error 1264
+SELECT JSON_ARRAYAGG(RAISE_ERROR(1264, 'JSON_ARRAYAGG')) FROM t1;
+--error 1264
+SELECT SUM(a) OVER (ORDER BY RAISE_ERROR(1264, 'OVER ORDER BY')) FROM t1;
+
+--echo #
+--echo # Casts, and columns of the types with a native format. See also
+--echo # type_inet4, type_inet6 and type_uuid
+--echo #
+
+--error 1264
+SELECT CAST(RAISE_ERROR(1264, 'CAST') AS SIGNED);
+--error 1264
+SELECT CAST(RAISE_ERROR(1264, 'CAST') AS UNSIGNED);
+--error 1264
+SELECT CAST(RAISE_ERROR(1264, 'CAST') AS DECIMAL(5,2));
+--error 1264
+SELECT CAST(RAISE_ERROR(1264, 'CAST') AS DOUBLE);
+--error 1264
+SELECT CAST(RAISE_ERROR(1264, 'CAST') AS CHAR);
+--error 1264
+SELECT CAST(RAISE_ERROR(1264, 'CAST') AS BINARY);
+--error 1264
+SELECT CAST(RAISE_ERROR(1264, 'CAST') AS DATE);
+--error 1264
+SELECT CAST(RAISE_ERROR(1264, 'CAST') AS TIME);
+--error 1264
+SELECT CAST(RAISE_ERROR(1264, 'CAST') AS DATETIME);
+--error 1264
+SELECT TIMESTAMP(RAISE_ERROR(1264, 'TIMESTAMP()'));
+
+CREATE TABLE t5 (
+  id INT PRIMARY KEY, c_ts TIMESTAMP NULL, c_time TIME NULL,
+  c_dt DATETIME NULL, c_date DATE NULL, c_dec DECIMAL(5,2) NULL,
+  c_dbl DOUBLE NULL, c_vc VARCHAR(10)
+);
+SET time_zone='+00:00';
+INSERT INTO t5 VALUES (1, '2024-01-02 10:20:30', '10:20:30',
+                       '2024-01-02 10:20:30', '2024-01-02', 1.25, 2.5, 'x');
+--echo # Assignment to a column, the row is not changed
+--error 1264
+UPDATE t5 SET c_ts= RAISE_ERROR(1264, 'SET c_ts');
+--error 1264
+UPDATE t5 SET c_time= RAISE_ERROR(1264, 'SET c_time');
+--error 1264
+UPDATE t5 SET c_dt= RAISE_ERROR(1264, 'SET c_dt');
+--error 1264
+UPDATE t5 SET c_date= RAISE_ERROR(1264, 'SET c_date');
+--error 1264
+UPDATE t5 SET c_dec= RAISE_ERROR(1264, 'SET c_dec');
+--error 1264
+UPDATE t5 SET c_dbl= RAISE_ERROR(1264, 'SET c_dbl');
+--error 1264
+UPDATE t5 SET c_vc= RAISE_ERROR(1264, 'SET c_vc');
+--error 1264
+INSERT INTO t5 (id, c_ts) VALUES (2, RAISE_ERROR(1264, 'INSERT c_ts'));
+--error 1264
+INSERT INTO t5 (id, c_vc) VALUES (2, RAISE_ERROR(1264, 'INSERT c_vc'));
+SELECT * FROM t5;
+
+--echo # Comparison with a column, the column is not NULL
+--error 1264
+SELECT id FROM t5 WHERE c_ts = RAISE_ERROR(1264, 'c_ts');
+--error 1264
+SELECT id FROM t5 WHERE c_time = RAISE_ERROR(1264, 'c_time');
+--error 1264
+SELECT id FROM t5 WHERE c_dt = RAISE_ERROR(1264, 'c_dt');
+--error 1264
+SELECT id FROM t5 WHERE c_date = RAISE_ERROR(1264, 'c_date');
+--error 1264
+SELECT id FROM t5 WHERE c_dec = RAISE_ERROR(1264, 'c_dec');
+--error 1264
+SELECT id FROM t5 WHERE c_dbl = RAISE_ERROR(1264, 'c_dbl');
+--error 1264
+SELECT id FROM t5 WHERE c_vc = RAISE_ERROR(1264, 'c_vc');
+--error 1264
+SELECT id FROM t5 WHERE id = RAISE_ERROR(1264, 'id');
+DROP TABLE t5;
+
+--echo #
+--echo # The number of arguments
+--echo #
+
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT RAISE_ERROR();
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT RAISE_ERROR(1264);
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT RAISE_ERROR(1264, 'x', 'y');
+
+--echo #
+--echo # A prepared statement, and a stored routine
+--echo #
+
+PREPARE stmt FROM 'SELECT RAISE_ERROR(?, ?) FROM t1';
+SET @code= 1264, @msg= 'Prepared';
+--error 1264
+EXECUTE stmt USING @code, @msg;
+SET @code= 9999, @msg= 'Prepared again';
+--error 9999
+EXECUTE stmt USING @code, @msg;
+SET @code= 0;
+--error ER_WRONG_ARGUMENTS
+EXECUTE stmt USING @code, @msg;
+SET @code= NULL;
+--error ER_WRONG_ARGUMENTS
+EXECUTE stmt USING @code, @msg;
+--echo # The type of the value is checked when the statement is executed
+SET @code= '1264';
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+EXECUTE stmt USING @code, @msg;
+SET @code= 1264.5;
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+EXECUTE stmt USING @code, @msg;
+
+--echo # The message is converted from the type of the value
+SET @code= 1264;
+SET @msg= NULL;
+--error 1264
+EXECUTE stmt USING @code, @msg;
+SET @msg= '';
+--error 1264
+EXECUTE stmt USING @code, @msg;
+SET @msg= 123;
+--error 1264
+EXECUTE stmt USING @code, @msg;
+SET @msg= 1.5;
+--error 1264
+EXECUTE stmt USING @code, @msg;
+SET @msg= DATE'2024-01-02';
+--error 1264
+EXECUTE stmt USING @code, @msg;
+SET NAMES utf8mb4;
+SET @msg= _latin1 0xE9E8;
+--error 1264
+EXECUTE stmt USING @code, @msg;
+SET @msg= _utf8mb4 0xD0BFD180D0B8D0B2D0B5D182;
+--error 1264
+EXECUTE stmt USING @code, @msg;
+SET NAMES DEFAULT;
+DEALLOCATE PREPARE stmt;
+
+--echo # RAISE_ERROR() in the USING clause is evaluated, and not passed
+--echo # as NULL (MDEV-43634). A constant NULL is passed as before
+SET @z= 0;
+--error 1264
+EXECUTE IMMEDIATE 'SELECT ?' USING RAISE_ERROR(1264, 'x');
+PREPARE stmt FROM 'SELECT ?';
+--error 1264
+EXECUTE stmt USING RAISE_ERROR(1264, 'x');
+--error 1264
+EXECUTE stmt USING IF(1, RAISE_ERROR(1264, 'x'), NULL);
+--error 1264
+EXECUTE stmt USING RAISE_ERROR(1264, CONCAT(@z:=1,'x'));
+SELECT @z;
+EXECUTE stmt USING NULL;
+EXECUTE stmt USING IF(1, NULL, NULL);
+DEALLOCATE PREPARE stmt;
+
+--echo # The placeholders in UPDATE .. RETURNING .. INTO NULL, which is how
+--echo # the binary log has a failed statement of a stored routine
+PREPARE stmt FROM 'UPDATE t1 SET a=a+1 WHERE id=?
+                   RETURNING a, RAISE_ERROR(?, ?) INTO NULL';
+SET @id= 1, @code= 1264, @msg= 'Prepared UPDATE';
+--error 1264
+EXECUTE stmt USING @id, @code, @msg;
+SET @id= 2, @code= 9999, @msg= 'Prepared UPDATE again';
+--error 9999
+EXECUTE stmt USING @id, @code, @msg;
+--echo # No row: no error
+SET @id= 99;
+EXECUTE stmt USING @id, @code, @msg;
+SHOW WARNINGS;
+--echo # The error rolled back the changes
+SELECT * FROM t1 ORDER BY id;
+SET @id= 1, @code= 0;
+--error ER_WRONG_ARGUMENTS
+EXECUTE stmt USING @id, @code, @msg;
+SET @code= '1264';
+--error ER_ILLEGAL_PARAMETER_DATA_TYPE_FOR_OPERATION
+EXECUTE stmt USING @id, @code, @msg;
+DEALLOCATE PREPARE stmt;
+
+DELIMITER $$;
+CREATE PROCEDURE p1(code INT, msg VARCHAR(100))
+BEGIN
+  SELECT RAISE_ERROR(code, msg);
+END;
+$$
+CREATE FUNCTION f1(code INT) RETURNS INT
+BEGIN
+  RETURN RAISE_ERROR(code, 'From a function');
+END;
+$$
+DELIMITER ;$$
+--error 1264
+CALL p1(1264, 'From a procedure');
+--error 9999
+CALL p1(9999, 'From a procedure');
+--error ER_WRONG_ARGUMENTS
+CALL p1(0, 'From a procedure');
+--error 1264
+SELECT f1(1264);
+--echo # A handler catches the error
+DELIMITER $$;
+CREATE PROCEDURE p2()
+BEGIN
+  DECLARE EXIT HANDLER FOR 9999 SELECT 'Caught 9999' AS msg;
+  DECLARE EXIT HANDLER FOR SQLSTATE '22003' SELECT 'Caught 22003' AS msg;
+  SELECT RAISE_ERROR(1264, 'x');
+END;
+$$
+CREATE PROCEDURE p3()
+BEGIN
+  DECLARE EXIT HANDLER FOR 9999 SELECT 'Caught 9999' AS msg;
+  SELECT RAISE_ERROR(9999, 'x');
+END;
+$$
+DELIMITER ;$$
+CALL p2();
+CALL p3();
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+DROP PROCEDURE p3;
+DROP FUNCTION f1;
+
+--echo #
+--echo # A view, and a virtual column
+--echo #
+
+CREATE VIEW v1 AS SELECT id, RAISE_ERROR(1264, 'View') AS e FROM t1;
+--error 1264
+SELECT * FROM v1;
+SELECT id FROM v1 WHERE id < 0;
+DROP VIEW v1;
+--error ER_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED
+CREATE TABLE t3 (a INT, b INT AS (RAISE_ERROR(1264, 'x')) VIRTUAL);
+--error ER_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED
+CREATE TABLE t3 (a INT, b INT AS (RAISE_ERROR(1264, 'x')) PERSISTENT);
+--error ER_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED
+CREATE TABLE t3 (a INT, b INT DEFAULT (RAISE_ERROR(1264, 'x')));
+--error ER_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED
+CREATE TABLE t3 (a INT, b INT, CHECK (RAISE_ERROR(1264, 'x') > 0));
+--error ER_GENERATED_COLUMN_FUNCTION_IS_NOT_ALLOWED
+CREATE TABLE t3 (a INT, b INT CHECK (RAISE_ERROR(1264, 'x') > 0));
+
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-43635 Assertion failure in my_message_sql on RAISE_ERROR() with
+--echo # a message ending in a newline
+--echo #
+
+--error ER_WARN_DATA_OUT_OF_RANGE
+SELECT RAISE_ERROR(1264, 'x\n');
+--error ER_WARN_DATA_OUT_OF_RANGE
+SELECT RAISE_ERROR(1264, 'x\n\n');
+--error ER_WARN_DATA_OUT_OF_RANGE
+SELECT RAISE_ERROR(1264, '\n');
+
+--echo # The newline is kept in the message, as in SIGNAL
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE CONTINUE HANDLER FOR 1264
+  BEGIN
+    GET DIAGNOSTICS CONDITION 1 @msg= MESSAGE_TEXT;
+    SELECT HEX(@msg) AS msg_hex;
+  END;
+  SELECT RAISE_ERROR(1264, 'x\n');
+END;
+$$
+DELIMITER ;$$
+
+--echo # Long messages are truncated, also when a newline is at the limit
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE CONTINUE HANDLER FOR 1264
+  BEGIN
+    GET DIAGNOSTICS CONDITION 1 @msg= MESSAGE_TEXT;
+    SELECT LENGTH(@msg) AS len, HEX(RIGHT(@msg, 1)) AS last_byte;
+  END;
+  SELECT RAISE_ERROR(1264, REPEAT('x', 600));
+  SELECT RAISE_ERROR(1264, CONCAT(REPEAT('x', 510), '\n'));
+  SELECT RAISE_ERROR(1264, CONCAT(REPEAT('x', 511), '\n'));
+END;
+$$
+DELIMITER ;$$
+
+--echo # End of 13.3 tests

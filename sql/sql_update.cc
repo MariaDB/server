@@ -39,6 +39,7 @@
 #include "records.h"                            // init_read_record,
                                                 // end_read_record
 #include "filesort.h"                           // filesort
+#include "sp_rcontext.h"                        // sp_rcontext
 #include "sql_derived.h" // mysql_derived_prepare,
                          // mysql_handle_derived,
                          // mysql_derived_filling
@@ -60,7 +61,12 @@
    compare_record(TABLE*).
  */
 bool records_are_comparable(const TABLE *table) {
-  return !table->versioned() &&
+  /*
+    A versioned table is comparable if the statement does not write
+    the versioning columns, i.e. it updates only WITHOUT SYSTEM VERSIONING
+    columns (see TABLE::vers_check_update()).
+  */
+  return !table->versioned_write() &&
           (((table->file->ha_table_flags() & HA_PARTIAL_COLUMN_READ) == 0) ||
            bitmap_is_subset(table->write_set, table->read_set));
 }
@@ -77,6 +83,18 @@ bool records_are_comparable(const TABLE *table) {
 bool compare_record(const TABLE *table)
 {
   DBUG_ASSERT(records_are_comparable(table));
+  return table->compare_record_fields();
+}
+
+
+/**
+  The comparison of compare_record(), without the check that the table
+  records are comparable: see also TABLE::vers_record_is_changed().
+*/
+
+bool TABLE::compare_record_fields() const
+{
+  const TABLE *table= this;
 
   if (table->file->ha_table_flags() & HA_PARTIAL_COLUMN_READ ||
       table->s->has_update_default_function)
@@ -96,10 +114,20 @@ bool compare_record(const TABLE *table)
         if (field->real_maybe_null())
         {
           uchar null_byte_index= (uchar)(field->null_ptr - table->record[0]);
-          
-          if (((table->record[0][null_byte_index]) & field->null_bit) !=
-              ((table->record[1][null_byte_index]) & field->null_bit))
+          uchar null_in_new= (table->record[0][null_byte_index]) &
+                             field->null_bit;
+          uchar null_in_old= (table->record[1][null_byte_index]) &
+                             field->null_bit;
+          if (null_in_new != null_in_old)
             return TRUE;
+          /*
+            The data of a NULL field is not significant: the engine can fill
+            it from the default record, and an assignment can leave it
+            zeroed (MDEV-39563, UPDATE..RETURNING..INTO decides if a row is
+            changed using this function).
+          */
+          if (null_in_new)
+            continue;
         }
         if (field->cmp_binary_offset(table->s->rec_buff_length))
           return TRUE;
@@ -114,7 +142,7 @@ bool compare_record(const TABLE *table)
      field-by-field comparison done above.
   */ 
   if (table->s->can_cmp_whole_record)
-    return cmp_record(table,record[1]);
+    return table->cmp_record_ignoring_null_data();
   /* Compare null bits */
   if (memcmp(table->null_flags,
 	     table->null_flags+table->s->rec_buff_length,
@@ -344,6 +372,80 @@ int cut_fields_for_portion_of_time(THD *thd, TABLE *table,
 }
 
 /**
+  @brief  Append the error of a failed INTO assignment to the logged text
+
+  A statement of a stored routine is written to the binary log with
+  INTO NULL instead of the INTO clause, or with the INTO targets replaced
+  one by one, see Returning_into. If the assignment to a target failed on
+  the master (e.g. 300 for a TINYINT variable), the slave cannot fail the
+  same way, as it has no targets. RAISE_ERROR(N, ...) is added as the last
+  item of the RETURNING list, so the slave raises the same error for the
+  first row, after all the items are evaluated.
+  The text after the offset is copied as it is, whether INTO NULL or the
+  INTO targets replaced one by one is there (MDEV-43638).
+  If the targets are replaced one by one and there are two or more of them,
+  the list of NULL has a NULL for every column, so one more NULL is added
+  after the last one for the column of RAISE_ERROR().
+
+  @param into_offset      the offset of INTO in the text, which is remembered
+                          when the text is rewritten
+                          (sp_rcontext::returning_into_log.into_offset)
+  @param list_end_offset  the offset of the end of the list of NULL, or 0 if
+                          a NULL is not added
+                          (sp_rcontext::returning_into_log.list_end_offset)
+
+  @returns true on error, or if there is no INTO at the offset, or no NULL
+           before the end of the list
+*/
+
+static bool append_replay_error(String *dst, const char *query, size_t length,
+                                size_t into_offset, size_t list_end_offset,
+                                uint errnum)
+{
+  static const LEX_CSTRING into= "INTO"_LEX_CSTRING;
+  static const LEX_CSTRING null= "NULL"_LEX_CSTRING;
+  static const LEX_CSTRING message_and_blank=
+    ", 'Error replayed from the binary log') "_LEX_CSTRING;
+  /* The offset is 0 if the text is not rewritten */
+  if (!into_offset || into_offset + into.length > length ||
+      my_strnncoll(&my_charset_latin1,
+                   (const uchar*) query + into_offset, into.length,
+                   (const uchar*) into.str, into.length))
+    return true;
+  if (list_end_offset &&
+      (list_end_offset < into_offset + into.length + null.length ||
+       list_end_offset > length ||
+       my_strnncoll(&my_charset_latin1,
+                    (const uchar*) query + list_end_offset - null.length,
+                    null.length, (const uchar*) null.str, null.length)))
+    return true;
+  /* The text before INTO ends with the RETURNING list */
+  size_t before= into_offset;
+  /*
+    Remove the one blank that separates INTO from the RETURNING list, to
+    get "a, RAISE_ERROR(..)" for "a INTO v", and keep the rest of the text
+    as it was written. Not a new line, as it can end a comment (-- or #)
+    that is the last in the RETURNING list. Not my_isspace(), as 0xA0 is
+    a space in latin1, but it can be the last byte of a multi-byte
+    character of the client character set (MDEV-43633). A space or a tab
+    is never a part of a multi-byte character.
+  */
+  if (before && (query[before - 1] == ' ' || query[before - 1] == '\t'))
+    before--;
+  if (dst->append(query, before) ||
+      dst->append(", RAISE_ERROR("_LEX_CSTRING) ||
+      dst->append_ulonglong(errnum) ||
+      dst->append(message_and_blank))
+    return true;
+  if (!list_end_offset)
+    return dst->append(query + into_offset, length - into_offset);
+  return dst->append(query + into_offset, list_end_offset - into_offset) ||
+         dst->append(", NULL"_LEX_CSTRING) ||
+         dst->append(query + list_end_offset, length - list_end_offset);
+}
+
+
+/**
   @brief Special handling of single-table updates after prepare phase
 
   @param thd  global context the processed statement
@@ -425,6 +527,12 @@ bool Sql_cmd_update::update_single_table(THD *thd)
     DBUG_RETURN(1);
   }
   
+  /*
+    UPDATE IGNORE..RETURNING..INTO is rejected in
+    Sql_cmd_update::set_returning_into_result(), when it is parsed.
+  */
+  DBUG_ASSERT(!(ignore && with_returning_into()));
+
   table->opt_range_keys.clear_all();
 
   query_plan.select_lex= thd->lex->first_select_lex();
@@ -512,8 +620,7 @@ bool Sql_cmd_update::update_single_table(THD *thd)
       thd->lex->current_select->first_cond_optimization= 0;
     }
 
-    my_ok(thd);				// No matching records
-    DBUG_RETURN(0);
+    DBUG_RETURN(send_ok_no_matching_records(thd));
   }
 #endif
   /* Update the table->file->stats.records number */
@@ -556,8 +663,7 @@ bool Sql_cmd_update::update_single_table(THD *thd)
       thd->lex->current_select->first_cond_optimization= 0;
     }
 
-    my_ok(thd);				// No matching records
-    DBUG_RETURN(0);
+    DBUG_RETURN(send_ok_no_matching_records(thd));
   }
 
   /* If running in safe sql mode, don't allow updates without keys */
@@ -582,6 +688,21 @@ bool Sql_cmd_update::update_single_table(THD *thd)
   else
   {
     table->mark_columns_needed_for_update();
+  }
+
+  /*
+    RETURNING..INTO raises ER_TOO_MANY_ROWS before ha_update_row(), so an
+    unchanged row must be told from a changed one by compare_record().
+    Make the engine read all updated columns (MDEV-42212).
+    This is done here, before any scan is initialized (init_read_record(),
+    filesort), because an engine can choose the columns to read when
+    a scan is started.
+  */
+  if (with_returning_into() &&
+      (table->file->ha_table_flags() & HA_PARTIAL_COLUMN_READ))
+  {
+    bitmap_union(table->read_set, table->write_set);
+    table->file->column_bitmaps_signal(true);
   }
 
   table->update_const_key_parts(conds);
@@ -1001,6 +1122,11 @@ update_begin:
 
   while (!(error=info.read_record()) && !thd->killed)
   {
+    /*
+      No initializer: the goto above jumps into this block.
+      It is set for every row below.
+    */
+    bool send_returning_row;
     explain->tracker.on_record_read();
     thd->inc_examined_row_count();
     if (!select || select->skip_record(thd) > 0)
@@ -1015,6 +1141,7 @@ update_begin:
         cut_fields_for_portion_of_time(thd, table,
                                        table_list->period_conditions);
 
+      send_returning_row= false;
       trg_skip_row= false;
       if (fill_record_n_invoke_before_triggers(thd, table, *fields, *values, 0,
                                                TRG_EVENT_UPDATE,
@@ -1031,7 +1158,37 @@ update_begin:
       found++;
 
       record_was_same= false;
-      need_update= !can_compare_record || compare_record(table);
+      if (can_compare_record)
+      {
+        /*
+          The records are comparable: skip a row that has not changed.
+          Only columns that are not versioned are updated here (or all
+          columns, if the table is not versioned at all).
+        */
+        need_update= compare_record(table);
+      }
+      else if (with_returning_into() &&
+               table->versioned_write(VERS_TIMESTAMP))
+      {
+        /*
+          The statement updates versioned columns, so the usual comparison
+          does not work. But ER_TOO_MANY_ROWS is raised before
+          ha_update_row(), and the engine can find a row to be the same
+          only after that (same ROW_START and values). Find it here, or
+          the row is counted as changed (MDEV-43653).
+        */
+        need_update= table->vers_record_is_changed();
+      }
+      else
+      {
+        /*
+          The records cannot be compared (the statement updates versioned
+          columns, or the engine has not read all the updated columns).
+          Assume that the row changed: ha_update_row() returns
+          HA_ERR_RECORD_IS_THE_SAME if it did not.
+        */
+        need_update= true;
+      }
 
       if (need_update)
       {
@@ -1050,6 +1207,17 @@ update_begin:
             error= 1;
             break;
           }
+        }
+        if (updated == 1 && with_returning_into())
+        {
+          /*
+            RETURNING..INTO accepts only one row.
+            A second changed row has been found.
+            Raise the error and break without updating the second record.
+          */
+          error= 1;
+          my_error(ER_TOO_MANY_ROWS, MYF(0));
+          break;
         }
         if (will_batch)
         {
@@ -1093,12 +1261,12 @@ update_begin:
                                             table->record[0]);
         }
 
-        if (likely(!error) && thd->lex->has_returning() &&
-            returning_result->send_data(thd->lex->returning()->returning_list) < 0)
-        {
-          error= 1;
-          break;
-        }
+        /*
+          The RETURNING row is sent below, after the row change is
+          completely processed (the counters, the history row, the
+          FOR PORTION OF remainders and the AFTER triggers), see MDEV-42715.
+        */
+        send_returning_row= likely(!error) && thd->lex->has_returning();
 
         record_was_same= error == HA_ERR_RECORD_IS_THE_SAME;
         if (unlikely(record_was_same))
@@ -1168,6 +1336,30 @@ error:
         error= 1;
 
         break;
+      }
+
+      /*
+        send_data() returns 0 on success, 1 on error (e.g. a failed
+        assignment to an INTO target, or an error in the RETURNING list),
+        and -1 if the row is ignored. On error the row is already updated,
+        and the history row, the remainders and the triggers are done.
+      */
+      if (send_returning_row)
+      {
+        /*
+          ROWNUM() reads updated_or_same, which is already incremented
+          for this row. Make it return the same number as it returns
+          when evaluated before the row change (see MDEV-42795).
+        */
+        updated_or_same--;
+        int send_res= returning_result->send_data(
+                        thd->lex->returning()->returning_list);
+        updated_or_same++;
+        if (send_res != 0)
+        {
+          error= 1;
+          break;
+        }
       }
 
       if (!--limit && using_limit)
@@ -1322,11 +1514,48 @@ update_end:
       else
         errcode= query_error_code(thd, killed_status == NOT_KILLED);
 
-      StatementBinlog stmt_binlog(thd, table->versioned(VERS_TRX_ID) ||
-                                       thd->binlog_need_stmt_format(transactional_table));
+      bool stmt_format= table->versioned(VERS_TRX_ID) ||
+                        thd->binlog_need_stmt_format(transactional_table);
+      StatementBinlog stmt_binlog(thd, stmt_format);
+      String replay_query;
+      const char *log_query= thd->query();
+      size_t log_query_length= thd->query_length();
+      /* A failed assignment to an INTO target is an error of the statement */
+      const uint assign_errno= with_returning_into() ?
+        m_returning_into.result()->m_failed_assign_errno : 0;
+      DBUG_ASSERT(!assign_errno || error > 0);
+      /*
+        An error that the replica handles by itself (a kill, a network error,
+        a timeout, a lock wait timeout or a deadlock) is not replayed:
+        RAISE_ERROR() does not accept it, and the event has its error code
+        (MDEV-43538).
+      */
+      /*
+        If the INTO targets are replaced with NULL one by one, and there are
+        two or more of them, a NULL is added for the column of RAISE_ERROR()
+      */
+      /* The offsets are set only if the text is rewritten, in a routine */
+      const Returning_into_log_offsets no_offsets;
+      const Returning_into_log_offsets &offsets=
+        thd->spcont ? thd->spcont->returning_into_log : no_offsets;
+      const size_t list_end_offset=
+        m_returning_into.null_per_target() &&
+        m_returning_into.result()->var_list.elements >= 2 ?
+        offsets.list_end_offset : 0;
+      if (assign_errno &&
+          Sql_state_errno::is_valid_binlog_user_errno(assign_errno) &&
+          !append_replay_error(&replay_query, log_query, log_query_length,
+                               offsets.into_offset,
+                               list_end_offset,
+                               assign_errno))
+      {
+        log_query= replay_query.ptr();
+        log_query_length= replay_query.length();
+      }
       if (thd->binlog_query(THD::ROW_QUERY_TYPE,
-                            thd->query(), thd->query_length(),
-                            transactional_table, FALSE, FALSE, errcode) > 0)
+                            log_query, log_query_length,
+                            transactional_table, false, false,
+                            errcode) > 0)
       {
         error=1;				// Rollback update
       }
@@ -1355,6 +1584,19 @@ update_end:
   if (likely(error < 0))
   {
     char buff[MYSQL_ERRMSG_SIZE];
+    bool returning_eof_error= false;
+    if (thd->lex->has_returning())
+    {
+      /*
+        With no rows to process, RETURNING..INTO raises a warning
+        (and not an error), even in the strict mode. It is raised
+        before the info message is built, to be counted in it.
+        For RETURNING without INTO, send_eof() ends the result set.
+        For RETURNING..INTO it does not send OK, it is sent below.
+      */
+      thd->abort_on_warning= 0;
+      returning_eof_error= returning_result->send_eof();
+    }
     if (!table->versioned(VERS_TIMESTAMP) && !table_list->has_period())
       my_snprintf(buff, sizeof(buff), ER_THD(thd, ER_UPDATE_INFO), (ulong) found,
                   (ulong) updated,
@@ -1368,9 +1610,16 @@ update_end:
             id,
             (thd->client_capabilities & CLIENT_FOUND_ROWS) ? found : updated);
 
-    if (thd->lex->has_returning())
-      returning_result->send_eof();
-    else
+    /*
+      The plain RETURNING has sent its result set. OK is sent for UPDATE
+      without RETURNING, and for RETURNING..INTO, unless send_eof() failed.
+      send_eof() fails only if an error is already set (or, for the plain
+      RETURNING, if a wsrep transaction is being aborted). No error is
+      expected here, as the warning of RETURNING..INTO is not an error,
+      so this check only guards against sending OK on top of an error.
+    */
+    if ((!thd->lex->has_returning() || with_returning_into()) &&
+        !returning_eof_error)
       my_ok(thd, (thd->client_capabilities & CLIENT_FOUND_ROWS) ?
                   found : updated, id, buff);
 
@@ -1432,6 +1681,28 @@ produce_explain_and_leave:
   delete select;
   free_underlaid_joins(thd, select_lex);
   DBUG_RETURN((thd->is_error()) ? 1 : 0);
+}
+
+
+bool Sql_cmd_update::send_ok_no_matching_records(THD *thd)
+{
+  if (with_returning_into())
+  {
+    /*
+      UPDATE..RETURNING..INTO with no rows to process: the INTO targets
+      are not changed. send_eof() raises a warning ("No data").
+      The warning must not be an error, even in the strict mode, so do not
+      depend on the caller having reset abort_on_warning.
+      The OK packet sent below has no "Rows matched" info, as for a plain
+      UPDATE with no records to read.
+    */
+    thd->abort_on_warning= 0;
+    // send_eof() fails only if an error is already set: do not send OK then
+    if (returning_result->send_eof())
+      return true;
+  }
+  my_ok(thd);
+  return false;
 }
 
 
@@ -3110,6 +3381,64 @@ bool multi_update::send_eof()
 
 
 /**
+  @brief    Set the RETURNING..INTO target list
+  @returns  true on error, false on success
+*/
+bool Sql_cmd_update::set_returning_into_result(select_dumpvar *res)
+{
+  /*
+    Due to the implementation, OLD_VALUE() in the RETURNING list would
+    return the new value into the INTO target (not the old value), because
+    the old value is read only when the row is sent to the client.
+    Disallow it.
+  */
+  if (m_with_old_value_items)
+  {
+    my_error(ER_WRONG_USAGE, MYF(0), "OLD_VALUE(..)", "RETURNING..INTO");
+    return true;
+  }
+  if (lex->ignore)
+  {
+    /*
+      A row rejected by the engine is ignored, so it is not known before
+      ha_update_row() if the row is a second changed row. It is rejected
+      when the statement is parsed, and not after the table is opened,
+      which can create an AUTO partition that is not written to the binary
+      log if the statement then fails.
+    */
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "UPDATE IGNORE..RETURNING..INTO");
+    return true;
+  }
+  m_returning_into.set_result(res);
+  /*
+    The OK packet is sent by this class, as for a plain UPDATE (with
+    the "Rows matched" info, except when there are no records to read).
+    select_dumpvar::send_eof() only raises the warning if there was no data.
+  */
+  res->disable_my_ok_calls();
+  return false;
+}
+
+
+/**
+  @brief Check if this UPDATE statement returns a result set
+*/
+bool Sql_cmd_update::returns_result_set() const
+{
+  DBUG_ASSERT(lex->m_sql_cmd == this);
+  if (lex->describe || lex->analyze_stmt)
+    return true; // E.g. EXPLAIN UPDATE t1 SET a=a+1;
+
+  if (!lex->has_returning())
+    return false; // e.g. UPDATE t1 SET a=a+1;
+
+  if (with_returning_into())
+    return false; // e.g. UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+
+  return true; // e.g. UPDATE t1 SET a=a+1 RETURNING a;
+}
+
+/**
   @brief Check whether conversion to multi-table update is prohibited
 
   @param thd  global context the processed statement
@@ -3217,8 +3546,39 @@ bool Sql_cmd_update::prepare_inner(THD *thd)
       }
       if (!table_list->is_multitable() &&
           !processing_as_multitable_update_prohibited(thd))
+      {
+        /*
+          The statement would be converted to a multi-table UPDATE,
+          which does not support RETURNING..INTO. The reason is that
+          the updated table is also used as a source of data. Raise the
+          error of a plain UPDATE in such a case, as it names the cause.
+          The other conversions are rejected as "not supported yet"
+          in execute_inner().
+        */
+        if (with_returning_into())
+        {
+          DBUG_ASSERT(update_source_table);
+          update_non_unique_table_error(table_list, "UPDATE",
+                                        update_source_table);
+          DBUG_RETURN(true);
+        }
         multitable= true;
+      }
     }
+  }
+
+  if (!multitable && with_returning_into() &&
+      !processing_as_multitable_update_prohibited(thd) &&
+      m_returning_into.where_may_make_multitable(thd))
+  {
+    /*
+      A subquery can be converted to a semi-join, which makes the statement
+      a multi-table UPDATE. It is rejected as soon as it is found, and
+      before an AUTO or INTERVAL partition is created, as it is
+      in Returning_into::check_before_partition_creation().
+    */
+    Returning_into::raise_multitable_not_supported();
+    DBUG_RETURN(TRUE);
   }
 
   if(!multitable)
@@ -3360,26 +3720,72 @@ bool Sql_cmd_update::execute_inner(THD *thd)
   {
     if (lex->has_returning())
     {
-      /* This is UPDATE ... RETURNING.  It will return output to the client */
+      /*
+        This is UPDATE ... RETURNING. Without INTO it returns the output
+        to the client, with INTO it assigns the INTO targets.
+      */
       if (thd->lex->analyze_stmt)
       {
+        /*
+          Queries with INTO clause like:
+            ANALYZE UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+          are rejected earlier, in LEX::set_returning_into_result().
+        */
+        DBUG_ASSERT(!with_returning_into());
         if (!(returning_result= new (thd->mem_root) select_send_analyze(thd)))
         {
           return true;
         }
         save_protocol= thd->protocol;
         thd->protocol= new Protocol_discard(thd);
+        // select_send_analyze::prepare() cannot fail
+        (void) returning_result->prepare(thd->lex->returning()->returning_list,
+                                         NULL);
       }
       else
       {
-        if (!(returning_result= new
-                        (thd->mem_root) select_send(thd)))
+        if (!with_returning_into())
         {
-          return true;
+          // UPDATE t1 SET a=a+1 RETURNING a;
+          if (!(returning_result= new (thd->mem_root) select_send(thd)))
+            return true;
+          // select_send::prepare() cannot fail
+          (void) returning_result->prepare(
+                                         thd->lex->returning()->returning_list,
+                                         NULL);
+        }
+        else
+        {
+          // UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+          // UPDATE t1 SET a=a+1 RETURNING a INTO spvar;
+          DBUG_ASSERT(!lex->describe); // EXPLAIN - rejected earlier
+          returning_result= m_returning_into.result();
+          /*
+            A statement like:
+              UPDATE t1 SET a=a+1 RETURNING a INTO spvar; -- notice SP variable
+            is written to the binary log with INTO NULL instead of
+            'INTO spvar', as a slave has no such variable, see
+            Returning_into. A user variable (@a) is written as is.
+          */
+          /*
+            The below call can fail e.g. in case of a mismatch between the
+            number of columns (i.e. N!=M) in:
+              UPDATE..RETURNING <N expressions> INTO <M targets>
+          */
+          if (returning_result->prepare(thd->lex->returning()->returning_list,
+                                        NULL))
+            return true;
         }
       }
-      if (thd->lex->has_returning())
-        (void) returning_result->prepare(thd->lex->returning()->returning_list, NULL);
+    }
+  }
+  else
+  {
+    // RETURNING INTO is not supported for multi-table UPDATEs
+    if (with_returning_into())
+    {
+      Returning_into::raise_multitable_not_supported();
+      return true;
     }
   }
 
@@ -3413,6 +3819,12 @@ bool Sql_cmd_update::execute_inner(THD *thd)
       res= thd->lex->explain->send_explain(thd, extended);
     }
   }
+
+  /*
+    returning_result is valid only during an execution: it can point to
+    a select_send or select_send_analyze instance created above.
+  */
+  returning_result= nullptr;
 
   if (result)
   {

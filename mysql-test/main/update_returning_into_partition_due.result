@@ -1,0 +1,36 @@
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# The number of the INTO targets is checked when an AUTO partition is
+# due, before it is created, but only for the updated table:
+# - a table of a trigger of the updated table that has a partition due
+# - a qualified wildcard of another table (the statement fails on its
+#   name, as UPDATE..RETURNING without INTO does)
+#
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t1 (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO t1 VALUES ('1999-12-30', 1);
+CREATE TABLE t2 (a INT) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1);
+CREATE TRIGGER trg AFTER UPDATE ON t2 FOR EACH ROW UPDATE t1 SET a=a+1;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE t2 SET a=a+1 RETURNING a INTO @x;
+SELECT @x;
+@x
+2
+SELECT * FROM t1;
+c	a
+1999-12-30	2
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t1';
+COUNT(*)
+6
+UPDATE t1 SET a=a+1 RETURNING nosuch.* INTO @x;
+ERROR 42S02: Unknown table 'test.nosuch'
+UPDATE t1 SET a=a+1 RETURNING test.nosuch.* INTO @x;
+ERROR 42S02: Unknown table 'test.nosuch'
+SET timestamp= DEFAULT;
+DROP TRIGGER trg;
+DROP TABLE t1, t2;
+# End of 13.3 tests

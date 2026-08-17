@@ -1,0 +1,86 @@
+--source include/have_partition.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # RETURNING..INTO in a trigger of an AUTO partitioned table, and in
+--echo # a function of a view which a statement opens after the table,
+--echo # binlog_format=STATEMENT. The statement is written to the binary log,
+--echo # and the slave creates the partitions.
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log");
+
+--echo #
+--echo # A trigger of the AUTO partitioned table
+--echo #
+
+CREATE TABLE t2 (b INT) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1);
+
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t VALUES (1);
+UPDATE t SET a=a+1;
+UPDATE t SET a=a+1;
+DELIMITER $$;
+CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW
+BEGIN
+  DECLARE v INT;
+  UPDATE t2 SET b=b+1 RETURNING b INTO v;
+END$$
+DELIMITER ;$$
+--let $q= SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t'
+--let $label= partitions before
+--source include/rpl_compare_query.inc
+UPDATE t SET a=a+1;
+--let $label= partitions after
+--source include/rpl_compare_query.inc
+--let $q= SELECT b FROM t2
+--let $label= t2.b
+--source include/rpl_compare_query.inc
+DROP TRIGGER tr;
+DROP TABLE t, t2;
+
+--echo #
+--echo # A function of a view, which is opened after the AUTO table
+--echo #
+
+CREATE TABLE t2 (b INT) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1);
+CREATE TABLE t3 (c INT) ENGINE=InnoDB;
+INSERT INTO t3 VALUES (1);
+
+DELIMITER $$;
+CREATE FUNCTION f() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE t2 SET b=b+1 RETURNING b INTO v;
+  RETURN v;
+END$$
+DELIMITER ;$$
+CREATE VIEW vf AS SELECT c, f() AS x FROM t3;
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t VALUES (1);
+UPDATE t SET a=a+1;
+UPDATE t SET a=a+1;
+--let $q= SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t'
+--let $label= partitions before
+--source include/rpl_compare_query.inc
+UPDATE t SET a=a+1 WHERE EXISTS (SELECT 1 FROM vf);
+--let $label= partitions after
+--source include/rpl_compare_query.inc
+--let $q= SELECT b FROM t2
+--let $label= t2.b
+--source include/rpl_compare_query.inc
+DROP TABLE t, t2, t3;
+DROP VIEW vf;
+DROP FUNCTION f;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

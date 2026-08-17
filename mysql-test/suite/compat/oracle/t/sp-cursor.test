@@ -1212,3 +1212,27 @@ SELECT pkg.f1() FROM DUAL;
 DROP PACKAGE pkg;
 
 --echo # End of 11.4 tests
+
+--echo #
+--echo # MDEV-43634 RAISE_ERROR() in the USING clause of OPEN .. FOR
+--echo #
+--echo # RAISE_ERROR() has the NULL data type. It is evaluated, and not
+--echo # passed as NULL to the cursor.
+--echo #
+
+DELIMITER $$;
+CREATE PROCEDURE p1() AS
+  cur SYS_REFCURSOR;
+  v INT;
+BEGIN
+  OPEN cur FOR 'SELECT ? FROM dual' USING RAISE_ERROR(1264, 'x');
+  FETCH cur INTO v;
+  SELECT 'after OPEN', v;
+END;
+$$
+DELIMITER ;$$
+--error 1264
+CALL p1;
+DROP PROCEDURE p1;
+
+--echo # End of 13.3 tests

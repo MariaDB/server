@@ -335,3 +335,14 @@ CREATE DATABASE db1 CHARACTER SET latin1 COLLATE binary;
 --echo #
 --echo # End of 10.11 tests
 --echo #
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # The message of RAISE_ERROR() in binary
+--echo #
+
+--error 1264
+SELECT RAISE_ERROR(1264, _binary 0x4100FF);
+
+--echo # End of 13.3 tests

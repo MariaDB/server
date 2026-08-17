@@ -27,6 +27,15 @@
 #include <mysqld_error.h>  /* ER_STMT_NOT_ALLOWED_IN_SF_OR_TRG */
 
 /*
+  The parser accepts any error code (desired)
+  The runtime internally supports any error code (desired)
+  The client server protocol is limited to 16 bits error codes (restriction),
+  and the value of 65535 is reserved for progress reporting.
+  Enforcing the 65534 limit in the runtime until the protocol can change.
+*/
+#define MAX_MYSQL_ERRNO 65534
+
+/*
   Raise ER_STMT_NOT_ALLOWED_IN_SF_OR_TRG for a dynamic SQL statement
   (PREPARE, EXECUTE, DEALLOCATE PREPARE, EXECUTE IMMEDIATE) which cannot be
   executed in the current context. Shared by the error_if_*() helpers in THD,
@@ -161,6 +170,66 @@ public:
   void clear()
   {
     m_sql_errno= 0;
+  }
+
+  /**
+    A user-defined error number (SIGNAL, RAISE_ERROR) is from 1 to
+    MAX_MYSQL_ERRNO.
+  */
+  static bool is_valid_user_errno_range(longlong sql_errno)
+  { return sql_errno > 0 && sql_errno <= MAX_MYSQL_ERRNO; }
+
+  /**
+    The errors that the replica does not execute an event with: the event
+    is written when the statement on the primary failed because of a network
+    problem, a kill or a timeout. The primary writes the error code 0 to
+    the event for the kills, see query_error_code().
+  */
+  static bool is_unexpected_repl_error(uint sql_errno)
+  {
+    switch (sql_errno)
+    {
+    case ER_NET_READ_ERROR:
+    case ER_NET_ERROR_ON_WRITE:
+    case ER_QUERY_INTERRUPTED:
+    case ER_STATEMENT_TIMEOUT:
+    case ER_CONNECTION_KILLED:
+    case ER_SERVER_SHUTDOWN:
+    case ER_NEW_ABORTING_CONNECTION:
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  /**
+    The errors that the replica handles as a concurrency problem: the same
+    error on the primary and on the replica is not accepted as equal, and
+    the replica retries the event.
+  */
+  static bool is_concurrency_repl_error(uint sql_errno)
+  {
+    switch (sql_errno)
+    {
+    case ER_LOCK_WAIT_TIMEOUT:
+    case ER_LOCK_DEADLOCK:
+    case ER_XA_RBDEADLOCK:
+      return true;
+    default:
+      return false;
+    }
+  }
+
+  /**
+    A user-defined error number that a statement written to the binary log
+    can fail with: the primary writes the error to the event, the replica
+    executes the event and does not retry it (MDEV-43539).
+  */
+  static bool is_valid_binlog_user_errno(longlong sql_errno)
+  {
+    return is_valid_user_errno_range(sql_errno) &&
+           !is_unexpected_repl_error(uint(sql_errno)) &&
+           !is_concurrency_repl_error(uint(sql_errno));
   }
 };
 

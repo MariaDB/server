@@ -1,0 +1,251 @@
+--source include/have_log_bin.inc
+--source include/have_binlog_format_statement.inc
+--source include/have_partition.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # A statement of a stored routine is written to the binary log with
+--echo # INTO NULL instead of the SP variables. If the assignment to an SP
+--echo # variable failed, RAISE_ERROR(N, ...) is added as the last item of
+--echo # the RETURNING list, so the slave raises the same error for the first
+--echo # row, as the master.
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+
+CREATE TABLE t_my (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+CREATE TABLE t_in (id INT PRIMARY KEY, a INT) ENGINE=InnoDB;
+INSERT INTO t_my VALUES (1,10),(2,20);
+INSERT INTO t_in VALUES (1,10),(2,20);
+DELIMITER $$;
+CREATE PROCEDURE p_my(n TINYINT)
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t_my SET a=a+1 WHERE id=1 RETURNING n INTO v;
+END;
+$$
+CREATE PROCEDURE p_my_all()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t_my SET a=a+1 ORDER BY id RETURNING 5 INTO v;
+END;
+$$
+CREATE PROCEDURE p_my_big()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t_my SET a=a+1 WHERE id=1 RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_in_big()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t_in SET a=a+1 WHERE id=1 RETURNING 300 INTO v;
+END;
+$$
+CREATE FUNCTION f_err() RETURNS INT
+BEGIN
+  SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=4242;
+  RETURN 1;
+END;
+$$
+CREATE PROCEDURE p_func_err()
+BEGIN
+  DECLARE v INT;
+  UPDATE t_my SET a=a+1 WHERE id=1 RETURNING f_err() INTO v;
+END;
+$$
+CREATE PROCEDURE p_user_var()
+BEGIN
+  UPDATE t_my SET a=a+1 WHERE id=1 RETURNING a INTO @x;
+END;
+$$
+DELIMITER ;$$
+
+RESET MASTER;
+SET sql_mode='STRICT_ALL_TABLES';
+
+--echo # A non-transactional table keeps the changed row, so the statement is
+--echo # written, with the error
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_my_big();
+--source include/show_binlog_events.inc
+
+--echo # A transactional table is rolled back: nothing is written
+RESET MASTER;
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_in_big();
+--source include/show_binlog_events.inc
+
+--echo # A successful assignment, and another error: INTO NULL only
+RESET MASTER;
+CALL p_my(5);
+--error ER_TOO_MANY_ROWS
+CALL p_my_all();
+--source include/show_binlog_events.inc
+
+--echo # An error of the RETURNING list is raised while the value is assigned
+--echo # to the SP variable, it is the number of the error of the clause
+RESET MASTER;
+--error 4242
+CALL p_func_err();
+--source include/show_binlog_events.inc
+
+--echo # A user variable is written as it is, and it cannot fail
+RESET MASTER;
+CALL p_user_var();
+--source include/show_binlog_events.inc
+
+--echo # The statement calls a function that has its own UPDATE..RETURNING..INTO
+--echo # of an SP variable. The function has its own offsets in the text of its
+--echo # statement, and does not change the offsets of the statement that calls
+--echo # it: the error of the assignment of the outer statement gets
+--echo # RAISE_ERROR() at the right place
+CREATE TABLE t_o (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t_o VALUES (1,10);
+DELIMITER $$;
+CREATE FUNCTION f_inner_ok() RETURNS INT
+BEGIN
+  DECLARE w TINYINT;
+  UPDATE t_o SET a=a+1 WHERE id=1 RETURNING 5 INTO w;
+  RETURN 1;
+END;
+$$
+CREATE FUNCTION f_inner_big() RETURNS INT
+BEGIN
+  DECLARE w TINYINT;
+  UPDATE t_o SET a=a+1 WHERE id=1 RETURNING 300 INTO w;
+  RETURN 1;
+END;
+$$
+CREATE PROCEDURE p_outer_big()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t_my SET a=a+1 WHERE id=1 AND f_inner_ok()=1 RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_outer_inner_big()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t_my SET a=a+1 WHERE id=1 AND f_inner_big()=1 RETURNING 5 INTO v;
+END;
+$$
+DELIMITER ;$$
+SET sql_mode='STRICT_ALL_TABLES';
+--echo # The function succeeds, and the outer assignment fails
+RESET MASTER;
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_outer_big();
+--source include/show_binlog_events.inc
+--echo # The assignment in the function fails, and the outer statement fails
+--echo # with the error of the function
+RESET MASTER;
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_outer_inner_big();
+--source include/show_binlog_events.inc
+SET sql_mode=DEFAULT;
+DROP PROCEDURE p_outer_inner_big;
+DROP PROCEDURE p_outer_big;
+DROP FUNCTION f_inner_big;
+DROP FUNCTION f_inner_ok;
+DROP TABLE t_o;
+
+--echo # A transactional table, and the statement creates a partition: it is
+--echo # written to create it, with the error
+SET sql_mode=DEFAULT;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t_p (c DATE DEFAULT '1999-12-30', id INT, a INT) ENGINE=InnoDB
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO t_p (id, a) VALUES (1,10);
+DELIMITER $$;
+CREATE PROCEDURE p_part()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t_p SET a=a+1 RETURNING 300 INTO v;
+END;
+$$
+DELIMITER ;$$
+RESET MASTER;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+SET sql_mode='STRICT_ALL_TABLES';
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_part();
+SET sql_mode=DEFAULT;
+SET timestamp= DEFAULT;
+--source include/show_binlog_events.inc
+
+DROP PROCEDURE p_part;
+DROP PROCEDURE p_my_big;
+DROP PROCEDURE p_in_big;
+DROP PROCEDURE p_user_var;
+DROP PROCEDURE p_my_all;
+DROP PROCEDURE p_func_err;
+DROP FUNCTION f_err;
+DROP PROCEDURE p_my;
+DROP TABLE t_p, t_in, t_my;
+
+--echo #
+--echo # The binary log is replayed with mysqlbinlog and the client. The server
+--echo # has no SP variables of the statements, and the statement with the error
+--echo # fails for the first row as on the master. The client goes on (--force)
+--echo #
+
+CREATE TABLE t_rep (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t_rep VALUES (1,10),(2,20);
+DELIMITER $$;
+CREATE PROCEDURE p_rep_big()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t_rep SET a=a+1 ORDER BY id RETURNING 300 INTO v;
+END;
+$$
+CREATE PROCEDURE p_rep_ok()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t_rep SET a=a+10 WHERE id=2 RETURNING 5 INTO v;
+END;
+$$
+DELIMITER ;$$
+--let $datadir= `SELECT @@datadir`
+RESET MASTER;
+FLUSH BINARY LOGS;
+SET sql_mode='STRICT_ALL_TABLES';
+--echo # The first row is changed, and the second is not
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_rep_big();
+SET sql_mode=DEFAULT;
+--disable_warnings
+CALL p_rep_ok();
+--enable_warnings
+SELECT * FROM t_rep ORDER BY id;
+FLUSH BINARY LOGS;
+
+--echo # Restore the data, and replay the binary log
+UPDATE t_rep SET a=id*10;
+SELECT * FROM t_rep ORDER BY id;
+--let $replay= $MYSQLTEST_VARDIR/tmp/binlog_update_returning_into_errno.sql
+--echo # The statements are in the second binary log file
+--let $binlog_file= query_get_value(SHOW BINARY LOGS, Log_name, 2)
+--exec $MYSQL_BINLOG --short-form $datadir/$binlog_file > $replay
+--let $replay_out= $MYSQLTEST_VARDIR/tmp/binlog_update_returning_into_errno.out
+--error 0,1
+--exec $MYSQL --force test < $replay > $replay_out 2>&1
+--remove_file $replay
+--echo # The replay raised the error of the clause, and only it
+--let SEARCH_FILE= $replay_out
+--let SEARCH_PATTERN= ERROR 1264 .* Error replayed from the binary log
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN= ERROR [0-9]+ \(
+--source include/search_pattern_in_file.inc
+--remove_file $replay_out
+--echo # The same data as on the original server: the first row has the error
+--echo # of the statement, and the second statement is replayed
+SELECT * FROM t_rep ORDER BY id;
+
+DROP PROCEDURE p_rep_big;
+DROP PROCEDURE p_rep_ok;
+DROP TABLE t_rep;
+
+--echo # End of 13.3 tests

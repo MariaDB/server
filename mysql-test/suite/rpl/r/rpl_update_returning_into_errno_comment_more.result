@@ -1,0 +1,105 @@
+include/master-slave.inc
+[connection master]
+call mtr.add_suppression("Unsafe statement written to the binary log");
+#
+# MDEV-43638 The INTO targets are replaced with NULL one by one, as
+# an executable comment can be in the INTO clause: more cases
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,1,300), (2,2,0);
+# The statement is parsed again after the text is rewritten: the table
+# is changed after the first execution. The assignment fails, and
+# the handler goes on
+BEGIN NOT ATOMIC
+DECLARE v1 INT;
+DECLARE v2 TINYINT;
+DECLARE i INT DEFAULT 0;
+DECLARE CONTINUE HANDLER FOR 1264 SET @errors= IFNULL(@errors,0) + 1;
+WHILE i < 3 DO
+UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b /*M!100000 INTO v1 */,v2;
+ALTER TABLE t1 FORCE;
+SET i= i+1;
+END WHILE;
+END;
+$$
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+SELECT @errors;
+@errors
+3
+# A ROW variable is the only target, and the assignment of a field fails:
+# one NULL is any number of columns, and RAISE_ERROR() has a column
+BEGIN NOT ATOMIC
+DECLARE r ROW (x INT, y TINYINT);
+UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b INTO r /*M!100000 */;
+END;
+$$
+ERROR 22003: Out of range value for column 'y' at row 1
+BEGIN NOT ATOMIC
+DECLARE r ROW (x INT, y TINYINT);
+UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b /*M!100000 INTO r */;
+END;
+$$
+ERROR 22003: Out of range value for column 'y' at row 1
+# An SP variable is in an executable comment in the RETURNING list
+BEGIN NOT ATOMIC
+DECLARE va, vb, v INT DEFAULT 5;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*M!100000 , v+1 */
+INTO va /*M!100000 ,vb */;
+END;
+$$
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+# Dynamic SQL
+EXECUTE IMMEDIATE 'BEGIN NOT ATOMIC DECLARE va, vb INT; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO va */,vb; END';
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+# Not in a routine: the user variables are replayed as is
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO @x */,@y;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+SELECT @x, @y;
+@x	@y
+2	3
+# The statements as they are written to the binary log
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b /*M!100000, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL */,NULL, NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; ALTER TABLE t1 FORCE
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b /*M!100000, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL */,NULL, NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; ALTER TABLE t1 FORCE
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b /*M!100000, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL */,NULL, NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; ALTER TABLE t1 FORCE
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL /*M!100000 */
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b /*M!100000, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL */
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*M!100000 ,  NAME_CONST('v',5)+1 */
+INTO NULL /*M!100000 ,NULL */
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO NULL */,NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO @x */,@y
+master-bin.000001	#	Query	#	#	COMMIT
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1: 1:1:305,2:2:3
+connection master;
+DROP TABLE t1;
+# End of 13.3 tests
+include/rpl_end.inc

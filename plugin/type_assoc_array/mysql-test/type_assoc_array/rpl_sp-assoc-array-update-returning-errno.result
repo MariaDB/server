@@ -1,0 +1,55 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# The assignment to a field of a missing element of an associative array
+# fails on the master, and the statement of the routine is written to the
+# binary log with INTO NULL and RAISE_ERROR(N, ...) at the end of the
+# RETURNING list. The slave has no such
+# array, and it raises the same error for the first row, and goes on.
+#
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+SET sql_mode=ORACLE;
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10),(2,20);
+CREATE PROCEDURE p_missing AS
+TYPE rec_t IS RECORD (a INT, b INT);
+TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+arr arr_t;
+BEGIN
+UPDATE t1 SET a=a+1 ORDER BY id RETURNING a INTO arr(1).a;
+END;
+$$
+CREATE PROCEDURE p_exists AS
+TYPE rec_t IS RECORD (a INT, b INT);
+TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+arr arr_t;
+rec rec_t;
+BEGIN
+arr(1):= rec;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a INTO arr(1).a;
+END;
+$$
+SET sql_mode=DEFAULT;
+# A field of a missing element: the first row is changed, then the error
+CALL p_missing();
+ERROR HY000: Element not found with key '1'
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1: 1:11,2:20
+# A field of an element that exists
+CALL p_exists();
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1: 1:12,2:20
+connection master;
+DROP PROCEDURE p_missing;
+DROP PROCEDURE p_exists;
+DROP TABLE t1;
+# End of 13.3 tests
+include/rpl_end.inc

@@ -1,0 +1,23 @@
+--source include/have_log_bin.inc
+--source include/have_binlog_format_mixed_or_statement.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # UPDATE..RETURNING..INTO is unsafe for the statement based
+--echo # replication only if a second row can leave the first one updated, i.e.
+--echo # if the statement writes a non-transactional table, a temporary
+--echo # table too. A transactional table is rolled back, and the statement
+--echo # is not written. The same test is run for MyISAM and InnoDB.
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+
+--let $engine= MyISAM
+--source suite/binlog/include/binlog_update_returning_into_unsafe.inc
+
+--let $engine= InnoDB
+--source suite/binlog/include/binlog_update_returning_into_unsafe.inc
+
+--echo # End of 13.3 tests

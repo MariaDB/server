@@ -1934,7 +1934,10 @@ rule:
         handler_rkey_function handler_read_or_scan
         single_multi opt_wild
         opt_and
-        select_var_list select_var_list_init help
+        select_var_list select_var_list_init
+        into_destination_select_var_list_init
+        opt_into_select_var_list_init
+        help
         opt_extended_describe shutdown
         opt_format_json
         prepare execute deallocate
@@ -10095,6 +10098,16 @@ expr:
               my_error(ER_WRONG_USAGE, MYF(0), "OLD_VALUE", "non-UPDATE");
               MYSQL_YYABORT;
             }
+            Sql_cmd_update *update= dynamic_cast<Sql_cmd_update*>(
+                                                                lex->m_sql_cmd);
+            DBUG_ASSERT(update);
+            /*
+              OLD_VALUE() cannot be used in RETURNING..INTO, but it can be
+              used in the other clauses. The outermost SELECT is still
+              in RETURNING while its subqueries are parsed.
+            */
+            if (lex->first_select_lex()->parsing_place == IN_RETURNING)
+              update->set_with_old_value_items();
             $$= new (thd->mem_root)
                                 Item_old_field(thd,
                                                &lex->current_select->context,
@@ -14066,35 +14079,61 @@ select_var_ident: select_outvar
           }
         ;
 
+/*
+  Every INTO target has its position in the statement text, if it is known
+  (Rewritable_query_parameter::set_position()): the tokens of the target are not
+  converted (ident_cli, but not ident), so they have the positions. The end
+  of the last target is the end of the text that is replaced in the binary
+  log, see opt_into_select_var_list_init.
+  The name after '@' is not an identifier, if it is not quoted: it is
+  LEX_HOSTNAME (a copy of the text), which starts right after '@'.
+  A string literal (TEXT_STRING) is a copy, without the position, so it is
+  not accepted as the name of a target of UPDATE.
+*/
 select_outvar:
-          '@' ident_or_text
+          '@' LEX_HOSTNAME
           {
-            if (!$2.length)
-            {
-              thd->parse_error();
-              MYSQL_YYABORT;
-            }
-
-            $$ = Lex->result ? new (thd->mem_root) my_var_user(&$2) : NULL;
-          }
-        | ident_or_text
-          {
-            const Lex_ident_sys name($1);
-            if (unlikely(!($$= Lex->create_outvar(thd, name)) && Lex->result))
+            if (unlikely(!($$= Lex->create_outvar_user_hostname(thd, $1.str,
+                                                                 $2)) &&
+                         thd->is_error()))
               MYSQL_YYABORT;
           }
-        | ident '.' ident
+        | '@' ident_cli
           {
-            if (unlikely(!($$= Lex->create_outvar(thd, $1, $3)) && Lex->result))
+            if (unlikely(!($$= Lex->create_outvar_user(thd, $1.str, $2)) &&
+                         thd->is_error()))
               MYSQL_YYABORT;
           }
-        | ident '(' expr ')' opt_object_member_access
+        | '@' TEXT_STRING_sys
           {
-            auto field= $5.str ? Lex_ident_sys(thd, &$5) : Lex_ident_sys();
-            if (unlikely(($5.str && !field.str) ||
-                         (!($$= Lex->create_outvar_lvalue_function(thd, $1, $3,
-                                                                   field)) &&
-                          Lex->result)))
+            if (unlikely(!($$= Lex->create_outvar_user_string(thd, $2)) &&
+                         thd->is_error()))
+              MYSQL_YYABORT;
+          }
+        | ident_cli
+          {
+            if (unlikely(!($$= Lex->create_outvar(thd, $1)) &&
+                         thd->is_error()))
+              MYSQL_YYABORT;
+          }
+        | TEXT_STRING_sys
+          {
+            if (unlikely(!($$= Lex->create_outvar_string(thd, $1)) &&
+                         thd->is_error()))
+              MYSQL_YYABORT;
+          }
+        | ident_cli '.' ident_cli
+          {
+            if (unlikely(!($$= Lex->create_outvar(thd, $1, $3)) &&
+                         thd->is_error()))
+              MYSQL_YYABORT;
+          }
+        | ident_cli '(' expr ')' opt_object_member_access
+          {
+            if (unlikely(!($$= Lex->create_outvar_lvalue_function(thd, $1, $3,
+                                                                  $4.end(),
+                                                                  $5)) &&
+                         thd->is_error()))
               MYSQL_YYABORT;
           }
         ;
@@ -14135,10 +14174,72 @@ into_destination:
                 MYSQL_YYABORT;
             }
           }
-        | select_var_list_init
+        | into_destination_select_var_list_init
+        ;
+
+into_destination_select_var_list_init:
+          select_var_list_init
           {
             Lex->uncacheable(UNCACHEABLE_SIDEEFFECT);
             status_var_increment(thd->status_var.feature_into_variable);
+          }
+        ;
+
+opt_into_select_var_list_init:
+          /* empty */ { }
+        | INTO into_null_list
+          {
+            /*
+              INTO NULL: discard the row, check that it is a single row.
+              INTO NULL, NULL, ...: discard the row, one column for every NULL.
+              This is how the statement is written to the binary log.
+              If the assignment to an INTO target failed on the master,
+              RAISE_ERROR() is added to the end of the RETURNING list,
+              see Sql_cmd_update::update_single_table().
+            */
+            if (Lex->set_returning_into_result(
+                  dynamic_cast<select_dumpvar*>(Lex->result)))
+              MYSQL_YYABORT;
+          }
+        | INTO into_destination_select_var_list_init
+          {
+            LEX *lex= Lex;
+            select_dumpvar *res= dynamic_cast<select_dumpvar*>(lex->result);
+            if (lex->set_returning_into_result(res))
+              MYSQL_YYABORT;
+            /*
+              A statement of a stored routine is written to the binary log
+              with the INTO targets replaced by NULL, if a target is not
+              a user variable: a slave does not have the SP variables, see
+              Returning_into. A user variable is replayed as is.
+            */
+            if (res)
+            {
+              Returning_into *into= lex->m_sql_cmd->returning_into();
+              if (unlikely(lex->sphead &&
+                           into->check_targets_not_read(
+                             thd, lex->returning()->returning_list)))
+                MYSQL_YYABORT;
+              into->set_text_to_replace(thd, lex->sphead, $1.pos(), $1.end(),
+                                        YYLIP->exec_comment_events());
+            }
+          }
+        ;
+
+into_null_list:
+          NULL_SYM
+          {
+            select_dumpvar *res= new (thd->mem_root) select_dumpvar(thd);
+            if (unlikely(!res))
+              MYSQL_YYABORT;
+            res->m_discard= true;
+            res->m_discard_count= 1;
+            Lex->result= res;
+            Lex->uncacheable(UNCACHEABLE_SIDEEFFECT);
+          }
+        | into_null_list ',' NULL_SYM
+          {
+            dynamic_cast<select_dumpvar*>(Lex->result)->m_discard_count++;
           }
         ;
 
@@ -14665,17 +14766,19 @@ update:
             Lex->first_select_lex()->master_unit()->set_with_clause($1);
             if ($1)
               $1->attach_to(Lex->first_select_lex());
+            if (!(Lex->m_sql_cmd= new (thd->mem_root) Sql_cmd_update(Lex,
+                                                                     false)))
+              MYSQL_YYABORT;
           }
           opt_low_priority opt_ignore update_table_list
           SET update_list
           {
-            bool is_multiupdate= false;
-            LEX *lex= Lex;
             SELECT_LEX *slex= Lex->first_select_lex();
             if (slex->table_list.elements > 1)
             {
               Lex->sql_command= SQLCOM_UPDATE_MULTI;
-              is_multiupdate= true;
+              DBUG_ASSERT(dynamic_cast<Sql_cmd_update*>(Lex->m_sql_cmd));
+              static_cast<Sql_cmd_update*>(Lex->m_sql_cmd)->set_as_multitable();
             }
             else if (slex->get_table_list()->derived)
             {
@@ -14684,9 +14787,6 @@ update:
                        slex->get_table_list()->alias.str, "UPDATE");
               MYSQL_YYABORT;
             }
-            if (!(lex->m_sql_cmd=
-                  new (thd->mem_root) Sql_cmd_update(is_multiupdate)))
-              MYSQL_YYABORT;
             /*
               In case of multi-update setting write lock for all tables may
               be too pessimistic. We will decrease lock level if possible
@@ -14756,6 +14856,16 @@ delete:
             if (Lex->main_select_push())
               MYSQL_YYABORT;
             mysql_init_delete(lex);
+            /*
+              Create Sql_cmd_delete before RETURNING is parsed, as
+              DELETE..RETURNING..INTO needs it (see
+              LEX::set_returning_into_result()). Multi-table DELETE changes
+              the command and its code later.
+            */
+            lex->sql_command= SQLCOM_DELETE;
+            if (!(lex->m_sql_cmd=
+                  new (thd->mem_root) Sql_cmd_delete(lex, false)))
+              MYSQL_YYABORT;
             lex->ignore= 0;
             lex->first_select_lex()->order_list.empty();
             lex->first_select_lex()->set_optimizer_hints($3);
@@ -14788,10 +14898,6 @@ delete_part2:
           {
             LEX *lex= Lex;
             $2->vers_conditions= lex->vers_conditions;
-            lex->sql_command= SQLCOM_DELETE;
-            if (!(lex->m_sql_cmd=
-                  new (thd->mem_root) Sql_cmd_delete(false)))
-              MYSQL_YYABORT;
             if (lex->check_main_unit_semantics())
               MYSQL_YYABORT;
           }
@@ -14844,13 +14950,8 @@ single_multi:
           delete_limit_clause
           opt_returning
           {
-            LEX *lex= Lex;
             if ($3)
               Select->order_list= *($3);
-            lex->sql_command= SQLCOM_DELETE;
-            if (!(lex->m_sql_cmd=
-                  new (thd->mem_root) Sql_cmd_delete(false)))
-              MYSQL_YYABORT;
             if (Lex->check_main_unit_semantics())
               MYSQL_YYABORT;
           }
@@ -14859,9 +14960,8 @@ single_multi:
           {
             LEX *lex= Lex;
             lex->sql_command= SQLCOM_DELETE_MULTI;
-            if (!(lex->m_sql_cmd=
-                  new (thd->mem_root) Sql_cmd_delete(true)))
-              MYSQL_YYABORT;
+            DBUG_ASSERT(dynamic_cast<Sql_cmd_delete*>(lex->m_sql_cmd));
+            static_cast<Sql_cmd_delete*>(lex->m_sql_cmd)->set_as_multitable();
             mysql_init_multi_delete(Lex);
             YYPS->m_lock_type= TL_READ_DEFAULT;
             YYPS->m_mdl_type= MDL_SHARED_READ;
@@ -14880,9 +14980,8 @@ single_multi:
           {
             LEX *lex= Lex;
             lex->sql_command= SQLCOM_DELETE_MULTI;
-            if (!(lex->m_sql_cmd=
-                  new (thd->mem_root) Sql_cmd_delete(true)))
-              MYSQL_YYABORT;
+            DBUG_ASSERT(dynamic_cast<Sql_cmd_delete*>(lex->m_sql_cmd));
+            static_cast<Sql_cmd_delete*>(lex->m_sql_cmd)->set_as_multitable();
             mysql_init_multi_delete(Lex);
             YYPS->m_lock_type= TL_READ_DEFAULT;
             YYPS->m_mdl_type= MDL_SHARED_READ;
@@ -14950,7 +15049,23 @@ opt_returning:
             thd->lex->current_select->parsing_place= NO_MATTER;
             std::swap(thd->lex->returning()->returning_list,
                       thd->lex->returning()->item_list);
+            /*
+              The lookahead token is read here, and nothing after it. If it
+              is INTO, save the number of the executable comment boundaries
+              that are read: the INTO action compares it with the number
+              after the targets, to find if an executable comment can be
+              in the INTO clause (MDEV-43638).
+            */
+            if (yychar == INTO && thd->lex->is_update_command())
+            {
+              Sql_cmd_update *cmd=
+                static_cast<Sql_cmd_update*>(thd->lex->m_sql_cmd);
+              cmd->returning_into_for_parser()->
+                save_exec_comment_events_at_into(YYLIP->exec_comment_events());
+            }
           }
+          opt_into_select_var_list_init
+          { }
         ;
 
 opt_wild:
@@ -15618,10 +15733,8 @@ describe_command:
         ;
 
 analyze_stmt_command:
-          ANALYZE_SYM opt_format_json explainable_command
-          {
-            Lex->analyze_stmt= true;
-          }
+          ANALYZE_SYM { Lex->analyze_stmt= true; }
+          opt_format_json explainable_command { }
         ;
 
 opt_extended_describe:

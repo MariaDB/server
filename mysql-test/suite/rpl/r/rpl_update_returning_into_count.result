@@ -1,0 +1,1217 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# A mismatch between the number of the INTO targets and the number
+# of the columns of RETURNING must not create an AUTO partition on
+# the master only. The storage engines are in
+# rpl_update_returning_into_count.combinations
+#
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+#
+# The number of the INTO targets is checked before the table is
+# opened, so a mismatch does not leave AUTO partitions on the master.
+#
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE cnt (c DATE, a INT, b INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO cnt VALUES ('1999-12-30', 1, 2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE cnt SET a=a+1 RETURNING a INTO @x,@y;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE cnt SET a=a+1 RETURNING a,b INTO @x;
+ERROR 21000: The used SELECT statements have a different number of columns
+# RETURNING *, the number of the columns is known when the table is open
+UPDATE cnt SET a=a+1 RETURNING * INTO @x,@y;
+ERROR 21000: The used SELECT statements have a different number of columns
+# A qualified wildcard
+UPDATE cnt SET a=a+1 RETURNING cnt.* INTO @x,@y;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE cnt SET a=a+1 RETURNING test.cnt.* INTO @x,@y;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE cnt AS x SET a=a+1 RETURNING x.* INTO @x;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE cnt SET a=a+1 RETURNING cnt.*, a INTO @x,@y;
+ERROR 21000: The used SELECT statements have a different number of columns
+SET timestamp= DEFAULT;
+SELECT partition_name FROM information_schema.partitions
+WHERE table_name='cnt' ORDER BY partition_ordinal_position;
+partition_name
+p0
+p1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of cnt after the mismatches: p0,p1
+# The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE cnt SET a=a+1 RETURNING * INTO @x,@y,@z;
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='cnt';
+COUNT(*)
+6
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of cnt: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of cnt: 2:2
+DROP TABLE cnt;
+# SYSTEM_TIME AUTO
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE cnth (a INT, b INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO cnth VALUES (1,2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE cnth SET a=a+1 RETURNING * INTO @x;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE cnth SET a=a+1 RETURNING cnth.* INTO @x;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE cnth SET a=a+1 RETURNING test.cnth.* INTO @x;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE cnth AS x SET a=a+1 RETURNING x.* INTO @x;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE cnth SET a=a+1 RETURNING cnth.*, a INTO @x,@y;
+ERROR 21000: The used SELECT statements have a different number of columns
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='cnth';
+COUNT(*)
+2
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of cnth: p0,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of cnth: 1:2
+DROP TABLE cnth;
+#
+# ROW and scalar SP variables: the definition of the variable is known
+# when the statement is executed, and the number of the targets is
+# checked before a partition is created. The statement is executed
+# when a partition is due; a mismatch must not create it.
+#
+CREATE PROCEDURE sp_row_cols3() BEGIN DECLARE r ROW(x INT, y INT);
+UPDATE cntsp SET a=a+1 RETURNING a,b,c INTO r; END;
+$$
+CREATE PROCEDURE sp_row_star() BEGIN DECLARE r ROW(x INT, y INT);
+UPDATE cntsp SET a=a+1 RETURNING * INTO r; END;
+$$
+CREATE PROCEDURE sp_scalar_cols2() BEGIN DECLARE v INT;
+UPDATE cntsp SET a=a+1 RETURNING a,b INTO v; END;
+$$
+CREATE PROCEDURE sp_scalar_star() BEGIN DECLARE v INT;
+UPDATE cntsp SET a=a+1 RETURNING * INTO v; END;
+$$
+CREATE PROCEDURE sp_row_field_cols2() BEGIN DECLARE r ROW(x INT, y INT);
+UPDATE cntsp SET a=a+1 RETURNING a,b INTO r.x; END;
+$$
+CREATE PROCEDURE sp_row_match() BEGIN DECLARE r ROW(x DATE, y INT, z INT);
+UPDATE cntsp SET a=a+1 RETURNING * INTO r; END;
+$$
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE cntsp (c DATE, a INT, b INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO cntsp VALUES ('1999-12-30', 1, 2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+CALL sp_row_cols3();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL sp_row_star();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL sp_scalar_cols2();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL sp_scalar_star();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL sp_row_field_cols2();
+ERROR 21000: The used SELECT statements have a different number of columns
+SET timestamp= DEFAULT;
+SELECT partition_name FROM information_schema.partitions
+WHERE table_name='cntsp' ORDER BY partition_ordinal_position;
+partition_name
+p0
+p1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of cntsp after the mismatches: p0,p1
+# The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+CALL sp_row_match();
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='cntsp';
+COUNT(*)
+6
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of cntsp: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of cntsp: 2:2
+DROP TABLE cntsp;
+DROP PROCEDURE sp_row_cols3;
+DROP PROCEDURE sp_row_star;
+DROP PROCEDURE sp_scalar_cols2;
+DROP PROCEDURE sp_scalar_star;
+DROP PROCEDURE sp_row_field_cols2;
+DROP PROCEDURE sp_row_match;
+# SYSTEM_TIME AUTO
+CREATE PROCEDURE sp_row_hist() BEGIN DECLARE r ROW(x INT);
+UPDATE cnthsp SET a=a+1 RETURNING a,b INTO r; END;
+$$
+CREATE PROCEDURE sp_scalar_hist() BEGIN DECLARE v INT;
+UPDATE cnthsp SET a=a+1 RETURNING * INTO v; END;
+$$
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE cnthsp (a INT, b INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO cnthsp VALUES (1,2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+CALL sp_row_hist();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL sp_scalar_hist();
+ERROR 21000: The used SELECT statements have a different number of columns
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='cnthsp';
+COUNT(*)
+2
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of cnthsp: p0,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of cnthsp: 1:2
+DROP TABLE cnthsp;
+DROP PROCEDURE sp_row_hist;
+DROP PROCEDURE sp_scalar_hist;
+#
+# ROW variables declared by ROW TYPE OF table, and by table%ROWTYPE in
+# the Oracle mode: the number of the fields is taken from the table
+# definition when the procedure is executed.
+#
+CREATE TABLE src2 (a INT, b INT);
+CREATE TABLE src3 (c DATE, a INT, b INT);
+CREATE PROCEDURE rt_int_src2_star() BEGIN DECLARE r ROW TYPE OF src2;
+UPDATE rt_int SET a=a+1 RETURNING * INTO r; END;
+$$
+CREATE PROCEDURE rt_int_src3_cols2() BEGIN DECLARE r ROW TYPE OF src3;
+UPDATE rt_int SET a=a+1 RETURNING a,b INTO r; END;
+$$
+CREATE PROCEDURE rt_int_src3_star() BEGIN DECLARE r ROW TYPE OF src3;
+UPDATE rt_int SET a=a+1 RETURNING * INTO r; END;
+$$
+CREATE PROCEDURE rt_hist_src3_star() BEGIN DECLARE r ROW TYPE OF src3;
+UPDATE rt_hist SET a=a+1 RETURNING * INTO r; END;
+$$
+CREATE PROCEDURE rt_hist_src2_cols1() BEGIN DECLARE r ROW TYPE OF src2;
+UPDATE rt_hist SET a=a+1 RETURNING a INTO r; END;
+$$
+CREATE PROCEDURE rt_hist_src2_star() BEGIN DECLARE r ROW TYPE OF src2;
+UPDATE rt_hist SET a=a+1 RETURNING * INTO r; END;
+$$
+SET sql_mode=ORACLE
+$$
+CREATE PROCEDURE ora_int_src2_star AS r src2%ROWTYPE;
+BEGIN
+UPDATE rt_int SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_int_src3_cols2 AS r src3%ROWTYPE;
+BEGIN
+UPDATE rt_int SET a=a+1 RETURNING a,b INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_src3_star AS r src3%ROWTYPE;
+BEGIN
+UPDATE rt_hist SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_src2_cols1 AS r src2%ROWTYPE;
+BEGIN
+UPDATE rt_hist SET a=a+1 RETURNING a INTO r;
+END;
+$$
+CREATE PROCEDURE ora_int_cur2_star AS
+CURSOR cur IS SELECT a, b FROM src2;
+r cur%ROWTYPE;
+BEGIN
+UPDATE rt_int SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_int_cur3_star AS
+CURSOR cur IS SELECT c, a, b FROM src3;
+r cur%ROWTYPE;
+BEGIN
+UPDATE rt_int SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_cur3_star AS
+CURSOR cur IS SELECT c, a, b FROM src3;
+r cur%ROWTYPE;
+BEGIN
+UPDATE rt_hist SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_cur2_star AS
+CURSOR cur IS SELECT a, b FROM src2;
+r cur%ROWTYPE;
+BEGIN
+UPDATE rt_hist SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_int_cur3_cols2 AS
+CURSOR cur IS SELECT c, a, b FROM src3;
+r cur%ROWTYPE;
+BEGIN
+UPDATE rt_int SET a=a+1 RETURNING a,b INTO r;
+END;
+$$
+CREATE PROCEDURE ora_int_cur2_cols3 AS
+CURSOR cur IS SELECT a, b FROM src2;
+r cur%ROWTYPE;
+BEGIN
+UPDATE rt_int SET a=a+1 RETURNING c,a,b INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_cur2_cols1 AS
+CURSOR cur IS SELECT a, b FROM src2;
+r cur%ROWTYPE;
+BEGIN
+UPDATE rt_hist SET a=a+1 RETURNING a INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_cur2_cols3 AS
+CURSOR cur IS SELECT a, b FROM src2;
+r cur%ROWTYPE;
+BEGIN
+UPDATE rt_hist SET a=a+1 RETURNING a,b,a INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_cur2_cols2 AS
+CURSOR cur IS SELECT a, b FROM src2;
+r cur%ROWTYPE;
+BEGIN
+UPDATE rt_hist SET a=a+1 RETURNING a,b INTO r;
+END;
+$$
+SET sql_mode=DEFAULT
+$$
+# RANGE COLUMNS INTERVAL
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rt_int (c DATE, a INT, b INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO rt_int VALUES ('1999-12-30', 1, 2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+CALL rt_int_src2_star();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL rt_int_src3_cols2();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL ora_int_src2_star();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL ora_int_src3_cols2();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL ora_int_cur2_star();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL ora_int_cur3_cols2();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL ora_int_cur2_cols3();
+ERROR 21000: The used SELECT statements have a different number of columns
+SET timestamp= DEFAULT;
+SELECT partition_name FROM information_schema.partitions
+WHERE table_name='rt_int' ORDER BY partition_ordinal_position;
+partition_name
+p0
+p1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rt_int after the mismatches: p0,p1
+# The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+CALL ora_int_cur3_star();
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='rt_int';
+COUNT(*)
+6
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rt_int: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of rt_int: 2:2
+DROP TABLE rt_int;
+# SYSTEM_TIME AUTO
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rt_hist (a INT, b INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO rt_hist VALUES (1,2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+CALL rt_hist_src3_star();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL rt_hist_src2_cols1();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL ora_hist_src3_star();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL ora_hist_src2_cols1();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL ora_hist_cur3_star();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL ora_hist_cur2_cols1();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL ora_hist_cur2_cols3();
+ERROR 21000: The used SELECT statements have a different number of columns
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='rt_hist';
+COUNT(*)
+2
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rt_hist after the mismatches: p0,pn
+# The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+CALL ora_hist_cur2_cols2();
+SET timestamp= DEFAULT;
+SELECT COUNT(*) > 2 AS created
+FROM information_schema.partitions WHERE table_name='rt_hist';
+created
+1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rt_hist: p0,p1,p2,p3,p4,p5,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of rt_hist: 1:2,2:2
+DROP TABLE rt_hist;
+DROP TABLE src2, src3;
+DROP PROCEDURE rt_int_src2_star;
+DROP PROCEDURE rt_int_src3_cols2;
+DROP PROCEDURE rt_int_src3_star;
+DROP PROCEDURE rt_hist_src3_star;
+DROP PROCEDURE rt_hist_src2_cols1;
+DROP PROCEDURE rt_hist_src2_star;
+DROP PROCEDURE ora_int_src2_star;
+DROP PROCEDURE ora_int_src3_cols2;
+DROP PROCEDURE ora_hist_src3_star;
+DROP PROCEDURE ora_hist_src2_cols1;
+DROP PROCEDURE ora_int_cur2_star;
+DROP PROCEDURE ora_int_cur3_star;
+DROP PROCEDURE ora_hist_cur3_star;
+DROP PROCEDURE ora_hist_cur2_star;
+DROP PROCEDURE ora_int_cur3_cols2;
+DROP PROCEDURE ora_int_cur2_cols3;
+DROP PROCEDURE ora_hist_cur2_cols1;
+DROP PROCEDURE ora_hist_cur2_cols3;
+DROP PROCEDURE ora_hist_cur2_cols2;
+#
+# A view as the updated table: RETURNING * has the columns of the view,
+# not of the table.
+#
+CREATE PROCEDURE vw_sp_scalar() BEGIN DECLARE v INT;
+UPDATE vw_i2 SET a=a+1 RETURNING * INTO v; END;
+$$
+CREATE PROCEDURE vw_sp_row_bad() BEGIN DECLARE r ROW(x INT, y INT);
+UPDATE vw_i3 SET a=a+1 RETURNING * INTO r; END;
+$$
+CREATE PROCEDURE vw_sp_row_ok() BEGIN DECLARE r ROW(x INT, y INT);
+UPDATE vw_i2 SET a=a+1 RETURNING * INTO r; END;
+$$
+# RANGE COLUMNS INTERVAL
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE vw_int (c DATE, a INT, b INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO vw_int VALUES ('1999-12-30', 1, 2);
+CREATE VIEW vw_i3 AS SELECT c, a, b FROM vw_int;
+CREATE VIEW vw_i2 AS SELECT a, b FROM vw_int;
+CREATE VIEW vw_in AS SELECT a, b FROM vw_i3;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE vw_i3 SET a=a+1 RETURNING * INTO @x,@y;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE vw_i2 SET a=a+1 RETURNING * INTO @x,@y,@z;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE vw_i2 SET a=a+1 RETURNING vw_i2.* INTO @x;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE vw_in SET a=a+1 RETURNING * INTO @x,@y,@z;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE vw_i2 SET a=a+1 RETURNING a,b INTO @x;
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL vw_sp_scalar();
+ERROR 21000: The used SELECT statements have a different number of columns
+CALL vw_sp_row_bad();
+ERROR 21000: The used SELECT statements have a different number of columns
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of vw_int after the mismatches: p0,p1
+# The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE vw_i2 SET a=a+1 RETURNING * INTO @x,@y;
+CALL vw_sp_row_ok();
+UPDATE vw_in SET a=a+1 RETURNING * INTO @x,@y;
+SET timestamp= DEFAULT;
+SELECT @x, @y;
+@x	@y
+4	2
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of vw_int: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of vw_int: 4:2
+DROP VIEW vw_in, vw_i2, vw_i3;
+DROP TABLE vw_int;
+# SYSTEM_TIME AUTO
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE vw_hist (a INT, b INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO vw_hist VALUES (1,2);
+CREATE VIEW vw_h1 AS SELECT a FROM vw_hist;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE vw_h1 SET a=a+1 RETURNING * INTO @x,@y;
+ERROR 21000: The used SELECT statements have a different number of columns
+UPDATE vw_h1 SET a=a+1 RETURNING vw_h1.* INTO @x,@y;
+ERROR 21000: The used SELECT statements have a different number of columns
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of vw_hist after the mismatches: p0,pn
+# The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE vw_h1 SET a=a+1 RETURNING * INTO @x;
+SET timestamp= DEFAULT;
+SELECT @x;
+@x
+2
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of vw_hist: p0,p1,p2,p3,p4,p5,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of vw_hist: 1:2,2:2
+DROP VIEW vw_h1;
+DROP TABLE vw_hist;
+DROP PROCEDURE vw_sp_scalar;
+DROP PROCEDURE vw_sp_row_bad;
+DROP PROCEDURE vw_sp_row_ok;
+#
+# A view over several tables makes the statement a multi-table UPDATE,
+# which does not support RETURNING..INTO. It is rejected before a
+# partition of any of the tables is created.
+#
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE jn_int (c DATE, a INT, b INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+CREATE TABLE jn_hist (a INT, b INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+CREATE TABLE jn_plain (a INT);
+INSERT INTO jn_int VALUES ('1999-12-30', 1, 2);
+INSERT INTO jn_hist VALUES (1, 2);
+INSERT INTO jn_plain VALUES (1);
+CREATE VIEW jn_v1 AS SELECT jn_int.a, jn_int.b FROM jn_int, jn_plain
+WHERE jn_int.a=jn_plain.a;
+CREATE VIEW jn_v2 AS SELECT jn_hist.a, jn_hist.b FROM jn_hist, jn_plain
+WHERE jn_hist.a=jn_plain.a;
+CREATE VIEW jn_v3 AS SELECT jn_int.a, jn_hist.b FROM jn_int, jn_hist
+WHERE jn_int.a=jn_hist.a;
+CREATE VIEW jn_vn AS SELECT a, b FROM jn_v1;
+CREATE VIEW jn_v4 AS SELECT jn_int.a, jn_int.b FROM (jn_int, jn_plain);
+CREATE VIEW jn_v5 AS SELECT jn_int.a, jn_int.b FROM jn_int
+LEFT JOIN jn_plain ON jn_int.a=jn_plain.a;
+CREATE VIEW jn_v6 AS SELECT jn_int.a, jn_int.b FROM jn_int,
+JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) jt;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE jn_v1 SET a=a+1 RETURNING * INTO @x,@y;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE jn_vn SET a=a+1 RETURNING * INTO @x,@y;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE jn_v1 SET a=a+1 RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE jn_v3 SET a=a+1 RETURNING * INTO @x,@y;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE jn_v4 SET a=a+1 RETURNING * INTO @x,@y;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE jn_v5 SET a=a+1 RETURNING * INTO @x,@y;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE jn_v6 SET a=a+1 RETURNING * INTO @x,@y;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE jn_v2 SET a=a+1 RETURNING * INTO @x,@y;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of jn_int: p0,p1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of jn_hist: p0,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of jn_int: 1:2
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of jn_hist: 1:2
+DROP VIEW jn_v6, jn_v5, jn_v4, jn_vn, jn_v3, jn_v2, jn_v1;
+DROP TABLE jn_int, jn_hist, jn_plain;
+#
+# A statement that would be a multi-table UPDATE (the updated table is
+# used in a subquery, or a subquery can be converted to a semi-join) is
+# rejected before a partition is created.
+#
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE sj_int (c DATE, a INT, b INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+CREATE TABLE sj_hist (a INT, b INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+CREATE TABLE sj_plain (a INT);
+INSERT INTO sj_int VALUES ('1999-12-30', 1, 2);
+INSERT INTO sj_hist VALUES (1, 2);
+INSERT INTO sj_plain VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+# The updated table is used in a subquery
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT a FROM sj_int)
+RETURNING a INTO @x;
+ERROR HY000: Table 'sj_int' is specified twice, both as a target for 'UPDATE' and as a separate source for data
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT a FROM (SELECT * FROM sj_int) d)
+RETURNING a INTO @x;
+ERROR HY000: Table 'sj_int' is specified twice, both as a target for 'UPDATE' and as a separate source for data
+# A scalar subquery on a derived table, and a CTE, with the updated table
+UPDATE sj_int SET a=a+1 WHERE a=(SELECT MAX(x) FROM (SELECT a x FROM sj_int) d)
+RETURNING a INTO @x;
+ERROR HY000: Table 'sj_int' is specified twice, both as a target for 'UPDATE' and as a separate source for data
+WITH c AS (SELECT a FROM sj_int)
+UPDATE sj_int SET a=a+1 WHERE a=(SELECT MAX(a) FROM c) RETURNING a INTO @x;
+ERROR HY000: Table 'sj_int' is specified twice, both as a target for 'UPDATE' and as a separate source for data
+# A subquery that can be converted to a semi-join
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT a FROM sj_plain)
+RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE sj_int SET a=a+1 WHERE a = ANY (SELECT a FROM sj_plain)
+RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE sj_int SET a=a+1 WHERE b=2 AND a IN (SELECT a FROM sj_plain)
+RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT a FROM sj_plain GROUP BY a)
+RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT ROW_NUMBER() OVER () FROM sj_plain)
+RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE sj_int SET a=a+1 WHERE a IN (VALUES (1),(2)) RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE sj_int SET a=a+1 WHERE b=2 AND (a>0 AND a IN (SELECT a FROM sj_plain))
+RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT x FROM
+JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE sj_hist SET a=a+1 WHERE a IN (SELECT a FROM sj_hist)
+RETURNING a INTO @x;
+ERROR HY000: Table 'sj_hist' is specified twice, both as a target for 'UPDATE' and as a separate source for data
+UPDATE sj_hist SET a=a+1 WHERE a IN (SELECT a FROM sj_plain)
+RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+# optimizer_switch does not change it: a replica can have another value
+SET optimizer_switch='semijoin=off';
+UPDATE sj_hist SET a=a+1 WHERE a IN (SELECT a FROM sj_plain)
+RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'multi-table UPDATE..RETURNING..INTO'
+SET optimizer_switch=DEFAULT;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of sj_int after the rejected statements: p0,p1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of sj_hist after the rejected statements: p0,pn
+# Subqueries that are not converted work, and create the partitions
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE sj_int SET a=a+1 WHERE a NOT IN (SELECT a FROM sj_plain)
+RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT a FROM sj_plain) OR b=2
+RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE a = (SELECT MAX(a) FROM sj_plain)
+RETURNING a INTO @x;
+WITH c AS (SELECT a FROM sj_plain)
+UPDATE sj_int SET a=a+1 WHERE a=(SELECT MAX(a) FROM c) RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE a=(SELECT MAX(x) FROM
+(SELECT a x FROM sj_plain) d) RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE a NOT IN (SELECT x FROM
+JSON_TABLE('[7,8]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT SUM(a) FROM sj_plain)
+RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE EXISTS (SELECT 1 FROM sj_plain)
+RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE b=2 AND EXISTS (SELECT 1 FROM sj_plain)
+RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE EXISTS
+(SELECT 1 FROM sj_plain WHERE sj_plain.a=sj_int.a)
+RETURNING a INTO @x;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE sj_hist SET a=a+1 WHERE a NOT IN (SELECT a FROM sj_plain)
+RETURNING a INTO @x;
+UPDATE sj_hist SET a=a+1 WHERE EXISTS (SELECT 1 FROM sj_plain)
+RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of sj_int: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of sj_hist: p0,p1,p2,p3,p4,p5,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of sj_int: 5:2
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of sj_hist: 1:2,2:2
+DROP TABLE sj_int, sj_hist, sj_plain;
+#
+# A view in a subquery of a statement that updates a table with AUTO
+# partitions is rejected: the view can refer to the updated table
+# (a multi-table UPDATE), which is not known before the view is opened,
+# and it is opened after the partitions are created. It is rejected
+# always, not only when a partition is due. A table with no AUTO
+# partitions is not affected.
+#
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE vw_int (c DATE, a INT, b INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+CREATE TABLE vw_hist (a INT, b INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+CREATE TABLE vw_plain (a INT, b INT);
+CREATE TABLE vw_other (a INT);
+INSERT INTO vw_int VALUES ('1999-12-30', 1, 1);
+INSERT INTO vw_hist VALUES (1, 1);
+INSERT INTO vw_plain VALUES (1, 1);
+INSERT INTO vw_other VALUES (1);
+CREATE VIEW vw_v_int AS SELECT a FROM vw_int;
+CREATE VIEW vw_v_hist AS SELECT a FROM vw_hist;
+CREATE VIEW vw_v_plain AS SELECT a FROM vw_plain;
+CREATE VIEW vw_v_other AS SELECT a FROM vw_other;
+CREATE VIEW vw_t_int AS SELECT c, a, b FROM vw_int;
+CREATE VIEW vw_t_hist AS SELECT a, b FROM vw_hist;
+CREATE VIEW vw_t_t_int AS SELECT c, a, b FROM vw_t_int;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+# A view of the updated table
+UPDATE vw_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_int)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'a view in a subquery of UPDATE..RETURNING..INTO of a table with AUTO partitions'
+# A view of another table
+UPDATE vw_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_other)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'a view in a subquery of UPDATE..RETURNING..INTO of a table with AUTO partitions'
+# A view in SET and in RETURNING
+UPDATE vw_int SET b=(SELECT MAX(a) FROM vw_v_other) WHERE a=1
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'a view in a subquery of UPDATE..RETURNING..INTO of a table with AUTO partitions'
+UPDATE vw_int SET b=b+1 WHERE a=1
+RETURNING (SELECT MAX(a) FROM vw_v_other) INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'a view in a subquery of UPDATE..RETURNING..INTO of a table with AUTO partitions'
+# The updated table is a view, and a subquery uses the table that it
+# refers to (the view is not expanded yet when the partitions are created)
+UPDATE vw_t_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_int)
+RETURNING b INTO @x;
+ERROR HY000: The definition of table 'vw_t_int' prevents operation UPDATE on table 'vw_t_int'
+UPDATE vw_t_int SET b=(SELECT MAX(a) FROM vw_int) WHERE a=1
+RETURNING b INTO @x;
+ERROR HY000: The definition of table 'vw_t_int' prevents operation UPDATE on table 'vw_t_int'
+UPDATE vw_t_int SET b=b+1 WHERE a=1
+RETURNING (SELECT MAX(a) FROM vw_int) INTO @x;
+ERROR HY000: The definition of table 'vw_t_int' prevents operation UPDATE on table 'vw_t_int'
+UPDATE vw_t_int SET b=b+1 WHERE EXISTS (SELECT 1 FROM vw_int x WHERE x.a>5)
+RETURNING b INTO @x;
+ERROR HY000: The definition of table 'vw_t_int' prevents operation UPDATE on table 'vw_t_int'
+UPDATE vw_t_t_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_int)
+RETURNING b INTO @x;
+ERROR HY000: The definition of table 'vw_t_t_int' prevents operation UPDATE on table 'vw_t_t_int'
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE vw_t_hist SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_hist)
+RETURNING b INTO @x;
+ERROR HY000: The definition of table 'vw_t_hist' prevents operation UPDATE on table 'vw_t_hist'
+UPDATE vw_hist SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_hist)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'a view in a subquery of UPDATE..RETURNING..INTO of a table with AUTO partitions'
+UPDATE vw_hist SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_other)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'a view in a subquery of UPDATE..RETURNING..INTO of a table with AUTO partitions'
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of vw_int after the rejected statements: p0,p1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of vw_hist after the rejected statements: p0,pn
+# Rejected when no partition is due as well
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+UPDATE vw_hist SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_other)
+RETURNING b INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'a view in a subquery of UPDATE..RETURNING..INTO of a table with AUTO partitions'
+SET timestamp= DEFAULT;
+# The same statements without INTO, a table with no AUTO partitions,
+# and a table that is not a view
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE vw_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_int);
+UPDATE vw_plain SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_other)
+RETURNING b INTO @x;
+UPDATE vw_plain SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_other)
+RETURNING b INTO @x;
+UPDATE vw_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_other)
+RETURNING b INTO @x;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of vw_int: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of vw_int: 1:3
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of vw_plain: 1:3
+DROP VIEW vw_t_t_int, vw_t_int, vw_t_hist;
+DROP VIEW vw_v_int, vw_v_hist, vw_v_plain, vw_v_other;
+DROP TABLE vw_int, vw_hist, vw_plain, vw_other;
+#
+# UPDATE IGNORE .. RETURNING .. INTO is not supported. It is rejected
+# when the statement is parsed, before a partition is created.
+#
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE ig_int (c DATE, a INT, b INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+CREATE TABLE ig_hist (a INT, b INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO ig_int VALUES ('1999-12-30', 1, 2);
+INSERT INTO ig_hist VALUES (1, 2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE IGNORE ig_int SET a=a+1 RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE IGNORE..RETURNING..INTO'
+UPDATE IGNORE ig_int SET a=a+1 RETURNING a INTO NULL;
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE IGNORE..RETURNING..INTO'
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE IGNORE ig_hist SET a=a+1 RETURNING a INTO @x;
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE IGNORE..RETURNING..INTO'
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of ig_int after the rejected statements: p0,p1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of ig_hist after the rejected statements: p0,pn
+# Without IGNORE the statements work, and create the partitions
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE ig_int SET a=a+1 RETURNING a INTO @x;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE ig_hist SET a=a+1 RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of ig_int: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of ig_hist: p0,p1,p2,p3,p4,p5,pn
+DROP TABLE ig_int, ig_hist;
+#
+# Other statements: OLD_VALUE() is rejected when the statement is
+# parsed. LOCK TABLES and a trigger with UPDATE..INTO on another table
+# work. A view with CHECK OPTION that fails on the first row is written
+# to the binary log, and the replica creates the same partitions.
+#
+CREATE TABLE ot_plain (a INT);
+INSERT INTO ot_plain VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE ot_int (c DATE, a INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+CREATE TABLE ot_hist (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO ot_int VALUES ('1999-12-30', 10);
+INSERT INTO ot_hist VALUES (10);
+CREATE VIEW ot_vi AS SELECT c, a FROM ot_int WHERE a > 5 WITH CHECK OPTION;
+CREATE VIEW ot_vh AS SELECT a FROM ot_hist WHERE a > 5 WITH CHECK OPTION;
+CREATE TRIGGER ot_tri AFTER UPDATE ON ot_int FOR EACH ROW
+UPDATE ot_plain SET a=a+1 RETURNING a INTO @y;
+CREATE TRIGGER ot_trh AFTER UPDATE ON ot_hist FOR EACH ROW
+UPDATE ot_plain SET a=a+1 RETURNING a INTO @y;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+# OLD_VALUE() in RETURNING..INTO
+UPDATE ot_int SET a=a+1 RETURNING OLD_VALUE(a) INTO @x;
+ERROR HY000: Incorrect usage of OLD_VALUE(..) and RETURNING..INTO
+# LOCK TABLES
+LOCK TABLES ot_int WRITE;
+UNLOCK TABLES;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE ot_hist SET a=a+1 RETURNING OLD_VALUE(a) INTO @x;
+ERROR HY000: Incorrect usage of OLD_VALUE(..) and RETURNING..INTO
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of ot_int after OLD_VALUE and LOCK TABLES: p0,p1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of ot_hist after OLD_VALUE: p0,pn
+# CHECK OPTION fails on the first row
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE ot_vi SET a=1 RETURNING a INTO @x;
+ERROR 44000: CHECK OPTION failed `test`.`ot_vi`
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE ot_vh SET a=1 RETURNING a INTO @x;
+ERROR 44000: CHECK OPTION failed `test`.`ot_vh`
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of ot_int after CHECK OPTION: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of ot_hist after CHECK OPTION: p0,p1,p2,p3,p4,p5,pn
+# A trigger with UPDATE..INTO on another table
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE ot_int SET a=a+1 RETURNING a INTO @x;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE ot_hist SET a=a+1 RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of ot_int: p0,p1,p2,p3,p4,p5
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of ot_hist: p0,p1,p2,p3,p4,p5,pn
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of ot_int: 11
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of ot_hist: 10,11
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of ot_plain: 3
+DROP VIEW ot_vi, ot_vh;
+DROP TABLE ot_int, ot_hist, ot_plain;
+#
+# A transaction that is rolled back, with a statement that creates
+# a partition. The partition lists of the master and of the slave must
+# be the same, and the data too. The data of the rolled back
+# statement depends on the engine, so only the equality is printed.
+#
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rb (c DATE, a INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO rb VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+# RANGE COLUMNS INTERVAL: BEGIN; UPDATE one row; ROLLBACK
+BEGIN;
+UPDATE rb SET a=a+1 RETURNING a INTO @x;
+ROLLBACK;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rb: p0,p1,p2,p3,p4,p5
+connection slave;
+connection master;
+# data of rb: the same
+DROP TABLE rb;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rb (c DATE, a INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO rb VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+# RANGE COLUMNS INTERVAL: BEGIN; UPDATE zero rows; ROLLBACK
+BEGIN;
+UPDATE rb SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+ROLLBACK;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rb: p0,p1,p2,p3,p4,p5
+connection slave;
+connection master;
+# data of rb: the same
+DROP TABLE rb;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rb (c DATE, a INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO rb VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+# RANGE COLUMNS INTERVAL: SAVEPOINT; UPDATE; ROLLBACK TO SAVEPOINT; COMMIT
+BEGIN;
+SAVEPOINT s1;
+UPDATE rb SET a=a+1 RETURNING a INTO @x;
+ROLLBACK TO SAVEPOINT s1;
+COMMIT;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rb: p0,p1,p2,p3,p4,p5
+connection slave;
+connection master;
+# data of rb: the same
+DROP TABLE rb;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rb (c DATE, a INT)
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO rb VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+# RANGE COLUMNS INTERVAL: BEGIN; UPDATE; a later statement fails; ROLLBACK
+BEGIN;
+UPDATE rb SET a=a+1 RETURNING a INTO @x;
+UPDATE rb SET nosuchcol=1;
+ERROR 42S22: Unknown column 'nosuchcol' in 'SET'
+ROLLBACK;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rb: p0,p1,p2,p3,p4,p5
+connection slave;
+connection master;
+# data of rb: the same
+DROP TABLE rb;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rb (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO rb VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+# SYSTEM_TIME AUTO: BEGIN; UPDATE one row; ROLLBACK
+BEGIN;
+UPDATE rb SET a=a+1 RETURNING a INTO @x;
+ROLLBACK;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rb: p0,p1,p2,p3,p4,p5,pn
+connection slave;
+connection master;
+# data of rb: the same
+DROP TABLE rb;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rb (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO rb VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+# SYSTEM_TIME AUTO: BEGIN; UPDATE zero rows; ROLLBACK
+BEGIN;
+UPDATE rb SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+ROLLBACK;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rb: p0,p1,p2,p3,p4,p5,pn
+connection slave;
+connection master;
+# data of rb: the same
+DROP TABLE rb;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rb (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO rb VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+# SYSTEM_TIME AUTO: SAVEPOINT; UPDATE; ROLLBACK TO SAVEPOINT; COMMIT
+BEGIN;
+SAVEPOINT s1;
+UPDATE rb SET a=a+1 RETURNING a INTO @x;
+ROLLBACK TO SAVEPOINT s1;
+COMMIT;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rb: p0,p1,p2,p3,p4,p5,pn
+connection slave;
+connection master;
+# data of rb: the same
+DROP TABLE rb;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rb (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO rb VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+# SYSTEM_TIME AUTO: BEGIN; UPDATE; a later statement fails; ROLLBACK
+BEGIN;
+UPDATE rb SET a=a+1 RETURNING a INTO @x;
+UPDATE rb SET nosuchcol=1;
+ERROR 42S22: Unknown column 'nosuchcol' in 'SET'
+ROLLBACK;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of rb: p0,p1,p2,p3,p4,p5,pn
+connection slave;
+connection master;
+# data of rb: the same
+DROP TABLE rb;
+#
+# Prepared statements, no partition is due
+#
+# PREPARE does not create the partitions and does not write them to
+# the binary log (MDEV-43149), so the statements here are prepared and
+# executed at the time when the table is created.
+#
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE pt (a INT, b INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO pt VALUES (1, 1);
+CREATE VIEW pv AS SELECT a FROM pt;
+# A mismatch of the number of the targets
+PREPARE stmt FROM 'UPDATE pt SET b=b+1 RETURNING a, b INTO @x';
+ERROR 21000: The used SELECT statements have a different number of columns
+# A view of the updated table in a subquery
+PREPARE stmt FROM 'UPDATE pt SET b=b+1 WHERE a=(SELECT MAX(a) FROM pv)
+                   RETURNING b INTO @x';
+ERROR HY000: The definition of table 'pv' prevents operation UPDATE on table 'pt'
+# The statements are valid
+PREPARE stmt FROM 'UPDATE pt SET b=b+1 RETURNING b INTO @x';
+EXECUTE stmt;
+SELECT @x;
+@x
+2
+EXECUTE stmt;
+SELECT @x;
+@x
+3
+DEALLOCATE PREPARE stmt;
+SET timestamp= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions of pt: p0:0,pn:1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of pt: 3
+DROP VIEW pv;
+DROP TABLE pt;
+# End of 13.3 tests
+include/rpl_end.inc

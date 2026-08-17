@@ -1,0 +1,61 @@
+--source include/have_partition.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_mixed_or_statement.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # UPDATE..RETURNING..INTO in a trigger on a table with automatically
+--echo # created history partitions (PARTITION BY SYSTEM_TIME .. AUTO).
+--echo # The partitions and the data must be the same on the master and on
+--echo # the slave.
+--echo #
+--echo # The ROW format is not tested: the slave does not get the partitions
+--echo # which a trigger creates, with or without RETURNING..INTO (MDEV-43292).
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+
+CREATE TABLE s_h (a INT) ENGINE=InnoDB;
+DELIMITER $$;
+CREATE TRIGGER trg_h AFTER INSERT ON s_h FOR EACH ROW
+BEGIN
+  DECLARE v INT;
+  IF NEW.a = 1 THEN
+    UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+  ELSEIF NEW.a = 2 THEN
+    UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO v;
+  ELSEIF NEW.a = 3 THEN
+    UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+  ELSE
+    UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO v;
+  END IF;
+END;
+$$
+DELIMITER ;$$
+
+--let $kind= h
+
+--let $label= trigger, user variable, no rows
+--let $stmt= INSERT INTO s_h VALUES (1)
+--source include/rpl_returning_into_case.inc
+
+--let $label= trigger, local variable, no rows
+--let $stmt= INSERT INTO s_h VALUES (2)
+--source include/rpl_returning_into_case.inc
+
+--let $label= trigger, user variable, one row
+--let $stmt= INSERT INTO s_h VALUES (3)
+--source include/rpl_returning_into_case.inc
+
+--let $label= trigger, local variable, one row
+--let $stmt= INSERT INTO s_h VALUES (4)
+--source include/rpl_returning_into_case.inc
+
+DROP TRIGGER trg_h;
+DROP TABLE s_h;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

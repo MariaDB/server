@@ -72,3 +72,46 @@ id	LEFT(b,10)	LENGTH(b)	s	e
 1	mmmmmmmmmm	50000	2020-03-01	2020-06-01
 DROP TABLE t1, log;
 # End of 11.8 tests
+#
+# NOT NULL blob columns. When the table has BEFORE triggers, the UPDATE
+# and the triggers assign the column through a copy of the field,
+# which has its own buffer. The values of the saved row must stay valid
+# when the BEFORE INSERT trigger assigns the column of a remainder row.
+#
+CREATE TABLE t1 (id INT, b LONGBLOB NOT NULL, s DATE, e DATE, PERIOD FOR p(s,e));
+CREATE TABLE log (b LONGBLOB);
+INSERT INTO t1 VALUES (1, REPEAT('o',1000), '2020-01-01', '2020-12-31');
+CREATE TRIGGER trb BEFORE INSERT ON t1 FOR EACH ROW SET NEW.b= REPEAT('x',100000);
+CREATE TRIGGER tra AFTER UPDATE ON t1 FOR EACH ROW INSERT INTO log VALUES (NEW.b);
+# An AFTER UPDATE trigger reads the new value
+UPDATE t1 FOR PORTION OF p FROM '2020-03-01' TO '2020-06-01' SET b=REPEAT('m',50000);
+SELECT LEFT(b,10), LENGTH(b) FROM log;
+LEFT(b,10)	LENGTH(b)
+mmmmmmmmmm	50000
+# RETURNING
+UPDATE t1 FOR PORTION OF p FROM '2020-04-01' TO '2020-05-01' SET b=REPEAT('n',30000)
+RETURNING id, LEFT(b,10), LENGTH(b);
+id	LEFT(b,10)	LENGTH(b)
+1	nnnnnnnnnn	30000
+# RETURNING .. INTO
+UPDATE t1 FOR PORTION OF p FROM '2020-04-10' TO '2020-04-20' SET b=REPEAT('k',20000)
+RETURNING LEFT(b,10), LENGTH(b) INTO @l, @n;
+SELECT @l, @n;
+@l	@n
+kkkkkkkkkk	20000
+SELECT id, s, e, LEFT(b,5), LENGTH(b) FROM t1 ORDER BY s;
+id	s	e	LEFT(b,5)	LENGTH(b)
+1	2020-01-01	2020-03-01	xxxxx	100000
+1	2020-03-01	2020-04-01	xxxxx	100000
+1	2020-04-01	2020-04-10	xxxxx	100000
+1	2020-04-10	2020-04-20	kkkkk	20000
+1	2020-04-20	2020-05-01	xxxxx	100000
+1	2020-05-01	2020-06-01	xxxxx	100000
+1	2020-06-01	2020-12-31	xxxxx	100000
+SELECT LEFT(b,10), LENGTH(b) FROM log;
+LEFT(b,10)	LENGTH(b)
+mmmmmmmmmm	50000
+nnnnnnnnnn	30000
+kkkkkkkkkk	20000
+DROP TABLE t1, log;
+# End of 13.3 tests

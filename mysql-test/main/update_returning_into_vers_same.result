@@ -1,0 +1,73 @@
+#
+# MDEV-43653 UPDATE ... RETURNING ... INTO raises ER_TOO_MANY_ROWS on
+# a versioned table when a row already versioned at the same timestamp
+# is not changed
+#
+# The same UPDATE without INTO changes one row: the engine finds that
+# the other row is the same, as it has the same ROW_START and the same
+# values.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1),(2,2);
+INSERT INTO t2 VALUES (1,1),(2,2);
+CREATE FUNCTION f_plain() RETURNS INT
+BEGIN
+UPDATE t1 SET a=a+1 WHERE id=2;
+UPDATE t1 SET a=a;
+RETURN ROW_COUNT();
+END;
+$$
+CREATE FUNCTION f_into() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t2 SET a=a+1 WHERE id=2;
+UPDATE t2 SET a=a RETURNING id INTO v;
+RETURN v;
+END;
+$$
+# Both updates of a function have the same row_start
+SELECT f_plain();
+f_plain()
+1
+SELECT f_into();
+f_into()
+1
+DROP FUNCTION f_plain;
+DROP FUNCTION f_into;
+DROP TABLE t1, t2;
+#
+# A fixed timestamp
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+SET timestamp=UNIX_TIMESTAMP('2031-01-01 00:00:00');
+INSERT INTO t1 VALUES (1,1),(2,2);
+INSERT INTO t2 VALUES (1,1),(2,2);
+UPDATE t1 SET a=2 RETURNING id;
+id
+1
+affected rows: 1
+SET @x= NULL;
+UPDATE t2 SET a=2 RETURNING id INTO @x;
+SELECT @x;
+@x
+1
+SELECT * FROM t2 ORDER BY id;
+id	a
+1	2
+2	2
+# Two rows are changed: still an error
+UPDATE t2 SET a=a+10 RETURNING id INTO @x;
+ERROR 42000: Result consisted of more than one row
+SELECT * FROM t2 ORDER BY id;
+id	a
+1	2
+2	2
+# A later time: the rows are versioned again, so two rows change
+SET timestamp=UNIX_TIMESTAMP('2031-01-02 00:00:00');
+UPDATE t2 SET a=a RETURNING id INTO @x;
+ERROR 42000: Result consisted of more than one row
+SET timestamp=DEFAULT;
+DROP TABLE t1, t2;
+# End of 13.3 tests
