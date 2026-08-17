@@ -10776,8 +10776,8 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
     {
       TABLE_LIST tl;
       tl.init_one_table(&t.table.db, &t.table.name, NULL, TL_IGNORE);
-      Share_acquire sa(thd, tl);
-      if (sa.fk_error(thd, t.fail))
+      Share_acquire sa(thd, tl, 0, t.fail);
+      if (sa.error)
         goto err;
       if (!sa.share)
         continue; // skip non-existing referenced shares, allow ALTER
@@ -15188,7 +15188,7 @@ bool TABLE_SHARE::fk_handle_create(THD *thd, FK_create_vector &shares)
     TABLE_LIST tl;
     tl.init_one_table(&ref.db, &ref.name, NULL, TL_IGNORE);
     Share_acquire ref_sa(thd, tl);
-    if (ref_sa.fk_error(thd))
+    if (ref_sa.error)
       return true;
     if (!ref_sa.share)
       continue; // skip non-existing referenced shares, allow CREATE
@@ -16019,9 +16019,12 @@ bool fk_handle_rename(THD *thd, TABLE_LIST *old_table, const Lex_ident_db *new_d
     keys from foreign table by its old name.
   */
   Share_acquire sa(thd, *old_table);
+  if (sa.error)
+    return true;
   sa.flush_unused= true;
   TABLE_SHARE *share= sa.share;
-  if (share->foreign_keys.is_empty() && share->referenced_keys.is_empty())
+  if (!share ||
+      (share->foreign_keys.is_empty() && share->referenced_keys.is_empty()))
     return false;
   mbd::set<Table_name> tables;
   for (FK_info &fk: share->foreign_keys)
@@ -16114,7 +16117,7 @@ bool fk_handle_rename(THD *thd, TABLE_LIST *old_table, const Lex_ident_db *new_d
     TABLE_LIST tl;
     tl.init_one_table(&ref.db, &ref.name, &ref.name, TL_IGNORE);
     Share_acquire ref_sa(thd, tl);
-    if (ref_sa.fk_error(thd, true))
+    if (ref_sa.error)
       return true;
     else if (ref_sa.share)
     {
