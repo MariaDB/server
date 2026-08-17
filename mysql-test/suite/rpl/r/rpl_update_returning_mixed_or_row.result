@@ -1,0 +1,117 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (10),(20),(30);
+connection slave;
+connection master;
+BEGIN NOT ATOMIC
+DECLARE va INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO va;
+END;
+$$
+ERROR 42000: Result consisted of more than one row
+SELECT * FROM t1;
+a
+11
+20
+30
+connection slave;
+SELECT * FROM t1;
+a
+11
+20
+30
+connection master;
+BEGIN NOT ATOMIC
+DECLARE va INT;
+UPDATE t1 SET a=a+1 WHERE a=30 RETURNING a INTO va; -- Set 30 to 31
+INSERT INTO t1 VALUES (va); -- Make sure the value of 'v' is 31
+END;
+$$
+SELECT * FROM t1;
+a
+11
+20
+31
+31
+connection slave;
+SELECT * FROM t1;
+a
+11
+20
+31
+31
+connection master;
+DROP TABLE t1;
+#
+# MDEV-42797 Rejected UPDATE ... RETURNING ... INTO leaves an
+# auto-created history partition on the master only
+#
+# The statement is rejected before the partition is created,
+# so the master and the slave have the same partitions.
+#
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 01:00:00');
+CREATE TABLE t2 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t2 VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 02:00:01');
+CREATE PROCEDURE p2()
+BEGIN
+DECLARE v INT;
+UPDATE t2 SET a=2 WHERE 1=0 RETURNING a INTO v;
+END$$
+CREATE PROCEDURE p3()
+BEGIN
+DECLARE v INT;
+UPDATE t2 SET a=2 WHERE a=5 RETURNING a INTO v;
+END$$
+CALL p2();
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE..RETURNING..INTO for a SYSTEM_TIME AUTO table with the binary log enabled'
+CALL p3();
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE..RETURNING..INTO for a SYSTEM_TIME AUTO table with the binary log enabled'
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+COUNT(*)
+2
+connection slave;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+COUNT(*)
+2
+connection master;
+SET timestamp= DEFAULT;
+DROP PROCEDURE p2;
+DROP PROCEDURE p3;
+DROP TABLE t2;
+#
+# MDEV-43058 UPDATE ... RETURNING ... INTO matching no rows on a
+# RANGE COLUMNS INTERVAL table creates partitions on the primary only
+#
+# The statement is rejected before the partitions are created,
+# so the primary and the replica have the same partitions.
+#
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2026-05-02 00:00:00');
+CREATE TABLE t4 (c DATETIME, b INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+INSERT INTO t4 VALUES ('2026-04-10', 1);
+connection slave;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2026-05-06 00:00:00');
+UPDATE t4 SET b=b+1 WHERE b=99 RETURNING b INTO @b;
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE..RETURNING..INTO for a RANGE COLUMNS INTERVAL table with the binary log enabled'
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+COUNT(*)
+14
+connection slave;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+COUNT(*)
+14
+connection master;
+SET timestamp= DEFAULT;
+DROP TABLE t4;
+# End of 13.3 tests
+include/rpl_end.inc

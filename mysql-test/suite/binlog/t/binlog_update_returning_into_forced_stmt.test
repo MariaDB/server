@@ -1,0 +1,183 @@
+--source include/have_log_bin.inc
+--source include/have_innodb.inc
+--source include/have_partition.inc
+--source include/have_binlog_format_mixed_or_row.inc
+
+--echo #
+--echo # MDEV-42734 UPDATE ... RETURNING ... INTO is written as a statement
+--echo # for VERS_TRX_ID tables and for a no-op update that creates a
+--echo # history partition
+--echo #
+--echo # These paths log the statement text, and the replica does not have
+--echo # the INTO target variable. Reject the statement instead.
+--echo #
+
+CREATE TABLE t1 (pk INT PRIMARY KEY, a INT,
+  s BIGINT UNSIGNED AS ROW START, e BIGINT UNSIGNED AS ROW END,
+  PERIOD FOR SYSTEM_TIME(s,e)) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+INSERT INTO t1 (pk,a) VALUES (1,10);
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 01:00:00');
+CREATE TABLE t2 (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t2 VALUES (1);
+CREATE TABLE t3 (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t3 VALUES (1);
+CREATE TABLE t4 (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 100 AUTO PARTITIONS 2;
+INSERT INTO t4 VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 02:00:01');
+
+DELIMITER $$;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE v INT;
+  UPDATE t1 SET a=a+1 WHERE pk=1 RETURNING a INTO v;
+END$$
+CREATE PROCEDURE p2()
+BEGIN
+  DECLARE v INT;
+  UPDATE t2 SET a=2 WHERE 1=0 RETURNING a INTO v;
+END$$
+CREATE PROCEDURE p3()
+BEGIN
+  DECLARE v INT;
+  UPDATE t3 SET a=2 WHERE a=5 RETURNING a INTO v;
+END$$
+CREATE FUNCTION f1() RETURNS INT
+BEGIN
+  DECLARE v INT DEFAULT 0;
+  UPDATE t1 SET a=a+1 WHERE pk=1 RETURNING a INTO v;
+  RETURN v;
+END$$
+DELIMITER ;$$
+
+--echo # VERS_TRX_ID table, nothing is changed
+--error ER_NOT_SUPPORTED_YET
+CALL p1();
+--error ER_NOT_SUPPORTED_YET
+SELECT f1();
+SELECT pk, a FROM t1;
+
+--echo #
+--echo # A table with PARTITION BY SYSTEM_TIME .. AUTO.
+--echo # A history partition can be created without writing it to the binary
+--echo # log, and the statement text with INTO cannot be written instead.
+--echo # So the statement is rejected before the partition is created,
+--echo # whether it changes rows or not.
+--echo #
+
+--echo # A no-op update, a history partition is due
+--error ER_NOT_SUPPORTED_YET
+CALL p2();
+
+--echo #
+--echo # MDEV-42796 The same, but WHERE is evaluated row by row and matches
+--echo # nothing, so the statement does not go through the no-op path.
+--echo # The statement text with INTO must not be written to the binary log.
+--echo #
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+--error ER_NOT_SUPPORTED_YET
+CALL p3();
+--source include/show_binlog_events.inc
+
+--echo #
+--echo # MDEV-42797 The rejected statement must not leave a history partition
+--echo #
+SELECT table_name, COUNT(*) FROM information_schema.partitions
+  WHERE table_name IN ('t2','t3') GROUP BY table_name ORDER BY table_name;
+
+--echo #
+--echo # MDEV-42966 A history partition is not due, the statement changes
+--echo # a row. It is rejected as well: it is not known in advance if
+--echo # a partition is going to be created.
+--echo #
+--error ER_NOT_SUPPORTED_YET
+UPDATE t4 SET a=a+1 RETURNING a INTO @a;
+SELECT a FROM t4;
+
+--echo #
+--echo # MDEV-42967 With sql_log_bin=0 nothing is written to the binary log,
+--echo # so the statements above are not rejected, and no row change is lost
+--echo #
+SET timestamp= DEFAULT;
+CREATE TABLE t5 (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t5 VALUES (1);
+SET sql_log_bin=0;
+--echo # A VERS_TRX_ID table
+SET @a= NULL;
+UPDATE t1 SET a=3 WHERE pk=1 RETURNING a INTO @a;
+SELECT pk, a, @a FROM t1;
+--echo # A table with AUTO history partitions, a partition is created
+SET @a= NULL;
+UPDATE t5 SET a=a+1;
+UPDATE t5 SET a=a+1 RETURNING a INTO @a;
+UPDATE t5 SET a=a+1 RETURNING a INTO @a;
+SELECT a, @a FROM t5;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t5';
+--echo # A no-op update
+UPDATE t4 SET a=2 WHERE a=5 RETURNING a INTO @a;
+SET sql_log_bin=1;
+DROP TABLE t5;
+
+--echo #
+--echo # MDEV-43052 UPDATE of a SYSTEM_TIME AUTO table whose trigger or function
+--echo # uses RETURNING..INTO fails on re-execution in a procedure or
+--echo # a prepared statement
+--echo #
+--echo # RETURNING..INTO is used on another table, so the statement text
+--echo # has no INTO, and the statement is not rejected.
+--echo #
+
+CREATE TABLE t6 (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 100 AUTO PARTITIONS 2;
+CREATE TABLE t7 (b INT);
+INSERT INTO t6 VALUES (1);
+INSERT INTO t7 VALUES (10);
+DELIMITER $$;
+CREATE TRIGGER tr6 BEFORE UPDATE ON t6 FOR EACH ROW
+BEGIN
+  DECLARE v INT;
+  UPDATE t7 SET b=b+1 RETURNING b INTO v;
+END;
+$$
+CREATE FUNCTION f6() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE t7 SET b=b+1 RETURNING b INTO v;
+  RETURN v;
+END;
+$$
+CREATE PROCEDURE p6()
+BEGIN
+  UPDATE t6 SET a=a+1;
+END;
+$$
+CREATE PROCEDURE p7()
+BEGIN
+  UPDATE t6 SET a=f6();
+END;
+$$
+DELIMITER ;$$
+CALL p6();
+CALL p6();
+CALL p7();
+CALL p7();
+PREPARE stmt FROM 'UPDATE t6 SET a=a+1';
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+SELECT a FROM t6;
+SELECT b FROM t7;
+DROP PROCEDURE p6;
+DROP PROCEDURE p7;
+DROP FUNCTION f6;
+DROP TABLE t6, t7;
+
+SET timestamp= DEFAULT;
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+DROP PROCEDURE p3;
+DROP FUNCTION f1;
+DROP TABLE t1, t2, t3, t4;

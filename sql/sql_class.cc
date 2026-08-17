@@ -6920,6 +6920,54 @@ void start_new_trans::restore_old_transaction()
 
 
 /**
+  The explanation of an unsafe statement type, for the %s parameter of
+  ER_BINLOG_UNSAFE_STATEMENT, ER_BINLOG_UNSAFE_AND_STMT_ENGINE, etc.
+  The message of BINLOG_STMT_UNSAFE_RETURNING_INTO (ER_BINLOG_UNSAFE_CLAUSE)
+  has a parameter, which is substituted. The other messages have no parameter.
+*/
+class Binlog_unsafe_explanation: private CharBuffer<MYSQL_ERRMSG_SIZE>
+{
+  /*
+    The message itself, if it has no parameter. In this case the message
+    is not copied to the buffer, and ptr() returns this pointer.
+  */
+  const char *m_no_param;
+public:
+  /**
+    @param thd          Client thread, to get the message in the client
+                        language. If nullptr, ER() is used, i.e. the language
+                        of current_thd.
+    @param unsafe_type  The type of unsafety, an element of
+                        LEX::enum_binlog_stmt_unsafe.
+  */
+  Binlog_unsafe_explanation(THD *thd, int unsafe_type)
+   :m_no_param(nullptr)
+  {
+    DBUG_ASSERT(unsafe_type >= 0 &&
+                unsafe_type < LEX::BINLOG_STMT_UNSAFE_COUNT);
+    const int errcode= LEX::binlog_stmt_unsafe_errcode[unsafe_type];
+    const char *fmt= thd ? ER_THD(thd, errcode) : ER(errcode);
+    switch (unsafe_type) {
+    case LEX::BINLOG_STMT_UNSAFE_RETURNING_INTO:
+      // The message has a parameter: the name of the unsafe clause
+      m_length= my_snprintf(m_buff, max_data_size() + 1, fmt,
+                            "RETURNING..INTO");
+      break;
+    default:
+      // A message with a parameter needs its own case above
+      DBUG_ASSERT(!strchr(fmt, '%'));
+      m_no_param= fmt;
+      break;
+    }
+  }
+  const char *ptr() const
+  {
+    return m_no_param ? m_no_param : CharBuffer<MYSQL_ERRMSG_SIZE>::ptr();
+  }
+};
+
+
+/**
   Decide on logging format to use for the statement and issue errors
   or warnings as needed.  The decision depends on the following
   parameters:
@@ -7354,6 +7402,10 @@ int THD::decide_logging_format(TABLE_LIST *tables)
         lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_AUTOINC_COLUMNS);
     }
 
+    /* Pretend that all tables use engines limited to statement logging */
+    DBUG_EXECUTE_IF("binlog_stmt_only_engine",
+                    flags_write_all_set&= ~HA_BINLOG_ROW_CAPABLE;);
+
     DBUG_PRINT("info", ("flags_write_all_set: 0x%llx", flags_write_all_set));
     DBUG_PRINT("info", ("flags_write_some_set: 0x%llx", flags_write_some_set));
     DBUG_PRINT("info", ("flags_access_some_set: 0x%llx", flags_access_some_set));
@@ -7428,8 +7480,7 @@ int THD::decide_logging_format(TABLE_LIST *tables)
              unsafe_type++)
           if (unsafe_flags & (1 << unsafe_type))
             my_error((error= ER_BINLOG_UNSAFE_AND_STMT_ENGINE), MYF(0),
-                     ER_THD(this,
-                            LEX::binlog_stmt_unsafe_errcode[unsafe_type]));
+                     Binlog_unsafe_explanation(this, unsafe_type).ptr());
       }
       /* log in statement format! */
     }
@@ -7473,6 +7524,23 @@ int THD::decide_logging_format(TABLE_LIST *tables)
             7. Warning: Unsafe statement logged as statement due to
                binlog_format = STATEMENT
           */
+          if (unsafe_flags & (1U << LEX::BINLOG_STMT_UNSAFE_RETURNING_INTO))
+          {
+            /*
+              RETURNING..INTO is not allowed with binlog_format=STATEMENT.
+              This statement is going to be logged as a statement, and it
+              contains RETURNING..INTO, e.g. in a stored function.
+              A direct RETURNING..INTO statement is rejected here too.
+              The statements of a stored procedure are checked one by one
+              when they are executed, so CALL itself does not get this flag
+              from the procedure, but it gets it from a stored function
+              in the parameter list, see DML_prelocking_strategy::
+              handle_routine().
+            */
+            my_error((error= ER_WRONG_USAGE), MYF(0),
+                     "--binlog-format=statement", "RETURNING..INTO");
+            unsafe_flags&= ~(1U << LEX::BINLOG_STMT_UNSAFE_RETURNING_INTO);
+          }
           binlog_unsafe_warning_flags|= unsafe_flags;
 
           DBUG_PRINT("info", ("Scheduling warning to be issued by "
@@ -7683,6 +7751,104 @@ bool THD::binlog_table_should_be_logged(const LEX_CSTRING *db)
           (variables.option_bits & OPTION_BIN_LOG) &&
           (wsrep_binlog_format(variables.binlog_format) != BINLOG_FORMAT_STMT ||
            binlog_filter->db_ok(db->str)));
+}
+
+
+/**
+  Check if the text of the current statement is written to the binary log:
+  the binary log is open and enabled, and the current database is not
+  excluded by the binary log filters. Row events are not affected by
+  the statement text, and are filtered by the database of the table.
+
+  It is used for UPDATE..RETURNING..INTO, which cannot be written to
+  the binary log as a statement text, and for statements which use
+  AUTO partitions, see reject_returning_into_auto_partitions() and
+  skip_auto_partition_creation().
+*/
+bool THD::binlog_stmt_text_should_be_logged() const
+{
+  return mysql_bin_log.is_open() &&
+         (variables.option_bits & OPTION_BIN_LOG) &&
+         binlog_filter->db_ok(db.str);
+}
+
+
+/**
+  Reject UPDATE..RETURNING..INTO of a table with automatically created
+  partitions (SYSTEM_TIME .. AUTO, RANGE COLUMNS .. INTERVAL), before
+  any partition is created.
+
+  A partition is created without writing it to the binary log: a replica
+  creates it when it executes the statement text or the row events.
+  RETURNING..INTO cannot be logged as a statement, as the replica does not
+  have the INTO target variables. So, when the statement changes no rows,
+  the partition would exist only on the master. As it is not known in
+  advance if a partition is going to be created, the statement is rejected
+  before the table is used (MDEV-42734, MDEV-42797, MDEV-42966, MDEV-43058).
+  See also THD::binlog_for_noop_dml().
+
+  In STATEMENT format RETURNING..INTO is rejected by
+  decide_logging_format() anyway, but it is called after the table is
+  opened, i.e. after the partition is created. So reject it here as well,
+  with the same error (MDEV-42970).
+
+  @param share  Table share
+  @param kind   Kind of the table, for the error message
+
+  @retval true   the error is raised
+  @retval false  the statement is not rejected
+*/
+
+bool THD::reject_returning_into_auto_partitions(TABLE_SHARE *share,
+                                                const char *kind) const
+{
+  Sql_cmd_dml *sql_cmd= dynamic_cast<Sql_cmd_dml*>(lex->m_sql_cmd);
+  if (!sql_cmd || !sql_cmd->with_returning_into() ||
+      !binlog_stmt_text_should_be_logged() || !share->using_binlog())
+    return false;
+  if (wsrep_binlog_format(variables.binlog_format) == BINLOG_FORMAT_STMT)
+    my_error(ER_WRONG_USAGE, MYF(0),
+             "--binlog-format=statement", "RETURNING..INTO");
+  else
+  {
+    char buf[128];
+    my_snprintf(buf, sizeof(buf), "UPDATE..RETURNING..INTO for a %s table "
+                "with the binary log enabled", kind);
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), buf);
+  }
+  return true;
+}
+
+
+/**
+  Check if creation of automatically created partitions is to be skipped
+  by the current statement.
+
+  RETURNING..INTO is rejected in STATEMENT format by
+  decide_logging_format(), which is called after the tables are opened.
+  A stored function called by the statement can use RETURNING..INTO,
+  but this is not known yet, as the function is processed after
+  the table is opened. Do not create the partitions in a statement
+  that calls a stored function in this format, to avoid creating them
+  on the master and then rejecting the statement. A later statement
+  creates them, like in the case of a lock wait timeout (MDEV-23642,
+  MDEV-43053, MDEV-43058).
+
+  @retval true   the partitions are not to be created
+*/
+
+bool THD::skip_auto_partition_creation(TABLE_SHARE *share) const
+{
+  if (wsrep_binlog_format(variables.binlog_format) != BINLOG_FORMAT_STMT ||
+      !binlog_stmt_text_should_be_logged() || !share->using_binlog())
+    return false;
+  for (Sroutine_hash_entry *rt= lex->sroutines_list.first; rt;
+       rt= rt->next)
+  {
+    if (rt->mdl_request.key.mdl_namespace() == MDL_key::FUNCTION)
+      return true;
+  }
+  return false;
 }
 
 /* Declare in unnamed namespace. */
@@ -8114,6 +8280,20 @@ bool THD::binlog_for_noop_dml(bool transactional_table)
 {
   if (mysql_bin_log.is_open() && log_current_statement())
   {
+    /*
+      The statement text is replayed on the slave, which does not have
+      the INTO target variables. In ROW and MIXED format we get here only
+      when the statement has created a partition. In STATEMENT format
+      RETURNING..INTO is rejected by decide_logging_format().
+    */
+    Sql_cmd_dml *sql_cmd= dynamic_cast<Sql_cmd_dml*>(lex->m_sql_cmd);
+    if (binlog_stmt_text_should_be_logged() &&
+        sql_cmd && sql_cmd->with_returning_into())
+    {
+      my_error(ER_NOT_SUPPORTED_YET, MYF(0),
+               "RETURNING..INTO creating a partition");
+      return true;
+    }
     reset_unsafe_warnings();
     if (binlog_query(THD::STMT_QUERY_TYPE, query(), query_length(),
                       transactional_table, FALSE, FALSE, 0) > 0)
@@ -8189,7 +8369,7 @@ static void print_unsafe_warning_to_log(THD *thd, int unsafe_type, char* buf,
 {
   DBUG_ENTER("print_unsafe_warning_in_log");
   snprintf(buf, buf_size, ER_THD(thd, ER_BINLOG_UNSAFE_STATEMENT),
-           ER_THD(thd, LEX::binlog_stmt_unsafe_errcode[unsafe_type]));
+           Binlog_unsafe_explanation(thd, unsafe_type).ptr());
   sql_print_warning(ER_DEFAULT(ER_MESSAGE_AND_STATEMENT), buf, query);
   DBUG_VOID_RETURN;
 }
@@ -8257,7 +8437,8 @@ static bool protect_against_unsafe_warning_flood(int unsafe_type)
       {
         unsafe_warning_suppression_active[unsafe_type]= 1;
         sql_print_information("Suppressing warnings of type '%s' for up to %d seconds because of flooding",
-                              ER(LEX::binlog_stmt_unsafe_errcode[unsafe_type]),
+                              Binlog_unsafe_explanation(nullptr,
+                                                        unsafe_type).ptr(),
                               LIMIT_UNSAFE_WARNING_ACTIVATION_TIMEOUT);
       }
       else
@@ -8328,7 +8509,7 @@ void THD::issue_unsafe_warnings()
       push_warning_printf(this, Sql_condition::WARN_LEVEL_NOTE,
                           ER_BINLOG_UNSAFE_STATEMENT,
                           ER_THD(this, ER_BINLOG_UNSAFE_STATEMENT),
-                          ER_THD(this, LEX::binlog_stmt_unsafe_errcode[unsafe_type]));
+                          Binlog_unsafe_explanation(this, unsafe_type).ptr());
       if (global_system_variables.log_warnings > 0 &&
           !protect_against_unsafe_warning_flood(unsafe_type))
         print_unsafe_warning_to_log(this, unsafe_type, buf,

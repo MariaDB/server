@@ -1,0 +1,110 @@
+--source include/have_partition.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_mixed_or_row.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (10),(20),(30);
+--sync_slave_with_master
+
+--connection master
+DELIMITER $$;
+--error ER_TOO_MANY_ROWS
+BEGIN NOT ATOMIC
+  DECLARE va INT;
+  UPDATE t1 SET a=a+1 RETURNING a INTO va;
+END;
+$$
+DELIMITER ;$$
+SELECT * FROM t1;
+--sync_slave_with_master
+SELECT * FROM t1;
+
+--connection master
+DELIMITER $$;
+BEGIN NOT ATOMIC
+  DECLARE va INT;
+  UPDATE t1 SET a=a+1 WHERE a=30 RETURNING a INTO va; -- Set 30 to 31
+  INSERT INTO t1 VALUES (va); -- Make sure the value of 'v' is 31
+END;
+$$
+DELIMITER ;$$
+SELECT * FROM t1;
+--sync_slave_with_master
+SELECT * FROM t1;
+
+--connection master
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-42797 Rejected UPDATE ... RETURNING ... INTO leaves an
+--echo # auto-created history partition on the master only
+--echo #
+--echo # The statement is rejected before the partition is created,
+--echo # so the master and the slave have the same partitions.
+--echo #
+
+--connection master
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 01:00:00');
+CREATE TABLE t2 (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t2 VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 02:00:01');
+DELIMITER $$;
+CREATE PROCEDURE p2()
+BEGIN
+  DECLARE v INT;
+  UPDATE t2 SET a=2 WHERE 1=0 RETURNING a INTO v;
+END$$
+CREATE PROCEDURE p3()
+BEGIN
+  DECLARE v INT;
+  UPDATE t2 SET a=2 WHERE a=5 RETURNING a INTO v;
+END$$
+DELIMITER ;$$
+--error ER_NOT_SUPPORTED_YET
+CALL p2();
+--error ER_NOT_SUPPORTED_YET
+CALL p3();
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+--sync_slave_with_master
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+--connection master
+SET timestamp= DEFAULT;
+DROP PROCEDURE p2;
+DROP PROCEDURE p3;
+DROP TABLE t2;
+
+--echo #
+--echo # MDEV-43058 UPDATE ... RETURNING ... INTO matching no rows on a
+--echo # RANGE COLUMNS INTERVAL table creates partitions on the primary only
+--echo #
+--echo # The statement is rejected before the partitions are created,
+--echo # so the primary and the replica have the same partitions.
+--echo #
+
+--connection master
+SET timestamp= UNIX_TIMESTAMP('2026-05-02 00:00:00');
+CREATE TABLE t4 (c DATETIME, b INT) ENGINE=InnoDB
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+INSERT INTO t4 VALUES ('2026-04-10', 1);
+--sync_slave_with_master
+--connection master
+SET timestamp= UNIX_TIMESTAMP('2026-05-06 00:00:00');
+--error ER_NOT_SUPPORTED_YET
+UPDATE t4 SET b=b+1 WHERE b=99 RETURNING b INTO @b;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+--sync_slave_with_master
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+--connection master
+SET timestamp= DEFAULT;
+DROP TABLE t4;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

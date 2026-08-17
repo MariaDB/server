@@ -1,0 +1,180 @@
+#
+# MDEV-42734 UPDATE ... RETURNING ... INTO is written as a statement
+# for VERS_TRX_ID tables and for a no-op update that creates a
+# history partition
+#
+# These paths log the statement text, and the replica does not have
+# the INTO target variable. Reject the statement instead.
+#
+CREATE TABLE t1 (pk INT PRIMARY KEY, a INT,
+s BIGINT UNSIGNED AS ROW START, e BIGINT UNSIGNED AS ROW END,
+PERIOD FOR SYSTEM_TIME(s,e)) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+INSERT INTO t1 (pk,a) VALUES (1,10);
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 01:00:00');
+CREATE TABLE t2 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t2 VALUES (1);
+CREATE TABLE t3 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t3 VALUES (1);
+CREATE TABLE t4 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 100 AUTO PARTITIONS 2;
+INSERT INTO t4 VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 02:00:01');
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 WHERE pk=1 RETURNING a INTO v;
+END$$
+CREATE PROCEDURE p2()
+BEGIN
+DECLARE v INT;
+UPDATE t2 SET a=2 WHERE 1=0 RETURNING a INTO v;
+END$$
+CREATE PROCEDURE p3()
+BEGIN
+DECLARE v INT;
+UPDATE t3 SET a=2 WHERE a=5 RETURNING a INTO v;
+END$$
+CREATE FUNCTION f1() RETURNS INT
+BEGIN
+DECLARE v INT DEFAULT 0;
+UPDATE t1 SET a=a+1 WHERE pk=1 RETURNING a INTO v;
+RETURN v;
+END$$
+# VERS_TRX_ID table, nothing is changed
+CALL p1();
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE..RETURNING..INTO for a VERS_TRX_ID table with the binary log enabled'
+SELECT f1();
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE..RETURNING..INTO for a VERS_TRX_ID table with the binary log enabled'
+SELECT pk, a FROM t1;
+pk	a
+1	10
+#
+# A table with PARTITION BY SYSTEM_TIME .. AUTO.
+# A history partition can be created without writing it to the binary
+# log, and the statement text with INTO cannot be written instead.
+# So the statement is rejected before the partition is created,
+# whether it changes rows or not.
+#
+# A no-op update, a history partition is due
+CALL p2();
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE..RETURNING..INTO for a SYSTEM_TIME AUTO table with the binary log enabled'
+#
+# MDEV-42796 The same, but WHERE is evaluated row by row and matches
+# nothing, so the statement does not go through the no-op path.
+# The statement text with INTO must not be written to the binary log.
+#
+CALL p3();
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE..RETURNING..INTO for a SYSTEM_TIME AUTO table with the binary log enabled'
+include/show_binlog_events.inc
+#
+# MDEV-42797 The rejected statement must not leave a history partition
+#
+SELECT table_name, COUNT(*) FROM information_schema.partitions
+WHERE table_name IN ('t2','t3') GROUP BY table_name ORDER BY table_name;
+table_name	COUNT(*)
+t2	2
+t3	2
+#
+# MDEV-42966 A history partition is not due, the statement changes
+# a row. It is rejected as well: it is not known in advance if
+# a partition is going to be created.
+#
+UPDATE t4 SET a=a+1 RETURNING a INTO @a;
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE..RETURNING..INTO for a SYSTEM_TIME AUTO table with the binary log enabled'
+SELECT a FROM t4;
+a
+1
+#
+# MDEV-42967 With sql_log_bin=0 nothing is written to the binary log,
+# so the statements above are not rejected, and no row change is lost
+#
+SET timestamp= DEFAULT;
+CREATE TABLE t5 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t5 VALUES (1);
+SET sql_log_bin=0;
+# A VERS_TRX_ID table
+SET @a= NULL;
+UPDATE t1 SET a=3 WHERE pk=1 RETURNING a INTO @a;
+SELECT pk, a, @a FROM t1;
+pk	a	@a
+1	3	3
+# A table with AUTO history partitions, a partition is created
+SET @a= NULL;
+UPDATE t5 SET a=a+1;
+UPDATE t5 SET a=a+1 RETURNING a INTO @a;
+UPDATE t5 SET a=a+1 RETURNING a INTO @a;
+SELECT a, @a FROM t5;
+a	@a
+4	4
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t5';
+COUNT(*)
+4
+# A no-op update
+UPDATE t4 SET a=2 WHERE a=5 RETURNING a INTO @a;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SET sql_log_bin=1;
+DROP TABLE t5;
+#
+# MDEV-43052 UPDATE of a SYSTEM_TIME AUTO table whose trigger or function
+# uses RETURNING..INTO fails on re-execution in a procedure or
+# a prepared statement
+#
+# RETURNING..INTO is used on another table, so the statement text
+# has no INTO, and the statement is not rejected.
+#
+CREATE TABLE t6 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 100 AUTO PARTITIONS 2;
+CREATE TABLE t7 (b INT);
+INSERT INTO t6 VALUES (1);
+INSERT INTO t7 VALUES (10);
+CREATE TRIGGER tr6 BEFORE UPDATE ON t6 FOR EACH ROW
+BEGIN
+DECLARE v INT;
+UPDATE t7 SET b=b+1 RETURNING b INTO v;
+END;
+$$
+CREATE FUNCTION f6() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t7 SET b=b+1 RETURNING b INTO v;
+RETURN v;
+END;
+$$
+CREATE PROCEDURE p6()
+BEGIN
+UPDATE t6 SET a=a+1;
+END;
+$$
+CREATE PROCEDURE p7()
+BEGIN
+UPDATE t6 SET a=f6();
+END;
+$$
+CALL p6();
+CALL p6();
+CALL p7();
+CALL p7();
+PREPARE stmt FROM 'UPDATE t6 SET a=a+1';
+EXECUTE stmt;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+SELECT a FROM t6;
+a
+17
+SELECT b FROM t7;
+b
+18
+DROP PROCEDURE p6;
+DROP PROCEDURE p7;
+DROP FUNCTION f6;
+DROP TABLE t6, t7;
+SET timestamp= DEFAULT;
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+DROP PROCEDURE p3;
+DROP FUNCTION f1;
+DROP TABLE t1, t2, t3, t4;

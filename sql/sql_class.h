@@ -3919,6 +3919,10 @@ public:
     binlog_table_maps= 0;
   }
   bool binlog_table_should_be_logged(const LEX_CSTRING *db);
+  bool binlog_stmt_text_should_be_logged() const;
+  bool reject_returning_into_auto_partitions(TABLE_SHARE *share,
+                                             const char *kind) const;
+  bool skip_auto_partition_creation(TABLE_SHARE *share) const;
 
   // Accessors and setters of two-phase loggable ALTER binlog properties
   uchar get_binlog_flags_for_alter();

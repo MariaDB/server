@@ -1,0 +1,310 @@
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+include/reset_master.inc
+CREATE TABLE t1 (a INT, b VARCHAR(10));
+INSERT INTO t1 VALUES (10,'b10');
+UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+PREPARE stmt FROM 'UPDATE t1 SET a=a+1 RETURNING a INTO @a1';
+EXECUTE stmt;
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+DEALLOCATE PREPARE stmt;
+#
+# MDEV-41260 Misleading message text "uses a LIMIT clause" after Update Returning Into
+#
+# No "Unsafe statement written to the binary log" warning is raised,
+# because the statement is rejected and not written.
+#
+CREATE PROCEDURE p1()
+UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+CALL p1;
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+SHOW WARNINGS;
+Level	Code	Message
+Error	1221	Incorrect usage of --binlog-format=statement and RETURNING..INTO
+Note	4094	At line 2 in test.p1
+DROP PROCEDURE p1;
+#
+# A stored function or a trigger is rejected in the same way:
+# the calling statement would be logged as a statement.
+#
+CREATE TABLE t2 (a INT);
+CREATE FUNCTION f1() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+RETURN v;
+END;
+$$
+SELECT f1();
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+INSERT INTO t2 VALUES (f1());
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+# The unsafeness is known at the function creation time, so a function
+# which does not execute UPDATE..RETURNING..INTO is rejected too
+CREATE FUNCTION f2(c INT) RETURNS INT
+BEGIN
+DECLARE v INT DEFAULT 0;
+IF c THEN
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+END IF;
+RETURN v;
+END;
+$$
+SELECT f2(0);
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+CREATE TRIGGER tr1 BEFORE INSERT ON t2 FOR EACH ROW
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+END;
+$$
+INSERT INTO t2 VALUES (1);
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+# Nothing was changed
+SELECT * FROM t1;
+a	b
+10	b10
+SELECT * FROM t2;
+a
+DROP TRIGGER tr1;
+#
+# MDEV-42968 UPDATE ... RETURNING ... INTO in a stored function is not
+# rejected when the function is an argument of CALL
+#
+# The function is executed as a part of CALL, and it would be logged
+# as a statement.
+#
+CREATE PROCEDURE p2(x INT) SELECT x;
+CALL p2(f1());
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+CALL p2(f2(0));
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+# Nothing was changed
+SELECT * FROM t1;
+a	b
+10	b10
+DROP PROCEDURE p2;
+DROP FUNCTION f1;
+DROP FUNCTION f2;
+DROP TABLE t2;
+DROP TABLE t1;
+#
+# MDEV-42970 UPDATE ... RETURNING ... INTO rejected with
+# binlog_format=STATEMENT still creates the AUTO history partition
+#
+# The partition is created when the table is opened. The statement
+# is rejected before that, and nothing is changed.
+#
+CREATE TABLE t1 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t1 VALUES (1);
+UPDATE t1 SET a=a+1;
+UPDATE t1 SET a=a+1;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t1';
+COUNT(*)
+3
+UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t1';
+COUNT(*)
+3
+SELECT a FROM t1;
+a
+3
+DROP TABLE t1;
+#
+# MDEV-43053 UPDATE of a SYSTEM_TIME AUTO table calling a function with
+# RETURNING ... INTO, rejected with binlog_format=STATEMENT, still
+# creates the history partition
+#
+# Whether the function uses RETURNING..INTO is not known when the
+# table is opened, so the partition is not created by a statement
+# that calls a stored function. The next statement creates it.
+#
+CREATE TABLE t3 (b INT);
+CREATE TABLE t4 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t4 VALUES (1);
+UPDATE t4 SET a=a+1;
+UPDATE t4 SET a=a+1;
+CREATE FUNCTION f3() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t3 SET b=b+1 RETURNING b INTO v;
+RETURN v;
+END;
+$$
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+COUNT(*)
+3
+UPDATE t4 SET a=f3();
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+COUNT(*)
+3
+# A statement without functions creates the partition
+UPDATE t4 SET a=a+1;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t4';
+COUNT(*)
+4
+DROP FUNCTION f3;
+DROP TABLE t3, t4;
+#
+# MDEV-43058 The same for a RANGE COLUMNS INTERVAL table: no partition
+# is created by a rejected statement
+#
+SET timestamp= UNIX_TIMESTAMP('2026-05-02 00:00:00');
+CREATE TABLE t5 (c DATETIME, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-30'));
+INSERT INTO t5 VALUES ('2026-04-10', 1);
+CREATE TABLE t6 (b INT);
+INSERT INTO t6 VALUES (0);
+CREATE FUNCTION f4() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t6 SET b=b+1 RETURNING b INTO v;
+RETURN v;
+END;
+$$
+SET timestamp= UNIX_TIMESTAMP('2026-05-04 00:00:00');
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t5';
+COUNT(*)
+4
+UPDATE t5 SET a=a+1 WHERE a=99 RETURNING a INTO @a;
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+UPDATE t5 SET a=f4();
+ERROR HY000: Incorrect usage of --binlog-format=statement and RETURNING..INTO
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t5';
+COUNT(*)
+4
+# A statement without INTO and functions creates the partitions
+UPDATE t5 SET a=a WHERE a=99;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t5';
+COUNT(*)
+6
+SET timestamp= DEFAULT;
+DROP FUNCTION f4;
+DROP TABLE t5, t6;
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t1 (a INT, b VARCHAR(10))
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t1 VALUES (10,'b10')
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` PROCEDURE `p1`()
+UPDATE t1 SET a=a+1 RETURNING a INTO @a
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP PROCEDURE p1
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t2 (a INT)
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f1`() RETURNS int(11)
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+RETURN v;
+END
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f2`(c INT) RETURNS int(11)
+BEGIN
+DECLARE v INT DEFAULT 0;
+IF c THEN
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+END IF;
+RETURN v;
+END
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` TRIGGER tr1 BEFORE INSERT ON t2 FOR EACH ROW
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 RETURNING a INTO v;
+END
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TRIGGER tr1
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` PROCEDURE `p2`(x INT)
+SELECT x
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP PROCEDURE p2
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f1
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f2
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t2` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t1` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t1 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t1 VALUES (1)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t1` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t3 (b INT)
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t4 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t4 VALUES (1)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t4 SET a=a+1
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t4 SET a=a+1
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f3`() RETURNS int(11)
+BEGIN
+DECLARE v INT;
+UPDATE t3 SET b=b+1 RETURNING b INTO v;
+RETURN v;
+END
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t4 SET a=a+1
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f3
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t3`,`t4` /* generated by server */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t5 (c DATETIME, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-30'))
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t5 VALUES ('2026-04-10', 1)
+master-bin.000001	#	Xid	#	#	COMMIT /* XID */
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE TABLE t6 (b INT)
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; INSERT INTO t6 VALUES (0)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` FUNCTION `f4`() RETURNS int(11)
+BEGIN
+DECLARE v INT;
+UPDATE t6 SET b=b+1 RETURNING b INTO v;
+RETURN v;
+END
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t5 SET a=a WHERE a=99
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f4
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP TABLE `t5`,`t6` /* generated by server */
+# End of 13.3 tests

@@ -1,0 +1,44 @@
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+--source include/have_partition.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-43058 UPDATE ... RETURNING ... INTO is not rejected for tables
+--echo # with automatically created partitions in a database excluded
+--echo # by binlog-ignore-db, as nothing is written to the binary log
+--echo #
+
+CREATE TABLE t1 (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t1 VALUES (1);
+UPDATE t1 SET a=a+1;
+UPDATE t1 SET a=a+1;
+UPDATE t1 SET a=a+1 WHERE a=99 RETURNING a INTO @a;
+UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+SELECT a, @a FROM t1;
+DROP TABLE t1;
+
+SET timestamp= UNIX_TIMESTAMP('2026-05-02 00:00:00');
+CREATE TABLE t2 (c DATETIME, a INT) ENGINE=InnoDB
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2026-04-30'));
+INSERT INTO t2 VALUES ('2026-04-10', 1);
+SET timestamp= UNIX_TIMESTAMP('2026-05-04 00:00:00');
+UPDATE t2 SET a=a WHERE a=99 RETURNING a INTO @x;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t2';
+SET timestamp= DEFAULT;
+DROP TABLE t2;
+
+--echo # A database that is not excluded: the statement is rejected
+CREATE DATABASE db1;
+USE db1;
+CREATE TABLE t1 (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t1 VALUES (1);
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 SET a=a+1 RETURNING a INTO @a;
+DROP DATABASE db1;
+USE test;
+
+--echo # End of 13.3 tests

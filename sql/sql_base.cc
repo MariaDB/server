@@ -1876,6 +1876,10 @@ bool TABLE::vers_switch_partition(THD *thd, TABLE_LIST *table_list,
 
   TABLE *table= this;
 
+  if (part_info->vers_info->auto_hist &&
+      thd->reject_returning_into_auto_partitions(s, "SYSTEM_TIME AUTO"))
+    return true;
+
   /*
       NOTE: The semantics of vers_set_hist_part() is twofold: even when we
       don't need auto-create, we need to update part_info->hist_part.
@@ -1887,6 +1891,11 @@ bool TABLE::vers_switch_partition(THD *thd, TABLE_LIST *table_list,
     return true;
   if (ot_ctx->vers_create_count)
   {
+    if (thd->skip_auto_partition_creation(s))
+    {
+      ot_ctx->vers_create_count= 0;
+      return false;
+    }
     Open_table_context::enum_open_table_action action;
     TABLE_LIST *table_arg;
     mysql_mutex_lock(&table->s->LOCK_share);
@@ -5305,7 +5314,21 @@ bool DML_prelocking_strategy::handle_routine(THD *thd,
                                             &prelocking_ctx->query_tables_last,
                                             rt->belong_to_view);
   }
-  sp->propagate_attributes(prelocking_ctx);
+  if (rt == (Sroutine_hash_entry*)prelocking_ctx->sroutines_list.first &&
+      rt->mdl_request.key.mdl_namespace() == MDL_key::PROCEDURE)
+  {
+    /*
+      The statements of the procedure called directly by CALL are checked
+      one by one when they are executed. So RETURNING..INTO, which is not
+      allowed in the statement binary log format, must not make CALL itself
+      unsafe. A stored function in the parameter list is executed as a part
+      of CALL, so it makes CALL unsafe as usual (MDEV-42968).
+    */
+    prelocking_ctx->set_stmt_unsafe_flags(
+      sp->get_unsafe_flags() & ~(1U << LEX::BINLOG_STMT_UNSAFE_RETURNING_INTO));
+  }
+  else
+    sp->propagate_attributes(prelocking_ctx);
   return FALSE;
 }
 

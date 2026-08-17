@@ -126,11 +126,18 @@ bool TABLE::range_interval_check_partition(THD *thd, TABLE_LIST *table_list,
       return false;
     }
   }
+  if (thd->reject_returning_into_auto_partitions(s, "RANGE COLUMNS INTERVAL"))
+    return true;
   if (part_info->range_interval_set_count(
         thd, &ot_ctx->range_interval_create_count))
     return true;
   if (ot_ctx->range_interval_create_count == 0)
     return false;
+  if (thd->skip_auto_partition_creation(s))
+  {
+    ot_ctx->range_interval_create_count= 0;
+    return false;
+  }
   ot_ctx->request_backoff_action(
     Open_table_context::OT_ADD_RANGE_INTERVAL_PARTITION, table_list);
   return true;
