@@ -1,0 +1,49 @@
+#
+# MDEV-42734 UPDATE ... RETURNING ... INTO is written as a statement
+# for VERS_TRX_ID tables and for a no-op update that creates a
+# history partition
+#
+# These paths log the statement text, and the replica does not have
+# the INTO target variable. Reject the statement instead.
+#
+CREATE TABLE t1 (pk INT PRIMARY KEY, a INT,
+s BIGINT UNSIGNED AS ROW START, e BIGINT UNSIGNED AS ROW END,
+PERIOD FOR SYSTEM_TIME(s,e)) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+INSERT INTO t1 (pk,a) VALUES (1,10);
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 01:00:00');
+CREATE TABLE t2 (a INT) WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t2 VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2001-01-01 02:00:01');
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE v INT;
+UPDATE t1 SET a=a+1 WHERE pk=1 RETURNING a INTO v;
+END$$
+CREATE PROCEDURE p2()
+BEGIN
+DECLARE v INT;
+UPDATE t2 SET a=2 WHERE 1=0 RETURNING a INTO v;
+END$$
+CREATE FUNCTION f1() RETURNS INT
+BEGIN
+DECLARE v INT DEFAULT 0;
+UPDATE t1 SET a=a+1 WHERE pk=1 RETURNING a INTO v;
+RETURN v;
+END$$
+# VERS_TRX_ID table, nothing is changed
+CALL p1();
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE..RETURNING..INTO for a VERS_TRX_ID table with the binary log enabled'
+SELECT f1();
+ERROR 42000: This version of MariaDB doesn't yet support 'UPDATE..RETURNING..INTO for a VERS_TRX_ID table with the binary log enabled'
+SELECT pk, a FROM t1;
+pk	a
+1	10
+# A no-op update that creates a history partition
+CALL p2();
+ERROR 42000: This version of MariaDB doesn't yet support 'RETURNING..INTO creating a history partition'
+SET timestamp= DEFAULT;
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+DROP FUNCTION f1;
+DROP TABLE t1, t2;
