@@ -164,9 +164,9 @@ impossible_function_1	description of
  impossible_function1
 SET sql_mode=DEFAULT;
 set sql_mode="";
-alter table mysql.help_relation engine=innodb;
 alter table mysql.help_keyword engine=innodb;
 alter table mysql.help_topic engine=innodb;
+alter table mysql.help_relation engine=innodb;
 alter table mysql.help_category engine=innodb;
 set sql_mode=default;
 help 'function_of_my_dream';
@@ -255,9 +255,9 @@ help 'impossible_category_1';
 source_category_name	name	is_it_category
 impossible_category_1	impossible_function_1	N
 impossible_category_1	impossible_function_2	N
-alter table mysql.help_relation engine=aria;
 alter table mysql.help_keyword engine=aria;
 alter table mysql.help_topic engine=aria;
+alter table mysql.help_relation engine=aria;
 alter table mysql.help_category engine=aria;
 delete from mysql.help_topic where help_topic_id=@topic1_id;
 delete from mysql.help_topic where help_topic_id=@topic2_id;
