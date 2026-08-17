@@ -1,0 +1,635 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# UPDATE..RETURNING..INTO in a procedure, a function, a trigger and
+# a direct statement, with a user variable and with a local variable
+# as the target, on tables with automatically created partitions.
+# The statement matches no rows, or one row. The partitions and
+# the data must be the same on the master and on the slave, in every
+# binary log format.
+#
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+#
+# SYSTEM_TIME INTERVAL 1 HOUR AUTO
+#
+CREATE TABLE s_h (a INT) ENGINE=InnoDB;
+CREATE FUNCTION f_user_zero_h() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+RETURN 1;
+END;
+$$
+CREATE FUNCTION f_local_zero_h() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO v;
+RETURN 1;
+END;
+$$
+CREATE FUNCTION f_user_one_h() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+RETURN 1;
+END;
+$$
+CREATE FUNCTION f_local_one_h() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO v;
+RETURN 1;
+END;
+$$
+CREATE PROCEDURE p_zero_h()
+BEGIN
+DECLARE v INT;
+UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO v;
+END;
+$$
+CREATE PROCEDURE p_one_h()
+BEGIN
+DECLARE v INT;
+UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO v;
+END;
+$$
+CREATE TRIGGER trg_h AFTER INSERT ON s_h FOR EACH ROW
+BEGIN
+DECLARE v INT;
+IF NEW.a = 1 THEN
+UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+ELSEIF NEW.a = 2 THEN
+UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO v;
+ELSEIF NEW.a = 3 THEN
+UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+ELSE
+UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO v;
+END IF;
+END;
+$$
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE h SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# direct, user variable, no rows: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:0,pn:1 | 1
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+CALL p_zero_h();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# procedure, local variable, no rows: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:0,pn:1 | 1
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+SELECT f_user_zero_h();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# function, user variable, no rows: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:0,pn:1 | 1
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+SELECT f_local_zero_h();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# function, local variable, no rows: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:0,pn:1 | 1
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# direct, user variable, one row: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:1,pn:1 | 1,2
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+CALL p_one_h();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# procedure, local variable, one row: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:1,pn:1 | 1,2
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+SELECT f_user_one_h();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# function, user variable, one row: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:1,pn:1 | 1,2
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+SELECT f_local_one_h();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# function, local variable, one row: the same
+#   p0:0,p1:0,p2:0,p3:0,p4:0,p5:1,pn:1 | 1,2
+DROP TABLE h;
+#
+# Prepared statements, no partition is due (MDEV-43149)
+#
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+PREPARE stmt_case FROM 'UPDATE h SET a=a+1 WHERE a=1 RETURNING a INTO @x';
+EXECUTE stmt_case;
+EXECUTE stmt_case;
+DEALLOCATE PREPARE stmt_case;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# prepared direct, user variable, one row: the same
+#   p0:0,pn:1 | 2
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+PREPARE stmt_case FROM 'CALL p_one_h()';
+EXECUTE stmt_case;
+EXECUTE stmt_case;
+DEALLOCATE PREPARE stmt_case;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# prepared procedure, local variable, one row: the same
+#   p0:0,pn:1 | 2
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+PREPARE stmt_case FROM 'SELECT f_user_one_h()';
+EXECUTE stmt_case;
+EXECUTE stmt_case;
+DEALLOCATE PREPARE stmt_case;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# prepared function, user variable, one row: the same
+#   p0:0,pn:1 | 2
+DROP TABLE h;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE h (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO h VALUES (1);
+PREPARE stmt_case FROM 'SELECT f_local_one_h()';
+EXECUTE stmt_case;
+EXECUTE stmt_case;
+DEALLOCATE PREPARE stmt_case;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# prepared function, local variable, one row: the same
+#   p0:0,pn:1 | 2
+DROP TABLE h;
+DROP TRIGGER trg_h;
+DROP FUNCTION f_user_zero_h;
+DROP FUNCTION f_local_zero_h;
+DROP FUNCTION f_user_one_h;
+DROP FUNCTION f_local_one_h;
+DROP PROCEDURE p_zero_h;
+DROP PROCEDURE p_one_h;
+DROP TABLE s_h;
+#
+# RANGE COLUMNS INTERVAL 1 DAY
+#
+CREATE TABLE s_r (a INT) ENGINE=InnoDB;
+CREATE FUNCTION f_user_zero_r() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+RETURN 1;
+END;
+$$
+CREATE FUNCTION f_local_zero_r() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO v;
+RETURN 1;
+END;
+$$
+CREATE FUNCTION f_user_one_r() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+RETURN 1;
+END;
+$$
+CREATE FUNCTION f_local_one_r() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO v;
+RETURN 1;
+END;
+$$
+CREATE PROCEDURE p_zero_r()
+BEGIN
+DECLARE v INT;
+UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO v;
+END;
+$$
+CREATE PROCEDURE p_one_r()
+BEGIN
+DECLARE v INT;
+UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO v;
+END;
+$$
+CREATE TRIGGER trg_r AFTER INSERT ON s_r FOR EACH ROW
+BEGIN
+DECLARE v INT;
+IF NEW.a = 1 THEN
+UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+ELSEIF NEW.a = 2 THEN
+UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO v;
+ELSEIF NEW.a = 3 THEN
+UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+ELSE
+UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO v;
+END IF;
+END;
+$$
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE r SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# direct, user variable, no rows: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 1
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+CALL p_zero_r();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# procedure, local variable, no rows: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 1
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+SELECT f_user_zero_r();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# function, user variable, no rows: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 1
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+SELECT f_local_zero_r();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# function, local variable, no rows: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 1
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# direct, user variable, one row: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 2
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+CALL p_one_r();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# procedure, local variable, one row: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 2
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+SELECT f_user_one_r();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# function, user variable, one row: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 2
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+SELECT f_local_one_r();
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# function, local variable, one row: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 2
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+INSERT INTO s_r VALUES (1);
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# trigger, user variable, no rows: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 1
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+INSERT INTO s_r VALUES (2);
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# trigger, local variable, no rows: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 1
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+INSERT INTO s_r VALUES (3);
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# trigger, user variable, one row: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 2
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+INSERT INTO s_r VALUES (4);
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# trigger, local variable, one row: the same
+#   p0:1,p1:0,p2:0,p3:0,p4:0,p5:0 | 2
+DROP TABLE r;
+#
+# Prepared statements, no partition is due (MDEV-43149)
+#
+connection master;
+SET timestamp= UNIX_TIMESTAMP('1999-12-31 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+PREPARE stmt_case FROM 'UPDATE r SET a=a+1 WHERE a=1 RETURNING a INTO @x';
+EXECUTE stmt_case;
+EXECUTE stmt_case;
+DEALLOCATE PREPARE stmt_case;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# prepared direct, user variable, one row: the same
+#   p0:1 | 2
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('1999-12-31 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+PREPARE stmt_case FROM 'CALL p_one_r()';
+EXECUTE stmt_case;
+EXECUTE stmt_case;
+DEALLOCATE PREPARE stmt_case;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# prepared procedure, local variable, one row: the same
+#   p0:1 | 2
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('1999-12-31 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+PREPARE stmt_case FROM 'SELECT f_user_one_r()';
+EXECUTE stmt_case;
+EXECUTE stmt_case;
+DEALLOCATE PREPARE stmt_case;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# prepared function, user variable, one row: the same
+#   p0:1 | 2
+DROP TABLE r;
+connection master;
+SET timestamp= UNIX_TIMESTAMP('1999-12-31 00:00:00');
+CREATE TABLE r (c DATE, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO r VALUES ('1999-12-30', 1);
+PREPARE stmt_case FROM 'SELECT f_local_one_r()';
+EXECUTE stmt_case;
+EXECUTE stmt_case;
+DEALLOCATE PREPARE stmt_case;
+SET timestamp= DEFAULT;
+connection slave;
+connection slave;
+connection master;
+# prepared function, local variable, one row: the same
+#   p0:1 | 2
+DROP TABLE r;
+DROP TRIGGER trg_r;
+DROP FUNCTION f_user_zero_r;
+DROP FUNCTION f_local_zero_r;
+DROP FUNCTION f_user_one_r;
+DROP FUNCTION f_local_one_r;
+DROP PROCEDURE p_zero_r;
+DROP PROCEDURE p_one_r;
+DROP TABLE s_r;
+#
+# More than one row: ER_TOO_MANY_ROWS after the first row is changed.
+# A transactional table rolls the statement back, a non-transactional
+# one keeps the first row. ORDER BY makes the first row the same
+# on the master and on the slave.
+#
+CREATE TABLE m_innodb (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE m_aria (id INT PRIMARY KEY, v INT) ENGINE=Aria;
+INSERT INTO m_innodb VALUES (1,10),(2,20);
+INSERT INTO m_aria VALUES (1,10),(2,20);
+CREATE FUNCTION f_many_innodb() RETURNS INT
+BEGIN
+DECLARE r INT;
+UPDATE m_innodb SET v=v+100 ORDER BY id RETURNING v INTO r;
+RETURN r;
+END;
+$$
+CREATE FUNCTION f_many_aria() RETURNS INT
+BEGIN
+DECLARE r INT;
+UPDATE m_aria SET v=v+100 ORDER BY id RETURNING v INTO r;
+RETURN r;
+END;
+$$
+# InnoDB, direct statement
+UPDATE m_innodb SET v=v+100 ORDER BY id RETURNING v INTO @x;
+ERROR 42000: Result consisted of more than one row
+# InnoDB, function
+SELECT f_many_innodb();
+ERROR 42000: Result consisted of more than one row
+# Aria, direct statement
+UPDATE m_aria SET v=v+100 ORDER BY id RETURNING v INTO @x;
+ERROR 42000: Result consisted of more than one row
+# Aria, function
+SELECT f_many_aria();
+ERROR 42000: Result consisted of more than one row
+SELECT * FROM m_innodb ORDER BY id;
+id	v
+1	10
+2	20
+SELECT * FROM m_aria ORDER BY id;
+id	v
+1	210
+2	20
+connection slave;
+# The slave
+SELECT * FROM m_innodb ORDER BY id;
+id	v
+1	10
+2	20
+SELECT * FROM m_aria ORDER BY id;
+id	v
+1	210
+2	20
+connection master;
+DROP FUNCTION f_many_innodb;
+DROP FUNCTION f_many_aria;
+DROP TABLE m_innodb, m_aria;
+# End of 13.3 tests
+include/rpl_end.inc

@@ -1,0 +1,233 @@
+--source include/have_partition.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_statement.inc
+# --ps-protocol prepares the statements, which creates the partitions that
+# are due without writing them to the binary log (MDEV-43149). The prepared
+# statements are tested in this test, with no partition due.
+--source include/no_protocol.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 Statements with stored functions on tables with
+--echo # automatically created partitions, binlog_format=STATEMENT
+--echo #
+--echo # A statement which calls a stored function creates the partitions
+--echo # which are due, like a statement without a function. The statement
+--echo # is written to the binary log, and the slave creates the partitions.
+--echo #
+
+--echo #
+--echo # MDEV-43179 A stored function which writes a SYSTEM_TIME AUTO table
+--echo # when a history partition is due
+--echo #
+--echo # The tables of a function are open, and cannot be reopened to add
+--echo # the partition. It is created by the next statement.
+--echo #
+
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 2 AUTO PARTITIONS 2;
+INSERT INTO t VALUES (1),(2),(3);
+UPDATE t SET a=a+1;
+DELIMITER $$;
+CREATE FUNCTION w() RETURNS INT
+BEGIN
+  UPDATE t SET a=a+1;
+  RETURN 1;
+END$$
+DELIMITER ;$$
+SELECT w();
+--let $q= SELECT GROUP_CONCAT(partition_name, ':', table_rows ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='t'
+--let $label= partitions after the function
+--source include/rpl_compare_query.inc
+UPDATE t SET a=a+1;
+--let $label= partitions after the next statement
+--source include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a ORDER BY a) FROM t FOR SYSTEM_TIME ALL
+--let $label= data
+--source include/rpl_compare_query.inc
+DROP FUNCTION w;
+DROP TABLE t;
+
+--echo #
+--echo # MDEV-43179 The other ways to call the function: SET, DO, CALL, a trigger,
+--echo # and an Aria table
+--echo #
+DELIMITER $$;
+CREATE FUNCTION w() RETURNS INT
+BEGIN
+  UPDATE t SET a=a+1;
+  RETURN 1;
+END$$
+CREATE PROCEDURE pw()
+BEGIN
+  DECLARE x INT;
+  SET x= w();
+END$$
+DELIMITER ;$$
+CREATE TABLE tt (b INT) ENGINE=InnoDB;
+CREATE TRIGGER trg BEFORE INSERT ON tt FOR EACH ROW SET @y= w();
+--let $q= SELECT GROUP_CONCAT(partition_name, ':', table_rows ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='t'
+--let $i= 1
+while ($i <= 5)
+{
+  --connection master
+  --let $engine= InnoDB
+  if ($i == 5)
+  {
+    --let $engine= Aria
+  }
+  --eval CREATE TABLE t (a INT) ENGINE=$engine WITH SYSTEM VERSIONING PARTITION BY SYSTEM_TIME LIMIT 2 AUTO PARTITIONS 2
+  INSERT INTO t VALUES (1),(2),(3);
+  UPDATE t SET a=a+1;
+  --disable_result_log
+  if ($i == 1)
+  {
+    --let $label= SET @x= w()
+    SET @x= w();
+  }
+  if ($i == 2)
+  {
+    --let $label= DO w()
+    DO w();
+  }
+  if ($i == 3)
+  {
+    --let $label= CALL pw()
+    CALL pw();
+  }
+  if ($i == 4)
+  {
+    --let $label= a trigger
+    INSERT INTO tt VALUES (1);
+  }
+  if ($i == 5)
+  {
+    --let $label= SELECT w(), Aria
+    SELECT w();
+  }
+  --enable_result_log
+  --source include/rpl_compare_query.inc
+  --connection master
+  --let $q= SELECT GROUP_CONCAT(a ORDER BY a) FROM t FOR SYSTEM_TIME ALL
+  --let $label= $label, data
+  --source include/rpl_compare_query.inc
+  --let $q= SELECT GROUP_CONCAT(partition_name, ':', table_rows ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='t'
+  DROP TABLE t;
+  --inc $i
+}
+DROP TRIGGER trg;
+DROP TABLE tt;
+DROP PROCEDURE pw;
+DROP FUNCTION w;
+
+--echo #
+--echo # MDEV-43180 INSERT calling a stored function on a RANGE COLUMNS
+--echo # INTERVAL table
+--echo #
+--echo # The row needs the partition, so it is created by the statement.
+--echo #
+
+SET timestamp= UNIX_TIMESTAMP('2026-04-25 00:00:00');
+CREATE TABLE t1 (c DATE, d INT) ENGINE=InnoDB
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 1;
+SET timestamp= UNIX_TIMESTAMP('2026-05-25 00:00:00');
+INSERT INTO t1 VALUES ('2026-05-24', f());
+SET timestamp= DEFAULT;
+--let $q= SELECT COUNT(*) FROM t1
+--let $label= rows
+--source include/rpl_compare_query.inc
+--let $q= SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t1'
+--let $label= partitions
+--source include/rpl_compare_query.inc
+DROP TABLE t1;
+DROP FUNCTION f;
+
+--echo #
+--echo # MDEV-43180 The other statements: INSERT .. SELECT, UPDATE with
+--echo # the function in WHERE, a prepared INSERT that is executed twice, and
+--echo # a built-in function instead of the stored function
+--echo #
+CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 1;
+--let $i= 1
+while ($i <= 4)
+{
+  --connection master
+  SET timestamp= UNIX_TIMESTAMP('2026-04-25 00:00:00');
+  CREATE TABLE t1 (c DATE, d INT) ENGINE=InnoDB
+    PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+    (PARTITION p0 VALUES LESS THAN ('2026-04-20'));
+  CREATE TABLE s (c DATE, d INT) ENGINE=InnoDB;
+  INSERT INTO s VALUES ('2026-05-24', 5);
+  INSERT INTO t1 VALUES ('2026-04-10', 1);
+  SET timestamp= UNIX_TIMESTAMP('2026-05-25 00:00:00');
+  if ($i == 1)
+  {
+    --let $label= INSERT .. SELECT
+    INSERT INTO t1 SELECT c, f() FROM s;
+  }
+  if ($i == 2)
+  {
+    --let $label= UPDATE with f() in WHERE
+    UPDATE t1 SET d=d+1 WHERE d=f();
+  }
+  if ($i == 3)
+  {
+    --let $label= prepared INSERT, executed twice
+    PREPARE p FROM 'INSERT INTO t1 VALUES (''2026-05-24'', f())';
+    EXECUTE p;
+    EXECUTE p;
+    DEALLOCATE PREPARE p;
+  }
+  if ($i == 4)
+  {
+    --let $label= INSERT with a built-in function
+    INSERT INTO t1 VALUES ('2026-05-24', ABS(-1));
+  }
+  SET timestamp= DEFAULT;
+  --let $q= SELECT GROUP_CONCAT(d ORDER BY d) FROM t1
+  --let $label= $label, rows
+  --source include/rpl_compare_query.inc
+  --let $q= SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='t1'
+  --let $label= partitions
+  --source include/rpl_compare_query.inc
+  --connection master
+  DROP TABLE t1, s;
+  --inc $i
+}
+DROP FUNCTION f;
+
+--echo #
+--echo # MDEV-43182 FOR SYSTEM_TIME AS OF after a function wrote the table
+--echo # when a history partition was due
+--echo #
+--echo # The history rows are written to the partition of their time, so
+--echo # they are found by FOR SYSTEM_TIME AS OF.
+--echo #
+
+CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 7;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO t VALUES (1),(2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 07:30:00');
+UPDATE t SET a=f();
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 07:40:00');
+UPDATE t SET a=a+1;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name, ':', table_rows ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='t'
+--let $label= partitions
+--source include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a ORDER BY a) FROM t FOR SYSTEM_TIME AS OF TIMESTAMP'2000-01-01 07:15:00'
+--let $label= rows at 07:15
+--source include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a ORDER BY a) FROM t FOR SYSTEM_TIME BETWEEN TIMESTAMP'2000-01-01 07:10:00' AND TIMESTAMP'2000-01-01 07:20:00'
+--let $label= rows between 07:10 and 07:20
+--source include/rpl_compare_query.inc
+DROP TABLE t;
+DROP FUNCTION f;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

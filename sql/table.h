@@ -1969,6 +1969,8 @@ public:
   void remember_all_blob_values(String *blob_storage);
   void restore_all_blob_values(String *blob_storage);
   void free_blob_values(String *blob_storage, bool with_stored);
+  bool cmp_record_ignoring_null_data() const;
+  bool compare_record_fields() const;
 
   uint actual_n_key_parts(KEY *keyinfo);
   ulong actual_key_flags(KEY *keyinfo);
@@ -2168,6 +2170,7 @@ public:
   int insert_portion_of_time(THD *thd, const vers_select_conds_t &period_conds,
                              ha_rows *rows_inserted);
   bool vers_check_update(List<Item> &items);
+  bool vers_record_is_changed();
   static bool check_period_overlaps(const KEY &key, const uchar *lhs, const uchar *rhs);
   inline int delete_row(){ return delete_row<false>(versioned(VERS_TIMESTAMP)); }
   template <bool replace>
@@ -3440,6 +3443,13 @@ struct TABLE_LIST
   {
     derived_type|= DTYPE_MULTITABLE;
   }
+  /**
+    Check if this is a view over several tables, directly or through
+    other views, using the view definition.
+    is_multitable() is set by init_derived(), which is called after
+    the tables are opened.
+  */
+  bool is_multitable_view() const;
   void reset_const_table();
   bool handle_derived(LEX *lex, uint phases);
 

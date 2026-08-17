@@ -1,0 +1,84 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+#
+# RETURNING..INTO in a trigger of an AUTO partitioned table, and in
+# a function of a view which a statement opens after the table,
+# binlog_format=STATEMENT. The statement is written to the binary log,
+# and the slave creates the partitions.
+#
+call mtr.add_suppression("Unsafe statement written to the binary log");
+#
+# A trigger of the AUTO partitioned table
+#
+CREATE TABLE t2 (b INT) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1);
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t VALUES (1);
+UPDATE t SET a=a+1;
+UPDATE t SET a=a+1;
+CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW
+BEGIN
+DECLARE v INT;
+UPDATE t2 SET b=b+1 RETURNING b INTO v;
+END$$
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions before: 3
+UPDATE t SET a=a+1;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions after: 4
+connection master;
+connection slave;
+connection slave;
+connection master;
+# t2.b: 2
+DROP TRIGGER tr;
+DROP TABLE t, t2;
+#
+# A function of a view, which is opened after the AUTO table
+#
+CREATE TABLE t2 (b INT) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1);
+CREATE TABLE t3 (c INT) ENGINE=InnoDB;
+INSERT INTO t3 VALUES (1);
+CREATE FUNCTION f() RETURNS INT
+BEGIN
+DECLARE v INT;
+UPDATE t2 SET b=b+1 RETURNING b INTO v;
+RETURN v;
+END$$
+CREATE VIEW vf AS SELECT c, f() AS x FROM t3;
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+INSERT INTO t VALUES (1);
+UPDATE t SET a=a+1;
+UPDATE t SET a=a+1;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions before: 3
+UPDATE t SET a=a+1 WHERE EXISTS (SELECT 1 FROM vf);
+connection master;
+connection slave;
+connection slave;
+connection master;
+# partitions after: 4
+connection master;
+connection slave;
+connection slave;
+connection master;
+# t2.b: 1
+DROP TABLE t, t2, t3;
+DROP VIEW vf;
+DROP FUNCTION f;
+# End of 13.3 tests
+include/rpl_end.inc

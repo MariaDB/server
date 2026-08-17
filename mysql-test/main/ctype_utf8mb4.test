@@ -2183,3 +2183,16 @@ SELECT HEX(LOWER('I')), LOWER('I') = _latin1'i';
 SET NAMES DEFAULT;
 
 --echo # End of 11.8 tests
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # The message of RAISE_ERROR() in utf8mb4
+--echo #
+
+SET NAMES utf8mb4;
+--error 1264
+SELECT RAISE_ERROR(1264, _utf8mb4 0xD0BFD180D0B8D0B2D0B5D182);
+SET NAMES DEFAULT;
+
+--echo # End of 13.3 tests

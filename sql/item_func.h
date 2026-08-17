@@ -3128,6 +3128,79 @@ protected:
 void item_func_sleep_init(void);
 void item_func_sleep_free(void);
 
+
+/*
+  RAISE_ERROR(error_code, message) raises the error error_code with
+  the given message. It is not a constant function, so it is evaluated
+  for every row, e.g. as the last item of a RETURNING list.
+  UPDATE .. RETURNING .. INTO NULL is written to the binary log with it
+  if the assignment to an INTO target failed, so the replica raises
+  the same error, see Sql_cmd_update::update_single_table().
+
+  The result has the NULL data type, as the NULL literal has: it is never
+  returned, and it does not affect the data type of an expression that
+  contains it, e.g. CASE WHEN .. THEN RAISE_ERROR(..) ELSE 1 END is INT.
+  The exception is an unsigned integer in IFNULL, COALESCE, CASE or IF:
+  the result is DECIMAL, as with a NULL literal in IFNULL, COALESCE and
+  CASE, because the aggregation of the integer types compares
+  the unsigned_flag of the NULL data type too (MDEV-43644).
+*/
+class Item_func_raise_error :public Item_func
+{
+  bool check_code_type() const;
+  bool check_arguments() const override
+  {
+    return check_code_type() ||
+           args[1]->check_type_can_return_text(func_name_cstring());
+  }
+  /* Raise the error. It always fails, so the result is always NULL. */
+  void raise_error();
+public:
+  Item_func_raise_error(THD *thd, Item *code, Item *msg)
+   :Item_func(thd, code, msg)
+  { }
+  const Type_handler *type_handler() const override
+  { return &type_handler_null; }
+  bool fix_length_and_dec(THD *thd) override
+  {
+    max_length= 0;
+    collation.set(&my_charset_bin, DERIVATION_IGNORABLE, MY_REPERTOIRE_NONE);
+    set_maybe_null();
+    return false;
+  }
+  bool const_item() const override { return false; }
+  LEX_CSTRING func_name_cstring() const override
+  {
+    static LEX_CSTRING name= {STRING_WITH_LEN("raise_error") };
+    return name;
+  }
+  table_map used_tables() const override
+  {
+    return used_tables_cache | RAND_TABLE_BIT;
+  }
+  double val_real() override { raise_error(); return 0; }
+  longlong val_int() override { raise_error(); return 0; }
+  String *val_str(String *) override { raise_error(); return nullptr; }
+  my_decimal *val_decimal(my_decimal *) override
+  {
+    raise_error();
+    return nullptr;
+  }
+  bool get_date(THD *, MYSQL_TIME *, date_mode_t) override
+  {
+    raise_error();
+    return true;
+  }
+  bool check_vcol_func_processor(void *arg) override
+  {
+    return mark_unsupported_function(func_name(), "()", arg, VCOL_IMPOSSIBLE);
+  }
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_func_raise_error>(thd, this); }
+};
+
+
 class Item_func_sleep :public Item_long_func
 {
   bool check_arguments() const override

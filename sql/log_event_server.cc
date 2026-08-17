@@ -355,37 +355,6 @@ int convert_handler_error(int error, THD* thd, TABLE *table)
   return (actual_error);
 }
 
-inline bool concurrency_error_code(int error)
-{
-  switch (error)
-  {
-  case ER_LOCK_WAIT_TIMEOUT:
-  case ER_LOCK_DEADLOCK:
-  case ER_XA_RBDEADLOCK:
-    return TRUE;
-  default: 
-    return (FALSE);
-  }
-}
-
-inline bool unexpected_error_code(int unexpected_error)
-{
-  switch (unexpected_error) 
-  {
-  case ER_NET_READ_ERROR:
-  case ER_NET_ERROR_ON_WRITE:
-  case ER_QUERY_INTERRUPTED:
-  case ER_STATEMENT_TIMEOUT:
-  case ER_CONNECTION_KILLED:
-  case ER_SERVER_SHUTDOWN:
-  case ER_NEW_ABORTING_CONNECTION:
-    return(TRUE);
-  default:
-    return(FALSE);
-  }
-}
-
-
 /**
   Create a prefix for the temporary files that is to be used for
   load data file name for this master
@@ -1929,7 +1898,7 @@ int Query_log_event::do_apply_event(rpl_group_info *rgi,
 
     if (unlikely(!(expected_error= !is_rb_alter ? error_code : 0)) ||
         ignored_error_code(expected_error) ||
-        !unexpected_error_code(expected_error))
+        !Sql_state_errno::is_unexpected_repl_error(expected_error))
     {
       thd->slave_expected_error= expected_error;
       if (flags2_inited)
@@ -2111,7 +2080,7 @@ int Query_log_event::do_apply_event(rpl_group_info *rgi,
       */
       if (unlikely(expected_error) &&
           (ignored_error_code(expected_error) ||
-           concurrency_error_code(expected_error)))
+           Sql_state_errno::is_concurrency_repl_error(expected_error)))
       {
         thd->variables.option_bits|= OPTION_MASTER_SQL_ERROR;
         thd->variables.option_bits&= ~OPTION_GTID_BEGIN;
@@ -2250,7 +2219,7 @@ compare_errors:
 
     if ((unlikely(expected_error) &&
          !test_if_equal_repl_errors(expected_error, actual_error) &&
-         !concurrency_error_code(expected_error)) &&
+         !Sql_state_errno::is_concurrency_repl_error(expected_error)) &&
         !ignored_error_code(actual_error) &&
         !ignored_error_code(expected_error))
     {
@@ -2271,7 +2240,7 @@ compare_errors:
       issue, or should be ignored.
     */
     else if ((test_if_equal_repl_errors(expected_error, actual_error) &&
-              !concurrency_error_code(expected_error)) ||
+              !Sql_state_errno::is_concurrency_repl_error(expected_error)) ||
              ignored_error_code(actual_error))
     {
       DBUG_PRINT("info",("error ignored"));

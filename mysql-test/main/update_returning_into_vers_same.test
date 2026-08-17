@@ -1,0 +1,70 @@
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-43653 UPDATE ... RETURNING ... INTO raises ER_TOO_MANY_ROWS on
+--echo # a versioned table when a row already versioned at the same timestamp
+--echo # is not changed
+--echo #
+--echo # The same UPDATE without INTO changes one row: the engine finds that
+--echo # the other row is the same, as it has the same ROW_START and the same
+--echo # values.
+--echo #
+
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1),(2,2);
+INSERT INTO t2 VALUES (1,1),(2,2);
+DELIMITER $$;
+CREATE FUNCTION f_plain() RETURNS INT
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE id=2;
+  UPDATE t1 SET a=a;
+  RETURN ROW_COUNT();
+END;
+$$
+CREATE FUNCTION f_into() RETURNS INT
+BEGIN
+  DECLARE v INT;
+  UPDATE t2 SET a=a+1 WHERE id=2;
+  UPDATE t2 SET a=a RETURNING id INTO v;
+  RETURN v;
+END;
+$$
+DELIMITER ;$$
+
+--echo # Both updates of a function have the same row_start
+SELECT f_plain();
+SELECT f_into();
+DROP FUNCTION f_plain;
+DROP FUNCTION f_into;
+DROP TABLE t1, t2;
+
+--echo #
+--echo # A fixed timestamp
+--echo #
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+CREATE TABLE t2 (id INT PRIMARY KEY, a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+SET timestamp=UNIX_TIMESTAMP('2031-01-01 00:00:00');
+INSERT INTO t1 VALUES (1,1),(2,2);
+INSERT INTO t2 VALUES (1,1),(2,2);
+--enable_info
+UPDATE t1 SET a=2 RETURNING id;
+--disable_info
+SET @x= NULL;
+UPDATE t2 SET a=2 RETURNING id INTO @x;
+SELECT @x;
+SELECT * FROM t2 ORDER BY id;
+
+--echo # Two rows are changed: still an error
+--error ER_TOO_MANY_ROWS
+UPDATE t2 SET a=a+10 RETURNING id INTO @x;
+SELECT * FROM t2 ORDER BY id;
+
+--echo # A later time: the rows are versioned again, so two rows change
+SET timestamp=UNIX_TIMESTAMP('2031-01-02 00:00:00');
+--error ER_TOO_MANY_ROWS
+UPDATE t2 SET a=a RETURNING id INTO @x;
+SET timestamp=DEFAULT;
+DROP TABLE t1, t2;
+
+--echo # End of 13.3 tests

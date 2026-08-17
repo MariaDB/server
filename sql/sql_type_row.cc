@@ -89,7 +89,7 @@ public:
                 sp_head *s)
    :my_var_sp(name, addr, &type_handler_row, s)
   { }
-  bool check_assignability(THD *thd, const List<Item> &select_list,
+  bool check_assignability(THD *thd, uint select_list_elements,
                            bool *assign_as_row) const override
   {
     Item_field *item= get_rcontext(thd->spcont)->get_variable(offset());
@@ -97,7 +97,7 @@ public:
     DBUG_ASSERT(field);
     *assign_as_row= true;
     return !field ||
-           select_list.elements != field->virtual_tmp_table()->s->fields;
+           select_list_elements != field->virtual_tmp_table()->s->fields;
   }
   bool set_row(THD *thd, List<Item> &select_list) override
   {
@@ -122,11 +122,11 @@ public:
               &type_handler_double/*Not really used*/, s),
     m_field_offset(field_idx)
   { }
-  bool check_assignability(THD *thd, const List<Item> &select_list,
+  bool check_assignability(THD *thd, uint select_list_elements,
                            bool *assign_as_row) const override
   {
     *assign_as_row= false;
-    return select_list.elements != 1;
+    return select_list_elements != 1;
   }
   bool set(THD *thd, Item *item) override
   {
@@ -148,11 +148,11 @@ public:
               &type_handler_double/*Not really used*/, s),
     m_field_name(field_name)
   { }
-  bool check_assignability(THD *thd, const List<Item> &select_list,
+  bool check_assignability(THD *thd, uint select_list_elements,
                            bool *assign_as_row) const override
   {
     *assign_as_row= false;
-    return select_list.elements != 1;
+    return select_list_elements != 1;
   }
   bool set(THD *thd, Item *item) override
   {

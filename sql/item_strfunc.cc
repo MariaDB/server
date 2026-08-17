@@ -4901,6 +4901,13 @@ bool Item_func_dyncol_create::prepare_arguments(THD *thd, bool force_names_arg)
     switch (type) {
     case DYN_COL_NULL:
       DBUG_ASSERT(args[valpos]->field_type() == MYSQL_TYPE_NULL);
+      /*
+        The item can be a function with the NULL data type, e.g. RAISE_ERROR().
+        A constant is NULL, e.g. a ? placeholder with DEFAULT or IGNORE, which
+        cannot be evaluated.
+      */
+      if (!args[valpos]->const_item())
+        args[valpos]->update_null_value();
       break;
     case DYN_COL_INT:
       vals[i].x.long_value= args[valpos]->val_int();

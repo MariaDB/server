@@ -871,6 +871,7 @@ typedef class st_select_lex_node SELECT_LEX_NODE;
 */
 class THD;
 class select_result;
+class select_dumpvar;
 class JOIN;
 class select_unit;
 class Procedure;
@@ -2123,6 +2124,19 @@ public:
     */
     BINLOG_STMT_UNSAFE_SKIP_LOCKED,
 
+    /**
+      RETURNING..INTO is unsafe because the order in which rows are
+      processed cannot be predicted (like UPDATE..LIMIT). ORDER BY does not
+      make it safe: it is not unique unless it covers a unique key, and
+      the server does not check that. So it is not known which row is
+      assigned, and, if several rows are changed, which rows are changed
+      before the error.
+      This matters only if a non-transactional table is written: the error
+      rolls back the changes of a transactional table.
+      THD::decide_logging_format() ignores the flag otherwise.
+    */
+    BINLOG_STMT_UNSAFE_RETURNING_INTO,
+
     /* The last element of this enumeration type. */
     BINLOG_STMT_UNSAFE_COUNT
   };
@@ -2165,6 +2179,15 @@ public:
     DBUG_ASSERT(unsafe_type >= 0 && unsafe_type < BINLOG_STMT_UNSAFE_COUNT);
     binlog_stmt_flags|= (1U << unsafe_type);
     DBUG_VOID_RETURN;
+  }
+
+  /**
+    Clear one kind of unsafeness of the current statement.
+    The other kinds of unsafeness are not affected.
+  */
+  inline void unset_stmt_unsafe(enum_binlog_stmt_unsafe unsafe_type) {
+    DBUG_ASSERT(unsafe_type >= 0 && unsafe_type < BINLOG_STMT_UNSAFE_COUNT);
+    binlog_stmt_flags&= ~(1U << unsafe_type);
   }
 
   /**
@@ -2863,6 +2886,15 @@ public:
     return (m_ptr >= m_end_of_query);
   }
 
+  /**
+    The number of the boundaries (the opening and the closing) of the applied
+    executable comments that are read in this statement. The parser compares
+    two values to find if a comment can be in a part of the statement. As
+    the lexer is one token ahead of the parser, a boundary that is just after
+    the part can be counted, so the answer can be a false positive.
+  */
+  uint exec_comment_events() const { return m_exec_comment_events; }
+
   /** Get the raw query buffer. */
   const char *get_buf() const
   {
@@ -3111,6 +3143,12 @@ private:
   /** State of the lexical analyser for comments. */
   enum_comment_state in_comment;
   enum_comment_state in_comment_saved;
+
+  /**
+    The number of the boundaries (the opening and the closing) of the applied
+    executable comments that are read in this statement.
+  */
+  uint m_exec_comment_events;
 
   /**
     Starting position of the TEXT_STRING or IDENT in the pre-processed
@@ -4092,6 +4130,11 @@ public:
     DBUG_RETURN(select_lex);
   }
 
+  /** The RETURNING..INTO clause of the statement, or NULL if it has none */
+  Returning_into *returning_into() const
+  { return m_sql_cmd ? m_sql_cmd->returning_into() : nullptr; }
+  bool set_returning_into_result(select_dumpvar *res);
+  const char *unsupported_returning_into_name() const;
   void handle_parsed_optimizer_hints_in_last_select();
   void resolve_optimizer_hints();
   bool discard_optimizer_hints_in_last_select();
@@ -4693,6 +4736,11 @@ public:
                                       List<Item> *args,
                                       const Lex_ident_cli_st &query_fragment);
 
+  /** True for UPDATE and multi-table UPDATE */
+  bool is_update_command() const
+  {
+    return sql_command == SQLCOM_UPDATE || sql_command == SQLCOM_UPDATE_MULTI;
+  }
   my_var *create_outvar(THD *thd, const Lex_ident_sys_st &name);
 
   /*
@@ -4709,6 +4757,30 @@ public:
   my_var *create_outvar_lvalue_function(THD *thd, const Lex_ident_sys_st &name,
                                         Item *arg,
                                         const Lex_ident_sys &opt_field_name);
+
+  /*
+    Create the INTO targets from the tokens of the parser. They convert
+    the identifiers, create a my_var, and set its position in the text of
+    the statement of a routine (my_var::pos_in_query, len_in_query), which
+    is not set if the position is not known. They return NULL, if an error
+    is raised (thd->is_error()), or if there is no result (EXPLAIN).
+      @param at_pos  the position of '@' in the text of the statement
+      @param end     the end of ')' in the text of the statement
+  */
+  my_var *create_outvar_user(THD *thd, const char *at_pos,
+                             const Lex_ident_cli_st &name);       // @`a`
+  my_var *create_outvar_user_hostname(THD *thd, const char *at_pos,
+                                      const LEX_CSTRING &name);   // @a
+  // A string literal is a copy: no position, rejected for UPDATE
+  my_var *create_outvar_user_string(THD *thd, const LEX_CSTRING &name);
+  my_var *create_outvar(THD *thd, const Lex_ident_cli_st &name);
+  my_var *create_outvar_string(THD *thd, const LEX_CSTRING &name);
+  my_var *create_outvar(THD *thd, const Lex_ident_cli_st &var_name,
+                        const Lex_ident_cli_st &field_name);
+  my_var *create_outvar_lvalue_function(THD *thd,
+                                        const Lex_ident_cli_st &name,
+                                        Item *key, const char *end,
+                                        const Lex_ident_cli_st &opt_member);
 
   bool is_trigger_new_or_old_reference(const LEX_CSTRING *name) const;
 
@@ -5338,7 +5410,7 @@ public:
 
   SELECT_LEX *returning()
   { return &builtin_select; }
-  bool has_returning()
+  bool has_returning() const
   { return !builtin_select.returning_list.is_empty(); }
 
 private:

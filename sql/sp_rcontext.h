@@ -20,6 +20,7 @@
 #include "sql_class.h"                    // select_result_interceptor
 #include "sp_pcontext.h"                  // sp_condition_value
 #include "sp_rcontext_handler.h"
+#include "sql_returning_into.h"           // Returning_into_log_offsets
 
 ///////////////////////////////////////////////////////////////////////////
 // sp_rcontext declaration.
@@ -167,6 +168,15 @@ public:
   /// and to access the package run-time context.
   /// Also used by slow log.
   sp_head *m_sp;
+
+  /**
+    The offsets in THD::query() of the INTO clause that is rewritten for
+    the binary log, for the statement of this routine that is being executed.
+    They are set when the text is rewritten, see subst_spvars(), and reset
+    after the statement. A function or a trigger that is called by
+    the statement has its own context.
+  */
+  Returning_into_log_offsets returning_into_log;
 
   /////////////////////////////////////////////////////////////////////////
   // SP-variables.

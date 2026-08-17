@@ -1,0 +1,96 @@
+include/master-slave.inc
+[connection master]
+call mtr.add_suppression("Unsafe statement written to the binary log");
+#
+# MDEV-43633 Replayed error of a failed INTO assignment is lost when
+# the RETURNING list ends with a line comment or a character whose
+# last byte is 0xA0
+#
+# The same as rpl_update_returning_into_errno_text_utf8mb4, with
+# the character set latin1, in which 0xA0 is a space for the parser.
+#
+# The statement is written to the binary log as a text, with INTO NULL
+# and RAISE_ERROR(N, ...) at the end of the RETURNING list.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,300);
+SET NAMES latin1;
+CREATE PROCEDURE p_dash()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a -- comment
+INTO v;
+END
+$$
+CREATE PROCEDURE p_hash()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a # comment
+INTO v;
+END
+$$
+CREATE PROCEDURE p_a0()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a AS cà INTO v;
+END
+$$
+CREATE PROCEDURE p_a0_space()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a INTO v;
+END
+$$
+CREATE PROCEDURE p_blanks()
+BEGIN
+DECLARE v TINYINT;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a 	   INTO v;
+END
+$$
+CALL p_dash();
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_hash();
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_a0();
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_a0_space();
+ERROR 22003: Out of range value for column 'v' at row 1
+CALL p_blanks();
+ERROR 22003: Out of range value for column 'v' at row 1
+# The statements as they are written to the binary log
+# (the text is not converted, as it is in latin1, not in utf8)
+SET character_set_results= NULL;
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a -- comment
+, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a # comment
+, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a AS cà, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a , RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a 	  , RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL
+master-bin.000001	#	Query	#	#	COMMIT
+SET character_set_results= DEFAULT;
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1: 1	305
+connection master;
+DROP PROCEDURE p_dash;
+DROP PROCEDURE p_hash;
+DROP PROCEDURE p_a0;
+DROP PROCEDURE p_a0_space;
+DROP PROCEDURE p_blanks;
+DROP TABLE t1;
+SET NAMES DEFAULT;
+# End of 13.3 tests
+include/rpl_end.inc

@@ -1,0 +1,93 @@
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+call mtr.add_suppression("Unsafe statement written to the binary log");
+
+--echo #
+--echo # MDEV-43633 Replayed error of a failed INTO assignment is lost when
+--echo # the RETURNING list ends with a line comment or a character whose
+--echo # last byte is 0xA0
+--echo #
+--echo # The same as rpl_update_returning_into_errno_text_utf8mb4, with
+--echo # the character set latin1, in which 0xA0 is a space for the parser.
+--echo #
+--echo # The statement is written to the binary log as a text, with INTO NULL
+--echo # and RAISE_ERROR(N, ...) at the end of the RETURNING list.
+--echo #
+
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,300);
+SET NAMES latin1;
+DELIMITER $$;
+CREATE PROCEDURE p_dash()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a -- comment
+  INTO v;
+END
+$$
+CREATE PROCEDURE p_hash()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a # comment
+  INTO v;
+END
+$$
+CREATE PROCEDURE p_a0()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a AS cà INTO v;
+END
+$$
+CREATE PROCEDURE p_a0_space()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a INTO v;
+END
+$$
+CREATE PROCEDURE p_blanks()
+BEGIN
+  DECLARE v TINYINT;
+  UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a 	   INTO v;
+END
+$$
+DELIMITER ;$$
+
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_dash();
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_hash();
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_a0();
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_a0_space();
+--error ER_WARN_DATA_OUT_OF_RANGE
+CALL p_blanks();
+
+--echo # The statements as they are written to the binary log
+--echo # (the text is not converted, as it is in latin1, not in utf8)
+SET character_set_results= NULL;
+--replace_column 2 # 4 # 5 #
+--replace_regex /GTID [0-9-]+/GTID #-#-#/
+--disable_query_log
+--eval SHOW BINLOG EVENTS FROM $binlog_start
+--enable_query_log
+SET character_set_results= DEFAULT;
+
+--let $q= SELECT * FROM t1
+--let $label= data of t1
+--source suite/rpl/include/rpl_compare_query.inc
+
+--connection master
+DROP PROCEDURE p_dash;
+DROP PROCEDURE p_hash;
+DROP PROCEDURE p_a0;
+DROP PROCEDURE p_a0_space;
+DROP PROCEDURE p_blanks;
+DROP TABLE t1;
+SET NAMES DEFAULT;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

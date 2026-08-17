@@ -1949,6 +1949,15 @@ bool Sql_cmd_delete::processing_as_multitable_delete_prohibited(THD *thd)
 }
 
 
+/** DELETE..RETURNING..INTO is not supported */
+
+bool Sql_cmd_delete::set_returning_into_result(select_dumpvar *res)
+{
+  my_error(ER_NOT_SUPPORTED_YET, MYF(0), "DELETE..RETURNING..INTO");
+  return true;
+}
+
+
 /**
   @brief Perform precheck of table privileges for delete statements
 

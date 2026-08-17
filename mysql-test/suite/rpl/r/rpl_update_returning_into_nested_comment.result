@@ -1,0 +1,72 @@
+include/master-slave.inc
+[connection master]
+call mtr.add_suppression("Unsafe statement written to the binary log");
+#
+# MDEV-43638 The INTO targets are replaced with NULL one by one, as
+# an executable comment can be in the clause. The statement calls
+# a function, and fires a trigger, that have an UPDATE .. RETURNING ..
+# INTO of their own (it is stored without the executable comments, so
+# the INTO clause is replaced as a whole). The offsets of INTO and of
+# the end of the list of NULL of the outer statement are not lost, and
+# RAISE_ERROR() and one more NULL are added to it, when the assignment
+# fails.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+CREATE TABLE t2 (id INT PRIMARY KEY, b INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,300), (2,300);
+INSERT INTO t2 VALUES (1,10);
+CREATE FUNCTION f(i INT) RETURNS INT
+BEGIN
+DECLARE w INT;
+UPDATE t2 SET b=b+1 WHERE id=i RETURNING b INTO w;
+RETURN w;
+END
+$$
+CREATE TRIGGER tr BEFORE UPDATE ON t1 FOR EACH ROW
+BEGIN
+DECLARE w INT;
+UPDATE t2 SET b=b+100 WHERE id=1 RETURNING b INTO w;
+END
+$$
+# A function that is called from the RETURNING list
+BEGIN NOT ATOMIC
+DECLARE v1 INT;
+DECLARE v2 TINYINT;
+UPDATE t1 SET a=a+1 WHERE id=2 RETURNING f(1), a /*M!100000 INTO v1 */,v2;
+END;
+$$
+ERROR 22003: Out of range value for column 'v2' at row 1
+# A trigger that is fired by the statement
+DROP FUNCTION f;
+BEGIN NOT ATOMIC
+DECLARE v1 INT;
+DECLARE v2 TINYINT;
+UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a, a /*M!100000 INTO v1,v2 */;
+END;
+$$
+ERROR 22003: Out of range value for column 'v2' at row 1
+# The statements as they are written to the binary log
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 WHERE id=2 RETURNING f(1), a /*M!100000, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL */,NULL, NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP FUNCTION f
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a, a /*M!100000, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL,NULL, NULL */
+master-bin.000001	#	Query	#	#	COMMIT
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1: 1:301,2:301
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t2: 1:211
+connection master;
+DROP TRIGGER tr;
+DROP TABLE t1, t2;
+# End of 13.3 tests
+include/rpl_end.inc

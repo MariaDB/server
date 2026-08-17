@@ -1,0 +1,242 @@
+--source include/have_partition.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # A mismatch between the number of the targets (an associative array
+--echo # element, a field of an element) and the number of the columns of
+--echo # RETURNING must not create an AUTO partition on the master only.
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+# The note "Unsafe statement" is raised only for a non-transactional engine
+# in the statement format
+--disable_warnings
+
+SET sql_mode=ORACLE;
+DELIMITER $$;
+CREATE PROCEDURE aa_int_scalar_cols2 AS
+  TYPE marks_t IS TABLE OF NUMBER INDEX BY INTEGER;
+  m marks_t;
+BEGIN
+  UPDATE aa_int SET a=a+1 RETURNING a,b INTO m(1);
+END;
+$$
+CREATE PROCEDURE aa_int_scalar_star AS
+  TYPE marks_t IS TABLE OF NUMBER INDEX BY INTEGER;
+  m marks_t;
+BEGIN
+  UPDATE aa_int SET a=a+1 RETURNING * INTO m(1);
+END;
+$$
+CREATE PROCEDURE aa_int_rec_cols2 AS
+  TYPE rec_t IS RECORD (c DATE, a INT, b INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+BEGIN
+  UPDATE aa_int SET a=a+1 RETURNING a,b INTO arr(1);
+END;
+$$
+CREATE PROCEDURE aa_int_rec_field_star AS
+  TYPE rec_t IS RECORD (c DATE, a INT, b INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+BEGIN
+  UPDATE aa_int SET a=a+1 RETURNING * INTO arr(1).a;
+END;
+$$
+CREATE PROCEDURE aa_int_whole_array AS
+  TYPE marks_t IS TABLE OF NUMBER INDEX BY INTEGER;
+  m marks_t;
+BEGIN
+  UPDATE aa_int SET a=a+1 RETURNING a INTO m;
+END;
+$$
+CREATE PROCEDURE aa_int_rec_star AS
+  TYPE rec_t IS RECORD (c DATE, a INT, b INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+BEGIN
+  UPDATE aa_int SET a=a+1 RETURNING * INTO arr(1);
+  SELECT arr(1).c, arr(1).a, arr(1).b;
+END;
+$$
+CREATE PROCEDURE aa_int_scalar_cols1 AS
+  TYPE marks_t IS TABLE OF NUMBER INDEX BY INTEGER;
+  m marks_t;
+BEGIN
+  UPDATE aa_int SET a=a+1 RETURNING a INTO m(1);
+  SELECT m(1);
+END;
+$$
+CREATE PROCEDURE aa_int_rec_cols3 AS
+  TYPE rec_t IS RECORD (c DATE, a INT, b INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+BEGIN
+  UPDATE aa_int SET a=a+1 RETURNING c,a,b INTO arr(1);
+  SELECT arr(1).c, arr(1).a, arr(1).b;
+END;
+$$
+CREATE PROCEDURE aa_int_rec_field_cols1 AS
+  TYPE rec_t IS RECORD (c DATE, a INT, b INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+  rec rec_t;
+BEGIN
+  arr(1):= rec;
+  UPDATE aa_int SET a=a+1 RETURNING a INTO arr(1).a;
+  SELECT arr(1).a;
+END;
+$$
+CREATE PROCEDURE aa_hist_scalar_cols2 AS
+  TYPE marks_t IS TABLE OF NUMBER INDEX BY INTEGER;
+  m marks_t;
+BEGIN
+  UPDATE aa_hist SET a=a+1 RETURNING a,b INTO m(1);
+END;
+$$
+CREATE PROCEDURE aa_hist_rec_star AS
+  TYPE rec_t IS RECORD (a INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+BEGIN
+  UPDATE aa_hist SET a=a+1 RETURNING * INTO arr(1);
+END;
+$$
+CREATE PROCEDURE aa_hist_scalar_cols1 AS
+  TYPE marks_t IS TABLE OF NUMBER INDEX BY INTEGER;
+  m marks_t;
+BEGIN
+  UPDATE aa_hist SET a=a+1 RETURNING a INTO m(1);
+  SELECT m(1);
+END;
+$$
+CREATE PROCEDURE aa_hist_rec_star2 AS
+  TYPE rec_t IS RECORD (a INT, b INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+BEGIN
+  UPDATE aa_hist SET a=a+1 RETURNING * INTO arr(1);
+  SELECT arr(1).a, arr(1).b;
+END;
+$$
+CREATE PROCEDURE aa_hist_rec_cols2 AS
+  TYPE rec_t IS RECORD (a INT, b INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+BEGIN
+  UPDATE aa_hist SET a=a+1 RETURNING a,b INTO arr(1);
+  SELECT arr(1).a, arr(1).b;
+END;
+$$
+CREATE PROCEDURE aa_hist_rec_field_cols1 AS
+  TYPE rec_t IS RECORD (a INT, b INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+  rec rec_t;
+BEGIN
+  arr(1):= rec;
+  UPDATE aa_hist SET a=a+1 RETURNING b INTO arr(1).b;
+  SELECT arr(1).b;
+END;
+$$
+DELIMITER ;$$
+SET sql_mode=DEFAULT;
+
+--echo # RANGE COLUMNS INTERVAL
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE aa_int (c DATE, a INT, b INT)
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO aa_int VALUES ('1999-12-30', 1, 2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL aa_int_scalar_cols2();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL aa_int_scalar_star();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL aa_int_rec_cols2();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL aa_int_rec_field_star();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL aa_int_whole_array();
+SET timestamp= DEFAULT;
+SELECT partition_name FROM information_schema.partitions
+  WHERE table_name='aa_int' ORDER BY partition_ordinal_position;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='aa_int'
+--let $label= partitions of aa_int after the mismatches
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+CALL aa_int_rec_star();
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='aa_int';
+--echo # More statements with the same number of columns
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+CALL aa_int_scalar_cols1();
+CALL aa_int_rec_cols3();
+CALL aa_int_rec_field_cols1();
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='aa_int'
+--let $label= partitions of aa_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM aa_int
+--let $label= data of aa_int
+--source suite/rpl/include/rpl_compare_query.inc
+DROP TABLE aa_int;
+
+--echo # SYSTEM_TIME AUTO
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE aa_hist (a INT, b INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO aa_hist VALUES (1,2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL aa_hist_scalar_cols2();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL aa_hist_rec_star();
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='aa_hist';
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='aa_hist'
+--let $label= partitions of aa_hist after the mismatches
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+CALL aa_hist_scalar_cols1();
+SET timestamp= DEFAULT;
+SELECT COUNT(*) > 2 AS created
+  FROM information_schema.partitions WHERE table_name='aa_hist';
+--echo # More statements with the same number of columns
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+CALL aa_hist_rec_star2();
+CALL aa_hist_rec_cols2();
+CALL aa_hist_rec_field_cols1();
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='aa_hist'
+--let $label= partitions of aa_hist
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM aa_hist FOR SYSTEM_TIME ALL
+--let $label= data of aa_hist
+--source suite/rpl/include/rpl_compare_query.inc
+DROP TABLE aa_hist;
+DROP PROCEDURE aa_int_scalar_cols2;
+DROP PROCEDURE aa_int_scalar_star;
+DROP PROCEDURE aa_int_rec_cols2;
+DROP PROCEDURE aa_int_rec_field_star;
+DROP PROCEDURE aa_int_whole_array;
+DROP PROCEDURE aa_int_rec_star;
+DROP PROCEDURE aa_hist_scalar_cols2;
+DROP PROCEDURE aa_hist_rec_star;
+DROP PROCEDURE aa_hist_scalar_cols1;
+DROP PROCEDURE aa_hist_rec_field_cols1;
+DROP PROCEDURE aa_hist_rec_cols2;
+DROP PROCEDURE aa_hist_rec_star2;
+DROP PROCEDURE aa_int_rec_field_cols1;
+DROP PROCEDURE aa_int_rec_cols3;
+DROP PROCEDURE aa_int_scalar_cols1;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

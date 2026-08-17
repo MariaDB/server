@@ -1,0 +1,166 @@
+include/master-slave.inc
+[connection master]
+call mtr.add_suppression("Unsafe statement written to the binary log");
+#
+# MDEV-43638 An executable comment that has one end in the INTO clause,
+# and the other end outside of it
+#
+# The INTO clause (from INTO to the end of the last target) is replaced
+# with INTO NULL in the binary log. If an executable comment can be in
+# the clause, the clause is not replaced as a whole, as the comment can
+# have only one end in it. Every target is replaced with NULL on its
+# own, and the rest of the statement is not changed.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,300,0), (2,1,0);
+# The comment has INTO, and ends in the clause, after the first target
+BEGIN NOT ATOMIC
+DECLARE va, vb INT;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO va */,vb;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO va ,*/vb;
+END;
+$$
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+# The comment starts in the clause, and ends after the last target
+BEGIN NOT ATOMIC
+DECLARE va, vb INT;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b INTO va /*M!100000 ,vb */;
+END;
+$$
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+# The targets are in two comments
+BEGIN NOT ATOMIC
+DECLARE va, vb INT;
+UPDATE t1 SET b=b+1 WHERE id=2
+RETURNING a,b /*M!100000 INTO va */ /*M!100000 ,vb */;
+END;
+$$
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+# The reversed form, and a comment without the version
+BEGIN NOT ATOMIC
+DECLARE va, vb INT;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*!!999999 INTO va */,vb;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*! INTO va ,*/vb;
+END;
+$$
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+# The first target is just after INTO: a blank is added after INTO
+BEGIN NOT ATOMIC
+DECLARE va, vb INT;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*M!100000 INTO`va` */;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO@u ,vb */;
+END;
+$$
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+# Other comments after the clause are kept
+BEGIN NOT ATOMIC
+DECLARE va, vb INT;
+UPDATE t1 SET b=b+1 WHERE id=2
+RETURNING a,b /*M!100000 INTO va */,vb /*M!100000 */ /* c */ ;
+END;
+$$
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+# The comment is for a newer version, it is ignored: there is no INTO,
+# and vb is the alias of b
+BEGIN NOT ATOMIC
+DECLARE va INT;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*!999999 INTO va ,*/vb;
+END;
+$$
+# The assignment fails: the error is replayed before INTO
+BEGIN NOT ATOMIC
+DECLARE v TINYINT;
+DECLARE w INT;
+UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b /*M!100000 INTO v */,w;
+END;
+$$
+ERROR 22003: Out of range value for column 'v' at row 1
+BEGIN NOT ATOMIC
+DECLARE v TINYINT;
+DECLARE w INT;
+UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b INTO v /*M!100000 ,w */;
+END;
+$$
+ERROR 22003: Out of range value for column 'v' at row 1
+# A stored procedure is stored without the executable comments
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE va, vb INT;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO va */,vb;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b INTO va /*M!100000 ,vb */;
+END;
+$$
+CALL p1();
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. The statement is unsafe because it uses RETURNING..INTO. The set of rows included cannot be predicted
+DROP PROCEDURE p1;
+# The statements as they are written to the binary log
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO NULL */,NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO NULL ,*/NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b INTO NULL /*M!100000 ,NULL */
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2
+RETURNING a,b /*M!100000 INTO NULL */ /*M!100000 ,NULL */
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*!!       INTO NULL */,NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*! INTO NULL ,*/NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a /*M!100000 INTO NULL */
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /*M!100000 INTO NULL ,NULL */
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2
+RETURNING a,b /*M!100000 INTO NULL */,NULL /*M!100000 */ /* c */ 
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b /* 999999 INTO va ,*/vb
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b /*M!100000, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL */,NULL, NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=1 RETURNING a,b, RAISE_ERROR(1264, 'Error replayed from the binary log') INTO NULL /*M!100000 ,NULL, NULL */
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; CREATE DEFINER=`root`@`localhost` PROCEDURE `p1`()
+BEGIN
+DECLARE va, vb INT;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b  INTO va ,vb;
+UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b INTO va  ,vb ;
+END
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b  INTO NULL
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; UPDATE t1 SET b=b+1 WHERE id=2 RETURNING a,b INTO NULL 
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; DROP PROCEDURE p1
+connection master;
+connection slave;
+connection slave;
+connection master;
+# data of t1: 1:300:2,2:1:12
+connection master;
+DROP TABLE t1;
+# End of 13.3 tests
+include/rpl_end.inc

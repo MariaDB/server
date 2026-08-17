@@ -1876,6 +1876,15 @@ bool TABLE::vers_switch_partition(THD *thd, TABLE_LIST *table_list,
 
   TABLE *table= this;
 
+  if (part_info->vers_info->auto_hist)
+  {
+    if (Returning_into *into= thd->lex->returning_into())
+    {
+      if (into->check_views_with_auto_partitions(thd, table_list))
+        return true;
+    }
+  }
+
   /*
       NOTE: The semantics of vers_set_hist_part() is twofold: even when we
       don't need auto-create, we need to update part_info->hist_part.
@@ -1887,6 +1896,17 @@ bool TABLE::vers_switch_partition(THD *thd, TABLE_LIST *table_list,
     return true;
   if (ot_ctx->vers_create_count)
   {
+    if (thd->skip_auto_partition_creation())
+    {
+      ot_ctx->vers_create_count= 0;
+      return false;
+    }
+    /* Do not create a partition if the statement fails on INTO anyway */
+    if (Returning_into *into= thd->lex->returning_into())
+    {
+      if (into->check_before_partition_creation(thd, table_list, table))
+        return true;
+    }
     Open_table_context::enum_open_table_action action;
     TABLE_LIST *table_arg;
     mysql_mutex_lock(&table->s->LOCK_share);
@@ -5305,6 +5325,17 @@ bool DML_prelocking_strategy::handle_routine(THD *thd,
                                             &prelocking_ctx->query_tables_last,
                                             rt->belong_to_view);
   }
+  /*
+    The procedure called directly by CALL is not handled here, see
+    open_and_process_routine(): its statements are written to the binary
+    log one by one when they are executed, and each of them is checked
+    then. So RETURNING..INTO of such a statement does not make CALL itself
+    unsafe. A stored function in the parameter list of CALL is handled
+    here, and makes CALL unsafe as usual (MDEV-42968).
+  */
+  DBUG_ASSERT(rt != (Sroutine_hash_entry*)
+                    prelocking_ctx->sroutines_list.first ||
+              rt->mdl_request.key.mdl_namespace() != MDL_key::PROCEDURE);
   sp->propagate_attributes(prelocking_ctx);
   return FALSE;
 }
@@ -8758,6 +8789,21 @@ int setup_returning_fields(THD* thd, TABLE_LIST* table_list)
                        thd->lex->returning()->returning_list,
                        MARK_COLUMNS_READ, NULL, NULL, 0,
                        THD_WHERE::RETURNING);
+  if (!res)
+  {
+    /*
+      A field of a view which is expanded from '*' is already fixed when
+      setup_fields() is called, and the column usage is not applied to it.
+      If the underlying column was fixed earlier, e.g. it is assigned in
+      the SET clause of UPDATE, it is not marked as read, but its value is
+      read when the row is assigned to the RETURNING..INTO targets.
+      Mark the fields of the RETURNING list as read.
+    */
+    List_iterator<Item> it(thd->lex->returning()->returning_list);
+    Item *item;
+    while ((item= it++))
+      item->walk(&Item::register_field_in_read_map, table_list->table, 0);
+  }
 
   table_list->table->grant= *saved_grant;
   thd->is_setting_returning= false;

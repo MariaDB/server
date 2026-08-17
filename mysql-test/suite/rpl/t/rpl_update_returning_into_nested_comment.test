@@ -1,0 +1,82 @@
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+call mtr.add_suppression("Unsafe statement written to the binary log");
+
+--echo #
+--echo # MDEV-43638 The INTO targets are replaced with NULL one by one, as
+--echo # an executable comment can be in the clause. The statement calls
+--echo # a function, and fires a trigger, that have an UPDATE .. RETURNING ..
+--echo # INTO of their own (it is stored without the executable comments, so
+--echo # the INTO clause is replaced as a whole). The offsets of INTO and of
+--echo # the end of the list of NULL of the outer statement are not lost, and
+--echo # RAISE_ERROR() and one more NULL are added to it, when the assignment
+--echo # fails.
+--echo #
+
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT) ENGINE=MyISAM;
+CREATE TABLE t2 (id INT PRIMARY KEY, b INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,300), (2,300);
+INSERT INTO t2 VALUES (1,10);
+DELIMITER $$;
+CREATE FUNCTION f(i INT) RETURNS INT
+BEGIN
+  DECLARE w INT;
+  UPDATE t2 SET b=b+1 WHERE id=i RETURNING b INTO w;
+  RETURN w;
+END
+$$
+CREATE TRIGGER tr BEFORE UPDATE ON t1 FOR EACH ROW
+BEGIN
+  DECLARE w INT;
+  UPDATE t2 SET b=b+100 WHERE id=1 RETURNING b INTO w;
+END
+$$
+DELIMITER ;$$
+
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+
+--echo # A function that is called from the RETURNING list
+DELIMITER $$;
+--error ER_WARN_DATA_OUT_OF_RANGE
+BEGIN NOT ATOMIC
+  DECLARE v1 INT;
+  DECLARE v2 TINYINT;
+  UPDATE t1 SET a=a+1 WHERE id=2 RETURNING f(1), a /*M!100000 INTO v1 */,v2;
+END;
+$$
+DELIMITER ;$$
+
+--echo # A trigger that is fired by the statement
+DROP FUNCTION f;
+DELIMITER $$;
+--error ER_WARN_DATA_OUT_OF_RANGE
+BEGIN NOT ATOMIC
+  DECLARE v1 INT;
+  DECLARE v2 TINYINT;
+  UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a, a /*M!100000 INTO v1,v2 */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The statements as they are written to the binary log
+--replace_column 2 # 4 # 5 #
+--replace_regex /GTID [0-9-]+/GTID #-#-#/
+--disable_query_log
+--eval SHOW BINLOG EVENTS FROM $binlog_start
+--enable_query_log
+
+--let $q= SELECT GROUP_CONCAT(id, ':', a ORDER BY id) FROM t1
+--let $label= data of t1
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(id, ':', b ORDER BY id) FROM t2
+--let $label= data of t2
+--source suite/rpl/include/rpl_compare_query.inc
+
+--connection master
+DROP TRIGGER tr;
+DROP TABLE t1, t2;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

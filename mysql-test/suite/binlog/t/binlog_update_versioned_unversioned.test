@@ -1,0 +1,33 @@
+--source include/have_log_bin.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_row.inc
+
+# See binlog_update_versioned_unversioned.combinations for the storage engines
+
+--echo #
+--echo # MDEV-39563 UPDATE of a system versioned table that sets only
+--echo # WITHOUT SYSTEM VERSIONING columns
+--echo #
+--echo # No history row is created. A row that has the same values is not
+--echo # changed: it is not counted as changed and no row event is logged,
+--echo # as it is for a table which is not versioned.
+--echo #
+
+CREATE TABLE t1 (a INT, b INT WITHOUT SYSTEM VERSIONING) WITH SYSTEM VERSIONING;
+INSERT INTO t1 VALUES (1,1),(2,2);
+--source include/reset_master.inc
+--enable_info
+--echo # The same values
+UPDATE t1 SET b=b;
+--echo # Different values
+UPDATE t1 SET b=b+10;
+--echo # A versioned column is set to the same value: a history row is created
+UPDATE t1 SET a=a;
+--disable_info
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+# The end of a transaction is logged differently by the engines,
+# see the .rdiff file for InnoDB
+--source include/show_binlog_events.inc
+DROP TABLE t1;
+
+--echo # End of 13.3 tests

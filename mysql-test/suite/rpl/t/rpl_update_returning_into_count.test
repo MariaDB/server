@@ -1,0 +1,1036 @@
+--source include/have_partition.inc
+# --ps-protocol prepares the statements, which creates the partitions that
+# are due without writing them to the binary log (MDEV-43149). The prepared
+# statements are tested in this test, with no partition due.
+--source include/no_protocol.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-39563 Implement UPDATE ... RETURNING ... INTO
+--echo #
+--echo # A mismatch between the number of the INTO targets and the number
+--echo # of the columns of RETURNING must not create an AUTO partition on
+--echo # the master only. The storage engines are in
+--echo # rpl_update_returning_into_count.combinations
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log using statement format");
+# The note "Unsafe statement" is raised only for a non-transactional engine
+# in the statement format
+--disable_warnings
+
+--echo #
+--echo # The number of the INTO targets is checked before the table is
+--echo # opened, so a mismatch does not leave AUTO partitions on the master.
+--echo #
+
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE cnt (c DATE, a INT, b INT)
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO cnt VALUES ('1999-12-30', 1, 2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnt SET a=a+1 RETURNING a INTO @x,@y;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnt SET a=a+1 RETURNING a,b INTO @x;
+--echo # RETURNING *, the number of the columns is known when the table is open
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnt SET a=a+1 RETURNING * INTO @x,@y;
+--echo # A qualified wildcard
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnt SET a=a+1 RETURNING cnt.* INTO @x,@y;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnt SET a=a+1 RETURNING test.cnt.* INTO @x,@y;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnt AS x SET a=a+1 RETURNING x.* INTO @x;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnt SET a=a+1 RETURNING cnt.*, a INTO @x,@y;
+SET timestamp= DEFAULT;
+SELECT partition_name FROM information_schema.partitions
+  WHERE table_name='cnt' ORDER BY partition_ordinal_position;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='cnt'
+--let $label= partitions of cnt after the mismatches
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE cnt SET a=a+1 RETURNING * INTO @x,@y,@z;
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='cnt';
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='cnt'
+--let $label= partitions of cnt
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM cnt
+--let $label= data of cnt
+--source suite/rpl/include/rpl_compare_query.inc
+DROP TABLE cnt;
+
+--echo # SYSTEM_TIME AUTO
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE cnth (a INT, b INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO cnth VALUES (1,2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnth SET a=a+1 RETURNING * INTO @x;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnth SET a=a+1 RETURNING cnth.* INTO @x;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnth SET a=a+1 RETURNING test.cnth.* INTO @x;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnth AS x SET a=a+1 RETURNING x.* INTO @x;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE cnth SET a=a+1 RETURNING cnth.*, a INTO @x,@y;
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='cnth';
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='cnth'
+--let $label= partitions of cnth
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM cnth FOR SYSTEM_TIME ALL
+--let $label= data of cnth
+--source suite/rpl/include/rpl_compare_query.inc
+DROP TABLE cnth;
+
+--echo #
+--echo # ROW and scalar SP variables: the definition of the variable is known
+--echo # when the statement is executed, and the number of the targets is
+--echo # checked before a partition is created. The statement is executed
+--echo # when a partition is due; a mismatch must not create it.
+--echo #
+
+DELIMITER $$;
+CREATE PROCEDURE sp_row_cols3() BEGIN DECLARE r ROW(x INT, y INT);
+  UPDATE cntsp SET a=a+1 RETURNING a,b,c INTO r; END;
+$$
+CREATE PROCEDURE sp_row_star() BEGIN DECLARE r ROW(x INT, y INT);
+  UPDATE cntsp SET a=a+1 RETURNING * INTO r; END;
+$$
+CREATE PROCEDURE sp_scalar_cols2() BEGIN DECLARE v INT;
+  UPDATE cntsp SET a=a+1 RETURNING a,b INTO v; END;
+$$
+CREATE PROCEDURE sp_scalar_star() BEGIN DECLARE v INT;
+  UPDATE cntsp SET a=a+1 RETURNING * INTO v; END;
+$$
+CREATE PROCEDURE sp_row_field_cols2() BEGIN DECLARE r ROW(x INT, y INT);
+  UPDATE cntsp SET a=a+1 RETURNING a,b INTO r.x; END;
+$$
+CREATE PROCEDURE sp_row_match() BEGIN DECLARE r ROW(x DATE, y INT, z INT);
+  UPDATE cntsp SET a=a+1 RETURNING * INTO r; END;
+$$
+DELIMITER ;$$
+
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE cntsp (c DATE, a INT, b INT)
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO cntsp VALUES ('1999-12-30', 1, 2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL sp_row_cols3();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL sp_row_star();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL sp_scalar_cols2();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL sp_scalar_star();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL sp_row_field_cols2();
+SET timestamp= DEFAULT;
+SELECT partition_name FROM information_schema.partitions
+  WHERE table_name='cntsp' ORDER BY partition_ordinal_position;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='cntsp'
+--let $label= partitions of cntsp after the mismatches
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+CALL sp_row_match();
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='cntsp';
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='cntsp'
+--let $label= partitions of cntsp
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM cntsp
+--let $label= data of cntsp
+--source suite/rpl/include/rpl_compare_query.inc
+DROP TABLE cntsp;
+DROP PROCEDURE sp_row_cols3;
+DROP PROCEDURE sp_row_star;
+DROP PROCEDURE sp_scalar_cols2;
+DROP PROCEDURE sp_scalar_star;
+DROP PROCEDURE sp_row_field_cols2;
+DROP PROCEDURE sp_row_match;
+
+--echo # SYSTEM_TIME AUTO
+DELIMITER $$;
+CREATE PROCEDURE sp_row_hist() BEGIN DECLARE r ROW(x INT);
+  UPDATE cnthsp SET a=a+1 RETURNING a,b INTO r; END;
+$$
+CREATE PROCEDURE sp_scalar_hist() BEGIN DECLARE v INT;
+  UPDATE cnthsp SET a=a+1 RETURNING * INTO v; END;
+$$
+DELIMITER ;$$
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE cnthsp (a INT, b INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO cnthsp VALUES (1,2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL sp_row_hist();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL sp_scalar_hist();
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='cnthsp';
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='cnthsp'
+--let $label= partitions of cnthsp
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM cnthsp FOR SYSTEM_TIME ALL
+--let $label= data of cnthsp
+--source suite/rpl/include/rpl_compare_query.inc
+DROP TABLE cnthsp;
+DROP PROCEDURE sp_row_hist;
+DROP PROCEDURE sp_scalar_hist;
+
+--echo #
+--echo # ROW variables declared by ROW TYPE OF table, and by table%ROWTYPE in
+--echo # the Oracle mode: the number of the fields is taken from the table
+--echo # definition when the procedure is executed.
+--echo #
+
+CREATE TABLE src2 (a INT, b INT);
+CREATE TABLE src3 (c DATE, a INT, b INT);
+DELIMITER $$;
+CREATE PROCEDURE rt_int_src2_star() BEGIN DECLARE r ROW TYPE OF src2;
+  UPDATE rt_int SET a=a+1 RETURNING * INTO r; END;
+$$
+CREATE PROCEDURE rt_int_src3_cols2() BEGIN DECLARE r ROW TYPE OF src3;
+  UPDATE rt_int SET a=a+1 RETURNING a,b INTO r; END;
+$$
+CREATE PROCEDURE rt_int_src3_star() BEGIN DECLARE r ROW TYPE OF src3;
+  UPDATE rt_int SET a=a+1 RETURNING * INTO r; END;
+$$
+CREATE PROCEDURE rt_hist_src3_star() BEGIN DECLARE r ROW TYPE OF src3;
+  UPDATE rt_hist SET a=a+1 RETURNING * INTO r; END;
+$$
+CREATE PROCEDURE rt_hist_src2_cols1() BEGIN DECLARE r ROW TYPE OF src2;
+  UPDATE rt_hist SET a=a+1 RETURNING a INTO r; END;
+$$
+CREATE PROCEDURE rt_hist_src2_star() BEGIN DECLARE r ROW TYPE OF src2;
+  UPDATE rt_hist SET a=a+1 RETURNING * INTO r; END;
+$$
+SET sql_mode=ORACLE
+$$
+CREATE PROCEDURE ora_int_src2_star AS r src2%ROWTYPE;
+BEGIN
+  UPDATE rt_int SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_int_src3_cols2 AS r src3%ROWTYPE;
+BEGIN
+  UPDATE rt_int SET a=a+1 RETURNING a,b INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_src3_star AS r src3%ROWTYPE;
+BEGIN
+  UPDATE rt_hist SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_src2_cols1 AS r src2%ROWTYPE;
+BEGIN
+  UPDATE rt_hist SET a=a+1 RETURNING a INTO r;
+END;
+$$
+CREATE PROCEDURE ora_int_cur2_star AS
+  CURSOR cur IS SELECT a, b FROM src2;
+  r cur%ROWTYPE;
+BEGIN
+  UPDATE rt_int SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_int_cur3_star AS
+  CURSOR cur IS SELECT c, a, b FROM src3;
+  r cur%ROWTYPE;
+BEGIN
+  UPDATE rt_int SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_cur3_star AS
+  CURSOR cur IS SELECT c, a, b FROM src3;
+  r cur%ROWTYPE;
+BEGIN
+  UPDATE rt_hist SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_cur2_star AS
+  CURSOR cur IS SELECT a, b FROM src2;
+  r cur%ROWTYPE;
+BEGIN
+  UPDATE rt_hist SET a=a+1 RETURNING * INTO r;
+END;
+$$
+CREATE PROCEDURE ora_int_cur3_cols2 AS
+  CURSOR cur IS SELECT c, a, b FROM src3;
+  r cur%ROWTYPE;
+BEGIN
+  UPDATE rt_int SET a=a+1 RETURNING a,b INTO r;
+END;
+$$
+CREATE PROCEDURE ora_int_cur2_cols3 AS
+  CURSOR cur IS SELECT a, b FROM src2;
+  r cur%ROWTYPE;
+BEGIN
+  UPDATE rt_int SET a=a+1 RETURNING c,a,b INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_cur2_cols1 AS
+  CURSOR cur IS SELECT a, b FROM src2;
+  r cur%ROWTYPE;
+BEGIN
+  UPDATE rt_hist SET a=a+1 RETURNING a INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_cur2_cols3 AS
+  CURSOR cur IS SELECT a, b FROM src2;
+  r cur%ROWTYPE;
+BEGIN
+  UPDATE rt_hist SET a=a+1 RETURNING a,b,a INTO r;
+END;
+$$
+CREATE PROCEDURE ora_hist_cur2_cols2 AS
+  CURSOR cur IS SELECT a, b FROM src2;
+  r cur%ROWTYPE;
+BEGIN
+  UPDATE rt_hist SET a=a+1 RETURNING a,b INTO r;
+END;
+$$
+SET sql_mode=DEFAULT
+$$
+DELIMITER ;$$
+
+--echo # RANGE COLUMNS INTERVAL
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rt_int (c DATE, a INT, b INT)
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO rt_int VALUES ('1999-12-30', 1, 2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL rt_int_src2_star();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL rt_int_src3_cols2();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL ora_int_src2_star();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL ora_int_src3_cols2();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL ora_int_cur2_star();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL ora_int_cur3_cols2();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL ora_int_cur2_cols3();
+SET timestamp= DEFAULT;
+SELECT partition_name FROM information_schema.partitions
+  WHERE table_name='rt_int' ORDER BY partition_ordinal_position;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='rt_int'
+--let $label= partitions of rt_int after the mismatches
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+CALL ora_int_cur3_star();
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='rt_int';
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='rt_int'
+--let $label= partitions of rt_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM rt_int
+--let $label= data of rt_int
+--source suite/rpl/include/rpl_compare_query.inc
+DROP TABLE rt_int;
+
+--echo # SYSTEM_TIME AUTO
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE rt_hist (a INT, b INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO rt_hist VALUES (1,2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL rt_hist_src3_star();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL rt_hist_src2_cols1();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL ora_hist_src3_star();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL ora_hist_src2_cols1();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL ora_hist_cur3_star();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL ora_hist_cur2_cols1();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL ora_hist_cur2_cols3();
+SET timestamp= DEFAULT;
+SELECT COUNT(*) FROM information_schema.partitions WHERE table_name='rt_hist';
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='rt_hist'
+--let $label= partitions of rt_hist after the mismatches
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+CALL ora_hist_cur2_cols2();
+SET timestamp= DEFAULT;
+SELECT COUNT(*) > 2 AS created
+  FROM information_schema.partitions WHERE table_name='rt_hist';
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='rt_hist'
+--let $label= partitions of rt_hist
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM rt_hist FOR SYSTEM_TIME ALL
+--let $label= data of rt_hist
+--source suite/rpl/include/rpl_compare_query.inc
+DROP TABLE rt_hist;
+DROP TABLE src2, src3;
+DROP PROCEDURE rt_int_src2_star;
+DROP PROCEDURE rt_int_src3_cols2;
+DROP PROCEDURE rt_int_src3_star;
+DROP PROCEDURE rt_hist_src3_star;
+DROP PROCEDURE rt_hist_src2_cols1;
+DROP PROCEDURE rt_hist_src2_star;
+DROP PROCEDURE ora_int_src2_star;
+DROP PROCEDURE ora_int_src3_cols2;
+DROP PROCEDURE ora_hist_src3_star;
+DROP PROCEDURE ora_hist_src2_cols1;
+DROP PROCEDURE ora_int_cur2_star;
+DROP PROCEDURE ora_int_cur3_star;
+DROP PROCEDURE ora_hist_cur3_star;
+DROP PROCEDURE ora_hist_cur2_star;
+DROP PROCEDURE ora_int_cur3_cols2;
+DROP PROCEDURE ora_int_cur2_cols3;
+DROP PROCEDURE ora_hist_cur2_cols1;
+DROP PROCEDURE ora_hist_cur2_cols3;
+DROP PROCEDURE ora_hist_cur2_cols2;
+
+--echo #
+--echo # A view as the updated table: RETURNING * has the columns of the view,
+--echo # not of the table.
+--echo #
+
+DELIMITER $$;
+CREATE PROCEDURE vw_sp_scalar() BEGIN DECLARE v INT;
+  UPDATE vw_i2 SET a=a+1 RETURNING * INTO v; END;
+$$
+CREATE PROCEDURE vw_sp_row_bad() BEGIN DECLARE r ROW(x INT, y INT);
+  UPDATE vw_i3 SET a=a+1 RETURNING * INTO r; END;
+$$
+CREATE PROCEDURE vw_sp_row_ok() BEGIN DECLARE r ROW(x INT, y INT);
+  UPDATE vw_i2 SET a=a+1 RETURNING * INTO r; END;
+$$
+DELIMITER ;$$
+
+--echo # RANGE COLUMNS INTERVAL
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE vw_int (c DATE, a INT, b INT)
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+INSERT INTO vw_int VALUES ('1999-12-30', 1, 2);
+CREATE VIEW vw_i3 AS SELECT c, a, b FROM vw_int;
+CREATE VIEW vw_i2 AS SELECT a, b FROM vw_int;
+CREATE VIEW vw_in AS SELECT a, b FROM vw_i3;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE vw_i3 SET a=a+1 RETURNING * INTO @x,@y;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE vw_i2 SET a=a+1 RETURNING * INTO @x,@y,@z;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE vw_i2 SET a=a+1 RETURNING vw_i2.* INTO @x;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE vw_in SET a=a+1 RETURNING * INTO @x,@y,@z;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE vw_i2 SET a=a+1 RETURNING a,b INTO @x;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL vw_sp_scalar();
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+CALL vw_sp_row_bad();
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='vw_int'
+--let $label= partitions of vw_int after the mismatches
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE vw_i2 SET a=a+1 RETURNING * INTO @x,@y;
+CALL vw_sp_row_ok();
+UPDATE vw_in SET a=a+1 RETURNING * INTO @x,@y;
+SET timestamp= DEFAULT;
+SELECT @x, @y;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='vw_int'
+--let $label= partitions of vw_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM vw_int
+--let $label= data of vw_int
+--source suite/rpl/include/rpl_compare_query.inc
+DROP VIEW vw_in, vw_i2, vw_i3;
+DROP TABLE vw_int;
+
+--echo # SYSTEM_TIME AUTO
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE vw_hist (a INT, b INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO vw_hist VALUES (1,2);
+CREATE VIEW vw_h1 AS SELECT a FROM vw_hist;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE vw_h1 SET a=a+1 RETURNING * INTO @x,@y;
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+UPDATE vw_h1 SET a=a+1 RETURNING vw_h1.* INTO @x,@y;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='vw_hist'
+--let $label= partitions of vw_hist after the mismatches
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # The same number of columns: the partitions are created
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE vw_h1 SET a=a+1 RETURNING * INTO @x;
+SET timestamp= DEFAULT;
+SELECT @x;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='vw_hist'
+--let $label= partitions of vw_hist
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM vw_hist FOR SYSTEM_TIME ALL
+--let $label= data of vw_hist
+--source suite/rpl/include/rpl_compare_query.inc
+DROP VIEW vw_h1;
+DROP TABLE vw_hist;
+DROP PROCEDURE vw_sp_scalar;
+DROP PROCEDURE vw_sp_row_bad;
+DROP PROCEDURE vw_sp_row_ok;
+
+--echo #
+--echo # A view over several tables makes the statement a multi-table UPDATE,
+--echo # which does not support RETURNING..INTO. It is rejected before a
+--echo # partition of any of the tables is created.
+--echo #
+
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE jn_int (c DATE, a INT, b INT)
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+CREATE TABLE jn_hist (a INT, b INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+CREATE TABLE jn_plain (a INT);
+INSERT INTO jn_int VALUES ('1999-12-30', 1, 2);
+INSERT INTO jn_hist VALUES (1, 2);
+INSERT INTO jn_plain VALUES (1);
+CREATE VIEW jn_v1 AS SELECT jn_int.a, jn_int.b FROM jn_int, jn_plain
+  WHERE jn_int.a=jn_plain.a;
+CREATE VIEW jn_v2 AS SELECT jn_hist.a, jn_hist.b FROM jn_hist, jn_plain
+  WHERE jn_hist.a=jn_plain.a;
+CREATE VIEW jn_v3 AS SELECT jn_int.a, jn_hist.b FROM jn_int, jn_hist
+  WHERE jn_int.a=jn_hist.a;
+CREATE VIEW jn_vn AS SELECT a, b FROM jn_v1;
+CREATE VIEW jn_v4 AS SELECT jn_int.a, jn_int.b FROM (jn_int, jn_plain);
+CREATE VIEW jn_v5 AS SELECT jn_int.a, jn_int.b FROM jn_int
+  LEFT JOIN jn_plain ON jn_int.a=jn_plain.a;
+CREATE VIEW jn_v6 AS SELECT jn_int.a, jn_int.b FROM jn_int,
+  JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) jt;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+--error ER_NOT_SUPPORTED_YET
+UPDATE jn_v1 SET a=a+1 RETURNING * INTO @x,@y;
+--error ER_NOT_SUPPORTED_YET
+UPDATE jn_vn SET a=a+1 RETURNING * INTO @x,@y;
+--error ER_NOT_SUPPORTED_YET
+UPDATE jn_v1 SET a=a+1 RETURNING a INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE jn_v3 SET a=a+1 RETURNING * INTO @x,@y;
+--error ER_NOT_SUPPORTED_YET
+UPDATE jn_v4 SET a=a+1 RETURNING * INTO @x,@y;
+--error ER_NOT_SUPPORTED_YET
+UPDATE jn_v5 SET a=a+1 RETURNING * INTO @x,@y;
+--error ER_NOT_SUPPORTED_YET
+UPDATE jn_v6 SET a=a+1 RETURNING * INTO @x,@y;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+--error ER_NOT_SUPPORTED_YET
+UPDATE jn_v2 SET a=a+1 RETURNING * INTO @x,@y;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='jn_int'
+--let $label= partitions of jn_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='jn_hist'
+--let $label= partitions of jn_hist
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM jn_int
+--let $label= data of jn_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM jn_hist FOR SYSTEM_TIME ALL
+--let $label= data of jn_hist
+--source suite/rpl/include/rpl_compare_query.inc
+DROP VIEW jn_v6, jn_v5, jn_v4, jn_vn, jn_v3, jn_v2, jn_v1;
+DROP TABLE jn_int, jn_hist, jn_plain;
+
+--echo #
+--echo # A statement that would be a multi-table UPDATE (the updated table is
+--echo # used in a subquery, or a subquery can be converted to a semi-join) is
+--echo # rejected before a partition is created.
+--echo #
+
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE sj_int (c DATE, a INT, b INT)
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+CREATE TABLE sj_hist (a INT, b INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+CREATE TABLE sj_plain (a INT);
+INSERT INTO sj_int VALUES ('1999-12-30', 1, 2);
+INSERT INTO sj_hist VALUES (1, 2);
+INSERT INTO sj_plain VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+--echo # The updated table is used in a subquery
+--error ER_UPDATE_TABLE_USED
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT a FROM sj_int)
+  RETURNING a INTO @x;
+--error ER_UPDATE_TABLE_USED
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT a FROM (SELECT * FROM sj_int) d)
+  RETURNING a INTO @x;
+--echo # A scalar subquery on a derived table, and a CTE, with the updated table
+--error ER_UPDATE_TABLE_USED
+UPDATE sj_int SET a=a+1 WHERE a=(SELECT MAX(x) FROM (SELECT a x FROM sj_int) d)
+  RETURNING a INTO @x;
+--error ER_UPDATE_TABLE_USED
+WITH c AS (SELECT a FROM sj_int)
+UPDATE sj_int SET a=a+1 WHERE a=(SELECT MAX(a) FROM c) RETURNING a INTO @x;
+--echo # A subquery that can be converted to a semi-join
+--error ER_NOT_SUPPORTED_YET
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT a FROM sj_plain)
+  RETURNING a INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE sj_int SET a=a+1 WHERE a = ANY (SELECT a FROM sj_plain)
+  RETURNING a INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE sj_int SET a=a+1 WHERE b=2 AND a IN (SELECT a FROM sj_plain)
+  RETURNING a INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT a FROM sj_plain GROUP BY a)
+  RETURNING a INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT ROW_NUMBER() OVER () FROM sj_plain)
+  RETURNING a INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE sj_int SET a=a+1 WHERE a IN (VALUES (1),(2)) RETURNING a INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE sj_int SET a=a+1 WHERE b=2 AND (a>0 AND a IN (SELECT a FROM sj_plain))
+  RETURNING a INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT x FROM
+  JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+  RETURNING a INTO @x;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+--error ER_UPDATE_TABLE_USED
+UPDATE sj_hist SET a=a+1 WHERE a IN (SELECT a FROM sj_hist)
+  RETURNING a INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE sj_hist SET a=a+1 WHERE a IN (SELECT a FROM sj_plain)
+  RETURNING a INTO @x;
+--echo # optimizer_switch does not change it: a replica can have another value
+SET optimizer_switch='semijoin=off';
+--error ER_NOT_SUPPORTED_YET
+UPDATE sj_hist SET a=a+1 WHERE a IN (SELECT a FROM sj_plain)
+  RETURNING a INTO @x;
+SET optimizer_switch=DEFAULT;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='sj_int'
+--let $label= partitions of sj_int after the rejected statements
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='sj_hist'
+--let $label= partitions of sj_hist after the rejected statements
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # Subqueries that are not converted work, and create the partitions
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE sj_int SET a=a+1 WHERE a NOT IN (SELECT a FROM sj_plain)
+  RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT a FROM sj_plain) OR b=2
+  RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE a = (SELECT MAX(a) FROM sj_plain)
+  RETURNING a INTO @x;
+WITH c AS (SELECT a FROM sj_plain)
+UPDATE sj_int SET a=a+1 WHERE a=(SELECT MAX(a) FROM c) RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE a=(SELECT MAX(x) FROM
+  (SELECT a x FROM sj_plain) d) RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE a NOT IN (SELECT x FROM
+  JSON_TABLE('[7,8]', '$[*]' COLUMNS (x INT PATH '$')) jt)
+  RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE a IN (SELECT SUM(a) FROM sj_plain)
+  RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE EXISTS (SELECT 1 FROM sj_plain)
+  RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE b=2 AND EXISTS (SELECT 1 FROM sj_plain)
+  RETURNING a INTO @x;
+UPDATE sj_int SET a=a+1 WHERE EXISTS
+  (SELECT 1 FROM sj_plain WHERE sj_plain.a=sj_int.a)
+  RETURNING a INTO @x;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE sj_hist SET a=a+1 WHERE a NOT IN (SELECT a FROM sj_plain)
+  RETURNING a INTO @x;
+UPDATE sj_hist SET a=a+1 WHERE EXISTS (SELECT 1 FROM sj_plain)
+  RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='sj_int'
+--let $label= partitions of sj_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='sj_hist'
+--let $label= partitions of sj_hist
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM sj_int
+--let $label= data of sj_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM sj_hist FOR SYSTEM_TIME ALL
+--let $label= data of sj_hist
+--source suite/rpl/include/rpl_compare_query.inc
+DROP TABLE sj_int, sj_hist, sj_plain;
+
+--echo #
+--echo # A view in a subquery of a statement that updates a table with AUTO
+--echo # partitions is rejected: the view can refer to the updated table
+--echo # (a multi-table UPDATE), which is not known before the view is opened,
+--echo # and it is opened after the partitions are created. It is rejected
+--echo # always, not only when a partition is due. A table with no AUTO
+--echo # partitions is not affected.
+--echo #
+
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE vw_int (c DATE, a INT, b INT)
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+CREATE TABLE vw_hist (a INT, b INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+CREATE TABLE vw_plain (a INT, b INT);
+CREATE TABLE vw_other (a INT);
+INSERT INTO vw_int VALUES ('1999-12-30', 1, 1);
+INSERT INTO vw_hist VALUES (1, 1);
+INSERT INTO vw_plain VALUES (1, 1);
+INSERT INTO vw_other VALUES (1);
+CREATE VIEW vw_v_int AS SELECT a FROM vw_int;
+CREATE VIEW vw_v_hist AS SELECT a FROM vw_hist;
+CREATE VIEW vw_v_plain AS SELECT a FROM vw_plain;
+CREATE VIEW vw_v_other AS SELECT a FROM vw_other;
+CREATE VIEW vw_t_int AS SELECT c, a, b FROM vw_int;
+CREATE VIEW vw_t_hist AS SELECT a, b FROM vw_hist;
+CREATE VIEW vw_t_t_int AS SELECT c, a, b FROM vw_t_int;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+--echo # A view of the updated table
+--error ER_NOT_SUPPORTED_YET
+UPDATE vw_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_int)
+  RETURNING b INTO @x;
+--echo # A view of another table
+--error ER_NOT_SUPPORTED_YET
+UPDATE vw_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_other)
+  RETURNING b INTO @x;
+--echo # A view in SET and in RETURNING
+--error ER_NOT_SUPPORTED_YET
+UPDATE vw_int SET b=(SELECT MAX(a) FROM vw_v_other) WHERE a=1
+  RETURNING b INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE vw_int SET b=b+1 WHERE a=1
+  RETURNING (SELECT MAX(a) FROM vw_v_other) INTO @x;
+--echo # The updated table is a view, and a subquery uses the table that it
+--echo # refers to (the view is not expanded yet when the partitions are created)
+--error ER_VIEW_PREVENT_UPDATE
+UPDATE vw_t_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_int)
+  RETURNING b INTO @x;
+--error ER_VIEW_PREVENT_UPDATE
+UPDATE vw_t_int SET b=(SELECT MAX(a) FROM vw_int) WHERE a=1
+  RETURNING b INTO @x;
+--error ER_VIEW_PREVENT_UPDATE
+UPDATE vw_t_int SET b=b+1 WHERE a=1
+  RETURNING (SELECT MAX(a) FROM vw_int) INTO @x;
+--error ER_VIEW_PREVENT_UPDATE
+UPDATE vw_t_int SET b=b+1 WHERE EXISTS (SELECT 1 FROM vw_int x WHERE x.a>5)
+  RETURNING b INTO @x;
+--error ER_VIEW_PREVENT_UPDATE
+UPDATE vw_t_t_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_int)
+  RETURNING b INTO @x;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+--error ER_VIEW_PREVENT_UPDATE
+UPDATE vw_t_hist SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_hist)
+  RETURNING b INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE vw_hist SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_hist)
+  RETURNING b INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE vw_hist SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_other)
+  RETURNING b INTO @x;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='vw_int'
+--let $label= partitions of vw_int after the rejected statements
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='vw_hist'
+--let $label= partitions of vw_hist after the rejected statements
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # Rejected when no partition is due as well
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+--error ER_NOT_SUPPORTED_YET
+UPDATE vw_hist SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_other)
+  RETURNING b INTO @x;
+SET timestamp= DEFAULT;
+--echo # The same statements without INTO, a table with no AUTO partitions,
+--echo # and a table that is not a view
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE vw_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_int);
+UPDATE vw_plain SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_v_other)
+  RETURNING b INTO @x;
+UPDATE vw_plain SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_other)
+  RETURNING b INTO @x;
+UPDATE vw_int SET b=b+1 WHERE a=1 AND a=(SELECT MAX(a) FROM vw_other)
+  RETURNING b INTO @x;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='vw_int'
+--let $label= partitions of vw_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM vw_int
+--let $label= data of vw_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a, ':', b ORDER BY a, b) FROM vw_plain
+--let $label= data of vw_plain
+--source suite/rpl/include/rpl_compare_query.inc
+DROP VIEW vw_t_t_int, vw_t_int, vw_t_hist;
+DROP VIEW vw_v_int, vw_v_hist, vw_v_plain, vw_v_other;
+DROP TABLE vw_int, vw_hist, vw_plain, vw_other;
+
+--echo #
+--echo # UPDATE IGNORE .. RETURNING .. INTO is not supported. It is rejected
+--echo # when the statement is parsed, before a partition is created.
+--echo #
+
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE ig_int (c DATE, a INT, b INT)
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+CREATE TABLE ig_hist (a INT, b INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO ig_int VALUES ('1999-12-30', 1, 2);
+INSERT INTO ig_hist VALUES (1, 2);
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+--error ER_NOT_SUPPORTED_YET
+UPDATE IGNORE ig_int SET a=a+1 RETURNING a INTO @x;
+--error ER_NOT_SUPPORTED_YET
+UPDATE IGNORE ig_int SET a=a+1 RETURNING a INTO NULL;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+--error ER_NOT_SUPPORTED_YET
+UPDATE IGNORE ig_hist SET a=a+1 RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='ig_int'
+--let $label= partitions of ig_int after the rejected statements
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='ig_hist'
+--let $label= partitions of ig_hist after the rejected statements
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # Without IGNORE the statements work, and create the partitions
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE ig_int SET a=a+1 RETURNING a INTO @x;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE ig_hist SET a=a+1 RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='ig_int'
+--let $label= partitions of ig_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='ig_hist'
+--let $label= partitions of ig_hist
+--source suite/rpl/include/rpl_compare_query.inc
+DROP TABLE ig_int, ig_hist;
+
+--echo #
+--echo # Other statements: OLD_VALUE() is rejected when the statement is
+--echo # parsed. LOCK TABLES and a trigger with UPDATE..INTO on another table
+--echo # work. A view with CHECK OPTION that fails on the first row is written
+--echo # to the binary log, and the replica creates the same partitions.
+--echo #
+
+CREATE TABLE ot_plain (a INT);
+INSERT INTO ot_plain VALUES (1);
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE ot_int (c DATE, a INT)
+  PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+  (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+CREATE TABLE ot_hist (a INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO ot_int VALUES ('1999-12-30', 10);
+INSERT INTO ot_hist VALUES (10);
+CREATE VIEW ot_vi AS SELECT c, a FROM ot_int WHERE a > 5 WITH CHECK OPTION;
+CREATE VIEW ot_vh AS SELECT a FROM ot_hist WHERE a > 5 WITH CHECK OPTION;
+CREATE TRIGGER ot_tri AFTER UPDATE ON ot_int FOR EACH ROW
+  UPDATE ot_plain SET a=a+1 RETURNING a INTO @y;
+CREATE TRIGGER ot_trh AFTER UPDATE ON ot_hist FOR EACH ROW
+  UPDATE ot_plain SET a=a+1 RETURNING a INTO @y;
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+--echo # OLD_VALUE() in RETURNING..INTO
+--error ER_WRONG_USAGE
+UPDATE ot_int SET a=a+1 RETURNING OLD_VALUE(a) INTO @x;
+--echo # LOCK TABLES
+LOCK TABLES ot_int WRITE;
+UNLOCK TABLES;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+--error ER_WRONG_USAGE
+UPDATE ot_hist SET a=a+1 RETURNING OLD_VALUE(a) INTO @x;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='ot_int'
+--let $label= partitions of ot_int after OLD_VALUE and LOCK TABLES
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='ot_hist'
+--let $label= partitions of ot_hist after OLD_VALUE
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # CHECK OPTION fails on the first row
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+--error ER_VIEW_CHECK_FAILED
+UPDATE ot_vi SET a=1 RETURNING a INTO @x;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+--error ER_VIEW_CHECK_FAILED
+UPDATE ot_vh SET a=1 RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='ot_int'
+--let $label= partitions of ot_int after CHECK OPTION
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='ot_hist'
+--let $label= partitions of ot_hist after CHECK OPTION
+--source suite/rpl/include/rpl_compare_query.inc
+--echo # A trigger with UPDATE..INTO on another table
+SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+UPDATE ot_int SET a=a+1 RETURNING a INTO @x;
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+UPDATE ot_hist SET a=a+1 RETURNING a INTO @x;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='ot_int'
+--let $label= partitions of ot_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='ot_hist'
+--let $label= partitions of ot_hist
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a ORDER BY a) FROM ot_int
+--let $label= data of ot_int
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a ORDER BY a) FROM ot_hist FOR SYSTEM_TIME ALL
+--let $label= data of ot_hist
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(a ORDER BY a) FROM ot_plain
+--let $label= data of ot_plain
+--source suite/rpl/include/rpl_compare_query.inc
+DROP VIEW ot_vi, ot_vh;
+DROP TABLE ot_int, ot_hist, ot_plain;
+
+--echo #
+--echo # A transaction that is rolled back, with a statement that creates
+--echo # a partition. The partition lists of the master and of the slave must
+--echo # be the same, and the data too. The data of the rolled back
+--echo # statement depends on the engine, so only the equality is printed.
+--echo #
+
+--let $i= 1
+while ($i <= 8)
+{
+  --connection master
+  --let $c= `SELECT (($i-1) MOD 4)+1`
+  --let $is_int= `SELECT $i <= 4`
+  SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+  if ($is_int)
+  {
+    CREATE TABLE rb (c DATE, a INT)
+      PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+      (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
+    INSERT INTO rb VALUES ('1999-12-30', 1);
+    SET timestamp= UNIX_TIMESTAMP('2000-01-05 00:00:00');
+    --let $kind= RANGE COLUMNS INTERVAL
+    --let $dq= SELECT GROUP_CONCAT(a ORDER BY a) FROM rb
+  }
+  if (!$is_int)
+  {
+    CREATE TABLE rb (a INT) WITH SYSTEM VERSIONING
+      PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+    INSERT INTO rb VALUES (1);
+    SET timestamp= UNIX_TIMESTAMP('2000-01-01 05:30:00');
+    --let $kind= SYSTEM_TIME AUTO
+    --let $dq= SELECT GROUP_CONCAT(a ORDER BY a) FROM rb FOR SYSTEM_TIME ALL
+  }
+  if ($c == 1)
+  {
+    --echo # $kind: BEGIN; UPDATE one row; ROLLBACK
+    BEGIN;
+    UPDATE rb SET a=a+1 RETURNING a INTO @x;
+    ROLLBACK;
+  }
+  if ($c == 2)
+  {
+    --echo # $kind: BEGIN; UPDATE zero rows; ROLLBACK
+    BEGIN;
+    UPDATE rb SET a=a+1 WHERE a=99 RETURNING a INTO @x;
+    ROLLBACK;
+  }
+  if ($c == 3)
+  {
+    --echo # $kind: SAVEPOINT; UPDATE; ROLLBACK TO SAVEPOINT; COMMIT
+    BEGIN;
+    SAVEPOINT s1;
+    UPDATE rb SET a=a+1 RETURNING a INTO @x;
+    ROLLBACK TO SAVEPOINT s1;
+    COMMIT;
+  }
+  if ($c == 4)
+  {
+    --echo # $kind: BEGIN; UPDATE; a later statement fails; ROLLBACK
+    BEGIN;
+    UPDATE rb SET a=a+1 RETURNING a INTO @x;
+    --error ER_BAD_FIELD_ERROR
+    UPDATE rb SET nosuchcol=1;
+    ROLLBACK;
+  }
+  SET timestamp= DEFAULT;
+  --let $q= SELECT GROUP_CONCAT(partition_name ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='rb'
+  --let $label= partitions of rb
+  --source suite/rpl/include/rpl_compare_query.inc
+  --let $m= `$dq`
+  --connection slave
+  --let $s= `$dq`
+  --connection master
+  --let $same= `SELECT '$m' = '$s'`
+  if ($same)
+  {
+    --echo # data of rb: the same
+  }
+  if (!$same)
+  {
+    --echo # data of rb: DIFFERENT, master: $m, slave: $s
+  }
+  DROP TABLE rb;
+  --inc $i
+}
+
+--echo #
+--echo # Prepared statements, no partition is due
+--echo #
+--echo # PREPARE does not create the partitions and does not write them to
+--echo # the binary log (MDEV-43149), so the statements here are prepared and
+--echo # executed at the time when the table is created.
+--echo #
+
+SET timestamp= UNIX_TIMESTAMP('2000-01-01 00:00:00');
+CREATE TABLE pt (a INT, b INT) WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR AUTO;
+INSERT INTO pt VALUES (1, 1);
+CREATE VIEW pv AS SELECT a FROM pt;
+--echo # A mismatch of the number of the targets
+--error ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
+PREPARE stmt FROM 'UPDATE pt SET b=b+1 RETURNING a, b INTO @x';
+--echo # A view of the updated table in a subquery
+--error ER_VIEW_PREVENT_UPDATE
+PREPARE stmt FROM 'UPDATE pt SET b=b+1 WHERE a=(SELECT MAX(a) FROM pv)
+                   RETURNING b INTO @x';
+--echo # The statements are valid
+PREPARE stmt FROM 'UPDATE pt SET b=b+1 RETURNING b INTO @x';
+EXECUTE stmt;
+SELECT @x;
+EXECUTE stmt;
+SELECT @x;
+DEALLOCATE PREPARE stmt;
+SET timestamp= DEFAULT;
+--let $q= SELECT GROUP_CONCAT(partition_name, ':', table_rows ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='pt'
+--let $label= partitions of pt
+--source suite/rpl/include/rpl_compare_query.inc
+--let $q= SELECT GROUP_CONCAT(b ORDER BY b) FROM pt FOR SYSTEM_TIME ALL
+--let $label= data of pt
+--source suite/rpl/include/rpl_compare_query.inc
+DROP VIEW pv;
+DROP TABLE pt;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

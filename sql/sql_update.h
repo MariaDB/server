@@ -19,6 +19,7 @@
 #include "sql_class.h"                          /* enum_duplicates */
 #include "sql_cmd.h"                            // Sql_cmd_dml
 #include "sql_base.h"
+#include "sql_returning_into.h"                 // class Returning_into
 
 class Item;
 struct TABLE_LIST;
@@ -46,26 +47,29 @@ class Sql_cmd_update final : public Sql_cmd_dml
 {
 public:
   ha_rows found{0}, updated{0};
-  Sql_cmd_update(bool multitable_arg)
-    : orig_multitable(multitable_arg), multitable(multitable_arg),
-     returning_result(nullptr), save_protocol(nullptr)
+  Sql_cmd_update(LEX *lex_arg, bool multitable_arg)
+    :Sql_cmd_dml(lex_arg),
+     multitable(multitable_arg),
+     m_with_old_value_items(false),
+     returning_result(nullptr),
+     save_protocol(nullptr)
   {}
 
-  enum_sql_command sql_command_code() const override
-  {
-    return orig_multitable ? SQLCOM_UPDATE_MULTI : SQLCOM_UPDATE;
-  }
+  bool returns_result_set() const override;
 
+  bool set_returning_into_result(select_dumpvar *res) override;
   DML_prelocking_strategy *get_dml_prelocking_strategy() override
   {
     return &multiupdate_prelocking_strategy;
   }
 
-  bool processing_as_multitable_update_prohibited(THD *thd);
+  static bool processing_as_multitable_update_prohibited(THD *thd);
 
   bool is_multitable() const { return multitable; }
 
   void set_as_multitable() { multitable= true; }
+
+  void set_with_old_value_items() { m_with_old_value_items= true; }
 
   void get_dml_stat (ha_rows &found, ha_rows &changed) override
   {
@@ -73,6 +77,30 @@ public:
      found= this->found;
      changed= this->updated;
   }
+
+  /**
+    @brief Check if the statement itself has the RETURNING..INTO clause.
+    Unlike LEX::get_stmt_unsafe_flags(), it is false for a statement that
+    only calls a routine or a trigger which uses RETURNING..INTO.
+  */
+  bool with_returning_into() const
+  {
+    return m_returning_into.is_set();
+  }
+
+  /**
+    @brief The RETURNING..INTO clause of the statement itself, or nullptr
+  */
+  Returning_into *returning_into() override
+  {
+    return m_returning_into.is_set() ? &m_returning_into : nullptr;
+  }
+
+  /**
+    @brief The RETURNING..INTO clause of the statement itself, also if
+    the INTO targets are not set yet, for the parser.
+  */
+  Returning_into *returning_into_for_parser() { return &m_returning_into; }
 
 protected:
   /**
@@ -97,8 +125,12 @@ private:
   */
   bool update_single_table(THD *thd);
 
-  /* Original value of the 'multitable' flag set by constructor */
-  const bool orig_multitable;
+  /**
+    @brief Send OK for a single-table update that has no rows to process
+           (e.g. no partitions used, an impossible WHERE, an empty table)
+    @returns true on error, false on success
+  */
+  bool send_ok_no_matching_records(THD *thd);
 
   /*
     True if the statement is a multi-table update or converted to such.
@@ -106,6 +138,24 @@ private:
     is supposed to be converted to multi-table update.
   */
   bool multitable;
+
+  bool m_with_old_value_items; // Has OLD_VALUE(col)
+
+  /*
+    The RETURNING..INTO clause. Its target list (select_dumpvar) is created by
+    the parser, is owned by LEX::result and is the same for all executions of
+    a prepared statement or a routine. The state of the target list (e.g. the
+    row counter) is reset for every execution by reinit_stmt_before_use().
+    The target list never sends the OK packet (disable_my_ok_calls()): this
+    is done by Sql_cmd_update, with the "Rows matched" info.
+  */
+  Returning_into m_returning_into;
+
+  /*
+    The result of RETURNING for the current execution:
+    the INTO target list, or select_send/select_send_analyze, which are created
+    for every execution. It is valid only during execute_inner().
+  */
   select_result *returning_result;
 
   /* The prelocking strategy used when opening the used tables */

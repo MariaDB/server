@@ -1,0 +1,40 @@
+--source include/have_partition.inc
+--source include/have_innodb.inc
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-43181 A statement calling a stored function creates the AUTO
+--echo # partitions on the master, and on a slave without the binary log
+--echo # (log_slave_updates=0), in binlog_format=STATEMENT
+--echo #
+--echo # Both create the partitions of the statement, so they are the same.
+--echo # ALTER TABLE .. DROP PARTITION removes the same rows.
+--echo #
+
+CREATE TABLE t (a INT) ENGINE=InnoDB WITH SYSTEM VERSIONING
+  PARTITION BY SYSTEM_TIME LIMIT 1 AUTO PARTITIONS 2;
+CREATE FUNCTION f(x INT) RETURNS INT DETERMINISTIC RETURN x+1;
+INSERT INTO t VALUES (1);
+UPDATE t SET a=f(a);
+UPDATE t SET a=f(a);
+UPDATE t SET a=f(a);
+UPDATE t SET a=f(a);
+UPDATE t SET a=a+1;
+UPDATE t SET a=a+1;
+--let $q= SELECT GROUP_CONCAT(partition_name, ':', table_rows ORDER BY partition_ordinal_position) FROM information_schema.partitions WHERE table_name='t'
+--let $label= partitions
+--source include/rpl_compare_query.inc
+--let $q= SELECT COUNT(*) FROM t PARTITION (p0)
+--let $label= rows in p0
+--source include/rpl_compare_query.inc
+ALTER TABLE t DROP PARTITION p0;
+--let $q= SELECT COUNT(*) FROM t FOR SYSTEM_TIME ALL
+--let $label= rows after DROP PARTITION p0
+--source include/rpl_compare_query.inc
+DROP TABLE t;
+DROP FUNCTION f;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc

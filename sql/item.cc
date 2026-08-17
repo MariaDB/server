@@ -5015,6 +5015,13 @@ bool Item_param::set_from_item(THD *thd, Item *item)
   }
   st_value tmp;
   item->save_in_value(thd, &tmp);
+  /*
+    save_in_value() returns no status, so check for an error here.
+    It is needed e.g. for RAISE_ERROR(), which raises the error
+    while being evaluated and returns NULL.
+  */
+  if (unlikely(thd->is_error()))
+    DBUG_RETURN(true);
   DBUG_RETURN(set_from_value(thd, tmp, item->type_handler(), *item));
 }
 

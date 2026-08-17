@@ -1,0 +1,69 @@
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-43638 UPDATE ... RETURNING ... INTO an element of an associative
+--echo # array, with an executable comment in the INTO clause
+--echo #
+--echo # The INTO targets are replaced with NULL one by one, as an executable
+--echo # comment can be in the clause. A variable in the index of a target (k)
+--echo # is a part of the target.
+--echo #
+
+call mtr.add_suppression("Unsafe statement written to the binary log");
+--disable_warnings
+
+SET sql_mode=ORACLE;
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1,10,20), (2,300,40);
+
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+
+--echo # The targets are elements, and a comment is in the clause
+DELIMITER $$;
+DECLARE
+  TYPE arr_t IS TABLE OF INT INDEX BY INTEGER;
+  arr arr_t;
+  k INT:= 1;
+BEGIN
+  arr(1):= 0;
+  arr(2):= 0;
+  UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a,b INTO arr(k) /*M!100000 ,arr(k+1) */;
+  UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a,b /*M!100000 INTO arr(k) */,arr(k+1);
+  UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a /*M!100000 INTO arr(k) */;
+END;
+$$
+DELIMITER ;$$
+
+--echo # The assignment of a field of a missing element fails, and the error
+--echo # is replayed
+DELIMITER $$;
+--error ER_ASSOC_ARRAY_ELEM_NOT_FOUND
+DECLARE
+  TYPE rec_t IS RECORD (a INT, b INT);
+  TYPE arr_t IS TABLE OF rec_t INDEX BY INTEGER;
+  arr arr_t;
+BEGIN
+  UPDATE t1 SET a=a+1 WHERE id=1 RETURNING a /*M!100000 INTO arr(1).a */;
+END;
+$$
+DELIMITER ;$$
+SET sql_mode=DEFAULT;
+
+--echo # The statements as they are written to the binary log
+--replace_column 2 # 4 # 5 #
+--replace_regex /GTID [0-9-]+/GTID #-#-#/
+--disable_query_log
+--eval SHOW BINLOG EVENTS FROM $binlog_start
+--enable_query_log
+
+--let $q= SELECT GROUP_CONCAT(id, ':', a, ':', b ORDER BY id) FROM t1
+--let $label= data of t1
+--source suite/rpl/include/rpl_compare_query.inc
+
+--connection master
+DROP TABLE t1;
+
+--echo # End of 13.3 tests
+
+--source include/rpl_end.inc
