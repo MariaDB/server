@@ -966,6 +966,29 @@ create or replace table t2 (id int) engine innodb select 1 as id;
 drop table t1;
 drop table t2;
 
+--echo # DROP TABLE of a foreign table when the referenced table has a hint
+--echo # to a missing table
+let $datadir= `select @@datadir`;
+create table p (id int primary key) engine innodb;
+create table c1 (id int, foreign key (id) references p (id)) engine innodb;
+create table c2 (id int, foreign key (id) references p (id)) engine innodb;
+create table c3 (id int, foreign key (id) references p (id)) engine innodb;
+create table t1 (id int primary key) engine innodb;
+create table t2 (id int, foreign key (id) references t1 (id)) engine innodb;
+flush tables;
+--remove_file $datadir/test/c2.frm
+drop table c1;
+--echo # The error of t1 is kept when the frm of the referenced table of c3
+--echo # is missing
+select * from p;
+--remove_file $datadir/test/p.frm
+--error ER_ROW_IS_REFERENCED_2
+drop table t1, c3;
+show tables like 'c3';
+drop table c2;
+drop table p;
+drop table t2, t1;
+
 --echo # RENAME TABLE of a foreign table when the referenced table is missing
 set foreign_key_checks= 0;
 create table t2 (id int, foreign key (id) references t1 (id)) engine innodb;
