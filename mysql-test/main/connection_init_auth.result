@@ -1,0 +1,34 @@
+#
+# MDEV-12320 change initial authentication plugin in the server
+#
+create user u_native@localhost identified with mysql_native_password using password('pwd');
+create user u_parsec@localhost identified with parsec using password('pwd');
+flush privileges;
+show global status like 'connection_init_auth';
+Variable_name	Value
+Connection_init_auth	mysql_native_password
+# parsec is used 2048 times, then all counters are halved
+show global status like 'connection_init_auth';
+Variable_name	Value
+Connection_init_auth	parsec
+# native is used 1023 times, one less than the halved parsec counter
+show global status like 'connection_init_auth';
+Variable_name	Value
+Connection_init_auth	parsec
+# native is used once more, its counter catches up with parsec
+change_user u_native,pwd,;
+show global status like 'connection_init_auth';
+Variable_name	Value
+Connection_init_auth	mysql_native_password
+change_user root,,;
+drop user u_native@localhost;
+drop user u_parsec@localhost;
+# flush starts from default_authentication
+set global default_authentication=parsec;
+flush privileges;
+show global status like 'connection_init_auth';
+Variable_name	Value
+Connection_init_auth	parsec
+set global default_authentication=default;
+flush privileges;
+# End of 13.2 tests
