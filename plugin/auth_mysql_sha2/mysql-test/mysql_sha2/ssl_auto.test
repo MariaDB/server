@@ -21,6 +21,7 @@ if ($MARIADB_UPGRADE_EXE) { # windows
 --exec $MYSQL  -utest2 -ppwd --disable-ssl-verify-server-cert -e "call test.checkme()" 2>&1
 
 --echo # mysql -utest1 -ppwd --ssl-verify-server-cert -e "call test.checkme()"
+--replace_regex /self-signed certificate|Server certificate validation failed\..*?\)/The certificate is NOT trusted. The certificate issuer is unknown. /
 --error 1
 --exec $MYSQL  -utest1 -ppwd --ssl-verify-server-cert -e "call test.checkme()" 2>&1
 

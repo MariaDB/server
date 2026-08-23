@@ -102,6 +102,31 @@ create or replace user u2@'%' identified with parsec using password('dwp10');
 --exec $wait_counter
 --connection default
 
+--echo # 11. parsec is default, then native is used more
+set global default_authentication=parsec;
+flush privileges;
+create or replace user u@'%' identified with parsec using password('pwd11');
+create or replace user u2@'%' identified with mysql_native_password using password('dwp11');
+show global status like 'connection_init_auth';
+--exec $counter
+--connect u,127.0.0.1,u,pwd11,,$port,,NOSSL
+--disconnect u
+--exec $wait_counter
+--connection default
+--exec $counter
+--connect u2,127.0.0.1,u2,dwp11,,$port,,NOSSL
+--disconnect u2
+--exec $wait_counter
+--connection default
+show global status like 'connection_init_auth';
+--exec $counter
+--connect u2,127.0.0.1,u2,dwp11,,$port,,NOSSL
+--disconnect u2
+--exec $wait_counter
+--connection default
+
 drop user u@'%';
 drop user u2@'%';
+set global default_authentication=default;
+flush privileges;
 --remove_file $report
