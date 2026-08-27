@@ -20,3 +20,59 @@ DROP TABLE t1;
 --echo #
 --echo # End of 10.2 tests
 --echo #
+
+--echo #
+--echo # MDEV-40874 Difference in affected row count when using InnoDB vs Aria
+--echo #            on UPDATE
+--echo #
+--echo # A NULL row set back to its NULL default is unchanged and must report
+--echo # Changed: 0, identically for every engine.  compare_record() used to
+--echo # compare the undefined data bytes of a NULL field, so stale bytes made
+--echo # the row look changed.
+
+--enable_info
+create table t1 (c decimal(8,3)) engine=InnoDB;
+insert into t1 values (null);
+update t1 set c=default;
+drop table t1;
+
+create table t1 (c decimal(8,3)) engine=Aria;
+insert into t1 values (null);
+update t1 set c=default;
+--echo # A real change is still detected
+update t1 set c=1.5;
+--echo # Setting DEFAULT (NULL) over a non-NULL value is a change
+update t1 set c=default;
+--disable_info
+drop table t1;
+
+--enable_info
+--echo # field loop (table with varchar)
+create table t1 (c decimal(8,3), v varchar(10)) engine=Aria;
+insert into t1 values (null, 'a');
+update t1 set c=default;
+drop table t1;
+
+--echo # ON UPDATE CURRENT_TIMESTAMP branch: the row must not change
+set timestamp=1000000000;
+create table t1 (c decimal(8,3), ts timestamp null default null on update current_timestamp()) engine=Aria;
+insert into t1 values (null, null);
+set timestamp=1100000000;
+update t1 set c=default;
+select c, unix_timestamp(ts) from t1;
+drop table t1;
+set timestamp=default;
+
+--echo # multi-table UPDATE and INSERT ... ON DUPLICATE KEY UPDATE
+create table t1 (id int primary key, c decimal(8,3)) engine=Aria;
+create table t2 (id int primary key) engine=Aria;
+insert into t1 values (1,null);
+insert into t2 values (1);
+update t1, t2 set t1.c=default where t1.id=t2.id;
+insert into t1 values (1, 5) on duplicate key update c=default;
+drop table t1, t2;
+--disable_info
+
+--echo #
+--echo # End of 10.11 tests
+--echo #

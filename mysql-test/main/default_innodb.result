@@ -16,3 +16,85 @@ DROP TABLE t1;
 #
 # End of 10.2 tests
 #
+#
+# MDEV-40874 Difference in affected row count when using InnoDB vs Aria
+#            on UPDATE
+#
+# A NULL row set back to its NULL default is unchanged and must report
+# Changed: 0, identically for every engine.  compare_record() used to
+# compare the undefined data bytes of a NULL field, so stale bytes made
+# the row look changed.
+create table t1 (c decimal(8,3)) engine=InnoDB;
+affected rows: 0
+insert into t1 values (null);
+affected rows: 1
+update t1 set c=default;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+drop table t1;
+affected rows: 0
+create table t1 (c decimal(8,3)) engine=Aria;
+affected rows: 0
+insert into t1 values (null);
+affected rows: 1
+update t1 set c=default;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+# A real change is still detected
+update t1 set c=1.5;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+# Setting DEFAULT (NULL) over a non-NULL value is a change
+update t1 set c=default;
+affected rows: 1
+info: Rows matched: 1  Changed: 1  Warnings: 0
+drop table t1;
+# field loop (table with varchar)
+create table t1 (c decimal(8,3), v varchar(10)) engine=Aria;
+affected rows: 0
+insert into t1 values (null, 'a');
+affected rows: 1
+update t1 set c=default;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+drop table t1;
+affected rows: 0
+# ON UPDATE CURRENT_TIMESTAMP branch: the row must not change
+set timestamp=1000000000;
+affected rows: 0
+create table t1 (c decimal(8,3), ts timestamp null default null on update current_timestamp()) engine=Aria;
+affected rows: 0
+insert into t1 values (null, null);
+affected rows: 1
+set timestamp=1100000000;
+affected rows: 0
+update t1 set c=default;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+select c, unix_timestamp(ts) from t1;
+c	unix_timestamp(ts)
+NULL	NULL
+affected rows: 1
+drop table t1;
+affected rows: 0
+set timestamp=default;
+affected rows: 0
+# multi-table UPDATE and INSERT ... ON DUPLICATE KEY UPDATE
+create table t1 (id int primary key, c decimal(8,3)) engine=Aria;
+affected rows: 0
+create table t2 (id int primary key) engine=Aria;
+affected rows: 0
+insert into t1 values (1,null);
+affected rows: 1
+insert into t2 values (1);
+affected rows: 1
+update t1, t2 set t1.c=default where t1.id=t2.id;
+affected rows: 0
+info: Rows matched: 1  Changed: 0  Warnings: 0
+insert into t1 values (1, 5) on duplicate key update c=default;
+affected rows: 0
+drop table t1, t2;
+affected rows: 0
+#
+# End of 10.11 tests
+#
