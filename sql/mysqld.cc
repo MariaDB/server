@@ -350,6 +350,7 @@ static char *lc_time_names_name;
 READ_ONLY_SYSVAR char *my_bind_addr_str;
 static char *default_collation_name;
 const char *default_storage_engine, *default_tmp_storage_engine;
+const char *default_authentication;
 const char *enforced_storage_engine=NULL;
 char *gtid_pos_auto_engines;
 plugin_ref *opt_gtid_pos_auto_plugins;
@@ -4265,6 +4266,7 @@ static int init_common_variables()
   SYSVAR_AUTOSIZE(pidfile_name_ptr, pidfile_name);
   set_sys_var_value_origin(&opt_tc_log_size, sys_var::AUTO);
 
+  default_authentication= const_cast<char *>("mysql_native_password");
   /*
     The default-storage-engine entry in my_long_options should have a
     non-null default value. It was earlier intialized as
@@ -5066,6 +5068,22 @@ static void add_file_to_crash_report(char *file)
   }
 }
 #endif
+
+
+static int init_default_authentication(const char *name_str)
+{
+  LEX_CSTRING name= { name_str, strlen(name_str) };
+  plugin_ref plugin= plugin_lock_by_name(0, &name, MYSQL_AUTHENTICATION_PLUGIN);
+  if (!plugin)
+  {
+    sql_print_error("Unknown/unsupported authentication plugin: %s", name_str);
+    return 1;
+  }
+
+  global_system_variables.auth_plugin= plugin;
+  return 0;
+}
+
 
 #define init_default_storage_engine(X,Y) \
   init_default_storage_engine_impl(#X, X, &global_system_variables.Y)
@@ -5878,6 +5896,9 @@ static int init_server_components()
                         log_output_options:LOG_NONE,
                         opt_log ? log_output_options:LOG_NONE);
   }
+
+  if (init_default_authentication(default_authentication))
+    unireg_abort(1);
 
   if (init_default_storage_engine(default_storage_engine, table_plugin))
     unireg_abort(1);
@@ -7151,6 +7172,10 @@ struct my_option my_long_options[]=
   {"default-tmp-storage-engine", 0,
     "The default storage engine for user-created temporary tables",
    &default_tmp_storage_engine, 0, 0, GET_STR, REQUIRED_ARG,
+   0, 0, 0, 0, 0, 0 },
+  {"default-authentication", 0,
+   "The authentication plugin to use for CREATE|ALTER USER ... IDENTIFIED BY",
+   &default_authentication, 0, 0, GET_STR, REQUIRED_ARG,
    0, 0, 0, 0, 0, 0 },
   {"default-time-zone", 0, "Set the default time zone",
    &default_tz_name, &default_tz_name,

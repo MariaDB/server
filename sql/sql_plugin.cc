@@ -3365,12 +3365,14 @@ static double *mysql_sys_var_double(THD* thd, int offset)
 
 void plugin_thdvar_init(THD *thd)
 {
+  plugin_ref old_auth_plugin= thd->variables.auth_plugin;
   plugin_ref old_table_plugin= thd->variables.table_plugin;
   plugin_ref old_tmp_table_plugin= thd->variables.tmp_table_plugin;
   plugin_ref old_enforced_table_plugin= thd->variables.enforced_table_plugin;
   DBUG_ENTER("plugin_thdvar_init");
 
   // This function may be called many times per THD (e.g. on COM_CHANGE_USER)
+  thd->variables.auth_plugin= NULL;
   thd->variables.table_plugin= NULL;
   thd->variables.tmp_table_plugin= NULL;
   thd->variables.enforced_table_plugin= NULL;
@@ -3396,6 +3398,11 @@ void plugin_thdvar_init(THD *thd)
   thd->variables.dynamic_variables_ptr= 0;
 
   mysql_mutex_lock(&LOCK_plugin);
+  if (thd->variables.auth_plugin)
+    thd->variables.auth_plugin=
+        intern_plugin_lock(NULL, global_system_variables.auth_plugin);
+  else
+    DBUG_ASSERT(!mysqld_server_started);
   thd->variables.table_plugin=
       intern_plugin_lock(NULL, global_system_variables.table_plugin);
   if (global_system_variables.tmp_table_plugin)
@@ -3404,6 +3411,7 @@ void plugin_thdvar_init(THD *thd)
   if (global_system_variables.enforced_table_plugin)
     thd->variables.enforced_table_plugin=
           intern_plugin_lock(NULL, global_system_variables.enforced_table_plugin);
+  intern_plugin_unlock(NULL, old_auth_plugin);
   intern_plugin_unlock(NULL, old_table_plugin);
   intern_plugin_unlock(NULL, old_tmp_table_plugin);
   intern_plugin_unlock(NULL, old_enforced_table_plugin);
@@ -3435,10 +3443,12 @@ void plugin_thdvar_init(THD *thd)
 */
 static void unlock_variables(THD *thd, struct system_variables *vars)
 {
+  intern_plugin_unlock(NULL, vars->auth_plugin);
   intern_plugin_unlock(NULL, vars->table_plugin);
   intern_plugin_unlock(NULL, vars->tmp_table_plugin);
   intern_plugin_unlock(NULL, vars->enforced_table_plugin);
-  vars->table_plugin= vars->tmp_table_plugin= vars->enforced_table_plugin= NULL;
+  vars->auth_plugin= vars->table_plugin= vars->tmp_table_plugin=
+    vars->enforced_table_plugin= NULL;
 }
 
 

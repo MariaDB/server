@@ -4885,6 +4885,13 @@ static Sys_var_plugin Sys_default_storage_engine(
        MYSQL_STORAGE_ENGINE_PLUGIN, DEFAULT(&default_storage_engine),
        NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(check_not_null));
 
+static Sys_var_plugin Sys_default_authentication(
+       "default_authentication", "The authentication plugin to use for "
+       "CREATE|ALTER USER ... IDENTIFIED BY",
+       SESSION_VAR(auth_plugin), NO_CMD_LINE,
+       MYSQL_AUTHENTICATION_PLUGIN, DEFAULT(&default_authentication),
+       NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(check_not_null));
+
 static Sys_var_plugin Sys_default_tmp_storage_engine(
        "default_tmp_storage_engine", "The default storage engine for user-created temporary tables",
        SESSION_VAR(tmp_table_plugin), NO_CMD_LINE,
