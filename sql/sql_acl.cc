@@ -835,11 +835,22 @@ static LEX_CSTRING MYSQL_TABLE_NAME_USER={STRING_WITH_LEN("user")};
   Choose from either native or old password plugins when assigning a password
 */
 
-static LEX_CSTRING &guess_auth_plugin(THD *thd, size_t password_len)
+static LEX_CSTRING &guess_legacy_auth_plugin(THD *thd, size_t password_len)
 {
-  if (thd->variables.old_passwords == 1 ||
-      password_len == SCRAMBLED_PASSWORD_CHAR_LENGTH_323)
+  if (password_len == SCRAMBLED_PASSWORD_CHAR_LENGTH_323)
     return old_password_plugin_name;
+  else
+    return native_password_plugin_name;
+}
+
+static LEX_CSTRING &guess_auth_plugin(THD *thd, USER_AUTH *auth)
+{
+  if (auth->auth_str.length == SCRAMBLED_PASSWORD_CHAR_LENGTH_323)
+    return old_password_plugin_name;
+  else if (auth->auth_str.length == SCRAMBLED_PASSWORD_CHAR_LENGTH)
+    return native_password_plugin_name;
+  else if (auth->auth_str.length || auth->pwtext.length)
+    return *plugin_name(thd->variables.auth_plugin);
   else
     return native_password_plugin_name;
 }
@@ -1550,7 +1561,7 @@ class User_table_tabular: public User_table
       const char *as= safe_str(::get_field(&acl_memroot, password()));
       u->auth->auth_string.str= as;
       u->auth->auth_string.length= strlen(as);
-      u->auth->plugin= guess_auth_plugin(thd, u->auth->auth_string.length);
+      u->auth->plugin= guess_legacy_auth_plugin(thd, u->auth->auth_string.length);
     }
     else
     {
@@ -5054,7 +5065,7 @@ bool change_password(THD *thd, LEX_USER *user)
        acl_user->auth[0].plugin.str == old_password_plugin_name.str))
   {
     /* historical hack of auto-changing the plugin */
-    acl_user->auth[0].plugin= guess_auth_plugin(thd, user->auth->auth_str.length);
+    acl_user->auth[0].plugin= guess_legacy_auth_plugin(thd, user->auth->auth_str.length);
   }
 
   for (uint i=0; i < acl_user->nauth; i++)
@@ -5712,7 +5723,6 @@ static bool test_if_create_new_users(THD *thd)
 /****************************************************************************
   Handle GRANT commands
 ****************************************************************************/
-static USER_AUTH auth_no_password;
 
 static int handle_grant_data(THD *thd, Grant_tables& tables, bool drop,
                              LEX_USER *user_from, LEX_USER *user_to,
@@ -5814,7 +5824,7 @@ static int replace_user_table(THD *thd, const User_table &user_table,
   if (!old_row_exists || cleanup_tables)
   {
     if (!combo->auth)
-      combo->auth= &auth_no_password;
+      combo->auth= new (thd->stmt_arena->mem_root) USER_AUTH;
 
     restore_record(table, s->default_values);
     user_table.set_host(combo->host.str, combo->host.length);
@@ -5833,7 +5843,7 @@ static int replace_user_table(THD *thd, const User_table &user_table,
       }
     }
     else
-      auth->plugin= guess_auth_plugin(thd, auth->auth_str.length);
+      auth->plugin= guess_auth_plugin(thd, auth);
   }
 
   /* Update table columns with new privileges */
@@ -16441,7 +16451,7 @@ static bool parse_com_change_user_packet(MPVIO_EXT *mpvio, uint packet_length)
       /*
         Normally old clients use old_password_plugin, but for
         a passwordless accounts we use native_password_plugin.
-        See guess_auth_plugin().
+        See guess_legacy_auth_plugin().
       */
       client_plugin= passwd_len ? old_password_plugin_name
                                 : native_password_plugin_name;
@@ -16765,7 +16775,7 @@ static ulong parse_client_handshake_packet(MPVIO_EXT *mpvio,
       /*
         Normally old clients use old_password_plugin, but for
         a passwordless accounts we use native_password_plugin.
-        See guess_auth_plugin().
+        See guess_legacy_auth_plugin().
       */
       client_plugin= passwd_len ? old_password_plugin_name
                                 : native_password_plugin_name;
