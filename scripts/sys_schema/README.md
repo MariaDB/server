@@ -2284,14 +2284,14 @@ Shows SSL version, cipher and the count of re-used SSL sessions per connection
 
 ```SQL
 mariadb> desc sys.session_ssl_status;
-+---------------------+---------------------+------+-----+---------+-------+
-| Field               | Type                | Null | Key | Default | Extra |
-+---------------------+---------------------+------+-----+---------+-------+
-| thread_id           | bigint(20) unsigned | NO   |     | NULL    |       |
-| ssl_version         | varchar(1024)       | YES  |     | NULL    |       |
-| ssl_cipher          | varchar(1024)       | YES  |     | NULL    |       |
-| ssl_sessions_reused | varchar(1024)       | YES  |     | NULL    |       |
-+---------------------+---------------------+------+-----+---------+-------+
++--------------------+---------------------+------+-----+---------+-------+
+| Field              | Type                | Null | Key | Default | Extra |
++--------------------+---------------------+------+-----+---------+-------+
+| thread_id          | bigint(20) unsigned | NO   |     | NULL    |       |
+| ssl_version        | varchar(1024)       | YES  |     | NULL    |       |
+| ssl_cipher         | varchar(1024)       | YES  |     | NULL    |       |
+| ssl_session_reused | varchar(1024)       | YES  |     | NULL    |       |
++--------------------+---------------------+------+-----+---------+-------+
 4 rows in set (0.00 sec)
 ```
 
@@ -2299,13 +2299,13 @@ mariadb> desc sys.session_ssl_status;
 
 ```SQL
 mariadb> select * from session_ssl_status;
-+-----------+-------------+--------------------+---------------------+
-| thread_id | ssl_version | ssl_cipher         | ssl_sessions_reused |
-+-----------+-------------+--------------------+---------------------+
-|        26 | TLSv1       | DHE-RSA-AES256-SHA | 0                   |
-|        27 | TLSv1       | DHE-RSA-AES256-SHA | 0                   |
-|        28 | TLSv1       | DHE-RSA-AES256-SHA | 0                   |
-+-----------+-------------+--------------------+---------------------+
++-----------+-------------+--------------------+--------------------+
+| thread_id | ssl_version | ssl_cipher         | ssl_session_reused |
++-----------+-------------+--------------------+--------------------+
+|        26 | TLSv1       | DHE-RSA-AES256-SHA | 0                  |
+|        27 | TLSv1       | DHE-RSA-AES256-SHA | 0                  |
+|        28 | TLSv1       | DHE-RSA-AES256-SHA | 0                  |
++-----------+-------------+--------------------+--------------------+
 3 rows in set (0.00 sec)
 ```
 
