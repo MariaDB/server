@@ -16,7 +16,7 @@ select 2, USER(), CURRENT_USER();
 disconnect con2;
 connect(localhost,test1,wrong_pwd,test,MASTER_MYPORT,MASTER_MYSOCK);
 connect con3, localhost, test1, wrong_pwd;
-ERROR 28000: Access denied for user 'test1'@'localhost' (using password: NO)
+ERROR 28000: Access denied for user 'test1'@'localhost' (using password: YES)
 connection default;
 create function have_ssl() returns char(3)
 return (select if(variable_value > '','yes','no') as 'have_ssl'
@@ -32,7 +32,7 @@ drop user test1@'%';
 create user test2@'%' identified via parsec using PASSWORD('');
 show grants for test2@'%';
 Grants for test2@%
-GRANT USAGE ON *.* TO `test2`@`%` IDENTIFIED VIA parsec USING 'P0:salt:password'
+GRANT USAGE ON *.* TO `test2`@`%` IDENTIFIED VIA parsec
 connect con4, localhost, test2,;
 select 4, USER(), CURRENT_USER();
 4	USER()	CURRENT_USER()
@@ -40,7 +40,7 @@ select 4, USER(), CURRENT_USER();
 disconnect con4;
 connect(localhost,test2,wrong_pwd,test,MASTER_MYPORT,MASTER_MYSOCK);
 connect con5, localhost, test2, "wrong_pwd";
-ERROR 28000: Access denied for user 'test2'@'localhost' (using password: NO)
+ERROR 28000: Access denied for user 'test2'@'localhost' (using password: YES)
 connection default;
 drop user test2@'%';
 #
@@ -51,9 +51,12 @@ flush privileges;
 show create user u@localhost;
 CREATE USER for u@localhost
 CREATE USER `u`@`localhost` IDENTIFIED VIA parsec
-connect(localhost,u,,test,MASTER_MYPORT,MASTER_MYSOCK);
 connect u,localhost,u;
-ERROR HY000: Error in server handshake
+select 5, user(), current_user();
+5	user()	current_user()
+5	u@localhost	u@localhost
+disconnect u;
+connection default;
 drop user u@localhost;
 # End of 11.8 tests
 #
