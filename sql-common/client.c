@@ -39,6 +39,9 @@
 #include "mysql.h"
 #include "hash.h"
 
+#include <wolfssl_ed25519.h>
+#include "../libmariadb/plugins/auth/parsec.c"
+
 /* Remove client convenience wrappers */
 #undef max_allowed_packet
 #undef net_buffer_length
@@ -1826,6 +1829,7 @@ struct st_mysql_client_plugin *mysql_client_builtins[]=
 {
   (struct st_mysql_client_plugin *)&native_password_client_plugin,
   (struct st_mysql_client_plugin *)&old_password_client_plugin,
+  (struct st_mysql_client_plugin *)&parsec_client_plugin,
   0
 };
 
