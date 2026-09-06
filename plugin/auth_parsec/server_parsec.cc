@@ -173,9 +173,8 @@ int ed25519_derive_public_key(const uchar *raw_private_key, uchar *pub_key)
   return !res;
 }
 
-static
-int hash_password(const char *password, size_t password_length,
-                  char *hash, size_t *hash_length)
+static int do_hash_password(const char *password, size_t password_length,
+                            char *hash, size_t *hash_length)
 {
   auto stored= (Passwd_as_stored*)hash;
   assert(*hash_length >= sizeof(*stored) + 2); // it should fit the buffer
@@ -206,10 +205,28 @@ int hash_password(const char *password, size_t password_length,
 }
 
 
-static
-int digest_to_binary(const char *hash, size_t hash_length,
-                    unsigned char *out, size_t *out_length)
+static int hash_password(const char *password, size_t password_length,
+                         char *hash, size_t *hash_length)
 {
+  if (password_length)
+    return do_hash_password(password, password_length, hash, hash_length);
+  *hash_length= 0;
+  return 0;
+}
+
+
+static int digest_to_binary(const char *hash, size_t hash_length,
+                            unsigned char *out, size_t *out_length)
+{
+  char hash_buf[sizeof(Passwd_as_stored)+2];
+  if (!hash_length)
+  {
+    hash_length= sizeof(hash_buf);
+    if (do_hash_password("", 0, hash_buf, &hash_length))
+      return 1;
+    hash= hash_buf;
+  }
+
   auto stored= (Passwd_as_stored*)hash;
   auto memory= (Passwd_in_memory*)out;
 
@@ -278,6 +295,7 @@ int auth(MYSQL_PLUGIN_VIO *vio, MYSQL_SERVER_AUTH_INFO *info)
     return CR_ERROR;
 
   auto passwd= (Passwd_in_memory*)info->auth_string;
+  info->password_used= PASSWORD_USED_YES;
 
   if (vio->write_packet(vio, (uchar*)info->auth_string, 2 + CHALLENGE_SALT_LENGTH))
     return CR_ERROR;
@@ -294,7 +312,7 @@ int auth(MYSQL_PLUGIN_VIO *vio, MYSQL_SERVER_AUTH_INFO *info)
 
   if (verify_ed25519(passwd->pub_key, client_response->signature,
                      scramble_pair.start, sizeof(scramble_pair)))
-    return CR_AUTH_HANDSHAKE;
+    return CR_AUTH_USER_CREDENTIALS;
 
   return CR_OK;
 }

@@ -17815,6 +17815,12 @@ static int old_password_make_scramble(const char *password,
 static int old_password_get_salt(const char *hash, size_t hash_length,
                                  unsigned char *out, size_t *out_length)
 {
+  if (hash_length == 0)
+  {
+    *out_length= 0;
+    return 0;
+  }
+
   DBUG_ASSERT(*out_length >= SALT_LENGTH_323);
 
   if (hash_length == 0)
