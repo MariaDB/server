@@ -64,7 +64,7 @@ static void update_parsec_iterations(MYSQL_THD thd,
 static MYSQL_THDVAR_UINT(iterations, PLUGIN_VAR_RQCMDARG,
        "Number of iterations to be used when generating the key corresponding to the password. "
        "Will be rounded up to a power of two",
-       NULL, update_parsec_iterations, ITER_BASE_VAL, ITER_BASE_VAL,
+       NULL, update_parsec_iterations, 1 << 18, ITER_BASE_VAL,
        PARSEC_ITERATIONS_MAX, 1);
 
 static struct st_mysql_sys_var* system_vars[] = {

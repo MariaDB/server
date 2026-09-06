@@ -88,10 +88,10 @@ disconnect con3;
 disconnect con4;
 connect(localhost,test,,test2,MASTER_PORT,MASTER_SOCKET);
 connect  fail_con,localhost,test,,test2;
-ERROR 28000: Access denied for user 'test'@'localhost' (using password: NO)
+ERROR 28000: Access denied for user 'test'@'localhost' (using password: YES)
 connect(localhost,test,,"",MASTER_PORT,MASTER_SOCKET);
 connect  fail_con,localhost,test,,'""';
-ERROR 28000: Access denied for user 'test'@'localhost' (using password: NO)
+ERROR 28000: Access denied for user 'test'@'localhost' (using password: YES)
 connect(localhost,test,zorro,test2,MASTER_PORT,MASTER_SOCKET);
 connect  fail_con,localhost,test,zorro,test2;
 ERROR 28000: Access denied for user 'test'@'localhost' (using password: YES)
@@ -100,16 +100,16 @@ connect  fail_con,localhost,test,zorro,;
 ERROR 28000: Access denied for user 'test'@'localhost' (using password: YES)
 # switching from mysql.global_priv to mysql.user
 connect(localhost,test,,test2,MASTER_PORT,MASTER_SOCKET);
-connect  fail_con,localhost,test,,test2,,,auth=mysql_old_password:mysql_native_password;
-ERROR 28000: Access denied for user 'test'@'localhost' (using password: NO)
+connect  fail_con,localhost,test,,test2,,,auth=mysql_old_password:mysql_native_password:parsec;
+ERROR 28000: Access denied for user 'test'@'localhost' (using password: YES)
 connect(localhost,test,,test,MASTER_PORT,MASTER_SOCKET);
-connect  fail_con,localhost,test,,,,,auth=mysql_old_password:mysql_native_password;
-ERROR 28000: Access denied for user 'test'@'localhost' (using password: NO)
+connect  fail_con,localhost,test,,,,,auth=mysql_old_password:mysql_native_password:parsec;
+ERROR 28000: Access denied for user 'test'@'localhost' (using password: YES)
 connect(localhost,test,zorro,test2,MASTER_PORT,MASTER_SOCKET);
-connect  fail_con,localhost,test,zorro,test2,,,auth=mysql_old_password:mysql_native_password;
+connect  fail_con,localhost,test,zorro,test2,,,auth=mysql_old_password:mysql_native_password:parsec;
 ERROR 28000: Access denied for user 'test'@'localhost' (using password: YES)
 connect(localhost,test,zorro,test,MASTER_PORT,MASTER_SOCKET);
-connect  fail_con,localhost,test,zorro,,,,auth=mysql_old_password:mysql_native_password;
+connect  fail_con,localhost,test,zorro,,,,auth=mysql_old_password:mysql_native_password:parsec;
 ERROR 28000: Access denied for user 'test'@'localhost' (using password: YES)
 # switching back from mysql.user to mysql.global_priv
 delete from mysql.user where user=_binary"test";

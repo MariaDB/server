@@ -12,6 +12,7 @@ install soname 'auth_ed25519';
 select @@default_authentication;
 
 create user u1@localhost identified by 'pw';
+--replace_regex /:[A-Za-z0-9+\/]{43}'/:password'/ /:[A-Za-z0-9+\/]{24}:/:salt:/
 show create user u1@localhost;
 
 # an explicitly named plugin always wins

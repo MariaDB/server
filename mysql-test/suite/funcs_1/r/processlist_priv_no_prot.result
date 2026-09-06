@@ -6,17 +6,13 @@ connection default (user=root)
 ####################################################################################
 1.1 Create two user
 ####################################################################################
-DROP USER ddicttestuser1@'localhost';
-DROP USER ddicttestuser2@'localhost';
 CREATE USER ddicttestuser1@'localhost';
 CREATE USER ddicttestuser2@'localhost';
 GRANT SELECT,UPDATE,DELETE,INSERT,CREATE,CREATE TEMPORARY TABLES,CREATE VIEW,DROP on test.* to ddicttestuser1@'localhost';
 GRANT SELECT,UPDATE,DELETE,INSERT,CREATE,CREATE TEMPORARY TABLES,CREATE VIEW,DROP on test.* to ddicttestuser2@'localhost';
-SET PASSWORD FOR ddicttestuser1@'localhost' = PASSWORD('ddictpass');
-SET PASSWORD FOR ddicttestuser2@'localhost' = PASSWORD('ddictpass');
 ####################################################################################
 1.2 Establish connection con100 (user=ddicttestuser1 with no PROCESS privilege):
-connect  con100,localhost,ddicttestuser1,ddictpass,information_schema;
+connect  con100,localhost,ddicttestuser1,,information_schema;
 ####################################################################################
 ####################################################################################
 2 connection default(user=root with default privileges):
@@ -157,7 +153,7 @@ GRANT INSERT,UPDATE ON processlist TO current_user;
 ERROR 42000: Access denied for user 'ddicttestuser1'@'localhost' to database 'information_schema'
 SHOW GRANTS;
 Grants for ddicttestuser1@localhost
-GRANT USAGE ON *.* TO `ddicttestuser1`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1'
+GRANT USAGE ON *.* TO `ddicttestuser1`@`localhost`
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser1`@`localhost`
 CREATE INDEX i_processlist ON processlist (user);
 ERROR 42000: Access denied for user 'ddicttestuser1'@'localhost' to database 'information_schema'
@@ -184,7 +180,7 @@ ERROR 42000: Access denied for user 'ddicttestuser1'@'localhost' to database 'in
 connection default (user=root)
 ####################################################################################
 connection default;
-GRANT PROCESS ON *.* TO ddicttestuser1@'localhost' IDENTIFIED BY 'ddictpass';
+GRANT PROCESS ON *.* TO ddicttestuser1@'localhost' IDENTIFIED BY '';
 ####################################################################################
 4.1 Existing connection con100 (ddicttestuser1)
 The user ddicttestuser1 has the PROCESS privilege, but the connection was
@@ -194,7 +190,7 @@ SHOW/SELECT shows only the processes (1) of the user.
 connection con100;
 SHOW GRANTS;
 Grants for ddicttestuser1@localhost
-GRANT PROCESS ON *.* TO `ddicttestuser1`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1'
+GRANT PROCESS ON *.* TO `ddicttestuser1`@`localhost`
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser1`@`localhost`
 SHOW processlist;
 Id	User	Host	db	Command	Time	State	Info	Progress
@@ -206,10 +202,10 @@ ID	ddicttestuser1	HOST_NAME	information_schema	Query	TIME	Filling schema table	S
 4.2 New connection con101 (ddicttestuser1 with PROCESS privilege)
 SHOW/SELECT shows all processes/threads.
 ####################################################################################
-connect  con101,localhost,ddicttestuser1,ddictpass,information_schema;
+connect  con101,localhost,ddicttestuser1,,information_schema;
 SHOW GRANTS;
 Grants for ddicttestuser1@localhost
-GRANT PROCESS ON *.* TO `ddicttestuser1`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1'
+GRANT PROCESS ON *.* TO `ddicttestuser1`@`localhost`
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser1`@`localhost`
 SHOW processlist;
 Id	User	Host	db	Command	Time	State	Info	Progress
@@ -257,13 +253,13 @@ connection default;
 REVOKE PROCESS ON *.* FROM ddicttestuser1@'localhost';
 ####################################################################################
 6.1 New connection con102 (ddicttestuser1 has no more PROCESS privilege)
-connect  con102,localhost,ddicttestuser1,ddictpass,information_schema;
+connect  con102,localhost,ddicttestuser1,,information_schema;
 Again (compared to state before GRANT PROCESS) only the processes of
 ddicttestuser1 are visible.
 ####################################################################################
 SHOW GRANTS;
 Grants for ddicttestuser1@localhost
-GRANT USAGE ON *.* TO `ddicttestuser1`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1'
+GRANT USAGE ON *.* TO `ddicttestuser1`@`localhost`
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser1`@`localhost`
 SHOW processlist;
 Id	User	Host	db	Command	Time	State	Info	Progress
@@ -302,12 +298,12 @@ connection default;
 GRANT SUPER ON *.* TO 'ddicttestuser1'@'localhost';
 ####################################################################################
 8.1 New connection con103 (ddicttestuser1 with SUPER privilege)
-connect  con103,localhost,ddicttestuser1,ddictpass,information_schema;
+connect  con103,localhost,ddicttestuser1,,information_schema;
 Only the processes of ddicttestuser1 user are visible.
 ####################################################################################
 SHOW GRANTS FOR 'ddicttestuser1'@'localhost';
 Grants for ddicttestuser1@localhost
-GRANT SUPER ON *.* TO `ddicttestuser1`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1'
+GRANT SUPER ON *.* TO `ddicttestuser1`@`localhost`
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser1`@`localhost`
 SHOW processlist;
 Id	User	Host	db	Command	Time	State	Info	Progress
@@ -329,13 +325,13 @@ connection default;
 REVOKE SUPER ON *.* FROM 'ddicttestuser1'@'localhost';
 ####################################################################################
 9.1 New connection con104 (ddicttestuser1 without SUPER privilege)
-connect  con104,localhost,ddicttestuser1,ddictpass,information_schema;
+connect  con104,localhost,ddicttestuser1,,information_schema;
 ddicttestuser1 has no more the SUPER privilege.
 Only the processes of ddicttestuser1 are visible.
 ####################################################################################
 SHOW GRANTS FOR 'ddicttestuser1'@'localhost';
 Grants for ddicttestuser1@localhost
-GRANT USAGE ON *.* TO `ddicttestuser1`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1'
+GRANT USAGE ON *.* TO `ddicttestuser1`@`localhost`
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser1`@`localhost`
 SHOW processlist;
 Id	User	Host	db	Command	Time	State	Info	Progress
@@ -359,15 +355,15 @@ connection default;
 GRANT SUPER ON *.* TO 'ddicttestuser1'@'localhost' WITH GRANT OPTION;
 ####################################################################################
 10.1 New connection con105 (ddicttestuser1 with SUPER privilege and GRANT OPTION)
-connect  con105,localhost,ddicttestuser1,ddictpass,information_schema;
+connect  con105,localhost,ddicttestuser1,,information_schema;
 Try to grant PROCESS privilege to user ddicttestuser2 without having it.
 ####################################################################################
 SHOW GRANTS FOR 'ddicttestuser1'@'localhost';
 Grants for ddicttestuser1@localhost
-GRANT SUPER ON *.* TO `ddicttestuser1`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1' WITH GRANT OPTION
+GRANT SUPER ON *.* TO `ddicttestuser1`@`localhost` WITH GRANT OPTION
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser1`@`localhost`
 GRANT PROCESS ON *.* TO 'ddicttestuser2'@'localhost';
-ERROR 28000: Access denied for user 'ddicttestuser1'@'localhost' (using password: YES)
+ERROR 28000: Access denied for user 'ddicttestuser1'@'localhost' (using password: NO)
 ####################################################################################
 10.2 Grant SUPER and PROCESS privilege with grant option to user ddicttestuser1
 connection default (user=root)
@@ -376,22 +372,22 @@ connection default;
 GRANT SUPER,PROCESS ON *.* TO 'ddicttestuser1'@'localhost' WITH GRANT OPTION;
 ####################################################################################
 10.3 New connection con106 (ddicttestuser1 with SUPER,PROCESS WITH GRANT OPTION)
-connect  con106,localhost,ddicttestuser1,ddictpass,information_schema;
+connect  con106,localhost,ddicttestuser1,,information_schema;
 Grant PROCESS privilege to user ddicttestuser2
 ####################################################################################
 SHOW GRANTS FOR 'ddicttestuser1'@'localhost';
 Grants for ddicttestuser1@localhost
-GRANT PROCESS, SUPER ON *.* TO `ddicttestuser1`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1' WITH GRANT OPTION
+GRANT PROCESS, SUPER ON *.* TO `ddicttestuser1`@`localhost` WITH GRANT OPTION
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser1`@`localhost`
 GRANT PROCESS ON *.* TO 'ddicttestuser2'@'localhost';
 ####################################################################################
 10.4 New connection con200 (ddicttestuser2 with PROCESS privilege)
-connect  con200,localhost,ddicttestuser2,ddictpass,information_schema;
+connect  con200,localhost,ddicttestuser2,,information_schema;
 ddicttestuser2 has now the PROCESS privilege and sees all connections
 ####################################################################################
 SHOW GRANTS FOR 'ddicttestuser2'@'localhost';
 Grants for ddicttestuser2@localhost
-GRANT PROCESS ON *.* TO `ddicttestuser2`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1'
+GRANT PROCESS ON *.* TO `ddicttestuser2`@`localhost`
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser2`@`localhost`
 SHOW processlist;
 Id	User	Host	db	Command	Time	State	Info	Progress
@@ -427,12 +423,12 @@ connection con106;
 REVOKE PROCESS ON *.* FROM 'ddicttestuser2'@'localhost';
 ####################################################################################
 11.1 New connection con201 (ddicttestuser2)
-connect  con201,localhost,ddicttestuser2,ddictpass,information_schema;
+connect  con201,localhost,ddicttestuser2,,information_schema;
 ddicttestuser2 has no more the PROCESS privilege and can only see own connects
 ####################################################################################
 SHOW GRANTS;
 Grants for ddicttestuser2@localhost
-GRANT USAGE ON *.* TO `ddicttestuser2`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1'
+GRANT USAGE ON *.* TO `ddicttestuser2`@`localhost`
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser2`@`localhost`
 SHOW processlist;
 Id	User	Host	db	Command	Time	State	Info	Progress
@@ -450,16 +446,16 @@ connection default;
 REVOKE SUPER,PROCESS,GRANT OPTION ON *.* FROM 'ddicttestuser1'@'localhost';
 ####################################################################################
 11.3 New connection con107 (ddicttestuser1)
-connect  con107,localhost,ddicttestuser1,ddictpass,information_schema;
+connect  con107,localhost,ddicttestuser1,,information_schema;
 ddicttestuser1 has no more the PROCESS privilege and can only see own connects
 He is also unable to GRANT the PROCESS privilege to ddicttestuser2
 ####################################################################################
 SHOW GRANTS FOR 'ddicttestuser1'@'localhost';
 Grants for ddicttestuser1@localhost
-GRANT USAGE ON *.* TO `ddicttestuser1`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1'
+GRANT USAGE ON *.* TO `ddicttestuser1`@`localhost`
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser1`@`localhost`
 GRANT PROCESS ON *.* TO 'ddicttestuser2'@'localhost';
-ERROR 28000: Access denied for user 'ddicttestuser1'@'localhost' (using password: YES)
+ERROR 28000: Access denied for user 'ddicttestuser1'@'localhost' (using password: NO)
 SHOW processlist;
 Id	User	Host	db	Command	Time	State	Info	Progress
 ID	ddicttestuser1	HOST_NAME	information_schema	Sleep	TIME		NULL	TIME_MS
@@ -488,7 +484,7 @@ connection default;
 REVOKE SELECT ON *.* FROM 'ddicttestuser1'@'localhost';
 ####################################################################################
 12.1 New connection con108 (ddicttestuser1)
-connect  con108,localhost,ddicttestuser1,ddictpass,information_schema;
+connect  con108,localhost,ddicttestuser1,,information_schema;
 ddicttestuser1 has neither PROCESS nor SELECT privilege
 Manual says: Each MySQL user has the right to access these tables, but can see
 only the rows ...
@@ -496,7 +492,7 @@ Therefore the missing SELECT privilege does not affect SELECTs on PROCESSLIST.
 ####################################################################################
 SHOW GRANTS FOR 'ddicttestuser1'@'localhost';
 Grants for ddicttestuser1@localhost
-GRANT USAGE ON *.* TO `ddicttestuser1`@`localhost` IDENTIFIED BY PASSWORD '*22DA61451703738F203CDB9DB041ACBA1F4760B1'
+GRANT USAGE ON *.* TO `ddicttestuser1`@`localhost`
 GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, CREATE TEMPORARY TABLES, CREATE VIEW ON `test`.* TO `ddicttestuser1`@`localhost`
 SHOW processlist;
 Id	User	Host	db	Command	Time	State	Info	Progress
