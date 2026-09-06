@@ -45,6 +45,36 @@ static inline WOLFSSL_EVP_PKEY *wolfssl_ed25519_pkey(WOLFSSL_EVP_MD_CTX *ctx)
   return NULL;
 }
 
+static inline int wolfssl_DigestSignInit(WOLFSSL_EVP_MD_CTX *ctx,
+                                         WOLFSSL_EVP_PKEY_CTX **pctx,
+                                         const WOLFSSL_EVP_MD *md,
+                                         WOLFSSL_ENGINE *e,
+                                         WOLFSSL_EVP_PKEY *pkey)
+{
+  if (!pkey || pkey->type != EVP_PKEY_ED25519)
+    return wolfSSL_EVP_DigestSignInit(ctx, pctx, md, e, pkey);
+  return wolfssl_ed25519_init(ctx, pctx, e, pkey);
+}
+
+static inline int wolfssl_DigestSign(WOLFSSL_EVP_MD_CTX *ctx,
+                                     unsigned char *sig, size_t *siglen,
+                                     const unsigned char *tbs, size_t tbslen)
+{
+  WOLFSSL_EVP_PKEY *pkey= wolfssl_ed25519_pkey(ctx);
+  word32 len= (word32)*siglen;
+  if (!pkey)
+    return wolfSSL_EVP_DigestSign(ctx, sig, siglen, tbs, tbslen);
+  if (!sig)
+  {
+    *siglen= ED25519_SIG_SIZE;
+    return 1;
+  }
+  if (wc_ed25519_sign_msg(tbs, (word32)tbslen, sig, &len, pkey->ed25519))
+    return 0;
+  *siglen= len;
+  return 1;
+}
+
 static inline int wolfssl_DigestVerifyInit(WOLFSSL_EVP_MD_CTX *ctx,
                                            WOLFSSL_EVP_PKEY_CTX **pctx,
                                            const WOLFSSL_EVP_MD *md,
@@ -82,6 +112,10 @@ static inline int wolfssl_PKEY_get_raw_public_key(const WOLFSSL_EVP_PKEY *pkey,
   return 1;
 }
 
+#undef EVP_DigestSignInit
+#define EVP_DigestSignInit wolfssl_DigestSignInit
+#undef EVP_DigestSign
+#define EVP_DigestSign wolfssl_DigestSign
 #undef EVP_DigestVerifyInit
 #define EVP_DigestVerifyInit wolfssl_DigestVerifyInit
 #undef EVP_DigestVerify
