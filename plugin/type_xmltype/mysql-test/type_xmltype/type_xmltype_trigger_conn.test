@@ -1,0 +1,21 @@
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-42409 Server crashes in THD::get_variable /
+--echo # Item_func_xml_method_getNumberVal::val_real when trigger runs in another connection
+--echo #
+CREATE TABLE t1 (a DOUBLE);
+--delimiter $$
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW
+BEGIN
+  DECLARE x XMLTYPE DEFAULT '<a>42</a>';
+  SET NEW.a= x.getNumberVal();
+END$$
+--delimiter ;
+connect (c1,localhost,root,,test);
+INSERT INTO t1 VALUES (1);
+connection default;
+INSERT INTO t1 VALUES (2);
+SELECT * FROM t1;
+disconnect c1;
+DROP TABLE t1;
