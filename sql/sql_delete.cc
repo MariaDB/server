@@ -953,7 +953,9 @@ bool Sql_cmd_delete::delete_from_single_table(THD *thd)
 
   table->file->prepare_for_modify(table->versioned(VERS_TIMESTAMP) ||
                                   table_list->has_period(), true);
-  DBUG_ASSERT(table->file->inited != handler::NONE);
+  DBUG_ASSERT(table->file->inited != handler::NONE ||
+             (select && select->quick &&
+              table->key_info[select->quick->index].is_hlindex()));
 
   THD_STAGE_INFO(thd, stage_updating);
   fix_rownum_pointers(thd, thd->lex->current_select, &deleted);
