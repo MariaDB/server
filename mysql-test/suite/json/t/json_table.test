@@ -812,7 +812,7 @@ select * from json_table( '[{"a":"asd"}, {"a":123}, {"a":[]}, {"a":{}} ]', '$[*]
 --echo #
 select * from json_table('{"a":"foo", "b":1, "c":1000}', '$.*' columns(converted tinyint path '$', original text path '$')) as jt;
  
-select * from json_table('{"a":"foo", "b":1, "c":1000}', '$.*' columns(converted tinyint path '$', original text path '$')) as jt order by converted;
+select * from json_table('{"a":"foo", "b":1, "c":1000}', '$.*' columns(converted tinyint path '$', original text path '$')) as jt order by converted, original;
  
 select * from json_table('{"a":"foo", "b":1, "c":1000}', '$.*' columns(converted tinyint path '$', original text path '$')) as jt order by original;
 
@@ -1153,7 +1153,7 @@ FROM JSON_TABLE(CONVERT('[false,true,0,1]' USING utf8mb4), '$[*]'
   COLUMNS (ord FOR ORDINALITY, b BIT(1) PATH '$',
            s VARCHAR(5) PATH '$')) AS jt ORDER BY ord;
 
-# Type conversion warnings must not invoke ON ERROR.
+# Out-of-range numeric conversions use the configured ON ERROR response.
 SELECT b+0 AS bit_value
 FROM JSON_TABLE('[2]', '$[*]' COLUMNS (b BIT(1) PATH '$')) AS jt;
 SELECT b+0 AS bit_value
@@ -1162,6 +1162,7 @@ FROM JSON_TABLE('[2]', '$[*]'
 SELECT b+0 AS bit_value
 FROM JSON_TABLE('[256]', '$[*]'
   COLUMNS (b BIT(8) PATH '$' DEFAULT 'A' ON ERROR)) AS jt;
+--error ER_JSON_TABLE_ERROR_ON_FIELD
 SELECT b+0 AS bit_value
 FROM JSON_TABLE('[2]', '$[*]'
   COLUMNS (b BIT(1) PATH '$' ERROR ON ERROR)) AS jt;
