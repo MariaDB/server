@@ -2134,7 +2134,6 @@ convert_error_code_to_mysql(
 		return(HA_ERR_FK_DEPTH_EXCEEDED);
 
 	case DB_CANT_CREATE_GEOMETRY_OBJECT:
-		my_error(ER_CANT_CREATE_GEOMETRY_OBJECT, MYF(0));
 		return(HA_ERR_NULL_IN_SPATIAL);
 
 	case DB_ERROR:
