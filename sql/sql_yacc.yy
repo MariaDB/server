@@ -19007,6 +19007,12 @@ opt_auth_str:
             MYSQL_YYABORT;
           $$->auth_str= $2;
         }
+      | using_or_as hex_or_bin_String
+        {
+          if (!($$=thd->calloc<USER_AUTH>(1)))
+            MYSQL_YYABORT;
+          $$->auth_str= $2->to_lex_cstring();
+        }
       | using_or_as PASSWORD_SYM '(' TEXT_STRING ')'
         {
           if (!($$=thd->calloc<USER_AUTH>(1)))

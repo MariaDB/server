@@ -64,8 +64,8 @@ connection default;
 # Compatibility with MySQL password hashes
 #
 create user u1@localhost identified via caching_sha2_password using '$A$005$5dx;X)z |kX]\ZNx7QTrl0oTy2C0/f4bggQMFIDnSDeZ7koLoO417jc9D';
-create user u2@localhost identified via caching_sha2_password using '$A$005$dL\Zq]<7d[YAbk}x!;^.qMuuUUBmB5aF7x7GsAKZzpb24p94NCCs8qPgwAvwc1';
-create user u3@localhost identified via caching_sha2_password using '$A$005$L9\ZKiwT''=%dMoqrPGFbywI9G8NecJqiy9D04S2abTLRvD32powG8nIxI9';
+create user u2@localhost identified via caching_sha2_password using x'24412430303524644C1A715D3C37645B5941626B0C7D7821023B5E2E714D75755555426D423561463778374773414B5A7A706232347039344E43437338715067774176776331';
+create user u3@localhost identified via caching_sha2_password using 0x244124303035240C4C0F391A4B0E1D6914775427043D25644D6F7172504746627977493947384E65634A7169793944303453326162544C5276443332706F7747386E49784939;
 
 grant execute on test.* to u1@localhost, u2@localhost, u3@localhost;
 
