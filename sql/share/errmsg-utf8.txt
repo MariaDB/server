@@ -12455,3 +12455,5 @@ ER_INVALID_BITWISE_OPERANDS_SIZE
         eng "Mismatched length of operands for bitwise operator: %d and %d"
 ER_INVALID_BITWISE_AGGREGATE_OPERANDS_SIZE
         eng "Operand size %u exceeds maximum limit of 512 bytes for bitwise aggregate function"
+ER_JSON_OPTIMIZER_REPLAY_HL_REC_RANGE_CALLS_MATCH_FAILED
+        eng "Failed to match the stats from replay context with the optimizer stats: %s with key_number %u, key %s doesn't exist in hl_records_in_range_calls"
