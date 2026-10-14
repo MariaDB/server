@@ -3955,14 +3955,14 @@ sp_head::add_used_tables_to_table_list(THD *thd,
 
   for (i=0 ; i < m_sptabs.records ; i++)
   {
-    char *tab_buff, *key_buff;
+    TABLE_LIST *table;
+    char *key_buff;
     SP_TABLE *stab= (SP_TABLE*) my_hash_element(&m_sptabs, i);
     LEX_CSTRING db_name;
     if (stab->temp)
       continue;
 
-    if (!(tab_buff= thd->alloc(ALIGN_SIZE(sizeof(TABLE_LIST)) *
-                                        stab->lock_count)) ||
+    if (!(table= thd->alloc<TABLE_LIST>(stab->lock_count)) ||
         !(key_buff= (char*)thd->memdup(stab->qname.str,
                                        stab->qname.length)))
       DBUG_RETURN(FALSE);
@@ -3971,24 +3971,19 @@ sp_head::add_used_tables_to_table_list(THD *thd,
     db_name.length= stab->db_length;
 
 
-    for (uint j= 0; j < stab->lock_count; j++)
+    for (uint j= 0; j < stab->lock_count; j++, table++)
     {
-      TABLE_LIST *table= (TABLE_LIST *)tab_buff;
       LEX_CSTRING table_name= { key_buff + stab->db_length + 1,
                                 stab->table_name_length };
       LEX_CSTRING alias= { table_name.str + table_name.length + 1,
                            strlen(table_name.str + table_name.length + 1) };
 
-      table->init_one_table_for_prelocking(&db_name,
-                                           &table_name,
-                                           &alias,
+      table->init_one_table_for_prelocking(&db_name, &table_name, &alias,
                                            stab->lock_type,
                                            TABLE_LIST::PRELOCK_ROUTINE,
-                                           belong_to_view,
-                                           stab->trg_event_map,
+                                           belong_to_view, stab->trg_event_map,
                                            query_tables_last_ptr,
                                            stab->for_insert_data);
-      tab_buff+= ALIGN_SIZE(sizeof(TABLE_LIST));
       result= TRUE;
     }
   }

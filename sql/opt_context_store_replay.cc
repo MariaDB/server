@@ -724,7 +724,7 @@ static bool store_db_ddl(THD *thd, HASH *db_name_hash, String &script,
       !my_hash_search(db_name_hash, (uchar *) db_name, db_name_len))
   {
     LEX_CSTRING *db_name_key;
-    if (!(db_name_key= (LEX_CSTRING *) thd->alloc(sizeof(LEX_CSTRING))))
+    if (!(db_name_key= thd->alloc<LEX_CSTRING>(1)))
       return true; // OOM
 
     db_name_key->str= db_name;
@@ -906,7 +906,7 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
     }
     else
     {
-      if (!(tbl_name_key= (LEX_CSTRING *) thd->alloc(sizeof(LEX_CSTRING))) ||
+      if (!(tbl_name_key= thd->alloc<LEX_CSTRING>(1)) ||
           !(tbl_name_key->str= strdup_root(thd->mem_root, &full_tbl_name)))
       {
         res= true;

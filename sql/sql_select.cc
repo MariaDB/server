@@ -6442,8 +6442,7 @@ void JOIN::update_key_dependencies()
 
 table_map *JOIN::export_table_dependencies() const
 {
-  table_map *orig_dep_array=
-      (table_map *)thd->alloc(sizeof(table_map) * table_count);
+  table_map *orig_dep_array= thd->alloc<table_map>(table_count);
 
   if (orig_dep_array == nullptr)
     return nullptr;
@@ -30809,8 +30808,7 @@ bool JOIN::alloc_func_list()
   }
 
   /* This must use calloc() as rollup_make_fields depends on this */
-  sum_funcs= (Item_sum**) thd->calloc(sizeof(Item_sum**) * (func_count+1) +
-				      sizeof(Item_sum***) * (group_parts+1));
+  sum_funcs= thd->calloc<Item_sum*>(func_count+1 + group_parts+1);
   sum_funcs_end= (Item_sum***) (sum_funcs+func_count+1);
   DBUG_RETURN(sum_funcs == 0);
 }
@@ -31463,16 +31461,13 @@ bool JOIN::rollup_init()
   Item_null_result **null_items= thd->alloc<Item_null_result*>(send_group_parts);
 
   rollup.null_items= Item_null_array(null_items, send_group_parts);
-  rollup.ref_pointer_arrays=
-    reinterpret_cast<Ref_ptr_array*>
-    (thd->alloc((sizeof(Ref_ptr_array) +
-                 all_fields.elements * sizeof(Item*)) * send_group_parts));
+  rollup.ref_pointer_arrays= thd->alloc<Ref_ptr_array>(send_group_parts);
+  ref_array= thd->alloc<Item*>(all_fields.elements * send_group_parts);
   rollup.fields= thd->alloc<List<Item> >(send_group_parts);
 
-  if (!null_items || !rollup.ref_pointer_arrays || !rollup.fields)
+  if (!null_items || !rollup.ref_pointer_arrays || !rollup.fields || !ref_array)
     return true;
 
-  ref_array= (Item**) (rollup.ref_pointer_arrays+send_group_parts);
 
   /*
     Prepare space for field list for the different levels

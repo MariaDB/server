@@ -3102,10 +3102,9 @@ Item_sp::Item_sp(THD *thd, Name_resolution_context *context_arg,
   context(context_arg), m_name(name_arg), m_sp(NULL), func_ctx(NULL),
   sp_result_field(NULL)
 {
-  dummy_table= (TABLE*) thd->calloc(sizeof(TABLE) + sizeof(TABLE_SHARE) +
-                                    sizeof(Query_arena));
-  dummy_table->s= (TABLE_SHARE*) (dummy_table + 1);
-  sp_query_arena= new(dummy_table->s + 1) Query_arena();
+  dummy_table= thd->calloc<TABLE>(1);
+  dummy_table->s= thd->calloc<TABLE_SHARE>(1);
+  sp_query_arena= new(thd->alloc<Query_arena>(1)) Query_arena();
   memset(&sp_mem_root, 0, sizeof(sp_mem_root));
 }
 
@@ -3113,10 +3112,9 @@ Item_sp::Item_sp(THD *thd, Item_sp *item):
          context(item->context), m_name(item->m_name),
          m_sp(item->m_sp), func_ctx(NULL), sp_result_field(NULL)
 {
-  dummy_table= (TABLE*) thd->calloc(sizeof(TABLE)+ sizeof(TABLE_SHARE) +
-                                    sizeof(Query_arena));
-  dummy_table->s= (TABLE_SHARE*) (dummy_table+1);
-  sp_query_arena= new(dummy_table->s + 1) Query_arena();
+  dummy_table= thd->calloc<TABLE>(1);
+  dummy_table->s= thd->calloc<TABLE_SHARE>(1);
+  sp_query_arena= new(thd->alloc<Query_arena>(1)) Query_arena();
   memset(&sp_mem_root, 0, sizeof(sp_mem_root));
 }
 

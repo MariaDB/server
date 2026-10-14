@@ -1342,7 +1342,7 @@ public:
     This constructor is used only when Query_arena is created as
     backup storage for another instance of Query_arena.
   */
-  Query_arena() { INIT_ARENA_DBUG_INFO; }
+  Query_arena() : free_list(0) { INIT_ARENA_DBUG_INFO; }
 
   virtual Type type() const;
   virtual ~Query_arena() = default;

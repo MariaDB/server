@@ -8105,12 +8105,11 @@ bool mysql_test_parse_for_slave(THD *thd, char *rawbuf, uint length)
 bool
 add_proc_to_list(THD* thd, Item *item)
 {
-  ORDER *order;
-  Item	**item_ptr;
+  ORDER *order= thd->alloc<ORDER>(1);
+  Item	**item_ptr= thd->alloc<Item *>(1);
 
-  if (unlikely(!(order= (ORDER *) thd->alloc(sizeof(ORDER)+sizeof(Item*)))))
+  if (unlikely(!order || !item_ptr))
     return 1;
-  item_ptr = (Item**) (order+1);
   *item_ptr= item;
   order->item=item_ptr;
   thd->lex->proc_list.insert(order, &order->next);
@@ -8255,12 +8254,10 @@ TABLE_LIST *st_select_lex::add_table_to_list(THD *thd,
   }
 
   bool has_alias_ptr= alias != nullptr;
-  void *memregion= thd->alloc(sizeof(TABLE_LIST));
-  TABLE_LIST *ptr= new (memregion) TABLE_LIST(thd, db, fqtn, alias_str,
-                                              has_alias_ptr, table, lock_type,
-                                              mdl_type, table_options,
-                                              info_schema, this,
-                                              index_hints_arg, option);
+  TABLE_LIST *ptr= thd->alloc<TABLE_LIST>(1);
+  new (ptr) TABLE_LIST(thd, db, fqtn, alias_str, has_alias_ptr, table,
+                       lock_type, mdl_type, table_options, info_schema, this,
+                       index_hints_arg, option);
   if (!ptr->table_name.str)
     DBUG_RETURN(0); // EOM
 
@@ -8356,20 +8353,17 @@ TABLE_LIST *st_select_lex::add_table_to_list(THD *thd,
 
 bool st_select_lex::init_nested_join(THD *thd)
 {
-  TABLE_LIST *ptr;
-  NESTED_JOIN *nested_join;
+  TABLE_LIST *ptr= thd->calloc<TABLE_LIST>(1);
+  NESTED_JOIN *nested_join= thd->calloc<NESTED_JOIN>(1);
   DBUG_ENTER("init_nested_join");
 
-  if (unlikely(!(ptr= (TABLE_LIST*) thd->calloc(ALIGN_SIZE(sizeof(TABLE_LIST))+
-                                                sizeof(NESTED_JOIN)))))
+  if (unlikely(!ptr || !nested_join))
     DBUG_RETURN(1);
-  nested_join= ptr->nested_join=
-    ((NESTED_JOIN*) ((uchar*) ptr + ALIGN_SIZE(sizeof(TABLE_LIST))));
 
+  ptr->nested_join=nested_join;
   ptr->embedding= embedding;
   ptr->join_list= join_list;
-  ptr->alias.str="(nested_join)";
-  ptr->alias.length= sizeof("(nested_join)")-1;
+  ptr->alias= "(nested_join)"_Lex_ident_table;
   embedding= ptr;
   join_list= &nested_join->join_list;
   join_list->empty();
@@ -8436,8 +8430,6 @@ TABLE_LIST *st_select_lex::end_nested_join(THD *thd)
 
 TABLE_LIST *st_select_lex::nest_last_join(THD *thd)
 {
-  TABLE_LIST *ptr;
-  NESTED_JOIN *nested_join;
   List<TABLE_LIST> *embedded_list;
   DBUG_ENTER("nest_last_join");
 
@@ -8448,16 +8440,15 @@ TABLE_LIST *st_select_lex::nest_last_join(THD *thd)
     DBUG_RETURN(head);
   }
 
-  if (unlikely(!(ptr= (TABLE_LIST*) thd->calloc(ALIGN_SIZE(sizeof(TABLE_LIST))+
-                                                sizeof(NESTED_JOIN)))))
+  TABLE_LIST *ptr= thd->calloc<TABLE_LIST>(1);
+  NESTED_JOIN *nested_join= thd->calloc<NESTED_JOIN>(1);
+  if (unlikely(!ptr || !nested_join))
     DBUG_RETURN(0);
-  nested_join= ptr->nested_join=
-    ((NESTED_JOIN*) ((uchar*) ptr + ALIGN_SIZE(sizeof(TABLE_LIST))));
 
+  ptr->nested_join=nested_join;
   ptr->embedding= embedding;
   ptr->join_list= join_list;
-  ptr->alias.str= "(nest_last_join)";
-  ptr->alias.length= sizeof("(nest_last_join)")-1;
+  ptr->alias= "(nest_last_join)"_Lex_ident_table;
   embedded_list= &nested_join->join_list;
   embedded_list->empty();
   nested_join->nest_type= JOIN_OP_NEST;
@@ -8685,18 +8676,16 @@ bool st_select_lex::add_cross_joined_table(TABLE_LIST *left_op,
 
   TABLE_LIST *tbl;
   List<TABLE_LIST> *right_op_jl= right_op->join_list;
-  TABLE_LIST *cj_nest;
 
   /*
     Create the node NJ for a new nested join for the future inclusion
     of left_op in it. Initially the nest is empty.
   */
-  if (unlikely(!(cj_nest=
-                 (TABLE_LIST*) thd->calloc(ALIGN_SIZE(sizeof(TABLE_LIST))+
-                                           sizeof(NESTED_JOIN)))))
-    DBUG_RETURN(true);
-  cj_nest->nested_join=
-    ((NESTED_JOIN*) ((uchar*) cj_nest + ALIGN_SIZE(sizeof(TABLE_LIST))));
+  TABLE_LIST *cj_nest= thd->calloc<TABLE_LIST>(1);
+  NESTED_JOIN *nested_join= thd->calloc<NESTED_JOIN>(1);
+  if (unlikely(!cj_nest || !nested_join))
+    DBUG_RETURN(TRUE);
+  cj_nest->nested_join= nested_join;
   cj_nest->nested_join->nest_type= JOIN_OP_NEST;
   List<TABLE_LIST> *cjl=  &cj_nest->nested_join->join_list;
   cjl->empty();

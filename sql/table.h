@@ -2682,18 +2682,11 @@ struct TABLE_CHAIN
 class Table_ident;
 struct TABLE_LIST
 {
-  TABLE_LIST(THD *thd,
-             Lex_ident_db db_str,
-             bool fqtn,
-             Lex_ident_table alias_str,
-             bool has_alias_ptr,
-             Table_ident *table_ident,
-             thr_lock_type lock_t,
-             enum_mdl_type mdl_t,
-             ulong table_opts,
-             bool info_schema,
-             st_select_lex *sel,
-             List<Index_hint> *index_hints_ptr,
+  TABLE_LIST(THD *thd, Lex_ident_db db_str, bool fqtn,
+             Lex_ident_table alias_str, bool has_alias_ptr,
+             Table_ident *table_ident, thr_lock_type lock_t,
+             enum_mdl_type mdl_t, ulong table_opts, bool info_schema,
+             st_select_lex *sel, List<Index_hint> *index_hints_ptr,
              LEX_STRING *option_ptr);
 
   TABLE_LIST() = default;                          /* Remove gcc warning */

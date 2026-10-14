@@ -2237,12 +2237,11 @@ static bool convert_subq_to_jtbm(JOIN *parent_join,
 
 static TABLE_LIST *alloc_join_nest(THD *thd)
 {
-  TABLE_LIST *tbl;
-  if (!(tbl= (TABLE_LIST*) thd->calloc(ALIGN_SIZE(sizeof(TABLE_LIST))+
-                                       sizeof(NESTED_JOIN))))
+  TABLE_LIST *tbl= thd->calloc<TABLE_LIST>(1);
+  NESTED_JOIN *nested_join= thd->calloc<NESTED_JOIN>(1);
+  if (unlikely(!tbl || !nested_join))
     return NULL;
-  tbl->nested_join= (NESTED_JOIN*) ((uchar*)tbl + 
-                                    ALIGN_SIZE(sizeof(TABLE_LIST)));
+  tbl->nested_join= nested_join;
   return tbl;
 }
 

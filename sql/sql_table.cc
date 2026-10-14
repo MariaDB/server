@@ -13099,7 +13099,7 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
   Suspend_subsequent_commits suspended_wfc(thd);
 
   // Relay_log_info is too big to put on a stack
-  if (!(rli_buff= thd->alloc(sizeof(Relay_log_info))) ||
+  if (!(rli_buff= thd->alloc<Relay_log_info>(1)) ||
       !(copy= new (thd->mem_root) Copy_field[to->s->fields]))
     DBUG_RETURN(-1);
 
