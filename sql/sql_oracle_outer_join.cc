@@ -929,17 +929,12 @@ bool setup_oracle_join(THD *thd, Item **conds,
     TABLE_LIST *prev_table= list->table;
     TABLE_LIST *nest_table_lists;
     NESTED_JOIN *nested_joins;
-    if (!(nest_table_lists=
-          (TABLE_LIST*)thd->calloc(ALIGN_SIZE(sizeof(TABLE_LIST)) *
-                                     (n_tables - 1) +
-                                   ALIGN_SIZE(sizeof(NESTED_JOIN)) *
-                                     (n_tables - 1))))
-    {
+
+    nest_table_lists= thd->calloc<TABLE_LIST>(n_tables - 1);
+    nested_joins= thd->calloc<NESTED_JOIN>(n_tables - 1);
+    if (unlikely(!nest_table_lists || !nested_joins))
       DBUG_RETURN(TRUE); // EOM
-    }
-    nested_joins= (NESTED_JOIN *)(((char*)nest_table_lists) +
-                                  ALIGN_SIZE(sizeof(TABLE_LIST)) *
-                                  (n_tables - 1));
+
     for (uint i= 0; i < n_tables - 1; i++)
     {
       nest_table_lists[i].nested_join= nested_joins + i;
