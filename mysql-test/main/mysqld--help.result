@@ -1957,7 +1957,7 @@ metadata-locks-instances 8
 mhnsw-default-distance euclidean
 mhnsw-default-m 6
 mhnsw-ef-search 20
-mhnsw-max-cache-size 16777216
+mhnsw-max-cache-size 1073741824
 min-examined-row-limit 0
 mrr-buffer-size 262144
 myisam-block-size 1024
