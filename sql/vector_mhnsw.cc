@@ -97,7 +97,7 @@ struct Stats
 static ulonglong mhnsw_max_cache_size;
 static MYSQL_SYSVAR_ULONGLONG(max_cache_size, mhnsw_max_cache_size,
        PLUGIN_VAR_RQCMDARG, "Upper limit for one MHNSW vector index cache",
-       nullptr, nullptr, 16*1024*1024, 1024*1024, SIZE_T_MAX, 1);
+       nullptr, nullptr, 1024*1024*1024, 1024*1024, SIZE_T_MAX, 1);
 static MYSQL_THDVAR_UINT(ef_search, PLUGIN_VAR_RQCMDARG,
        "Larger values mean slower SELECTs but more accurate results. "
        "Defines the minimal number of result candidates to look for in the "
