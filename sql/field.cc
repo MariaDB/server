@@ -9501,31 +9501,17 @@ int Field_enum::store(double nr)
 {
   DBUG_ASSERT(marked_for_write_or_computed());
   /*
-    NOTE: grooverdan and gkodinov suggested different approaches
-    (copy-and-adapt vs Converter_double_to_longlong). Using copy-and-adapt
-    per grooverdan pending reviewer alignment.
+    Keep the historical semantics of (longlong) nr: truncate toward zero,
+    signed. Only values outside the longlong range (which were UB) are
+    clamped; those must still raise a warning.
   */
-  int error= 0;
-  ulonglong safe_val= 0;
-
-  if (nr >= 1.0 && nr <= (double) typelib->count)
+  Converter_double_to_longlong conv(trunc(nr), false);
+  int error= Field_enum::store(conv.result(), false);
+  if (conv.error() && !error)
   {
-    /* In-range: safe to cast — nr is a positive double within [1, count] */
-    safe_val= (ulonglong) nr;
-  }
-  else
-  {
-    /*
-      Out of range (includes negatives, zero, fractions < 1, and values
-      above typelib->count). Store as index 0 (empty enum value) with
-      a truncation warning. No nested condition needed — any out-of-range
-      double that reaches here unconditionally sets error.
-    */
     set_warning(WARN_DATA_TRUNCATED, 1);
     error= 1;
-    /* safe_val stays 0 */
   }
-  store_type((ulonglong)(uint) safe_val);
   return error;
 }
 
@@ -9701,49 +9687,21 @@ int Field_set::store(const char *from,size_t length,CHARSET_INFO *cs)
 }
 
 
-  /*
-    NOTE: grooverdan and gkodinov have suggested different implementation
-    approaches (copy-and-adapt vs Converter_double_to_longlong). This uses
-    the copy-and-adapt approach per grooverdan's guidance pending reviewer
-    alignment.
-  */
 int Field_set::store(double nr)
 {
   DBUG_ASSERT(marked_for_write_or_computed());
-  int error= 0;
-  ulonglong max_nr;
-
-  if (sizeof(ulonglong) * 8 <= typelib->count)
-    max_nr= ULLONG_MAX;
-  else
-    max_nr= (1ULL << typelib->count) - 1;
-
-  ulonglong nrl;
-
-  if (nr < 0.0)
+  /*
+    Keep the historical semantics of (longlong) nr: truncate toward zero,
+    signed. Only values outside the longlong range (which were UB) are
+    clamped; those must still raise a warning.
+  */
+  Converter_double_to_longlong conv(trunc(nr), false);
+  int error= Field_set::store(conv.result(), false);
+  if (conv.error() && !error)
   {
-    /*
-      Negative doubles have no meaningful bitmap representation for SET.
-      Casting a negative double directly to ulonglong is undefined behavior
-      in C++. Clamp to 0 and warn, consistent with invalid input handling.
-    */
-    nrl= 0;
     set_warning(WARN_DATA_TRUNCATED, 1);
     error= 1;
   }
-  else if (nr > (double) max_nr)
-  {
-    /* Overflow: clamp to max valid bitmask — do NOT use bitwise AND */
-    nrl= max_nr;
-    set_warning(WARN_DATA_TRUNCATED, 1);
-    error= 1;
-  }
-  else
-  {
-    /* In range: safe to cast — nr is a non-negative double <= max_nr */
-    nrl= (ulonglong) nr;
-  }
-  store_type(nrl);
   return error;
 }
 
@@ -10229,28 +10187,17 @@ int Field_bit::store_numeric(const char *from, size_t length, CHARSET_INFO *cs)
 
 int Field_bit::store(double nr)
 {
-  ulonglong val;
-
-  if (nr < 0.0)
+  Converter_double_to_longlong conv(nr, true);     // BIT is unsigned
+  int error= Field_bit::store(conv.result(), true);
+  if (conv.error())
   {
-    val= 0;
-    goto err;
+    if (get_thd()->really_abort_on_warning())
+      set_warning(Sql_condition::WARN_LEVEL_WARN, ER_DATA_TOO_LONG, 1);
+    else
+      set_warning(Sql_condition::WARN_LEVEL_WARN, ER_WARN_DATA_OUT_OF_RANGE, 1);
+    error= 1;
   }
-  else if (nr > (double)ULLONG_MAX)
-  {
-    val= ULLONG_MAX;
-    goto err;
-  }
-  val= (ulonglong) nr;
-  return Field_bit::store((longlong) val, TRUE);
-
-err:
-  if (get_thd()->really_abort_on_warning())
-    set_warning(Sql_condition::WARN_LEVEL_WARN, ER_DATA_TOO_LONG, 1);
-  else
-    set_warning(Sql_condition::WARN_LEVEL_WARN, ER_WARN_DATA_OUT_OF_RANGE, 1);
-  Field_bit::store((longlong) val, TRUE);
-  return 1;
+  return error;
 }
 
 
