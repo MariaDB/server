@@ -2468,7 +2468,7 @@ public:
   /** Processor used to check acceptability of an item in the defining
       expression for a virtual column 
 
-    @param arg     always ignored
+    @param arg     Pointer to vcol_func_processor_result
 
     @retval 0    the item is accepted in the definition of a virtual column
     @retval 1    otherwise
@@ -2478,8 +2478,10 @@ public:
     uint errors;                                /* Bits of possible errors */
     const char *name;                           /* Not supported function */
     Alter_info *alter_info;
-    vcol_func_processor_result() :
-      errors(0), name(NULL), alter_info(NULL) {}
+    enum_vcol_info_type vcol_type;
+    vcol_func_processor_result(
+        enum_vcol_info_type type= VCOL_TYPE_NONE) :
+      errors(0), name(NULL), alter_info(NULL), vcol_type(type) {}
   };
   struct func_processor_rename
   {

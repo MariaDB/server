@@ -4175,7 +4175,7 @@ bool Virtual_column_info::fix_and_check_expr(THD *thd, TABLE *table)
     Walk through the Item tree checking if all items are valid
     to be part of the virtual column
   */
-  Item::vcol_func_processor_result res;
+  Item::vcol_func_processor_result res(vcol_type);
 
   int error= expr->walk(&Item::check_vcol_func_processor, &res, 0);
   if (unlikely(error || (res.errors & VCOL_IMPOSSIBLE)))
