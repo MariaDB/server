@@ -1007,7 +1007,7 @@ bool prepare(const char *target_dir) {
 		0, 0, maria_log_pagecache, TRANSLOG_DEFAULT_FLAGS, FALSE))
 		die("Can't init Aria loghandler (%d)", errno);
 
-	if (maria_recovery_from_log())
+	if (maria_recovery_from_log(TRUE))
 		die("Aria log apply FAILED");
 
 	if (maria_recovery_changed_data || recovery_failures) {

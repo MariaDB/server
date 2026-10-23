@@ -3945,7 +3945,7 @@ static int ha_maria_init(void *p)
                    MYSQL_VERSION_ID, server_id, maria_log_pagecache,
                    TRANSLOG_DEFAULT_FLAGS, 0)) ||
     (!aria_readonly &&
-     (maria_recovery_from_log() ||
+     (maria_recovery_from_log(FALSE) ||
       ((force_start_after_recovery_failures != 0 ||
         maria_recovery_changed_data || recovery_failures) &&
        mark_recovery_success()))) ||

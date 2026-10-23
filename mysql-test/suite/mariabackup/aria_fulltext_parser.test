@@ -1,0 +1,124 @@
+--source include/have_aria.inc
+--source include/have_simple_parser.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+
+--echo #
+--echo # MDEV-41752 Aria: RENAME TABLE, ALTER TABLE, REPAIR TABLE and crash
+--echo # recovery fail for a table with a fulltext parser plugin
+--echo #
+--echo # mariadb-backup --prepare applies the log to such a table
+--echo #
+
+--let $targetdir= $MYSQLTEST_VARDIR/tmp/backup
+--let $backup_log= $MYSQLTEST_VARDIR/tmp/backup.log
+--let $backup= $XTRABACKUP --defaults-file=$MYSQLTEST_VARDIR/my.cnf --backup --parallel=1 --target-dir=$targetdir --dbug=+d,mariabackup_events
+--let $prepare= $XTRABACKUP --prepare --target-dir=$targetdir
+
+INSTALL PLUGIN simple_parser SONAME 'mypluglib';
+CREATE TABLE t_src (a TEXT) ENGINE=Aria;
+INSERT INTO t_src VALUES ('abcd-efgh'), ('bulk-one'), ('bulk-two');
+CREATE TABLE t1 (a TEXT, FULLTEXT(a) WITH PARSER simple_parser)
+  ENGINE=Aria TRANSACTIONAL=1 PAGE_CHECKSUM=1;
+INSERT INTO t1 VALUES ('abc-def'), ('update-before'), ('delete-before');
+CREATE TABLE t2 (a TEXT, FULLTEXT(a) WITH PARSER simple_parser)
+  ENGINE=Aria TRANSACTIONAL=1 PAGE_CHECKSUM=1;
+FLUSH TABLES;
+
+--delimiter |
+CREATE PROCEDURE bulk_insert()
+BEGIN
+  SET DEBUG_SYNC= 'now WAIT_FOR tables_copied';
+  SET DEBUG_SYNC=
+    'maria_before_repair_log SIGNAL repair_ready WAIT_FOR log_advanced';
+  INSERT INTO t2 SELECT a FROM t_src;
+  SET DEBUG_SYNC= 'now SIGNAL bulk_insert_done';
+END|
+CREATE PROCEDURE changes()
+BEGIN
+  SET DEBUG_SYNC= 'now WAIT_FOR repair_ready';
+  INSERT INTO t1 VALUES ('insert-one');
+  SET DEBUG_SYNC= 'now SIGNAL log_advanced WAIT_FOR bulk_insert_done';
+  UPDATE t1 SET a= 'update-after' WHERE a= 'update-before';
+  DELETE FROM t1 WHERE a= 'delete-before';
+  INSERT INTO t2 VALUES ('insert-two');
+END|
+CREATE PROCEDURE repair()
+BEGIN
+  SET DEBUG_SYNC= 'now WAIT_FOR tables_copied';
+  REPAIR TABLE t1;
+  INSERT INTO t1 VALUES ('insert-three');
+  INSERT INTO t2 VALUES ('insert-four');
+  SET DEBUG_SYNC= 'now SIGNAL go_on';
+END|
+--delimiter ;
+
+--echo # Change the tables after mariadb-backup has copied them. mariadb-backup
+--echo # copies t2 again because of the bulk insert. The LOCK TABLES keeps t2
+--echo # open, so its index file still has the state from before the record of
+--echo # the repair that ended the bulk insert.
+--let after_aria_background= SET DEBUG_SYNC='now SIGNAL tables_copied WAIT_FOR go_on'
+--connect (con1,localhost,root)
+--send CALL bulk_insert()
+--connect (con2,localhost,root)
+--send CALL changes(); LOCK TABLES t2 READ; SET DEBUG_SYNC= 'now SIGNAL go_on'
+--connection default
+--exec $backup > $backup_log 2>&1
+--connection con1
+--reap
+--connection con2
+--reap
+UNLOCK TABLES;
+--connection default
+SET DEBUG_SYNC= 'RESET';
+--exec $prepare > $backup_log 2>&1
+--disable_result_log
+--source include/restart_and_restore.inc
+--enable_result_log
+--rmdir $targetdir
+
+SELECT a FROM t1 ORDER BY a;
+SELECT a FROM t1
+  WHERE MATCH(a) AGAINST('abc-def insert-one update-after update-before')
+  ORDER BY a;
+SELECT a FROM t2 ORDER BY a;
+SELECT a FROM t2 WHERE MATCH(a) AGAINST('abcd bulk-one insert-two') ORDER BY a;
+CHECK TABLE t1, t2 EXTENDED;
+
+--echo # After REPAIR TABLE, the copy of t1 is too old for the log, and
+--echo # prepare has no parser to repeat the repair. It fails and marks t1 as
+--echo # crashed, but recovers t2.
+--disconnect con1
+--disconnect con2
+--connect (con1,localhost,root)
+--send CALL repair()
+--connection default
+--exec $backup > $backup_log 2>&1
+--connection con1
+--reap
+--disconnect con1
+--connection default
+SET DEBUG_SYNC= 'RESET';
+--error 1
+--exec $prepare > $backup_log 2>&1
+--let SEARCH_FILE= $backup_log
+--let SEARCH_PATTERN= Table '[^']*t1' was repaired during the backup[^\n]* Please take a new backup
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN= Aria log apply FAILED
+--source include/search_pattern_in_file.inc
+--disable_result_log
+--source include/restart_and_restore.inc
+--enable_result_log
+CHECK TABLE t1;
+SELECT a FROM t2 ORDER BY a;
+CHECK TABLE t2 EXTENDED;
+
+--remove_file $backup_log
+--rmdir $targetdir
+DROP PROCEDURE bulk_insert;
+DROP PROCEDURE changes;
+DROP PROCEDURE repair;
+DROP TABLE t1, t2, t_src;
+UNINSTALL PLUGIN simple_parser;
+
+--echo # End of 11.4 tests
