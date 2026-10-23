@@ -44,7 +44,8 @@ int maria_delete_table(const char *name)
   */
   my_errno= 0;
   if (!(info= maria_open(name, O_RDONLY,
-                        (HA_OPEN_FOR_DROP | HA_OPEN_FOR_REPAIR), 0)))
+                        (HA_OPEN_FOR_DROP | HA_OPEN_FOR_REPAIR |
+                         HA_OPEN_NO_KEY_ACCESS), 0)))
   {
     sync_dir= 0;
     /* Ignore not found errors and wrong symlink errors */
