@@ -1262,7 +1262,8 @@ prototype_redo_exec_hook(REDO_DROP_TABLE)
   }
   name= (char *)log_record_buffer.str;
   tprint(tracef, "Table '%s'", name);
-  info= maria_open(name, O_RDONLY, HA_OPEN_FOR_REPAIR, 0);
+  info= maria_open(name, O_RDONLY, HA_OPEN_FOR_REPAIR | HA_OPEN_NO_KEY_ACCESS,
+                   0);
   if (info)
   {
     MARIA_SHARE *share= info->s;
