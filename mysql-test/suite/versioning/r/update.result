@@ -732,3 +732,37 @@ id	a	v1	n	s	st_astext(g)	v2
 2	two	v1-two	3	s-two	POINT(3 3)	v2-two
 drop table t1, log;
 # End of 10.11 tests
+#
+# MDEV-41976 Secondary unique-key history collision is misreported as
+# foreign-key error 1761
+#
+create table t1 (id int primary key, u int unique, v int)
+engine=innodb with system versioning;
+create table t2 (id int) engine=innodb;
+insert into t2 values (2);
+start transaction;
+set timestamp= 1700000000;
+insert into t1 values (1, 7, 10);
+set timestamp= 1700000010;
+delete from t1;
+set timestamp= 1700000000;
+insert into t1 values (2, 7, 20);
+set timestamp= 1700000010;
+update t1 set v= 21 where id= 2;
+ERROR 23000: Duplicate entry '7' for key 'u'
+update t1, t2 set t1.v= 21 where t1.id= t2.id;
+ERROR 23000: Duplicate entry '7' for key 'u'
+insert into t1 values (2, 7, 20) on duplicate key update v= 21;
+ERROR 23000: Duplicate entry '7' for key 'u'
+select id, u, v, row_end > now() as is_current from t1 for system_time all
+order by id;
+id	u	v	is_current
+1	7	10	0
+2	7	20	1
+rollback;
+select count(*) from t1 for system_time all;
+count(*)
+0
+set timestamp= default;
+drop table t1, t2;
+# End of 11.4 tests

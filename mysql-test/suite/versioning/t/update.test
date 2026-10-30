@@ -640,4 +640,35 @@ eval set default_storage_engine= $default_engine;
 
 --echo # End of 10.11 tests
 
+--echo #
+--echo # MDEV-41976 Secondary unique-key history collision is misreported as
+--echo # foreign-key error 1761
+--echo #
+create table t1 (id int primary key, u int unique, v int)
+  engine=innodb with system versioning;
+create table t2 (id int) engine=innodb;
+insert into t2 values (2);
+start transaction;
+set timestamp= 1700000000;
+insert into t1 values (1, 7, 10);
+set timestamp= 1700000010;
+delete from t1;
+set timestamp= 1700000000;
+insert into t1 values (2, 7, 20);
+set timestamp= 1700000010;
+--error ER_DUP_ENTRY
+update t1 set v= 21 where id= 2;
+--error ER_DUP_ENTRY
+update t1, t2 set t1.v= 21 where t1.id= t2.id;
+--error ER_DUP_ENTRY
+insert into t1 values (2, 7, 20) on duplicate key update v= 21;
+select id, u, v, row_end > now() as is_current from t1 for system_time all
+  order by id;
+rollback;
+select count(*) from t1 for system_time all;
+set timestamp= default;
+drop table t1, t2;
+
+--echo # End of 11.4 tests
+
 source suite/versioning/common_finish.inc;
