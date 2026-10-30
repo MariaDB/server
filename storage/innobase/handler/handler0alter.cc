@@ -4591,7 +4591,7 @@ bool check_foreign_drop_col(const dict_table_t *user_table,
                         strlen(foreign->foreign_table_name), NULL);
       *buf_end = '\0';
       my_error(ER_FK_COLUMN_CANNOT_DROP_CHILD,
-               MYF(0), col_name, foreign->id, display_name);
+               MYF(0), col_name, foreign->sql_id(), display_name);
       return true;
     }
   }
@@ -10058,7 +10058,7 @@ innobase_update_foreign_try(
 
 		if (error != DB_SUCCESS) {
 			my_error(ER_FK_FAIL_ADD_SYSTEM, MYF(0),
-				 fk->id);
+				 fk->sql_id());
 			DBUG_RETURN(true);
 		}
 	}
