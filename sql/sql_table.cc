@@ -9012,7 +9012,8 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
     }
     if (alter)
     {
-      if ((def->default_value= alter->default_value)) // Use new default
+      if ((def->default_value= alter->default_value) || // Use new default
+          !(def->flags & NOT_NULL_FLAG))
         def->flags&= ~NO_DEFAULT_VALUE_FLAG;
       else
         def->flags|= NO_DEFAULT_VALUE_FLAG;
