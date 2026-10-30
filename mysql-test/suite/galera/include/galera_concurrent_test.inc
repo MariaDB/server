@@ -42,6 +42,14 @@ SET SESSION wsrep_sync_wait = 0;
 
 --connection node_2
 SET SESSION wsrep_sync_wait = 0;
+# With wsrep_sync_wait = 0 the first query on node_2 does not wait for the
+# CREATE TABLE from node_1, so wait for the table here.
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1'
+--source include/wait_condition.inc
+if (!$success)
+{
+  --die Table test.t1 was not replicated to node_2
+}
 --eval SET SESSION wsrep_trx_fragment_size = $wsrep_trx_fragment_size;
 
 --disable_query_log
