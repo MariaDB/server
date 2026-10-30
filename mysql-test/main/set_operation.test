@@ -587,4 +587,54 @@ deallocate prepare stmt;
 
 drop table t1,t2,t3,t4;
 
+--echo #
+--echo # MDEV-41928 Mixed UNION/INTERSECT query with an explicit expression and
+--echo # wildcard fails with ER 1222
+--echo #
+create table t1 (a int, b int);
+insert into t1 values (10,20);
+select 0 as x, t1.* from t1
+union
+select 0 as x, t1.* from t1
+intersect
+select 0 as x, t1.* from t1;
+select t1.*, 0 as x from t1
+except
+select t1.*, 1 as x from t1
+intersect
+select t1.*, 1 as x from t1;
+--sorted_result
+select 0 as x, t1.* from t1
+union
+select 0 as x, t1.* from t1
+intersect
+select 0 as x, t1.* from t1
+union
+select 1 as x, t1.* from t1;
+create view v1 as
+select 0 as x, t1.* from t1
+union
+select 0 as x, t1.* from t1
+intersect
+select 0 as x, t1.* from t1;
+select x, a, b from v1;
+drop view v1;
+set sql_mode=oracle;
+# The view protocol creates its view on a connection without sql_mode=oracle
+--disable_view_protocol
+select 0 as x, t1.* from t1
+union
+select 1 as x, t1.* from t1
+intersect
+select 1 as x, t1.* from t1;
+--enable_view_protocol
+set sql_mode=default;
+--echo # EXISTS over the same query
+select exists (select 0 as x, t1.* from t1
+               union
+               select 0 as x, t1.* from t1
+               intersect
+               select 0 as x, t1.* from t1) as e;
+drop table t1;
+
 --echo # End of 10.11 tests

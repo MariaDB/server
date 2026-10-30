@@ -1282,4 +1282,62 @@ exists (select * from t1 except select * from t2)
 1
 deallocate prepare stmt;
 drop table t1,t2,t3,t4;
+#
+# MDEV-41928 Mixed UNION/INTERSECT query with an explicit expression and
+# wildcard fails with ER 1222
+#
+create table t1 (a int, b int);
+insert into t1 values (10,20);
+select 0 as x, t1.* from t1
+union
+select 0 as x, t1.* from t1
+intersect
+select 0 as x, t1.* from t1;
+x	a	b
+0	10	20
+select t1.*, 0 as x from t1
+except
+select t1.*, 1 as x from t1
+intersect
+select t1.*, 1 as x from t1;
+a	b	x
+10	20	0
+select 0 as x, t1.* from t1
+union
+select 0 as x, t1.* from t1
+intersect
+select 0 as x, t1.* from t1
+union
+select 1 as x, t1.* from t1;
+x	a	b
+0	10	20
+1	10	20
+create view v1 as
+select 0 as x, t1.* from t1
+union
+select 0 as x, t1.* from t1
+intersect
+select 0 as x, t1.* from t1;
+select x, a, b from v1;
+x	a	b
+0	10	20
+drop view v1;
+set sql_mode=oracle;
+select 0 as x, t1.* from t1
+union
+select 1 as x, t1.* from t1
+intersect
+select 1 as x, t1.* from t1;
+x	a	b
+1	10	20
+set sql_mode=default;
+# EXISTS over the same query
+select exists (select 0 as x, t1.* from t1
+union
+select 0 as x, t1.* from t1
+intersect
+select 0 as x, t1.* from t1) as e;
+e
+1
+drop table t1;
 # End of 10.11 tests
