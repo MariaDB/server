@@ -1164,3 +1164,16 @@ drop table t;
 set session transaction isolation level repeatable read;
 
 --echo # End of 10.11 tests
+
+--echo #
+--echo # MDEV-41919 Failed partitioned CREATE TABLE adds a misleading .par file
+--echo # deletion error
+--echo #
+--error ER_CANT_CREATE_TABLE
+SET STATEMENT innodb_strict_mode=ON FOR CREATE TABLE t1 (i INT) ENGINE=InnoDB ROW_FORMAT=FIXED
+  PARTITION BY HASH(i) PARTITIONS 2;
+SHOW WARNINGS;
+CREATE TABLE t1 (i INT) ENGINE=InnoDB PARTITION BY HASH(i) PARTITIONS 2;
+DROP TABLE t1;
+
+--echo # End of 11.4 tests

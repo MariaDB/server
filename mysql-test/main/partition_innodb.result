@@ -1103,3 +1103,18 @@ update t set c = 'bar';
 drop table t;
 set session transaction isolation level repeatable read;
 # End of 10.11 tests
+#
+# MDEV-41919 Failed partitioned CREATE TABLE adds a misleading .par file
+# deletion error
+#
+SET STATEMENT innodb_strict_mode=ON FOR CREATE TABLE t1 (i INT) ENGINE=InnoDB ROW_FORMAT=FIXED
+PARTITION BY HASH(i) PARTITIONS 2;
+ERROR HY000: Can't create table `test`.`t1` (errno: 140 "Wrong create options")
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1478	InnoDB: invalid ROW_FORMAT specifier.
+Error	1005	Can't create table `test`.`t1` (errno: 140 "Wrong create options")
+Warning	1030	Got error 140 "Wrong create options" from storage engine InnoDB
+CREATE TABLE t1 (i INT) ENGINE=InnoDB PARTITION BY HASH(i) PARTITIONS 2;
+DROP TABLE t1;
+# End of 11.4 tests
