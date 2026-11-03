@@ -116,7 +116,7 @@ static bool create_wsrep_THD(Wsrep_thd_args* args, bool mutex_protected)
 
 bool wsrep_create_appliers(long threads, bool mutex_protected)
 {
-  /*  Dont' start slave threads if wsrep-provider or wsrep-cluster-address
+  /*  Don't start slave threads if wsrep-provider or wsrep-cluster-address
       is not set.
   */
   if (!WSREP_PROVIDER_EXISTS)

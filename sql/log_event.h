@@ -5524,7 +5524,7 @@ private:
 /**
   @class Incident_log_event
 
-   Class representing an incident, an occurence out of the ordinary,
+   Class representing an incident, an occurrence out of the ordinary,
    that happened on the master.
 
    The event is used to inform the slave that something out of the

@@ -43,7 +43,7 @@
     WHERE ...
 
   such that
-  * columns of the inner tables are not used anywhere ouside the outer join
+  * columns of the inner tables are not used anywhere outside the outer join
     (not in WHERE, not in GROUP/ORDER BY clause, not in select list etc etc),
   * inner side of the outer join is guaranteed to produce at most one matching
     record combination for each record combination of outer tables.
@@ -712,7 +712,7 @@ static void unmark_still_reachable(JOIN *join)
                         t3.primary_key=t2.col
     such that
 
-    1. columns of the inner tables are not used anywhere ouside the outer
+    1. columns of the inner tables are not used anywhere outside the outer
        join (not in WHERE, not in GROUP/ORDER BY clause, not in select list 
        etc etc), and
     2. inner side of the outer join is guaranteed to produce at most one

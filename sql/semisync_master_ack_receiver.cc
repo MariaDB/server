@@ -218,7 +218,7 @@ void Ack_receiver::wait_for_slave_connection(THD *thd)
   thd->exit_cond(0, __func__, __FILE__, __LINE__);
 }
 
-/* Auxilary function to initialize a NET object with given net buffer. */
+/* Auxiliary function to initialize a NET object with given net buffer. */
 static void init_net(NET *net, unsigned char *buff, unsigned int buff_len)
 {
   memset(net, 0, sizeof(NET));

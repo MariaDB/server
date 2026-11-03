@@ -2308,7 +2308,7 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
   share->rec_buff_length= rec_buff_length;
   if (!(record= (uchar *) alloc_root(&share->mem_root, rec_buff_length)))
     goto err;                          /* purecov: inspected */
-  /* Mark bytes after record as not accessable to catch overrun bugs */
+  /* Mark bytes after record as not accessible to catch overrun bugs */
   MEM_NOACCESS(record + share->reclength, rec_buff_length - share->reclength);
   share->default_values= record;
   memcpy(record, frm_image + record_offset, share->reclength);
@@ -4627,7 +4627,7 @@ enum open_frm_error open_table_from_share(THD *thd, TABLE_SHARE *share,
     if (++i < records)
       record+= share->rec_buff_length;
   }
-  /* Mark bytes between records as not accessable to catch overrun bugs */
+  /* Mark bytes between records as not accessible to catch overrun bugs */
   for (i= 0; i < records; i++)
     MEM_NOACCESS(outparam->record[i] + share->reclength,
                  share->rec_buff_length - share->reclength);
@@ -6336,7 +6336,7 @@ TABLE_LIST::TABLE_LIST(THD *thd,
   select_lex= sel;
   /*
     We can't cache internal temporary tables between prepares as the
-    table may be deleted before next exection.
+    table may be deleted before next execution.
   */
   cacheable_table= !table_ident->is_derived_table();
   index_hints= index_hints_ptr;
@@ -6879,7 +6879,7 @@ int TABLE::verify_constraints(bool ignore_failure)
   if (in_use->is_error())
     return (VIEW_CHECK_ERROR);
 
-  /* go trough check option clauses for fields and table */
+  /* go through check option clauses for fields and table */
   if (check_constraints &&
       !(in_use->variables.option_bits & OPTION_NO_CHECK_CONSTRAINT_CHECKS))
   {
