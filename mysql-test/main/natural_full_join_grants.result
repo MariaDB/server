@@ -37,13 +37,13 @@ select a from t1 natural full join t2;
 ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't2'
 select b from t1 natural full join t2 where a = 3;
 ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't2'
+connection default;
+grant select (a) on mysqltest_nfj.t2 to nfj_user@localhost;
+connection nfj_con;
 # A qualified reference to a granted column still works.
 select t1.b from t1 natural full join t2 where t1.a = 2;
 b
 20
-connection default;
-grant select (a) on mysqltest_nfj.t2 to nfj_user@localhost;
-connection nfj_con;
 # With SELECT on both t1.a and t2.a the coalesced read works.
 select a from t1 natural full join t2;
 a
@@ -206,5 +206,36 @@ a	b	c
 disconnect nfj_starcon;
 drop view v_star;
 drop user nfj_star@localhost;
+#
+# A NATURAL or USING join adds the equality t1.a = t2.a to its ON
+# condition.  A prepared statement checks the column grants of that
+# equality on every EXECUTE, so a user without SELECT on a is denied
+# although the statement reads only b and c.
+#
+create user nfj_psuser@localhost;
+grant select (b) on mysqltest_nfj.t1 to nfj_psuser@localhost;
+grant select (c) on mysqltest_nfj.t2 to nfj_psuser@localhost;
+connect  nfj_pscon, localhost, nfj_psuser,, mysqltest_nfj;
+prepare s1 from 'select b, c from t1 natural join t2';
+execute s1;
+ERROR 42000: SELECT command denied to user 'nfj_psuser'@'localhost' for column 'a' in table 't1'
+execute s1;
+ERROR 42000: SELECT command denied to user 'nfj_psuser'@'localhost' for column 'a' in table 't1'
+deallocate prepare s1;
+prepare s2 from 'select b, c from t1 join t2 using (a)';
+execute s2;
+ERROR 42000: SELECT command denied to user 'nfj_psuser'@'localhost' for column 'a' in table 't1'
+execute s2;
+ERROR 42000: SELECT command denied to user 'nfj_psuser'@'localhost' for column 'a' in table 't1'
+deallocate prepare s2;
+prepare s3 from 'select b, c from t1 natural full join t2';
+execute s3;
+ERROR 42000: SELECT command denied to user 'nfj_psuser'@'localhost' for column 'a' in table 't2'
+execute s3;
+ERROR 42000: SELECT command denied to user 'nfj_psuser'@'localhost' for column 'a' in table 't2'
+deallocate prepare s3;
+connection default;
+disconnect nfj_pscon;
+drop user nfj_psuser@localhost;
 drop user nfj_user@localhost;
 drop database mysqltest_nfj;

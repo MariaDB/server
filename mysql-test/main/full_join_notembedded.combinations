@@ -1,0 +1,18 @@
+# The optimizer switch axis of full_join_notembedded.test, the same five
+# runs as full_join.combinations.  Every trace entry the test reads is the
+# same under every run, so no run has a diff of its own.
+
+[simplify_joins]
+optimizer_switch=simplify_joins=on
+
+[no_simplify_joins]
+optimizer_switch=simplify_joins=off
+
+[no_outer_join_to_inner]
+optimizer_switch=outer_join_to_inner=off
+
+[no_full_join_rewrite]
+optimizer_switch=full_join_rewrite=off
+
+[no_flatten_join_nests]
+optimizer_switch=flatten_join_nests=off

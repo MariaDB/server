@@ -3876,22 +3876,6 @@ public:
   /* field need any privileges (for VIEW creation) */
   bool any_privileges;
 
-  /*
-    True when this Item_field is an operand of the equijoin condition
-    synthesized for a NATURAL or USING join (see
-    natural_join_eq_operand).  The user never wrote this column
-    reference, so resolving it must not run the column level privilege
-    check.  Non-PS execution never reaches the check because the
-    operand is created already fixed and setup_conds skips it.  PS
-    execution clears the bound field on cleanup and resolves the
-    operand by name on every execute, which would otherwise run the
-    check and deny a column the statement only joins on.  The
-    privilege on the join column is still enforced through the user's
-    own reference to it, and for a NATURAL FULL JOIN through
-    check_coalesce_column_grants.
-  */
-  bool synthesized_join_operand= false;
-
 private:
   /*
     Indicates whether this Item_field refers to a regular or some kind of

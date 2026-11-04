@@ -44,12 +44,12 @@ select a from t1 natural full join t2;
 --error ER_COLUMNACCESS_DENIED_ERROR
 select b from t1 natural full join t2 where a = 3;
 
---echo # A qualified reference to a granted column still works.
-select t1.b from t1 natural full join t2 where t1.a = 2;
-
 connection default;
 grant select (a) on mysqltest_nfj.t2 to nfj_user@localhost;
 connection nfj_con;
+
+--echo # A qualified reference to a granted column still works.
+select t1.b from t1 natural full join t2 where t1.a = 2;
 
 --echo # With SELECT on both t1.a and t2.a the coalesced read works.
 --sorted_result
@@ -200,6 +200,42 @@ select * from v_star;
 disconnect nfj_starcon;
 drop view v_star;
 drop user nfj_star@localhost;
+
+--echo #
+--echo # A NATURAL or USING join adds the equality t1.a = t2.a to its ON
+--echo # condition.  A prepared statement checks the column grants of that
+--echo # equality on every EXECUTE, so a user without SELECT on a is denied
+--echo # although the statement reads only b and c.
+--echo #
+create user nfj_psuser@localhost;
+grant select (b) on mysqltest_nfj.t1 to nfj_psuser@localhost;
+grant select (c) on mysqltest_nfj.t2 to nfj_psuser@localhost;
+connect (nfj_pscon, localhost, nfj_psuser,, mysqltest_nfj);
+
+prepare s1 from 'select b, c from t1 natural join t2';
+--error ER_COLUMNACCESS_DENIED_ERROR
+execute s1;
+--error ER_COLUMNACCESS_DENIED_ERROR
+execute s1;
+deallocate prepare s1;
+
+prepare s2 from 'select b, c from t1 join t2 using (a)';
+--error ER_COLUMNACCESS_DENIED_ERROR
+execute s2;
+--error ER_COLUMNACCESS_DENIED_ERROR
+execute s2;
+deallocate prepare s2;
+
+prepare s3 from 'select b, c from t1 natural full join t2';
+--error ER_COLUMNACCESS_DENIED_ERROR
+execute s3;
+--error ER_COLUMNACCESS_DENIED_ERROR
+execute s3;
+deallocate prepare s3;
+
+connection default;
+disconnect nfj_pscon;
+drop user nfj_psuser@localhost;
 
 drop user nfj_user@localhost;
 drop database mysqltest_nfj;

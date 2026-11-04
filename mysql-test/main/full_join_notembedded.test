@@ -1,0 +1,140 @@
+# The optimizer trace checks of full_join.test.  The embedded server
+# keeps no table grants, so it hides the trace of every statement that
+# reads a table, and these checks cannot run there.
+#
+# Each section below repeats the tables of the full_join.test section with
+# the same number and title and reads the trace of its FULL JOIN queries.
+# The row sets are checked against their LEFT JOIN UNION RIGHT JOIN forms
+# in full_join.test.  This file runs over the same thirty points of the
+# switch, engine and index axes.
+
+--source include/not_embedded.inc
+--source include/have_aria.inc
+--source include/have_innodb.inc
+
+--source include/full_join_engine.inc
+--source include/full_join_index.inc
+
+--echo # ====================================================================
+--echo # Section 34: The name a nest is traced under
+--echo # ====================================================================
+--echo #
+--echo # A nest beside a FULL JOIN has no name of its own and the temporary
+--echo # table it is computed into does not exist yet when the join order is
+--echo # traced, so the trace uses the name EXPLAIN gives it.
+
+create table t1 (a int, b int);
+create table t2 (a int, b int);
+create table t3 (b int, c int);
+insert into t1 values (1,1),(2,2),(3,3);
+insert into t2 values (1,1),(2,2),(4,4);
+insert into t3 values (1,1),(2,2),(5,5);
+--source include/full_join_add_indexes.inc
+
+set @save_optimizer_trace= @@optimizer_trace;
+set optimizer_trace='enabled=on';
+--sorted_result
+select * from t1 full join (t2 join t3 on t2.b = t3.b) on t1.a = t2.a;
+select trace like '%<derived>%' as nest_named
+  from information_schema.optimizer_trace;
+set optimizer_trace= @save_optimizer_trace;
+
+drop table t1;
+drop table t2;
+drop table t3;
+
+--echo # ====================================================================
+--echo # Section 37: A FULL JOIN operand nest shrunk by table elimination
+--echo # ====================================================================
+--echo #
+--echo # Table elimination descends into the left operand of a FULL JOIN and
+--echo # removes the inner table of a LEFT JOIN written there.  It declines a
+--echo # nest on the right side, which keeps its inner table.
+
+create table t1 (a int);
+create table t2 (pk int primary key, b int);
+create table t3 (a int);
+create table t4 (pk int primary key, d int);
+insert into t1 values (1),(2);
+insert into t2 values (1,10),(3,30);
+insert into t3 values (2),(4);
+insert into t4 values (2,20),(5,50);
+--source include/full_join_add_indexes.inc
+
+set @save_optimizer_trace= @@optimizer_trace;
+set optimizer_trace='enabled=on';
+
+--echo # The left operand loses t2 and is left holding t1 alone.
+--sorted_result
+select t1.a, t3.a from (t1 left join t2 on t1.a = t2.pk)
+  full join t3 on t1.a = t3.a;
+select trace like '%"eliminated_tables": ["t2"]%' as t2_eliminated
+  from information_schema.optimizer_trace;
+
+--echo # The same LEFT JOIN on the right side of the FULL JOIN, where t4
+--echo # stays.
+--sorted_result
+select t1.a, t3.a from t1
+  full join (t3 left join t4 on t3.a = t4.pk) on t1.a = t3.a;
+select trace like '%"eliminated_tables": []%' as nothing_eliminated
+  from information_schema.optimizer_trace;
+
+--echo # Two tables eliminated from one operand, which arrives at the same
+--echo # nest of one table.
+--sorted_result
+select t1.a, t3.a from
+  ((t1 left join t2 on t1.a = t2.pk) left join t4 on t1.a = t4.pk)
+  full join t3 on t1.a = t3.a;
+select trace like '%"eliminated_tables": ["t4", "t2"]%' as both_eliminated
+  from information_schema.optimizer_trace;
+
+set optimizer_trace= @save_optimizer_trace;
+
+drop table t1;
+drop table t2;
+drop table t3;
+drop table t4;
+
+--echo # ====================================================================
+--echo # Section 39: A condition offered to a table inside a FULL JOIN run
+--echo # ====================================================================
+--echo #
+--echo # No table inside a FULL JOIN run may take a condition that reads a
+--echo # table outside it.  Distributing the disjunction below over the plan
+--echo # gives t3.b > 0 or t1.b > 0, which reads only tables of the nest.  It
+--echo # gives t5.a <=> t1.a or t1.b > 0, which reads t5 from outside it,
+--echo # only when a table outside the run is available inside it.
+
+create table t1 (a int, b int);
+create table t2 (pk int primary key, b int);
+create table t3 (a int, b int);
+create table t4 (a int, b int);
+create table t5 (a int, b int);
+insert into t1 values (1,1),(2,2);
+insert into t2 values (1,10),(3,30);
+insert into t3 values (1,1),(2,2);
+insert into t4 values (2,2),(9,9);
+insert into t5 values (1,1),(2,2);
+--source include/full_join_add_indexes.inc
+
+set @save_optimizer_trace= @@optimizer_trace;
+set optimizer_trace='enabled=on';
+
+--sorted_result
+select t5.a, t1.a, t3.a, t4.a from t5,
+  (((t1 left join t2 on t1.a = t2.pk) join t3 on t1.a = t3.a)
+   full join t4 on t1.a = t4.a)
+  where (t5.a <=> t1.a and t3.b > 0) or (t5.b <=> t4.b and t1.b > 0);
+select trace like '%(t3.b > 0 or t1.b > 0)%' as nest_local_conjunct,
+       trace like '%(t5.a <=> t1.a or t1.b > 0)%' as outside_conjunct
+  from information_schema.optimizer_trace;
+
+set optimizer_trace= @save_optimizer_trace;
+
+drop table t1;
+drop table t2;
+drop table t3;
+drop table t4;
+drop table t5;
+
+--echo # End of 12.3 tests

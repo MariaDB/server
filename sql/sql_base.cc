@@ -7995,15 +7995,6 @@ static Item *natural_join_eq_operand(THD *thd, Natural_join_column *nj_col)
   if (set_new_item_local_context(thd, (Item_ident*) item, nj_col->table_ref))
     return nullptr;
 
-  /*
-    A base table operand is the table's own Item_field.  Mark it so its
-    column grant is not checked when the condition is resolved, keeping
-    prepared statement execution consistent with conventional execution.
-    See Item_field::synthesized_join_operand.
-  */
-  if (item->type() == Item::FIELD_ITEM)
-    ((Item_field*) item)->synthesized_join_operand= true;
-
   return item;
 }
 

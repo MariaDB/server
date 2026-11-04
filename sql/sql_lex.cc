@@ -5776,6 +5776,16 @@ void SELECT_LEX::update_used_tables()
           embedding->on_expr->walk(&Item::eval_not_null_tables, 0, 0);
         }
       }
+      /*
+        A FULL JOIN operand nest keeps the ON expressions of the inner
+        joins inside it in fj_inner_cond.  simplify_joins leaves the left
+        operand's expressions only there, so a read set cleared above for
+        a merged view or derived table gets their columns back from here
+        or not at all.
+      */
+      if (embedding->nested_join->fj_inner_cond &&
+          embedding->nested_join->join_list.head() == tl)
+        embedding->nested_join->fj_inner_cond->update_used_tables();
       tl= embedding;
       embedding= tl->embedding;
     }

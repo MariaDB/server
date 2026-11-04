@@ -11332,9 +11332,8 @@ drop table t3;
 # The optimizer trace names every table it considers.  A nest beside a
 # FULL JOIN has no name of its own and the temporary table it is
 # computed into does not exist yet when the join order is traced, so
-# the trace uses the name EXPLAIN gives it.  Nothing else in this file
-# turns the trace on, so the query is run twice, once for the row set
-# and once for what the trace holds.
+# the trace uses the name EXPLAIN gives it.  The embedded server hides
+# the trace, so full_join_notembedded.test reads it for this query.
 create table t1 (a int, b int);
 create table t2 (a int, b int);
 create table t3 (b int, c int);
@@ -11353,14 +11352,6 @@ a	b	a	b	b	c
 1	1	1	1	1	1
 2	2	2	2	2	2
 3	3	NULL	NULL	NULL	NULL
-set @save_optimizer_trace= @@optimizer_trace;
-set optimizer_trace='enabled=on';
-select * from t1 full join (t2 join t3 on t2.b = t3.b) on t1.a = t2.a;
-select trace like '%<derived>%' as nest_named
-from information_schema.optimizer_trace;
-nest_named
-1
-set optimizer_trace= @save_optimizer_trace;
 drop table t1;
 drop table t2;
 drop table t3;
@@ -11616,10 +11607,12 @@ drop table t4;
 # LEFT JOIN written on the right side keeps its inner table.  The
 # second query has that shape.
 #
-# The optimizer trace is probed instead of a plan being printed.
-# Which tables the plan lists is what matters here, and the access
-# methods a plan reports change with the engine and with the added
-# indexes this file runs under, while the trace entry does not.
+# Which tables were eliminated is read from the optimizer trace
+# instead of a plan, since the access methods a plan reports change
+# with the engine and with the added indexes this file runs under,
+# while the trace entry does not.  The embedded server hides the
+# trace, so full_join_notembedded.test reads it for the three FULL
+# JOIN queries below.
 create table t1 (a int);
 create table t2 (pk int primary key, b int);
 create table t3 (a int);
@@ -11628,8 +11621,6 @@ insert into t1 values (1),(2);
 insert into t2 values (1,10),(3,30);
 insert into t3 values (2),(4);
 insert into t4 values (2,20),(5,50);
-set @save_optimizer_trace= @@optimizer_trace;
-set optimizer_trace='enabled=on';
 # The left operand loses t2 and is left holding t1 alone.
 select t1.a, t3.a from (t1 left join t2 on t1.a = t2.pk)
 full join t3 on t1.a = t3.a;
@@ -11637,10 +11628,6 @@ a	a
 1	NULL
 2	2
 NULL	4
-select trace like '%"eliminated_tables": ["t2"]%' as t2_eliminated
-from information_schema.optimizer_trace;
-t2_eliminated
-1
 select t1.a, t3.a from (t1 left join t2 on t1.a = t2.pk)
 left join t3 on t1.a = t3.a
 union
@@ -11658,10 +11645,6 @@ a	a
 1	NULL
 2	2
 NULL	4
-select trace like '%"eliminated_tables": []%' as nothing_eliminated
-from information_schema.optimizer_trace;
-nothing_eliminated
-1
 select t1.a, t3.a from t1
 left join (t3 left join t4 on t3.a = t4.pk) on t1.a = t3.a
 union
@@ -11680,10 +11663,6 @@ a	a
 1	NULL
 2	2
 NULL	4
-select trace like '%"eliminated_tables": ["t4", "t2"]%' as both_eliminated
-from information_schema.optimizer_trace;
-both_eliminated
-1
 select t1.a, t3.a from
 ((t1 left join t2 on t1.a = t2.pk) left join t4 on t1.a = t4.pk)
 left join t3 on t1.a = t3.a
@@ -11695,7 +11674,6 @@ a	a
 1	NULL
 2	2
 NULL	4
-set optimizer_trace= @save_optimizer_trace;
 drop table t1;
 drop table t2;
 drop table t3;
@@ -11772,11 +11750,12 @@ drop table t4;
 # Distributing a disjunction over the plan is where that shows.  It
 # builds, for each table, the part of every disjunct that the table
 # can decide, so the tables available decide which conjuncts come
-# out.  The trace is probed for the two the query below tells apart,
-# one reading only tables of the nest and one reading t5 from
-# outside it.  Both plans answer the query correctly, since a
-# predicate over a FULL JOIN's left side is checked on the right
-# partner wherever it was built.
+# out.  The optimizer trace shows two that the query below tells
+# apart, one reading only tables of the nest and one reading t5 from
+# outside it.  The embedded server hides the trace, so
+# full_join_notembedded.test reads it for this query.  Both plans
+# answer the query correctly, since a predicate over a FULL JOIN's
+# left side is checked on the right partner wherever it was built.
 create table t1 (a int, b int);
 create table t2 (pk int primary key, b int);
 create table t3 (a int, b int);
@@ -11787,8 +11766,6 @@ insert into t2 values (1,10),(3,30);
 insert into t3 values (1,1),(2,2);
 insert into t4 values (2,2),(9,9);
 insert into t5 values (1,1),(2,2);
-set @save_optimizer_trace= @@optimizer_trace;
-set optimizer_trace='enabled=on';
 select t5.a, t1.a, t3.a, t4.a from t5,
 (((t1 left join t2 on t1.a = t2.pk) join t3 on t1.a = t3.a)
 full join t4 on t1.a = t4.a)
@@ -11796,12 +11773,6 @@ where (t5.a <=> t1.a and t3.b > 0) or (t5.b <=> t4.b and t1.b > 0);
 a	a	a	a
 1	1	1	NULL
 2	2	2	2
-select trace like '%(t3.b > 0 or t1.b > 0)%' as nest_local_conjunct,
-trace like '%(t5.a <=> t1.a or t1.b > 0)%' as outside_conjunct
-from information_schema.optimizer_trace;
-nest_local_conjunct	outside_conjunct
-1	0
-set optimizer_trace= @save_optimizer_trace;
 select t5.a, t1.a, t3.a, t4.a from t5,
 (((t1 left join t2 on t1.a = t2.pk) join t3 on t1.a = t3.a)
 left join t4 on t1.a = t4.a)
@@ -11962,6 +11933,78 @@ where coalesce(t1.b, 0) < t4.b);
 a
 1
 set optimizer_switch= @save_optimizer_switch;
+drop table t1;
+drop table t2;
+drop table t3;
+drop table t4;
+# ====================================================================
+# Section 43: A FULL JOIN operand nest inside a merged view
+# ====================================================================
+#
+# Merging a view or a derived table clears the read sets of the tables
+# inside it, and the optimizer marks them again from the conditions of
+# the select.  The ON expression of the inner join in the left operand
+# below is kept only on the operand nest, so t3.a was left unmarked.
+# MyISAM and Aria then asserted reading t3.a, and InnoDB read it as 0,
+# which lost the left row 2.
+create table t1 (a int);
+create table t2 (a int, b varchar(8));
+create table t3 (a int, b varchar(8));
+create table t4 (a int, b varchar(8));
+insert into t1 values (1), (2), (3), (4), (5), (6), (7);
+insert into t2 values (1,'L1'), (2,'L2'), (3,'L3'), (4,'L4');
+insert into t3 values (2,'M2'), (5,'M5'), (7,'M7');
+insert into t4 values (3,'R3'), (4,'R4'), (5,'R5'), (6,'R6');
+create view v1 as
+select * from t1 where a in
+(select coalesce(t2.a, t4.a)
+from (t2 join t3 on t2.a = t3.a)
+full join (t4 join t3 as t5 on t4.a = t5.a)
+on t2.a = t4.a);
+create view v2 as
+select * from t1 where a in
+(select coalesce(t2.a, t4.a)
+from (t2 join t3 on t2.a = t3.a)
+left join (t4 join t3 as t5 on t4.a = t5.a)
+on t2.a = t4.a
+union
+select coalesce(t2.a, t4.a)
+from (t2 join t3 on t2.a = t3.a)
+right join (t4 join t3 as t5 on t4.a = t5.a)
+on t2.a = t4.a);
+select * from v1;
+a
+2
+5
+select * from v2;
+a
+2
+5
+select * from
+(select * from t1 where a in
+(select coalesce(t2.a, t4.a)
+from (t2 join t3 on t2.a = t3.a)
+full join (t4 join t3 as t5 on t4.a = t5.a)
+on t2.a = t4.a)) dt;
+a
+2
+5
+select * from
+(select * from t1 where a in
+(select coalesce(t2.a, t4.a)
+from (t2 join t3 on t2.a = t3.a)
+left join (t4 join t3 as t5 on t4.a = t5.a)
+on t2.a = t4.a
+union
+select coalesce(t2.a, t4.a)
+from (t2 join t3 on t2.a = t3.a)
+right join (t4 join t3 as t5 on t4.a = t5.a)
+on t2.a = t4.a)) dt;
+a
+2
+5
+drop view v1;
+drop view v2;
 drop table t1;
 drop table t2;
 drop table t3;
