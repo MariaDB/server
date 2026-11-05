@@ -37,6 +37,20 @@ select a from t1 natural full join t2;
 ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't2'
 select b from t1 natural full join t2 where a = 3;
 ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't2'
+# SELECT * returns the coalesced a too, so it is denied as well,
+# including in a prepared statement and for FULL JOIN USING.
+select * from t1 natural full join t2;
+ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't2'
+select * from t1 full join t2 using (a);
+ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't2'
+prepare s from 'select * from t1 natural full join t2';
+ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't2'
+# The coalesced a stays the common column of an enclosing NATURAL
+# JOIN, so SELECT * over that join is denied as well.
+select * from (t1 natural full join t2) natural join t3;
+ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't2'
+select * from (t1 natural full join t2) natural left join t3;
+ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't2'
 connection default;
 grant select (a) on mysqltest_nfj.t2 to nfj_user@localhost;
 connection nfj_con;
@@ -53,6 +67,8 @@ a
 # Chained join: t1.a and t2.a are granted but t3.a is not, so the
 # denial is on t3.a -- the walk reached the deepest leaf.
 select a from (t1 natural full join t2) natural full join t3;
+ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't3'
+select * from (t1 natural full join t2) natural full join t3;
 ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't3'
 connection default;
 grant select (a) on mysqltest_nfj.t3 to nfj_user@localhost;
@@ -71,6 +87,8 @@ a
 # Nested join on the right; t4.a is not granted.
 select a from t1 natural full join (t2 natural full join t4);
 ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't4'
+select * from t1 natural full join (t2 natural full join t4);
+ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't4'
 connection default;
 grant select (a) on mysqltest_nfj.t4 to nfj_user@localhost;
 connection nfj_con;
@@ -85,6 +103,9 @@ a
 select a from (t1 natural full join t2)
 natural full join (t4 natural full join t5);
 ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't5'
+select * from (t1 natural full join t2)
+natural full join (t4 natural full join t5);
+ERROR 42000: SELECT command denied to user 'nfj_user'@'localhost' for column 'a' in table 't5'
 connection default;
 grant select (a) on mysqltest_nfj.t5 to nfj_user@localhost;
 connection nfj_con;
@@ -97,6 +118,14 @@ a
 3
 4
 5
+select * from (t1 natural full join t2)
+natural full join (t4 natural full join t5);
+a	b	c	e	f
+1	10	NULL	NULL	NULL
+2	20	200	20000	200000
+3	NULL	300	NULL	NULL
+4	NULL	NULL	40000	NULL
+5	NULL	NULL	NULL	500000
 connection default;
 disconnect nfj_con;
 # The same check covers views, and across view kinds.  Reading the

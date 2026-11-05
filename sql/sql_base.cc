@@ -7082,6 +7082,27 @@ static bool check_coalesce_column_grants(THD *thd, Item *item)
   }
   return false;
 }
+
+
+/*
+  SELECT * over a NATURAL FULL JOIN puts the COALESCE of each common column
+  into the SELECT list already resolved, so the column check made when a
+  name resolves never runs for it.  The check of the join's columns as a
+  whole sees a common column only through its left operand.  Check every
+  column the COALESCE reads, as for a common column named in the query.
+
+  Returns true when access to any of them is denied.
+*/
+
+static bool check_star_coalesce_grants(THD *thd, TABLE_LIST *tables,
+                                       Field_iterator_table_ref *field_it)
+{
+  if (!thd->lex->full_join_count || !tables->is_natural_join)
+    return false;
+  Natural_join_column *nj_col= field_it->get_natural_column_ref();
+  return nj_col->natural_full_join_field &&
+         check_coalesce_column_grants(thd, nj_col->natural_full_join_field);
+}
 #endif /* NO_EMBEDDED_ACCESS_CHECKS */
 
 
@@ -9391,6 +9412,12 @@ insert_fields(THD *thd, Name_resolution_context *context,
 
       if (!(item= field_iterator.create_item(thd)))
         DBUG_RETURN(TRUE);
+
+#ifndef NO_EMBEDDED_ACCESS_CHECKS
+      if (!any_privileges &&
+          check_star_coalesce_grants(thd, tables, &field_iterator))
+        DBUG_RETURN(TRUE);
+#endif
 
       if (tables->column_names)
         lex_string_set(&item->name, (ni++)->str);

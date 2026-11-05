@@ -44,6 +44,22 @@ select a from t1 natural full join t2;
 --error ER_COLUMNACCESS_DENIED_ERROR
 select b from t1 natural full join t2 where a = 3;
 
+--echo # SELECT * returns the coalesced a too, so it is denied as well,
+--echo # including in a prepared statement and for FULL JOIN USING.
+--error ER_COLUMNACCESS_DENIED_ERROR
+select * from t1 natural full join t2;
+--error ER_COLUMNACCESS_DENIED_ERROR
+select * from t1 full join t2 using (a);
+--error ER_COLUMNACCESS_DENIED_ERROR
+prepare s from 'select * from t1 natural full join t2';
+
+--echo # The coalesced a stays the common column of an enclosing NATURAL
+--echo # JOIN, so SELECT * over that join is denied as well.
+--error ER_COLUMNACCESS_DENIED_ERROR
+select * from (t1 natural full join t2) natural join t3;
+--error ER_COLUMNACCESS_DENIED_ERROR
+select * from (t1 natural full join t2) natural left join t3;
+
 connection default;
 grant select (a) on mysqltest_nfj.t2 to nfj_user@localhost;
 connection nfj_con;
@@ -59,6 +75,8 @@ select a from t1 natural full join t2;
 --echo # denial is on t3.a -- the walk reached the deepest leaf.
 --error ER_COLUMNACCESS_DENIED_ERROR
 select a from (t1 natural full join t2) natural full join t3;
+--error ER_COLUMNACCESS_DENIED_ERROR
+select * from (t1 natural full join t2) natural full join t3;
 
 connection default;
 grant select (a) on mysqltest_nfj.t3 to nfj_user@localhost;
@@ -76,6 +94,8 @@ select a from (t1 natural full join t2) natural full join t3;
 --echo # Nested join on the right; t4.a is not granted.
 --error ER_COLUMNACCESS_DENIED_ERROR
 select a from t1 natural full join (t2 natural full join t4);
+--error ER_COLUMNACCESS_DENIED_ERROR
+select * from t1 natural full join (t2 natural full join t4);
 
 connection default;
 grant select (a) on mysqltest_nfj.t4 to nfj_user@localhost;
@@ -89,6 +109,9 @@ select a from t1 natural full join (t2 natural full join t4);
 --error ER_COLUMNACCESS_DENIED_ERROR
 select a from (t1 natural full join t2)
               natural full join (t4 natural full join t5);
+--error ER_COLUMNACCESS_DENIED_ERROR
+select * from (t1 natural full join t2)
+              natural full join (t4 natural full join t5);
 
 connection default;
 grant select (a) on mysqltest_nfj.t5 to nfj_user@localhost;
@@ -97,6 +120,9 @@ connection nfj_con;
 --echo # With t5.a granted the read works.
 --sorted_result
 select a from (t1 natural full join t2)
+              natural full join (t4 natural full join t5);
+--sorted_result
+select * from (t1 natural full join t2)
               natural full join (t4 natural full join t5);
 
 connection default;
