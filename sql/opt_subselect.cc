@@ -4361,9 +4361,12 @@ bool setup_sj_materialization_part1(JOIN_TAB *sjm_tab)
 {
   DBUG_ASSERT(sjm_tab->is_sjm_nest());
   /*
-    The first entry of the run can stand for a run of its own, which
-    reads a temporary table rather than a table of the query, so the nest
-    is reached from the first entry that does read a table of the query.
+    The semi join nest is reached through tab->table->pos_in_table_list,
+    so tab must have a table.  When the first child of sjm_tab is the
+    JOIN_TAB of a FULL JOIN nest, its table is still NULL, because the
+    temporary table for that nest is created after this call.
+    enter_bushes goes down to the first JOIN_TAB of a base table.  The
+    FULL JOIN nest gets its own setup call.
   */
   JOIN_TAB *tab= enter_bushes(sjm_tab->bush_children.start);
   TABLE_LIST *emb_sj_nest= tab->table->pos_in_table_list->embedding;
@@ -4470,9 +4473,10 @@ bool setup_sj_materialization_part2(JOIN_TAB *sjm_tab)
   DBUG_ENTER("setup_sj_materialization_part2");
   DBUG_ASSERT(sjm_tab->is_sjm_nest());
   /*
-    The first entry of the run can stand for a run of its own, which
-    reads a temporary table rather than a table of the query, so the nest
-    is reached from the first entry that does read a table of the query.
+    Only setup_sj_materialization_part1 needs enter_bushes.  By now the
+    JOIN_TAB of a FULL JOIN nest has its temporary table, whose
+    pos_in_table_list is the nest, and the walk below reaches the semi
+    join nest from there too.
   */
   JOIN_TAB *tab= enter_bushes(sjm_tab->bush_children.start);
   TABLE_LIST *emb_sj_nest= tab->table->pos_in_table_list->embedding;

@@ -95,6 +95,8 @@ bool Join_run_layout::init(JOIN *join)
   if (max_runs && !(runs= join->thd->alloc<Join_run>(max_runs)))
     return true;
 
+  // These were collected during calc_allowed_top_level_tables and
+  // called functions.
   if (join->full_join_nest_tables)
     record_full_join_runs(join, this);
   for (uint i= 0; i < join->table_count; i++)

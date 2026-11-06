@@ -19,7 +19,7 @@
   the functions in opt_full_join.cc that are called from outside it.
 */
 
-COND *lift_full_join_left_where(JOIN *join, COND *conds);
+Item *lift_full_join_left_where(JOIN *join, Item *conds);
 
 bool full_join_left_side_allows(TABLE_LIST *tl,
                                        table_map used_tables);
@@ -34,13 +34,13 @@ setup_full_join_materialization(JOIN_TAB *tab);
 void attach_full_join_nest_conds(THD *thd, JOIN *join);
 
 bool hold_full_join_left_cond(THD *thd, JOIN *join, table_map prefix,
-                              COND *cond);
+                              Item *cond);
 
-COND *restore_full_join_left_conds(JOIN *join, COND *conds);
+Item *restore_full_join_left_conds(JOIN *join, Item *conds);
 
 bool attach_full_join_left_conds(THD *thd, JOIN *join);
 
-COND *lift_full_join_nest_where(THD *thd, JOIN *join, COND *cond);
+Item *lift_full_join_nest_where(THD *thd, JOIN *join, Item *cond);
 
 bool attach_full_join_nest_where(THD *thd, JOIN *join);
 
@@ -52,10 +52,10 @@ setup_full_join_materialization_scan(JOIN_TAB *tab);
 
 bool is_in_full_join_scope(TABLE_LIST *tl);
 
-table_map usable_not_null_tables(COND *conds, TABLE_LIST *fj_operand);
+table_map usable_not_null_tables(Item *conds, TABLE_LIST *fj_operand);
 
-COND *rewrite_full_outer_joins(JOIN *join,
-                                      COND *conds,
+Item *rewrite_full_outer_joins(JOIN *join,
+                                      Item *conds,
                                       bool in_sj,
                                       TABLE_LIST *fj_operand,
                                       TABLE_LIST **right_table,
@@ -89,11 +89,11 @@ void mark_table_list_as_null_row(TABLE_LIST *tl);
 
 enum_nested_loop_state
 evaluate_fj_null_complement_row(JOIN *join, JOIN_TAB *join_tab,
-                                COND *select_cond);
+                                Item *select_cond);
 
 bool remember_full_join_right_rowid(JOIN_TAB *join_tab, THD *thd);
 bool record_full_join_right_match(JOIN *join, JOIN_TAB *join_tab,
-                                         COND *select_cond);
+                                         Item *select_cond);
 
 int read_record_func_for_full_join_nest(READ_RECORD *info);
 

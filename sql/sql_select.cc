@@ -2415,6 +2415,7 @@ JOIN::optimize_inner()
       thd->restore_active_arena(arena, &backup);
   }
 
+  // beginning of full join table run creation
   if (!allowed_top_level_tables && calc_allowed_top_level_tables(select_lex))
     DBUG_RETURN(1);
 

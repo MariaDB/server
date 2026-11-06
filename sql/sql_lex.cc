@@ -6137,12 +6137,14 @@ bool st_select_lex::save_leaf_tables(THD *thd)
       table->maybe_null_exec= 0;
     else
       /*
-        An operand of a surviving FULL JOIN is null-complemented in
-        the by unmatched rows, so it is nullable.  Its
-        table->maybe_null is set only after this snapshot is taken, so
-        recognize the FULL JOIN here; otherwise, subsequent execution
-        restores the wrong nullability and IS NULL on a NOT NULL
-        column of the operand folds to a constant false.
+        A FULL JOIN that is rewritten has JOIN_TYPE_FULL cleared, so
+        the mark remains only on the operands of a FULL JOIN that runs
+        as one, and both of those are nullable.  The left operand's
+        maybe_null can still be 0 here and is set only later in this
+        optimization.  Later executions restore maybe_null from this
+        snapshot, so without the mark, from the second execution on,
+        IS NULL on a NOT NULL column of the left operand is replaced by
+        false and the rows that only the right side produced are lost.
       */
       table->maybe_null_exec= (table->table && table->table->maybe_null) ||
                               (table->outer_join & JOIN_TYPE_FULL);

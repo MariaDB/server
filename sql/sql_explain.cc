@@ -1146,9 +1146,10 @@ int Explain_basic_join::print_explain(Explain_query *query,
   }
 
   /*
-    A run held by one of these tables is reported after them, the way a
-    run held by a table of the join's own plan is reported after that
-    plan.  A run can hold a further run, so this reaches every depth.
+    A materialized nest is listed as one row among the tables it is
+    joined with, and its own tables are listed after all of those rows.
+    A FULL JOIN nest of t4 and t1 inside a semi join materialization
+    with t2 lists as <derived>, t2, t4, t1.
   */
   for (uint i=0; i< n_join_tabs; i++)
   {

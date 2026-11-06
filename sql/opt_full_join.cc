@@ -100,7 +100,7 @@ static bool collect_full_joins(List<TABLE_LIST> *join_list,
   so both shapes iterate the same way.  Returns NULL on error.
 */
 
-static List<Item> *top_level_conjuncts(THD *thd, COND *cond,
+static List<Item> *top_level_conjuncts(THD *thd, Item *cond,
                                        List<Item> *single)
 {
   if (cond->type() == Item::COND_ITEM &&
@@ -206,7 +206,7 @@ static Full_join_info *full_join_for_left_cond(JOIN *join, table_map used)
   WHERE.  Returns the WHERE with the lifted conjuncts removed.
 */
 
-COND *lift_full_join_left_where(JOIN *join, COND *conds)
+Item *lift_full_join_left_where(JOIN *join, Item *conds)
 {
   THD *thd= join->thd;
   if (!thd->lex->full_join_count)
@@ -702,7 +702,7 @@ static JOIN_TAB *tab_for_full_join_left_cond(JOIN *join, JOIN_TAB *partner,
 */
 
 bool hold_full_join_left_cond(THD *thd, JOIN *join, table_map prefix,
-                              COND *cond)
+                              Item *cond)
 {
   table_map used= cond->used_tables() & prefix;
   Full_join_info *fj;
@@ -738,7 +738,7 @@ bool hold_full_join_left_cond(THD *thd, JOIN *join, table_map prefix,
   distributed.  Returns the WHERE with the returned conjuncts restored.
 */
 
-COND *restore_full_join_left_conds(JOIN *join, COND *conds)
+Item *restore_full_join_left_conds(JOIN *join, Item *conds)
 {
   THD *thd= join->thd;
 
@@ -806,7 +806,7 @@ bool attach_full_join_left_conds(THD *thd, JOIN *join)
     JOIN_TAB *tab= fj->right_tab(join);
     if (!tab)
       continue;
-    COND *guarded= add_found_match_trig_cond(thd, tab->first_inner,
+    Item *guarded= add_found_match_trig_cond(thd, tab->first_inner,
                                              fj->left_cond, 0);
     if (!guarded)
       return true;
@@ -841,7 +841,7 @@ bool attach_full_join_left_conds(THD *thd, JOIN *join)
   with the held conjuncts removed.
 */
 
-COND *lift_full_join_nest_where(THD *thd, JOIN *join, COND *cond)
+Item *lift_full_join_nest_where(THD *thd, JOIN *join, Item *cond)
 {
   List<Item> single;
   List<Item> *conjuncts;
@@ -929,7 +929,7 @@ bool attach_full_join_nest_where(THD *thd, JOIN *join)
   while ((fj= li++))
   {
     JOIN_TAB *tab;
-    COND *guarded;
+    Item *guarded;
 
     if (!fj->nest_where)
       continue;
@@ -1346,7 +1346,7 @@ static void rewrite_full_to_right(TABLE_LIST *left_table,
           the rejection cannot be relied on
 */
 
-table_map usable_not_null_tables(COND *conds, TABLE_LIST *fj_operand)
+table_map usable_not_null_tables(Item *conds, TABLE_LIST *fj_operand)
 {
   if (!conds || fj_operand)
     return (table_map) 0;
@@ -1437,7 +1437,7 @@ classify_full_join(THD *thd,
   it, or NULL when the operand is a single table or collected nothing.
 */
 
-static COND *full_join_operand_conds(TABLE_LIST *operand)
+static Item *full_join_operand_conds(TABLE_LIST *operand)
 {
   if (!operand->nested_join)
     return NULL;
@@ -1483,7 +1483,7 @@ static COND *full_join_operand_conds(TABLE_LIST *operand)
           error, which the caller tells apart by the error state
 */
 
-static COND *simplify_full_join_left_operand(JOIN *join,
+static Item *simplify_full_join_left_operand(JOIN *join,
                                              bool in_sj,
                                              TABLE_LIST *fj_operand,
                                              TABLE_LIST *left_table,
@@ -1491,7 +1491,7 @@ static COND *simplify_full_join_left_operand(JOIN *join,
                                              table_map *left_used_tables,
                                              table_map *left_not_null_tables)
 {
-  COND *left_conds;
+  Item *left_conds;
 
   if (!left_table->nested_join)
   {
@@ -1579,8 +1579,8 @@ static void keep_full_join(TABLE_LIST *left_table,
   encloses it; see hoist_on_expr_to_conds.
 */
 
-static COND *merge_full_join_operand_conds(THD *thd, COND *conds,
-                                           COND *operand_conds)
+static Item *merge_full_join_operand_conds(THD *thd, Item *conds,
+                                           Item *operand_conds)
 {
   if (!operand_conds)
     return conds;
@@ -1629,8 +1629,8 @@ static COND *merge_full_join_operand_conds(THD *thd, COND *conds,
     - nullptr, otherwise
 */
 
-COND *rewrite_full_outer_joins(JOIN *join,
-                                      COND *conds,
+Item *rewrite_full_outer_joins(JOIN *join,
+                                      Item *conds,
                                       bool in_sj,
                                       TABLE_LIST *fj_operand,
                                       TABLE_LIST **right_table,
@@ -1670,7 +1670,7 @@ COND *rewrite_full_outer_joins(JOIN *join,
   DBUG_ASSERT(test_all_bits(left_table->outer_join,
                             JOIN_TYPE_FULL | JOIN_TYPE_LEFT));
 
-  COND *left_conds= simplify_full_join_left_operand(join, in_sj, fj_operand,
+  Item *left_conds= simplify_full_join_left_operand(join, in_sj, fj_operand,
                                                     left_table,
                                                     *not_null_tables,
                                                     &left_used_tables,
@@ -2566,7 +2566,7 @@ static void unmark_table_list_as_null_row(TABLE_LIST *tl)
 
 enum_nested_loop_state
 evaluate_fj_null_complement_row(JOIN *join, JOIN_TAB *join_tab,
-                                COND *select_cond)
+                                Item *select_cond)
 {
   Full_join_info *fj= join_tab->full_join;
   bool is_dup= false;
@@ -2656,7 +2656,7 @@ bool remember_full_join_right_rowid(JOIN_TAB *join_tab, THD *thd)
 
 
 bool record_full_join_right_match(JOIN *join, JOIN_TAB *join_tab,
-                                         COND *select_cond)
+                                         Item *select_cond)
 {
   JOIN_TAB *fj_inner= join_tab->first_inner;
   bool matched;

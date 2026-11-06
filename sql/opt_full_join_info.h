@@ -22,7 +22,6 @@
 class JOIN;
 struct TABLE_LIST;
 class Item;
-typedef class Item COND;
 typedef struct st_join_table JOIN_TAB;
 class full_join_duplicate_filter;
 
@@ -33,8 +32,9 @@ class full_join_duplicate_filter;
   nest when the query parenthesised it and a single table otherwise, and
   each side is the other's foj_partner.
 
-  The sides are set when the JOIN is optimized, and the held conditions
-  while it is optimized.  The members after them are set by
+  The optimizer creates a Full_join_info for each such FULL JOIN every
+  time the statement is optimized, and sets left, right, left_cond and
+  nest_where.  The members after them are set by
   alloc_full_join_duplicate_filters at the start of each execution, and
   dups is released by free_full_join_duplicate_filters at its end.
 */
@@ -53,7 +53,7 @@ public:
     on the left side.  make_join_select attaches them to the right tab
     under the found-match guard.
   */
-  COND *left_cond;
+  Item *left_cond;
   /*
     When the chosen join order computes the right side into a temporary
     table, the WHERE conjuncts that reference nothing but that side,
@@ -62,7 +62,7 @@ public:
     which rows the nest holds.  make_join_select attaches them to the tab
     that stands for the whole nest instead.
   */
-  COND *nest_where;
+  Item *nest_where;
 
   /*
     The tab whose tab_list is right.  It records the rowid of each right
