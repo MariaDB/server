@@ -23,12 +23,23 @@ first
 Got one of the listed errors
 disconnect con1;
 connection default;
+# The same before forwarded SQL, which would otherwise fail without
+# an error
+connect  con1, localhost, root,,;
+SET debug_dbug= '+d,sql_extension_held_write_fails';
+TEST SQLEXT SCRIPT 'SELECT 1 AS a; SELECT 2 AS b';
+a
+1
+Got one of the listed errors
+disconnect con1;
+connection default;
 SELECT sql_text, mysql_errno
 FROM performance_schema.events_statements_history_long
 WHERE sql_text LIKE 'TEST SQLEXT%'
   ORDER BY sql_text;
 sql_text	mysql_errno
 TEST SQLEXT MULTI	1160
+TEST SQLEXT SCRIPT 'SELECT 1 AS a; SELECT 2 AS b'	1160
 UPDATE performance_schema.setup_consumers c JOIN saved_consumers s
 USING (name) SET c.enabled= s.enabled;
 DROP TEMPORARY TABLE saved_consumers;

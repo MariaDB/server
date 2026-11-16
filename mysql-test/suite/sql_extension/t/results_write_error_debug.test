@@ -33,6 +33,18 @@ let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.processlist
   WHERE id = $id;
 --source include/wait_condition.inc
 
+--echo # The same before forwarded SQL, which would otherwise fail without
+--echo # an error
+connect (con1, localhost, root,,);
+let $id2= `SELECT CONNECTION_ID()`;
+SET debug_dbug= '+d,sql_extension_held_write_fails';
+--error 2013,ER_NET_ERROR_ON_WRITE
+TEST SQLEXT SCRIPT 'SELECT 1 AS a; SELECT 2 AS b';
+disconnect con1;
+connection default;
+let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.processlist
+  WHERE id = $id2;
+--source include/wait_condition.inc
 --enable_ps_protocol
 
 SELECT sql_text, mysql_errno

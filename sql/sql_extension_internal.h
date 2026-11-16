@@ -17,9 +17,10 @@
 
 /**
   @file
-  What sql_extension.cc (the statements claimed by extension plugins) and
-  sql_extension_result.cc (the result service) share. Not for plugins,
-  nor for the rest of the server: sql_extension.h is its interface.
+  What sql_extension.cc (the statements claimed by extension plugins),
+  sql_extension_result.cc (the result service) and sql_extension_client.cc
+  (the client service: SQL run as the client) share. Not for plugins, nor
+  for the rest of the server: sql_extension.h is its interface.
 */
 
 #include "sql_class.h"
@@ -27,6 +28,7 @@
 
 namespace sql_extension_internal {
 
+class Rollback_error;
 class Result_sequence;
 struct Result_stream;
 
@@ -45,6 +47,10 @@ struct Running_extension
   const char *plugin_name;
   /** Where the service functions put its results */
   Result_sequence *results;
+  /** Unique to the statement among all those of the server */
+  ulonglong serial;
+  /** The error of SQL that rolled back the client's transaction */
+  Rollback_error *rollback;
 };
 extern thread_local Running_extension running;
 
@@ -171,8 +177,77 @@ public:
 };
 
 
+/**
+  The error that came with a rollback of the client's transaction that an
+  engine or the MDL subsystem asked for during an extension statement, and
+  whether a stored program handled it. The statement fails with it unless
+  the program did (see sql_extension_note_implicit_rollback() and the
+  functions after it, in sql_extension_client.cc).
+*/
+class Rollback_error
+{
+  uint m_sql_errno= 0;                          // 0: none
+  /**
+    The statement that got it. Query ids only grow, and each instruction of
+    a stored program takes a new one, so a statement started at or after
+    a given id has one at or above it.
+  */
+  query_id_t m_query_id= 0;
+  /**
+    A handler of a stored program took it, and the run of SQL that got it
+    did not fail after all
+  */
+  bool m_handled= false;
+  char m_message[MYSQL_ERRMSG_SIZE]= "";
+
+public:
+  /** The statement fails with this error */
+  bool pending() const { return m_sql_errno && !m_handled; }
+  uint sql_errno() const { return m_sql_errno; }
+  const char *message() const { return m_message; }
+
+  /** A rollback with this error: the first one not handled wins */
+  void note(uint sql_errno, const char *message, query_id_t query_id)
+  {
+    if (pending())
+      return;
+    m_sql_errno= sql_errno;
+    m_query_id= query_id;
+    m_handled= false;
+    strmake_buf(m_message, message);
+  }
+
+  /**
+    A handler took an error. It is this rollback's if the number is the same
+    and the rollback came from the instruction the handler guards
+    (handler_query_id) or from a routine it called, which got later ids. A
+    later error of the same number (another deadlock, a SIGNAL) has a later
+    id than the instruction that got the rollback.
+  */
+  void handler_took(uint sql_errno, query_id_t handler_query_id)
+  {
+    if (m_sql_errno == sql_errno && m_query_id >= handler_query_id)
+      m_handled= true;
+  }
+
+  /**
+    A run of SQL, started when the next query id was run_start, failed: if
+    the rollback came from it, the error escaped the handler that took it
+    (RESIGNAL, another error) or the program failed later on
+  */
+  void run_failed(query_id_t run_start)
+  {
+    if (m_sql_errno && m_query_id >= run_start)
+      m_handled= false;
+  }
+};
+
+
 /** SQL_EXTENSION_CLIENT_* for the statement executing on thd */
 uint client_flags(THD *thd);
+
+/** The argument of ER_STD_INVALID_ARGUMENT for a call on the wrong thd */
+extern const char not_execute_thd[];
 
 /**
   Raise ER_SQL_EXTENSION_INVALID_RESULT for the running plugin, saying what

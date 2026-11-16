@@ -155,4 +155,21 @@ id	s	d	t
 1	row 1	1.25	2026-11-06 10:20:01.125
 2	row 2	2.25	NULL
 DEALLOCATE PREPARE s;
+# SQL run as the client between the batches: each run sees the
+# client's session, here the variable the run before it set
+SET @n= 0;
+TEST SQLEXT STREAMSQL SELECT @n:= @n + 1;
+v
+1
+2
+3
+SELECT @n;
+@n
+3
+# Its error ends the result set, whose metadata is sent already
+TEST SQLEXT STREAMSQL SELECT * FROM test.no_such_table;
+ERROR 42S02: Table 'test.no_such_table' doesn't exist
+# Forwarded SQL would write to the client in the middle of the rows
+TEST SQLEXT STREAMFORWARD SELECT 1;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: a result started while a streamed result set is open
 UNINSTALL PLUGIN test_sql_extension;

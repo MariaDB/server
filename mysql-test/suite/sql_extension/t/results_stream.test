@@ -111,5 +111,17 @@ EXECUTE s;
 EXECUTE s;
 DEALLOCATE PREPARE s;
 
+--echo # SQL run as the client between the batches: each run sees the
+--echo # client's session, here the variable the run before it set
+SET @n= 0;
+TEST SQLEXT STREAMSQL SELECT @n:= @n + 1;
+SELECT @n;
+--echo # Its error ends the result set, whose metadata is sent already
+--error ER_NO_SUCH_TABLE
+TEST SQLEXT STREAMSQL SELECT * FROM test.no_such_table;
+--echo # Forwarded SQL would write to the client in the middle of the rows
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAMFORWARD SELECT 1;
+
 UNINSTALL PLUGIN test_sql_extension;
 --source include/wait_until_count_sessions.inc

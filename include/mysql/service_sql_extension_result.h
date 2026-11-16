@@ -30,10 +30,10 @@
   the rules common to the SQL extension services).
 
   A statement answers with one or more results, each a result set or an OK
-  packet, sent with sql_extension_send_result_set() or
-  sql_extension_send_ok(), or streamed with sql_extension_result_begin(),
-  sql_extension_result_rows() and sql_extension_result_end(); or with an
-  error.
+  packet, sent with sql_extension_send_result_set(), sql_extension_send_ok(),
+  sql_extension_forward_sql() (service_sql_extension_client.h), or streamed
+  with sql_extension_result_begin(), sql_extension_result_rows() and
+  sql_extension_result_end(); or with an error.
 
   sql_extension_send_result_set() takes the whole result set: the server
   checks every cell and takes the column metadata from them before it sends
@@ -218,7 +218,7 @@ unsigned int sql_extension_client_flags(MYSQL_THD thd);
   Start a streamed result set of ncols columns, sending their metadata.
   Then any number of sql_extension_result_rows() and one
   sql_extension_result_end(), before execute() returns; nothing else can
-  start a result in between.
+  start a result in between, but SQL run as the client can.
 */
 int sql_extension_result_begin(MYSQL_THD thd, size_t ncols,
                                const struct sql_extension_column_def *cols);

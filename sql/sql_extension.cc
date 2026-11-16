@@ -409,7 +409,14 @@ bool sql_extension_find(THD *thd, CHARSET_INFO *cs, const LEX_CSTRING &query,
 
 namespace sql_extension_internal {
 
-thread_local Running_extension running= { nullptr, nullptr, nullptr };
+thread_local Running_extension running=
+  { nullptr, nullptr, nullptr, 0, nullptr };
+/*
+  Shared by all threads: under the thread pool the statements of one
+  connection run on different threads, so a counter of each thread could
+  give two of them the same serial
+*/
+Atomic_counter<ulonglong> last_serial(0);
 
 
 uint client_flags(THD *thd)
@@ -432,6 +439,24 @@ uint client_flags(THD *thd)
 } // namespace sql_extension_internal
 
 
+bool sql_extension_sql_as_client(const THD *thd)
+{
+  /*
+    True inside an extension statement on this THD. The callers rely on
+    this: while execute() is in progress, nothing but the SQL its handler
+    runs reaches them on this THD. False for the private THD the plain SQL
+    service may create on this thread, which is not the client's.
+  */
+  return thd && running.thd == thd;
+}
+
+
+ulonglong sql_extension_statement_serial(const THD *thd)
+{
+  return thd && running.thd == thd ? running.serial : 0;
+}
+
+
 namespace {
 
 class Extension_running_guard
@@ -439,8 +464,9 @@ class Extension_running_guard
   Running_extension m_saved;
 public:
   Extension_running_guard(THD *thd, const char *plugin_name,
-                          Result_sequence *results) : m_saved(running)
-  { running= { thd, plugin_name, results }; }
+                          Result_sequence &results, Rollback_error &rollback)
+    : m_saved(running)
+  { running= { thd, plugin_name, &results, ++last_serial, &rollback }; }
   ~Extension_running_guard() { running= m_saved; }
   Extension_running_guard(const Extension_running_guard &)= delete;
   Extension_running_guard &operator=(const Extension_running_guard &)= delete;
@@ -536,6 +562,7 @@ bool Sql_cmd_sql_extension::execute(THD *thd)
   auto *d= static_cast<const st_mariadb_sql_extension *>
              (plugin_decl(plugin)->info);
   Result_sequence results;
+  Rollback_error rollback;
   int rc;
   {
     /*
@@ -546,7 +573,8 @@ bool Sql_cmd_sql_extension::execute(THD *thd)
       cursor, which skips the lookup: cleared here for every path.
     */
     thd->query_cache_is_applicable= 0;
-    Extension_running_guard guard(thd, m_plugin_name.str, &results);
+    Extension_running_guard guard(thd, m_plugin_name.str, results,
+                                  rollback);
     rc= d->execute(thd, m_text.str, m_text.length);
     /* A plugin built with the server headers can call my_ok() itself */
     DBUG_EXECUTE_IF("sql_extension_plugin_sets_ok",
@@ -555,6 +583,43 @@ bool Sql_cmd_sql_extension::execute(THD *thd)
   plugin_unlock(NULL, plugin);
 
   Diagnostics_area *da= thd->get_stmt_da();
+  if (!thd->is_error() && thd->killed != NOT_KILLED)
+  {
+    /*
+      A kill (KILL, max_statement_time) fails the statement even if
+      the handler did not pass on the error its SQL got: that SQL may have
+      stopped halfway. The error is the statement's final packet; what a
+      handler that went on sent still reaches a client that accepts
+      several results, before the error, as the results of a CALL do.
+    */
+    char msg[MYSQL_ERRMSG_SIZE];
+    if (int err= thd->killed_error(msg, sizeof(msg)))
+    {
+      da->reset_diagnostics_area();
+      my_message(err, msg, MYF(0));
+    }
+  }
+  if (!thd->is_error() && rollback.pending())
+  {
+    /*
+      Likewise, SQL whose error (a deadlock, say) rolled back the client's
+      transaction fails the statement with that error even if the handler
+      did not pass it on: otherwise the client would go on as if the work
+      of its transaction were still pending.
+    */
+    da->reset_diagnostics_area();
+    my_message(rollback.sql_errno(), rollback.message(), MYF(0));
+  }
+  else if (rollback.pending() && da->sql_errno() != rollback.sql_errno())
+  {
+    /*
+      The statement fails with another error (the handler's own, a kill):
+      it is kept, and the rollback is a condition of the statement, so
+      that the client can see why its transaction is gone
+    */
+    push_warning(thd, Sql_condition::WARN_LEVEL_WARN, rollback.sql_errno(),
+                 rollback.message());
+  }
   if (rc && !thd->is_error())
   {
     /* Failure must come with an error, or the client gets nothing */
@@ -600,6 +665,10 @@ bool Sql_cmd_sql_extension::execute(THD *thd)
 
 namespace sql_extension_internal {
 
+const char not_execute_thd[]=
+  "thd is not the connection of the execute() in progress";
+
+
 bool invalid_result(const char *format, ...)
 {
   char what[MYSQL_ERRMSG_SIZE];
@@ -617,8 +686,7 @@ bool check_service_call(THD *thd, const char *func, bool result)
   if (!thd || thd != running.thd || thd != current_thd)
   {
     /* A plugin bug, reported to the plugin as the header promises */
-    my_error(ER_STD_INVALID_ARGUMENT, MYF(0),
-             "thd is not the connection of the execute() in progress", func);
+    my_error(ER_STD_INVALID_ARGUMENT, MYF(0), not_execute_thd, func);
     return true;
   }
   if (!result)
@@ -986,7 +1054,8 @@ bool sql_extension_dispatch(THD *thd, Parser_state *parser_state)
         store under that text: the first SELECT the handler runs on the
         client's protocol would be registered under the carrier's text
         and served to the next client sending it, without the plugin
-        running.
+        running. Sql_cmd_sql_extension::execute() clears it again, for
+        EXECUTE of a prepared statement too.
       */
       thd->query_cache_is_applicable= 0;
       lex->m_sql_cmd= cmd;

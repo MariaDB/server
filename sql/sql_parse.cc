@@ -729,6 +729,13 @@ void init_update_queries(void)
                                        CF_CAN_GENERATE_ROW_EVENTS |
                                        CF_OPTIMIZER_TRACE; // (1)
   sql_command_flags[SQLCOM_EXECUTE]=   CF_CAN_GENERATE_ROW_EVENTS;
+  /*
+    An SQL extension statement runs the SQL of its handler, each statement
+    of which decides its own binlog format, as the statements of a CALL do:
+    without this flag the extension statement would be logged like DDL and
+    force STATEMENT format on all of them
+  */
+  sql_command_flags[SQLCOM_SQL_EXTENSION]= CF_CAN_GENERATE_ROW_EVENTS;
   sql_command_flags[SQLCOM_EXECUTE_IMMEDIATE]= CF_CAN_GENERATE_ROW_EVENTS;
   sql_command_flags[SQLCOM_COMPOUND]=  CF_CAN_GENERATE_ROW_EVENTS;
 
@@ -6012,7 +6019,13 @@ finish:
         if (! thd->get_stmt_da()->is_set())
           thd->send_kill_message();
       }
-      thd->reset_kill_query();
+      /*
+        SQL run for an extension statement leaves the kill state to that
+        statement, so that a kill also fails the SQL its handler runs next;
+        the extension statement resets it when it ends, here
+      */
+      if (!sql_extension_sql_as_client(thd))
+        thd->reset_kill_query();
     }
 
     /*
