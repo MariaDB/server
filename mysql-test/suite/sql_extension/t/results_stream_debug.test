@@ -1,0 +1,81 @@
+--echo #
+--echo # MDEV-41962 A streamed result set killed between two batches (the rest
+--echo # is in results_stream.test)
+--echo #
+--source include/not_embedded.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/count_sessions.inc
+
+INSTALL PLUGIN test_sql_extension SONAME 'test_sql_extension';
+
+--echo # KILL QUERY after the first batch: the next batch fails with the
+--echo # kill error, which takes the place of the end of rows
+connect (con1, localhost, root,,);
+let $id= `SELECT CONNECTION_ID()`;
+SET DEBUG_SYNC= 'test_sql_extension_stream SIGNAL batch WAIT_FOR go';
+send TEST SQLEXT STREAM 5;
+connection default;
+SET DEBUG_SYNC= 'now WAIT_FOR batch';
+--disable_query_log
+eval KILL QUERY $id;
+--enable_query_log
+SET DEBUG_SYNC= 'now SIGNAL go';
+connection con1;
+--error ER_QUERY_INTERRUPTED
+reap;
+--echo # The connection is usable afterwards
+TEST SQLEXT STREAM 1;
+disconnect con1;
+connection default;
+SET DEBUG_SYNC= 'RESET';
+
+--echo # KILL CONNECTION after the first batch: the connection ends
+connect (con1, localhost, root,,);
+let $id= `SELECT CONNECTION_ID()`;
+SET DEBUG_SYNC= 'test_sql_extension_stream SIGNAL batch WAIT_FOR go';
+send TEST SQLEXT STREAM 5;
+connection default;
+SET DEBUG_SYNC= 'now WAIT_FOR batch';
+--disable_query_log
+eval KILL CONNECTION $id;
+--enable_query_log
+connection con1;
+--error 2013,ER_CONNECTION_KILLED
+reap;
+disconnect con1;
+connection default;
+let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.processlist
+  WHERE id = $id;
+--source include/wait_condition.inc
+SET DEBUG_SYNC= 'RESET';
+
+--echo # max_statement_time between two batches: the next batch fails with
+--echo # the timeout error
+--echo # (the timeout is a soft kill, which does not end a DEBUG_SYNC wait:
+--echo # the wait is released once the limit has passed)
+connect (con1, localhost, root,,);
+let $id= `SELECT CONNECTION_ID()`;
+SET max_statement_time= 0.5;
+SET DEBUG_SYNC= 'test_sql_extension_stream SIGNAL batch WAIT_FOR go';
+send TEST SQLEXT STREAM 5;
+connection default;
+SET DEBUG_SYNC= 'now WAIT_FOR batch';
+let $wait_condition= SELECT time_ms > 1000 FROM information_schema.processlist
+  WHERE id = $id;
+--source include/wait_condition.inc
+SET DEBUG_SYNC= 'now SIGNAL go';
+connection con1;
+--error ER_STATEMENT_TIMEOUT
+reap;
+SET max_statement_time= 0;
+connection default;
+SET DEBUG_SYNC= 'RESET';
+connection con1;
+--echo # The connection is usable afterwards
+TEST SQLEXT STREAM 1;
+disconnect con1;
+connection default;
+
+UNINSTALL PLUGIN test_sql_extension;
+--source include/wait_until_count_sessions.inc

@@ -28,6 +28,11 @@ TEST SQLEXT OK;
 TEST SQLEXT ERROR;
 --error ER_PARSE_ERROR
 TEST SQLEXTRA OK;
+--echo # Rows sent through the service count as rows sent: 2, 1 + 1 in two
+--echo # result sets with an OK between them, and 3 streamed
+TEST SQLEXT ROWS;
+TEST SQLEXT MULTI;
+TEST SQLEXT STREAM 3;
 --enable_ps_protocol
 --echo # Prepared: the outer statement is recorded, as for any prepared one
 PREPARE s FROM 'TEST SQLEXT OK';

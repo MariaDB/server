@@ -1,0 +1,57 @@
+#
+# MDEV-41962 A streamed result set killed between two batches (the rest
+# is in results_stream.test)
+#
+INSTALL PLUGIN test_sql_extension SONAME 'test_sql_extension';
+# KILL QUERY after the first batch: the next batch fails with the
+# kill error, which takes the place of the end of rows
+connect  con1, localhost, root,,;
+SET DEBUG_SYNC= 'test_sql_extension_stream SIGNAL batch WAIT_FOR go';
+TEST SQLEXT STREAM 5;
+connection default;
+SET DEBUG_SYNC= 'now WAIT_FOR batch';
+SET DEBUG_SYNC= 'now SIGNAL go';
+connection con1;
+ERROR 70100: Query execution was interrupted
+# The connection is usable afterwards
+TEST SQLEXT STREAM 1;
+id	s	d	t
+1	row 1	1.25	2026-11-06 10:20:01.125
+disconnect con1;
+connection default;
+SET DEBUG_SYNC= 'RESET';
+# KILL CONNECTION after the first batch: the connection ends
+connect  con1, localhost, root,,;
+SET DEBUG_SYNC= 'test_sql_extension_stream SIGNAL batch WAIT_FOR go';
+TEST SQLEXT STREAM 5;
+connection default;
+SET DEBUG_SYNC= 'now WAIT_FOR batch';
+connection con1;
+Got one of the listed errors
+disconnect con1;
+connection default;
+SET DEBUG_SYNC= 'RESET';
+# max_statement_time between two batches: the next batch fails with
+# the timeout error
+# (the timeout is a soft kill, which does not end a DEBUG_SYNC wait:
+# the wait is released once the limit has passed)
+connect  con1, localhost, root,,;
+SET max_statement_time= 0.5;
+SET DEBUG_SYNC= 'test_sql_extension_stream SIGNAL batch WAIT_FOR go';
+TEST SQLEXT STREAM 5;
+connection default;
+SET DEBUG_SYNC= 'now WAIT_FOR batch';
+SET DEBUG_SYNC= 'now SIGNAL go';
+connection con1;
+ERROR 70100: Query was interrupted: execution time limit 0.5 sec exceeded
+SET max_statement_time= 0;
+connection default;
+SET DEBUG_SYNC= 'RESET';
+connection con1;
+# The connection is usable afterwards
+TEST SQLEXT STREAM 1;
+id	s	d	t
+1	row 1	1.25	2026-11-06 10:20:01.125
+disconnect con1;
+connection default;
+UNINSTALL PLUGIN test_sql_extension;

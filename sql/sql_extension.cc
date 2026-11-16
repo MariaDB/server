@@ -23,8 +23,11 @@
 #include "mysqld.h"
 #include "sql_extension.h"
 #include "sql_extension_matcher.h"
+#include "sql_extension_internal.h"
 #include <mysql/plugin_sql_extension.h>
 #include <my_counter.h>
+
+using namespace sql_extension_internal;
 
 namespace {
 
@@ -404,31 +407,40 @@ bool sql_extension_find(THD *thd, CHARSET_INFO *cs, const LEX_CSTRING &query,
   Statement execution
 */
 
-namespace {
+namespace sql_extension_internal {
 
-/**
-  The extension statement executing on this thread: its THD (NULL if none)
-  and plugin. Deliberately thread-local, not a THD member: handler
-  SQL runs on the same OS thread, on the client's THD or on a THD of its
-  own (the plain SQL service under LOCK TABLES), and a nested extension
-  statement is refused on both.
-*/
-struct Running_extension
+thread_local Running_extension running= { nullptr, nullptr, nullptr };
+
+
+uint client_flags(THD *thd)
 {
-  /** The client's THD; NULL while no extension statement executes */
-  THD *thd;
-  /** The plugin executing it, for error messages */
-  const char *plugin_name;
-};
-thread_local Running_extension running= { nullptr, nullptr };
+  bool binary= thd->protocol->type() == Protocol::PROTOCOL_BINARY;
+  uint flags= 0;
+  if (thd->client_capabilities &
+      (binary ? CLIENT_PS_MULTI_RESULTS : CLIENT_MULTI_RESULTS))
+    flags|= SQL_EXTENSION_CLIENT_MULTI_RESULTS;
+  if ((thd->client_capabilities & CLIENT_MULTI_STATEMENTS) &&
+      thd->stmt_arena->type() != Query_arena::PREPARED_STATEMENT)
+    flags|= SQL_EXTENSION_CLIENT_MULTI_STATEMENTS;
+  DBUG_EXECUTE_IF("sql_extension_no_client_multi_results",
+                  flags&= ~SQL_EXTENSION_CLIENT_MULTI_RESULTS;);
+  DBUG_EXECUTE_IF("sql_extension_no_client_multi_statements",
+                  flags&= ~SQL_EXTENSION_CLIENT_MULTI_STATEMENTS;);
+  return flags;
+}
+
+} // namespace sql_extension_internal
+
+
+namespace {
 
 class Extension_running_guard
 {
   Running_extension m_saved;
 public:
-  Extension_running_guard(THD *thd, const char *plugin_name)
-    : m_saved(running)
-  { running= { thd, plugin_name }; }
+  Extension_running_guard(THD *thd, const char *plugin_name,
+                          Result_sequence *results) : m_saved(running)
+  { running= { thd, plugin_name, results }; }
   ~Extension_running_guard() { running= m_saved; }
   Extension_running_guard(const Extension_running_guard &)= delete;
   Extension_running_guard &operator=(const Extension_running_guard &)= delete;
@@ -453,6 +465,22 @@ public:
   { return SQLCOM_SQL_EXTENSION; }
   bool execute(THD *thd) override;
 };
+
+
+/**
+  Refuse an OK or end of rows the plugin set itself, not through the
+  service (a plugin built with the server headers can call my_ok()): the
+  service cannot tell what it belongs to.
+  @return true
+*/
+bool refuse_result_outside_service(Diagnostics_area *da,
+                                   const char *plugin_name)
+{
+  da->reset_diagnostics_area();
+  my_error(ER_SQL_EXTENSION_INVALID_RESULT, MYF(0), plugin_name,
+           "a result was set outside the service");
+  return true;
+}
 
 
 /**
@@ -507,6 +535,7 @@ bool Sql_cmd_sql_extension::execute(THD *thd)
   }
   auto *d= static_cast<const st_mariadb_sql_extension *>
              (plugin_decl(plugin)->info);
+  Result_sequence results;
   int rc;
   {
     /*
@@ -517,8 +546,11 @@ bool Sql_cmd_sql_extension::execute(THD *thd)
       cursor, which skips the lookup: cleared here for every path.
     */
     thd->query_cache_is_applicable= 0;
-    Extension_running_guard guard(thd, m_plugin_name.str);
+    Extension_running_guard guard(thd, m_plugin_name.str, &results);
     rc= d->execute(thd, m_text.str, m_text.length);
+    /* A plugin built with the server headers can call my_ok() itself */
+    DBUG_EXECUTE_IF("sql_extension_plugin_sets_ok",
+                    if (!thd->get_stmt_da()->is_set()) my_ok(thd););
   }
   plugin_unlock(NULL, plugin);
 
@@ -529,9 +561,31 @@ bool Sql_cmd_sql_extension::execute(THD *thd)
     da->reset_diagnostics_area();
     my_error(ER_SQL_EXTENSION_FAILED, MYF(0), m_plugin_name.str);
   }
+  else if (da->is_set() && !da->is_error())
+    refuse_result_outside_service(da, m_plugin_name.str);
+  if (!thd->is_error() && results.stream())
+  {
+    /* The client has its metadata and maybe rows: the error ends them */
+    my_error(ER_SQL_EXTENSION_INVALID_RESULT, MYF(0), m_plugin_name.str,
+             "a streamed result set was not ended");
+  }
+  results.close_stream();
   if (thd->is_error())
+  {
+    /*
+      The results sent so far, then the error; a client that does not
+      accept several results gets the error in place of the end of the
+      result it was sent, as when a SELECT fails after some rows
+    */
+    if (client_flags(thd) & SQL_EXTENSION_CLIENT_MULTI_RESULTS)
+      (void) results.send_with_more(thd);
+    else
+      results.drop();
     return true;
-  if (!da->is_set())
+  }
+  if (results.holds_result())
+    results.finish(thd);
+  else
     my_ok(thd);                         // success without a result
   return false;
 }
@@ -544,13 +598,21 @@ bool Sql_cmd_sql_extension::execute(THD *thd)
   The SQL extension services (include/mysql/service_sql_extension*.h)
 */
 
-namespace {
+namespace sql_extension_internal {
 
-/**
-  Check that a service function is called from execute(), on its THD.
-  Returns true with an error raised otherwise.
-*/
-bool check_service_call(THD *thd, const char *func)
+bool invalid_result(const char *format, ...)
+{
+  char what[MYSQL_ERRMSG_SIZE];
+  va_list args;
+  va_start(args, format);
+  my_vsnprintf(what, sizeof(what), format, args);
+  va_end(args);
+  my_error(ER_SQL_EXTENSION_INVALID_RESULT, MYF(0), running.plugin_name, what);
+  return true;
+}
+
+
+bool check_service_call(THD *thd, const char *func, bool result)
 {
   if (!thd || thd != running.thd || thd != current_thd)
   {
@@ -559,10 +621,32 @@ bool check_service_call(THD *thd, const char *func)
              "thd is not the connection of the execute() in progress", func);
     return true;
   }
+  if (!result)
+    return false;
+  DBUG_EXECUTE_IF("sql_extension_plugin_sets_ok",
+                  if (!thd->get_stmt_da()->is_set()) my_ok(thd););
+  Diagnostics_area *da= thd->get_stmt_da();
+  if (da->is_error())
+    return true;
+  Result_sequence *results= running.results;
+  if (da->is_set())
+    return refuse_result_outside_service(da, running.plugin_name);
+  if (results->stream())
+    return invalid_result("a result started while a streamed result set "
+                          "is open");
+  if (results->holds_result())
+  {
+    if (!(client_flags(thd) & SQL_EXTENSION_CLIENT_MULTI_RESULTS))
+      return invalid_result("the client does not accept several results");
+    if (results->send_with_more(thd))
+      return true;
+  }
   return false;
 }
 
-} // namespace
+} // namespace sql_extension_internal
+
+
 
 
 namespace {
@@ -615,7 +699,7 @@ static_assert(priv_map_acls() == DB_ACLS,
 int sql_extension_check_access(MYSQL_THD thd, unsigned long long privileges,
                                const char *db, const char *table)
 {
-  if (check_service_call(thd, "sql_extension_check_access"))
+  if (check_service_call(thd, "sql_extension_check_access", false))
     return 1;
 
   privilege_t want= NO_ACL;
@@ -719,7 +803,6 @@ int sql_extension_check_access(MYSQL_THD thd, unsigned long long privileges,
   tl.init_one_table(&dbn, &table_name, NULL, TL_IGNORE);
   return check_table_access(thd, want, &tl, false, 1, false);
 }
-
 
 
 namespace {
