@@ -17,10 +17,12 @@
 
 /**
   @file
-  What sql_extension.cc (the statements claimed by extension plugins),
-  sql_extension_result.cc (the result service) and sql_extension_client.cc
-  (the client service: SQL run as the client) share. Not for plugins, nor
-  for the rest of the server: sql_extension.h is its interface.
+  What sql_extension.cc (the statements claimed by extension plugins) and
+  the files of the services share: sql_extension_result.cc (results),
+  sql_extension_client.cc (SQL run as the client) and
+  sql_extension_connection_data.cc (data kept on the connection). Not for
+  plugins, nor for the rest of the server: sql_extension.h is its
+  interface.
 */
 
 #include "sql_class.h"
@@ -43,8 +45,11 @@ struct Running_extension
 {
   /** The client's THD; NULL while no extension statement executes */
   THD *thd;
-  /** The plugin executing it, for error messages */
-  const char *plugin_name;
+  /**
+    The plugin executing it, locked by Sql_cmd_sql_extension::execute();
+    its name (plugin_name()) is the one error messages show
+  */
+  plugin_ref plugin;
   /** Where the service functions put its results */
   Result_sequence *results;
   /** Unique to the statement among all those of the server */
@@ -245,6 +250,9 @@ public:
 
 /** SQL_EXTENSION_CLIENT_* for the statement executing on thd */
 uint client_flags(THD *thd);
+
+/** Memory of the registry and of the data kept on connections */
+extern PSI_memory_key key_memory_sql_extension;
 
 /** The argument of ER_STD_INVALID_ARGUMENT for a call on the wrong thd */
 extern const char not_execute_thd[];

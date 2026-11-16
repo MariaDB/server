@@ -29,6 +29,8 @@
 
 using namespace sql_extension_internal;
 
+PSI_memory_key sql_extension_internal::key_memory_sql_extension;
+
 namespace {
 
 /**
@@ -65,7 +67,6 @@ Dynamic_array<Sql_ext_plugin *> *recognizers;
 */
 Dynamic_array<Sql_ext_plugin *> *entries;
 
-PSI_memory_key key_memory_sql_extension;
 #ifdef HAVE_PSI_INTERFACE
 PSI_rwlock_key key_rwlock_LOCK_sql_extension;
 PSI_rwlock_info sql_extension_rwlocks[]=
@@ -463,10 +464,12 @@ class Extension_running_guard
 {
   Running_extension m_saved;
 public:
-  Extension_running_guard(THD *thd, const char *plugin_name,
+  Extension_running_guard(THD *thd, plugin_ref plugin,
                           Result_sequence &results, Rollback_error &rollback)
     : m_saved(running)
-  { running= { thd, plugin_name, &results, ++last_serial, &rollback }; }
+  {
+    running= { thd, plugin, &results, ++last_serial, &rollback };
+  }
   ~Extension_running_guard() { running= m_saved; }
   Extension_running_guard(const Extension_running_guard &)= delete;
   Extension_running_guard &operator=(const Extension_running_guard &)= delete;
@@ -544,7 +547,7 @@ bool Sql_cmd_sql_extension::execute(THD *thd)
   if (running.thd)
   {
     my_error(ER_SQL_EXTENSION_NESTED, MYF(0), m_plugin_name.str,
-             running.plugin_name);
+             plugin_name(running.plugin)->str);
     return true;
   }
   /*
@@ -573,8 +576,7 @@ bool Sql_cmd_sql_extension::execute(THD *thd)
       cursor, which skips the lookup: cleared here for every path.
     */
     thd->query_cache_is_applicable= 0;
-    Extension_running_guard guard(thd, m_plugin_name.str, results,
-                                  rollback);
+    Extension_running_guard guard(thd, plugin, results, rollback);
     rc= d->execute(thd, m_text.str, m_text.length);
     /* A plugin built with the server headers can call my_ok() itself */
     DBUG_EXECUTE_IF("sql_extension_plugin_sets_ok",
@@ -676,7 +678,8 @@ bool invalid_result(const char *format, ...)
   va_start(args, format);
   my_vsnprintf(what, sizeof(what), format, args);
   va_end(args);
-  my_error(ER_SQL_EXTENSION_INVALID_RESULT, MYF(0), running.plugin_name, what);
+  my_error(ER_SQL_EXTENSION_INVALID_RESULT, MYF(0),
+           plugin_name(running.plugin)->str, what);
   return true;
 }
 
@@ -698,7 +701,8 @@ bool check_service_call(THD *thd, const char *func, bool result)
     return true;
   Result_sequence *results= running.results;
   if (da->is_set())
-    return refuse_result_outside_service(da, running.plugin_name);
+    return refuse_result_outside_service(da,
+                                         plugin_name(running.plugin)->str);
   if (results->stream())
     return invalid_result("a result started while a streamed result set "
                           "is open");
@@ -1004,7 +1008,7 @@ bool sql_extension_dispatch(THD *thd, Parser_state *parser_state)
     /* Replace the parse error with one that says what is wrong */
     clear_parse_error(thd);
     my_error(ER_SQL_EXTENSION_NESTED, MYF(0), plugin_name(plugin)->str,
-             running.plugin_name);
+             plugin_name(running.plugin)->str);
   }
   else if (claimed > length)
   {

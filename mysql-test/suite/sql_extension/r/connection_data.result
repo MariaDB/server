@@ -1,0 +1,189 @@
+#
+# MDEV-41962 SQL extension service: data a plugin keeps on the connection
+#
+INSTALL PLUGIN test_sql_extension SONAME 'test_sql_extension';
+# Nothing kept yet
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: none
+# Kept for the later statements of the connection
+TEST SQLEXT DATA SET first;
+affected rows: 0
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: first
+SELECT 1;
+1
+1
+affected rows: 1
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: first
+# Also for prepared statements
+PREPARE s FROM 'TEST SQLEXT DATA GET';
+affected rows: 0
+info: Statement prepared
+EXECUTE s;
+affected rows: 0
+info: first
+DEALLOCATE PREPARE s;
+affected rows: 0
+# Replacing it frees the old data
+TEST SQLEXT DATA SET second;
+affected rows: 0
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: second
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+1
+# Another connection has its own
+connect  con1,localhost,root,,;
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: none
+TEST SQLEXT DATA SET con1_data;
+affected rows: 0
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: con1_data
+connection default;
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: second
+# Freed when the connection ends
+disconnect con1;
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+2
+# Dropping it frees it
+TEST SQLEXT DATA DROP;
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+3
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: none
+# Dropping nothing is fine
+TEST SQLEXT DATA DROP;
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+3
+# Setting the data kept again frees nothing
+TEST SQLEXT DATA SET same;
+TEST SQLEXT DATA SAME;
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+3
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: same
+# Data kept without a free function: replacing the data frees the
+# earlier one, dropping it frees nothing
+TEST SQLEXT DATA NOFREE;
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+4
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: kept without a free function
+TEST SQLEXT DATA DROP;
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+4
+# Calls with no thd
+TEST SQLEXT DATA BADTHD GET;
+ERROR HY000: Invalid argument error: thd is not the connection of the execute() in progress in function sql_extension_get_connection_data.
+TEST SQLEXT DATA BADTHD SET;
+ERROR HY000: Invalid argument error: thd is not the connection of the execute() in progress in function sql_extension_set_connection_data.
+# Each plugin has its own: another plugin keeps data beside it, and
+# dropping the data set first leaves the other's
+INSTALL PLUGIN test_sql_extension_priority SONAME 'test_sql_extension';
+TEST SQLEXT DATA SET main_data;
+affected rows: 0
+TEST RECOGNIZE DATA SET priority_data;
+affected rows: 0
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: main_data
+TEST RECOGNIZE DATA GET;
+affected rows: 0
+info: priority_data
+TEST SQLEXT DATA DROP;
+affected rows: 0
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: none
+TEST RECOGNIZE DATA GET;
+affected rows: 0
+info: priority_data
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+5
+# Both are freed when the connection ends
+connect  con1,localhost,root,,;
+TEST SQLEXT DATA SET con1_main;
+TEST RECOGNIZE DATA SET con1_priority;
+disconnect con1;
+connection default;
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+7
+TEST RECOGNIZE DATA DROP;
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+8
+UNINSTALL PLUGIN test_sql_extension_priority;
+# COM_CHANGE_USER frees it, as it resets the session
+TEST SQLEXT DATA SET before_change_user;
+change_user root,,test;
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+9
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: none
+# So does COM_RESET_CONNECTION
+TEST SQLEXT DATA SET before_reset;
+SELECT variable_value FROM information_schema.global_status
+WHERE variable_name = 'TEST_SQL_EXTENSION_DATA_FREES';
+variable_value
+10
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: none
+# UNINSTALL while a connection keeps data: the plugin gets no more
+# statements, and its library stays loaded until the data is freed
+connect  con2,localhost,root,,;
+TEST SQLEXT DATA SET kept;
+connection default;
+UNINSTALL PLUGIN test_sql_extension;
+Warnings:
+Warning	1620	Plugin is busy and will be uninstalled on shutdown
+connection con2;
+TEST SQLEXT DATA GET;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'TEST SQLEXT DATA GET' at line 1
+# It cannot be installed again until then
+connection default;
+INSTALL PLUGIN test_sql_extension SONAME 'test_sql_extension';
+ERROR HY000: Plugin 'test_sql_extension' already installed
+# Freeing the data at disconnect releases the plugin, which is then
+# gone and can be installed again, with no data
+disconnect con2;
+connection default;
+INSTALL PLUGIN test_sql_extension SONAME 'test_sql_extension';
+TEST SQLEXT DATA GET;
+affected rows: 0
+info: none
+UNINSTALL PLUGIN test_sql_extension;

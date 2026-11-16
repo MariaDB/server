@@ -190,6 +190,20 @@
                                                  during the statement, and
                                                  raises the error the handle
                                                  got
+                                DATA SET <word>  keeps <word> on the
+                                                 connection; DATA GET sends
+                                                 an OK with it as the
+                                                 message ("none" if
+                                                 nothing is kept); DATA DROP
+                                                 drops it; DATA SAME sets
+                                                 the data kept again, DATA
+                                                 NOFREE keeps static data
+                                                 with no free function,
+                                                 DATA BADTHD GET|SET calls
+                                                 the service with no thd.
+                                                 Frees are counted in the
+                                                 status variable
+                                                 test_sql_extension_data_frees
   test_sql_extension_overlap  claims "TEST OVERLAP FREE" and "TEST SQLEXT
                               OVERLAP": refused while test_sql_extension
                               is installed, the free prefix too; counts its
@@ -226,16 +240,20 @@
                               whenever it is installed; also "TEST SQLEXT
                               PRIORITY" (owned by test_sql_extension's
                               prefix when that plugin is installed); sends
-                              OK with its name as the message
+                              OK with its name as the message, except for
+                              "TEST RECOGNIZE DATA ...", which is DATA as
+                              above, with data of its own
 */
 
 #include <my_global.h>
 #include <sql_plugin.h>                         // st_plugin_int
 #include <mysql/plugin_sql_extension.h>
 #include <mysqld_error.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <thread>
+#include <atomic>
 
 #ifndef STRING_WITH_LEN                         // used by DEBUG_SYNC()
 #define STRING_WITH_LEN(X) (X), ((size_t) (sizeof(X) - 1))
@@ -921,6 +939,85 @@ static int send_badset(MYSQL_THD thd, const char *p, const char *end)
   return 1;
 }
 
+/*
+  Atomic: connections free their data from their own threads. Shown as a
+  SHOW_INT status variable, which reads it as a plain int.
+*/
+static std::atomic<int> data_frees{0};
+static_assert(sizeof(data_frees) == sizeof(int) &&
+              std::atomic<int>::is_always_lock_free,
+              "data_frees is read as an int");
+
+static void data_free(void *data)
+{
+  data_frees.fetch_add(1, std::memory_order_relaxed);
+  free(data);
+}
+
+/* DATA SET <word> | GET | DROP: data kept on the connection */
+static int connection_data(MYSQL_THD thd, const char *p, const char *end)
+{
+  const char *word;
+  size_t len;
+  next_word(p, end, &word, &len);
+  if (word_is(word, len, "GET"))
+  {
+    const char *data=
+      static_cast<const char *>(sql_extension_get_connection_data(thd));
+    return sql_extension_send_ok(thd, 0, data ? data : "none");
+  }
+  if (word_is(word, len, "DROP"))
+    return sql_extension_set_connection_data(thd, NULL, data_free);
+  if (word_is(word, len, "SAME"))
+  {
+    /* The data kept, set again: nothing is freed */
+    void *data= sql_extension_get_connection_data(thd);
+    if (!data)
+    {
+      my_printf_error(ER_UNKNOWN_ERROR, "test_sql_extension: no data", 0);
+      return 1;
+    }
+    return sql_extension_set_connection_data(thd, data, data_free);
+  }
+  if (word_is(word, len, "NOFREE"))
+  {
+    /* Static data, kept without a free function */
+    static char nofree[]= "kept without a free function";
+    return sql_extension_set_connection_data(thd, nofree, NULL);
+  }
+  if (word_is(word, len, "BADTHD"))
+  {
+    next_word(word + len, end, &word, &len);
+    if (word_is(word, len, "GET"))
+      return sql_extension_get_connection_data(NULL) ? 0 : 1;
+    return sql_extension_set_connection_data(NULL, NULL, NULL);
+  }
+  if (word_is(word, len, "SET"))
+  {
+    const char *value;
+    size_t value_len;
+    next_word(word + len, end, &value, &value_len);
+    char *data= static_cast<char *>(malloc(value_len + 1));
+    if (!data)
+    {
+      my_printf_error(ER_UNKNOWN_ERROR, "test_sql_extension: out of memory",
+                      0);
+      return 1;
+    }
+    memcpy(data, value, value_len);
+    data[value_len]= 0;
+    if (sql_extension_set_connection_data(thd, data, data_free))
+    {
+      free(data);
+      return 1;
+    }
+    return 0;
+  }
+  my_printf_error(ER_UNKNOWN_ERROR, "test_sql_extension: DATA %.*s", 0,
+                  (int) len, word);
+  return 1;
+}
+
 static int execute_main(MYSQL_THD thd, const char *query, size_t length)
 {
   const char *end= query + length;
@@ -946,6 +1043,8 @@ static int execute_main(MYSQL_THD thd, const char *query, size_t length)
     return send_rows(thd);
   if (word_is(word, len, "TYPES"))
     return send_types(thd);
+  if (word_is(word, len, "DATA"))
+    return connection_data(thd, word + len, end);
   if (word_is(word, len, "BAD") || word_is(word, len, "BAD2"))
     return send_bad(thd, word + len, end, len == 4);
   if (word_is(word, len, "BADSET"))
@@ -1308,8 +1407,16 @@ static size_t recognize_priority(const char *query, size_t length)
   return starts_with(query, length, "TEST SQLEXT PRIORITY") ? length : 0;
 }
 
-static int execute_priority(MYSQL_THD thd, const char *, size_t)
+static int execute_priority(MYSQL_THD thd, const char *query, size_t length)
 {
+  /* TEST RECOGNIZE DATA ...: data of its own, beside test_sql_extension's */
+  const char *end= query + length;
+  const char *p= after_word(query, end, "RECOGNIZE");
+  const char *word;
+  size_t len;
+  next_word(p ? p : end, end, &word, &len);
+  if (word_is(word, len, "DATA"))
+    return connection_data(thd, word + len, end);
   return sql_extension_send_ok(thd, 0, "test_sql_extension_priority");
 }
 
@@ -1386,6 +1493,7 @@ static struct st_mysql_show_var main_status[]=
     SHOW_INT },
   { "test_sql_extension_bad_init_deinits", (char *) &bad_init_deinits,
     SHOW_INT },
+  { "test_sql_extension_data_frees", (char *) &data_frees, SHOW_INT },
   { NULL, NULL, SHOW_UNDEF }
 };
 
