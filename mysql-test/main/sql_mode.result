@@ -60,6 +60,9 @@ t1	CREATE TABLE `t1` (
   UNIQUE KEY `email` (`email`)
 ) ENGINE=MEMORY DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci ROW_FORMAT=DYNAMIC
 set @@sql_mode="no_field_options,mysql323,mysql40";
+Warnings:
+Warning	1287	'MYSQL323' is deprecated and will be removed in a future release
+Warning	1287	'MYSQL40' is deprecated and will be removed in a future release
 show variables like 'sql_mode';
 Variable_name	Value
 sql_mode	NO_FIELD_OPTIONS,MYSQL323,MYSQL40,HIGH_NOT_PRECEDENCE
@@ -100,6 +103,8 @@ t1	CREATE TABLE `t1` (
   `c` binary(10) DEFAULT NULL
 ) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 set @@sql_mode="mysql323";
+Warnings:
+Warning	1287	'MYSQL323' is deprecated and will be removed in a future release
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
@@ -108,6 +113,8 @@ t1	CREATE TABLE `t1` (
   `c` binary(10) DEFAULT NULL
 ) TYPE=MyISAM
 set @@sql_mode="mysql40";
+Warnings:
+Warning	1287	'MYSQL40' is deprecated and will be removed in a future release
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
