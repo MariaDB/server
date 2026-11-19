@@ -4076,6 +4076,7 @@ static const char *new_mode_all_names[]=
 {
   "FIX_INDEX_STATS_FOR_ALL_NULLS",
   "FIX_INDEX_LOOKUP_COST",
+  "FIX_RECORDS_IN_RANGE",
   "TEST_WARNING1",                       // Default from here, See NEW_MODE_MAX
   "TEST_WARNING2",
   0
@@ -4083,8 +4084,8 @@ static const char *new_mode_all_names[]=
 
 static int new_mode_hidden_names[] =
 {
-  2,  // TEST_WARNING1
-  3,  // TEST_WARNING2
+  3,  // TEST_WARNING1
+  4,  // TEST_WARNING2
   -1  // End of list
 };
 
