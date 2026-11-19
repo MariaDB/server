@@ -9499,7 +9499,8 @@ String *Item_cache_wrapper::val_str(String* str)
   cache();
   if ((null_value= expr_value->null_value))
     DBUG_RETURN(NULL);
-  DBUG_RETURN(expr_value->val_str(str));
+  /* val_str() of a temporal cache returns NULL on out of memory. */
+  DBUG_RETURN(check_str(expr_value->val_str(str)));
 }
 
 
