@@ -794,6 +794,26 @@ bool partition_info::has_unique_name(partition_element *element)
 
 
 /**
+  Check that the table can get new_parts more history partitions: it will
+  have num_parts + new_parts partitions, times the subpartitions of each,
+  which must not exceed MAX_PARTITIONS.
+
+  @retval false  The partitions fit.
+  @retval true   They do not; the error is reported.
+*/
+bool partition_info::vers_too_many_parts(uint new_parts)
+{
+  const uint subparts= is_sub_partitioned() ? num_subparts : 1;
+  if ((num_parts + new_parts) * subparts <= MAX_PARTITIONS)
+    return false;
+  my_error(ER_TOO_MANY_PARTITIONS_ERROR, MYF(ME_WARNING));
+  my_error(ER_VERS_HIST_PART_FAILED, MYF(0),
+           table->s->db.str, table->s->table_name.str);
+  return true;
+}
+
+
+/**
   @brief Switch history partition according limit or interval
 
   @note
@@ -827,7 +847,11 @@ bool partition_info::vers_set_hist_part(THD *thd, uint *create_count)
       if (next == vers_info->now_part)
       {
         if (auto_hist)
+        {
+          if (vers_too_many_parts(1))
+            return true;
           *create_count= 1;
+        }
       }
       else
         vers_info->hist_part= next;
@@ -874,13 +898,8 @@ bool partition_info::vers_set_hist_part(THD *thd, uint *create_count)
             return true;
           h= pack_time(&h0);
           ++*create_count;
-          if (*create_count == MAX_PARTITIONS - 2)
-          {
-            my_error(ER_TOO_MANY_PARTITIONS_ERROR, MYF(ME_WARNING));
-            my_error(ER_VERS_HIST_PART_FAILED, MYF(0),
-                     table->s->db.str, table->s->table_name.str);
+          if (vers_too_many_parts(*create_count))
             return true;
-          }
         }
       }
       else
