@@ -1967,3 +1967,247 @@ Warning	1292	Truncated incorrect DECIMAL value: '0x'
 SET SESSION debug_dbug="-d,Predicant_to_list_comparator";
 SET SESSION debug_dbug="-d,Item_func_in";
 SET SESSION debug_dbug="-d,cmp_item";
+#
+# MDEV-41643 Temporal to_string() returns a String with unset length
+#            when allocation fails
+#
+# NULL from to_string() does not stick to the next execution
+set @save_dbug= @@debug_dbug;
+prepare s1 from "select trim(time'10:00:00') as t";
+prepare s2 from "select trim(date'2000-01-01') as d";
+prepare s3 from "select trim(timestamp'2000-01-01 10:00:00') as dt";
+set debug_dbug= '+d,temporal_to_string_oom';
+execute s1;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s2;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s3;
+ERROR HY000: Out of memory (Needed 32 bytes)
+set debug_dbug= @save_dbug;
+execute s1;
+t
+10:00:00
+execute s2;
+d
+2000-01-01
+execute s3;
+dt
+2000-01-01 10:00:00
+deallocate prepare s1;
+deallocate prepare s2;
+deallocate prepare s3;
+# NULL from val_str() of a subquery, a cache or a function is not
+# taken for a value
+create table t1 (t time, d date, dt datetime, ts timestamp);
+insert into t1 values
+('10:00:00', '2000-01-01', '2000-01-01 10:00:00', '2000-01-01 10:00:00'),
+('11:00:00', '2000-01-02', '2000-01-02 11:00:00', '2000-01-02 11:00:00');
+prepare s4 from "select left((select t from t1 order by t limit 1), 2) as l";
+prepare s5 from "select left((select d from t1 order by t limit 1), 4) as l";
+prepare s6 from "select left((select dt from t1 order by t limit 1), 4) as l";
+prepare s7 from "select left((select ts from t1 order by t limit 1), 4) as l";
+prepare s8 from "select left(greatest(time'10:00:00', time'09:00:00'), 2) as l";
+prepare s9 from "select left(addtime(time'10:00:00', '01:00:00'), 2) as l";
+prepare s10 from
+"select left(cast(time'10:00:00' as interval day_second(0)), 2) as l";
+set debug_dbug= '+d,temporal_to_string_oom';
+execute s4;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s5;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s6;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s7;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s8;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s9;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s10;
+ERROR HY000: Out of memory (Needed 32 bytes)
+set debug_dbug= @save_dbug;
+execute s4;
+l
+10
+execute s5;
+l
+2000
+execute s6;
+l
+2000
+execute s7;
+l
+2000
+execute s8;
+l
+10
+execute s9;
+l
+11
+execute s10;
+l
+10
+deallocate prepare s4;
+deallocate prepare s5;
+deallocate prepare s6;
+deallocate prepare s7;
+deallocate prepare s8;
+deallocate prepare s9;
+deallocate prepare s10;
+# NULL from val_str() does not stick for the other accessors
+prepare s5 from "select t + 0 as n, concat(t) as c
+                 from (select time'10:00:00' as t from t1) dt";
+prepare s6 from "select t + 0 >= 0 as n, left(t, 2) is null as c
+                 from (select curtime() as t from t1) dt";
+prepare s7 from "select t + 0 >= 0 as n, left(t, 2) is null as c
+                 from (select curdate() as t from t1) dt";
+prepare s8 from "select t + 0 >= 0 as n, left(t, 2) is null as c
+                 from (select now() as t from t1) dt";
+prepare s9 from "select t + 0 >= 0 as n, left(t, 2) is null as c
+                 from (select sysdate() as t from t1) dt";
+set debug_dbug= '+d,temporal_to_string_oom';
+execute s5;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s6;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s7;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s8;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s9;
+ERROR HY000: Out of memory (Needed 32 bytes)
+set debug_dbug= @save_dbug;
+execute s5;
+n	c
+100000	10:00:00
+100000	10:00:00
+execute s6;
+n	c
+1	0
+1	0
+execute s7;
+n	c
+1	0
+1	0
+execute s8;
+n	c
+1	0
+1	0
+execute s9;
+n	c
+1	0
+1	0
+deallocate prepare s5;
+deallocate prepare s6;
+deallocate prepare s7;
+deallocate prepare s8;
+deallocate prepare s9;
+# NULL from to_string() through the other val_str() paths
+prepare s11 from "select left(addtime('10:00:00', '01:00:00'), 2) as l";
+prepare s12 from "select left(date_add(d, interval 1 day), 4) as l
+                  from t1 order by t limit 1";
+prepare s13 from "select left(date_add(dt, interval 1 hour), 4) as l
+                  from t1 order by t limit 1";
+prepare s14 from "select left(greatest(d, d), 4) as l
+                  from t1 order by t limit 1";
+prepare s15 from "select left(greatest(dt, dt), 4) as l
+                  from t1 order by t limit 1";
+prepare s16 from "select left(greatest(ts, ts), 4) as l
+                  from t1 order by t limit 1";
+create table t2 (d date, ts timestamp, key(d));
+insert into t2 select d, ts from t1;
+prepare s17 from "select coalesce(ts) as c, count(*) as n from t2 force index(d)
+                  group by d having left(c, 4) is null";
+prepare s18 from "select left((select b.ts from t2 b where b.d = a.d), 4) as l
+                  from t2 a order by a.d limit 1";
+set debug_dbug= '+d,temporal_to_string_oom';
+execute s11;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s12;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s13;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s14;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s15;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s16;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s17;
+ERROR HY000: Out of memory (Needed 32 bytes)
+execute s18;
+ERROR HY000: Out of memory (Needed 32 bytes)
+set debug_dbug= @save_dbug;
+execute s11;
+l
+11
+execute s12;
+l
+2000
+execute s13;
+l
+2000
+execute s14;
+l
+2000
+execute s15;
+l
+2000
+execute s16;
+l
+2000
+execute s17;
+c	n
+execute s18;
+l
+2000
+deallocate prepare s11;
+deallocate prepare s12;
+deallocate prepare s13;
+deallocate prepare s14;
+deallocate prepare s15;
+deallocate prepare s16;
+deallocate prepare s17;
+deallocate prepare s18;
+drop table t1, t2;
+# NULL from to_string() is the value of the failing expression
+set @a= 'x', @b= 'x', @c= 'x', @d= 'x', @e= 'x';
+set debug_dbug= '+d,temporal_to_string_oom';
+select @a:= concat(time'10:00:00') as a;
+ERROR HY000: Out of memory (Needed 32 bytes)
+select @b:= concat(date'2000-01-01') as b;
+ERROR HY000: Out of memory (Needed 32 bytes)
+select @c:= concat(timestamp'2000-01-01 10:00:00') as c;
+ERROR HY000: Out of memory (Needed 32 bytes)
+select @d:= concat(addtime('10:00:00', '01:00:00')) as d;
+ERROR HY000: Out of memory (Needed 32 bytes)
+select @e:= concat(cast(time'10:00:00' as interval day_second(0))) as e;
+ERROR HY000: Out of memory (Needed 32 bytes)
+set debug_dbug= @save_dbug;
+select @a is null as a, @b is null as b, @c is null as c, @d is null as d,
+@e is null as e;
+a	b	c	d	e
+1	1	1	1	1
+# The JSON histogram formats collected_at without to_string(), so it
+# is complete under the out-of-memory hook
+create table t1 (a int);
+insert into t1 values (1), (2);
+set @save_histogram_type= @@histogram_type;
+set histogram_type= json_hb;
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+set debug_dbug= '+d,temporal_to_string_oom';
+analyze table t1 persistent for all;
+Table	Op	Msg_type	Msg_text
+test.t1	analyze	status	Engine-independent statistics collected
+test.t1	analyze	status	OK
+set debug_dbug= @save_dbug;
+set timestamp= default;
+set histogram_type= @save_histogram_type;
+select json_value(histogram, '$.collected_at') as collected_at,
+json_exists(histogram, '$.histogram_hb') as hb
+from mysql.column_stats
+where db_name= 'test' and table_name= 't1' and column_name= 'a';
+collected_at	hb
+2000-01-01 00:00:00	1
+drop table t1;
+# End of 10.11 tests

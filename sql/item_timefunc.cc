@@ -2161,6 +2161,8 @@ bool Item_func_from_days::get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzz
 bool Item_func_current_timestamp::val_native(THD *thd, Native *to)
 {
   Timestamp ts(Timeval(thd->query_start(), thd->query_start_sec_part()));
+  /* Reset null_value that check_str() may have set. */
+  null_value= false;
   /*
     to_native() can fail in case of EOM. Don't set null_value on EOM,
     because CURRENT_TIMESTAMP is NOT NULL. The statement will fail anyway.
@@ -2208,7 +2210,8 @@ bool Item_func_curdate::get_date(THD *thd, MYSQL_TIME *res,
     ltime.time_type= MYSQL_TIMESTAMP_DATE;
   }
   *res=ltime;
-  return 0;
+  /* Reset null_value that check_str() may have set. */
+  return (null_value= false);
 }
 
 
@@ -2229,7 +2232,8 @@ bool Item_func_curtime::get_date(THD *thd, MYSQL_TIME *res,
     store_now_in_TIME(thd, &ltime);
   }
   *res= ltime;
-  return 0;
+  /* Reset null_value that check_str() may have set. */
+  return (null_value= false);
 }
 
 void Item_func_curtime::print(String *str, enum_query_type query_type)
@@ -2337,7 +2341,8 @@ bool Item_func_now::get_date(THD *thd, MYSQL_TIME *res,
     store_now_in_TIME(thd, &ltime);
   }
   *res= ltime;
-  return 0;
+  /* Reset null_value that check_str() may have set. */
+  return (null_value= false);
 }
 
 
@@ -2349,8 +2354,10 @@ bool Item_func_sysdate_local::val_native(THD *thd, Native *to)
 {
   my_hrtime_t now= my_hrtime();
   Timestamp ts(hrtime_to_my_time(now), hrtime_sec_part(now));
+  /* Reset null_value that check_str() may have set. */
+  null_value= false;
   /*
-    to_native() can fail on EOM. Don't set null_value here,
+    to_native() can fail on EOM. Don't set null_value on EOM,
     because SYSDATE is NOT NULL. The statement will fail anyway.
   */
   return ts.trunc(decimals).to_native(to, decimals);
