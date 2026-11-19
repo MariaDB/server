@@ -809,12 +809,31 @@ bool partition_info::has_unique_name(partition_element *element)
 */
 bool partition_info::vers_too_many_parts(uint new_parts)
 {
-  const uint subparts= is_sub_partitioned() ? num_subparts : 1;
-  if ((num_parts + new_parts) * subparts <= MAX_PARTITIONS)
+  return vers_too_many_total_parts(ulonglong(num_parts) + new_parts,
+                                   num_subparts, table->s);
+}
+
+
+/**
+  Check that a table can have parts partitions in total: times the
+  subpartitions of each, they must not exceed MAX_PARTITIONS.
+
+  @param parts     Total number of partitions
+  @param subparts  Number of subpartitions of each; 0 (not subpartitioned,
+                   or not known yet) counts as 1
+  @param s         Table share, to name the table in the error
+
+  @retval false  The partitions fit.
+  @retval true   They do not; the error is reported.
+*/
+bool partition_info::vers_too_many_total_parts(ulonglong parts,
+                                               uint subparts,
+                                               const TABLE_SHARE *s)
+{
+  if (parts * MY_MAX(subparts, 1) <= MAX_PARTITIONS)
     return false;
   my_error(ER_TOO_MANY_PARTITIONS_ERROR, MYF(ME_WARNING));
-  my_error(ER_VERS_HIST_PART_FAILED, MYF(0),
-           table->s->db.str, table->s->table_name.str);
+  my_error(ER_VERS_HIST_PART_FAILED, MYF(0), s->db.str, s->table_name.str);
   return true;
 }
 
@@ -889,24 +908,13 @@ bool partition_info::vers_set_hist_part(THD *thd, uint *create_count)
     {
       if (auto_hist)
       {
-        *create_count= 0;
         const my_time_t hist_end= (my_time_t) vers_info->hist_part->range_value;
         DBUG_ASSERT(thd->query_start() >= hist_end);
-        MYSQL_TIME h0, q0;
-        my_tz_OFFSET0->gmt_sec_to_TIME(&h0, hist_end);
-        my_tz_OFFSET0->gmt_sec_to_TIME(&q0, thd->query_start());
-        longlong q= pack_time(&q0);
-        longlong h= pack_time(&h0);
-        while (h <= q)
-        {
-          if (date_add_interval(thd, &h0, vers_info->interval.type,
-                                vers_info->interval.step))
-            return true;
-          h= pack_time(&h0);
-          ++*create_count;
-          if (vers_too_many_parts(*create_count))
-            return true;
-        }
+        /* The new partitions are added to the existing ones */
+        return vers_calc_hist_parts(thd, hist_end, thd->query_start(),
+                                    vers_info->interval,
+                                    num_subparts, num_parts,
+                                    create_count, table->s);
       }
       else
       {

@@ -453,6 +453,8 @@ public:
   bool vers_set_hist_part(THD* thd, uint *create_count);
   bool range_interval_set_count(THD* thd, uint *create_count);
   bool vers_too_many_parts(uint new_parts);
+  static bool vers_too_many_total_parts(ulonglong parts, uint subparts,
+                                        const TABLE_SHARE *s);
   bool vers_require_hist_part(THD *thd) const
   {
     return part_type == VERSIONING_PARTITION &&
@@ -486,6 +488,10 @@ uint32 get_next_partition_id_range(struct st_partition_iter* part_iter);
 bool check_partition_dirs(partition_info *part_info);
 bool vers_create_partitions(THD* thd, TABLE_LIST* tl, uint num_parts);
 bool range_interval_create_partitions(THD* thd, TABLE_LIST* tl, uint num_parts);
+bool vers_calc_hist_parts(THD *thd, my_time_t start, my_time_t end,
+                          const Vers_part_info::interval_t &interval,
+                          uint num_subparts, uint other_parts,
+                          uint *hist_parts, const TABLE_SHARE *s);
 
 /* Initialize the iterator to return a single partition with given part_id */
 
