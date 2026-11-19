@@ -1952,6 +1952,12 @@ my_decimal *Item_func_time_to_sec::decimal_op(my_decimal* buf)
 }
 
 
+/*
+  Multiply an interval part and cap the result at UINT_MAX32, so that a
+  huge value stays above every limit checked later (date_add_interval(),
+  EVEX_MAX_INTERVAL_VALUE) and is not cut to a small one. Multiplier 1
+  only caps.
+*/
 static inline
 uint32 adjust_interval_field_uint32(ulonglong value, int32 multiplier)
 {
@@ -2032,22 +2038,22 @@ bool get_interval_value(THD *thd, Item *args,
 
   switch (int_type) {
   case INTERVAL_YEAR:
-    interval->year= (ulong) value;
+    interval->year= adjust_interval_field_uint32(value, 1);
     break;
   case INTERVAL_QUARTER:
     interval->month= adjust_interval_field_uint32(value, 3);
     break;
   case INTERVAL_MONTH:
-    interval->month= (ulong) value;
+    interval->month= adjust_interval_field_uint32(value, 1);
     break;
   case INTERVAL_WEEK:
     interval->day= adjust_interval_field_uint32(value, 7);
     break;
   case INTERVAL_DAY:
-    interval->day= (ulong) value;
+    interval->day= adjust_interval_field_uint32(value, 1);
     break;
   case INTERVAL_HOUR:
-    interval->hour= (ulong) value;
+    interval->hour= adjust_interval_field_uint32(value, 1);
     break;
   case INTERVAL_MICROSECOND:
     interval->second_part=value;
@@ -2061,20 +2067,20 @@ bool get_interval_value(THD *thd, Item *args,
   case INTERVAL_YEAR_MONTH:			// Allow YEAR-MONTH YYYYYMM
     if (get_interval_info(str,length,cs,2,array,0))
       return (1);
-    interval->year=  (ulong) array[0];
-    interval->month= (ulong) array[1];
+    interval->year=  adjust_interval_field_uint32(array[0], 1);
+    interval->month= adjust_interval_field_uint32(array[1], 1);
     break;
   case INTERVAL_DAY_HOUR:
     if (get_interval_info(str,length,cs,2,array,0))
       return (1);
-    interval->day=  (ulong) array[0];
-    interval->hour= (ulong) array[1];
+    interval->day=  adjust_interval_field_uint32(array[0], 1);
+    interval->hour= adjust_interval_field_uint32(array[1], 1);
     break;
   case INTERVAL_DAY_MICROSECOND:
     if (get_interval_info(str,length,cs,5,array,1))
       return (1);
-    interval->day=    (ulong) array[0];
-    interval->hour=   (ulong) array[1];
+    interval->day=    adjust_interval_field_uint32(array[0], 1);
+    interval->hour=   adjust_interval_field_uint32(array[1], 1);
     interval->minute= array[2];
     interval->second= array[3];
     interval->second_part= array[4];
@@ -2082,22 +2088,22 @@ bool get_interval_value(THD *thd, Item *args,
   case INTERVAL_DAY_MINUTE:
     if (get_interval_info(str,length,cs,3,array,0))
       return (1);
-    interval->day=    (ulong) array[0];
-    interval->hour=   (ulong) array[1];
+    interval->day=    adjust_interval_field_uint32(array[0], 1);
+    interval->hour=   adjust_interval_field_uint32(array[1], 1);
     interval->minute= array[2];
     break;
   case INTERVAL_DAY_SECOND:
     if (get_interval_info(str,length,cs,4,array,0))
       return (1);
-    interval->day=    (ulong) array[0];
-    interval->hour=   (ulong) array[1];
+    interval->day=    adjust_interval_field_uint32(array[0], 1);
+    interval->hour=   adjust_interval_field_uint32(array[1], 1);
     interval->minute= array[2];
     interval->second= array[3];
     break;
   case INTERVAL_HOUR_MICROSECOND:
     if (get_interval_info(str,length,cs,4,array,1))
       return (1);
-    interval->hour=   (ulong) array[0];
+    interval->hour=   adjust_interval_field_uint32(array[0], 1);
     interval->minute= array[1];
     interval->second= array[2];
     interval->second_part= array[3];
@@ -2105,13 +2111,13 @@ bool get_interval_value(THD *thd, Item *args,
   case INTERVAL_HOUR_MINUTE:
     if (get_interval_info(str,length,cs,2,array,0))
       return (1);
-    interval->hour=   (ulong) array[0];
+    interval->hour=   adjust_interval_field_uint32(array[0], 1);
     interval->minute= array[1];
     break;
   case INTERVAL_HOUR_SECOND:
     if (get_interval_info(str,length,cs,3,array,0))
       return (1);
-    interval->hour=   (ulong) array[0];
+    interval->hour=   adjust_interval_field_uint32(array[0], 1);
     interval->minute= array[1];
     interval->second= array[2];
     break;
