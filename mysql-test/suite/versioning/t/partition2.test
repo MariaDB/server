@@ -1047,6 +1047,62 @@ where table_name='t1';
 set timestamp= default;
 drop table t1;
 
+--echo #
+--echo # MDEV-42177 Historical row with row_end = 2038-01-19 03:14:07.999999 is
+--echo #            stored in the CURRENT partition of a SYSTEM_TIME
+--echo #            partitioned table
+--echo #
+set timestamp=unix_timestamp('2037-06-01 00:00:00');
+create table t1 (a int) engine=innodb with system versioning
+  partition by system_time interval 1 year starts '2037-01-01 00:00:00'
+  (partition p0 history, partition p1 history, partition pn current);
+set timestamp=unix_timestamp('2037-06-01 00:00:00');
+insert into t1 values (1);
+set timestamp=2147483647.999999;
+delete from t1;
+--echo # BUG if the row is in pn
+select partition_name, table_rows from information_schema.partitions where table_name='t1';
+select a, row_end from t1 for system_time all;
+--echo # row_start of a row inserted at that microsecond
+insert into t1 values (2);
+select a, row_start from t1;
+drop table t1;
+
+--echo # control: one microsecond earlier goes to p1
+create table t1 (a int) engine=innodb with system versioning
+  partition by system_time interval 1 year starts '2037-01-01 00:00:00'
+  (partition p0 history, partition p1 history, partition pn current);
+set timestamp=unix_timestamp('2037-06-01 00:00:00');
+insert into t1 values (1);
+set timestamp=2147483647.999998;
+delete from t1;
+select partition_name, table_rows from information_schema.partitions where table_name='t1';
+drop table t1;
+set timestamp= default;
+
+--echo # UPDATE at that microsecond: the history row ends where the new row
+--echo # starts
+create table t1 (a int) engine=innodb with system versioning;
+set timestamp=unix_timestamp('2037-06-01 00:00:00');
+insert into t1 values (1);
+set timestamp=2147483647.999999;
+update t1 set a= 2;
+select a, row_start, row_end from t1 for system_time all order by a;
+drop table t1;
+--echo # Foreign key cascades in InnoDB at that microsecond
+create table p (id int primary key) engine=innodb;
+create table c (pid int, foreign key (pid) references p (id)
+  on delete cascade on update cascade) engine=innodb with system versioning;
+set timestamp=unix_timestamp('2037-06-01 00:00:00');
+insert p values (1), (2);
+insert c values (1), (2);
+set timestamp=2147483647.999999;
+delete from p where id = 1;
+update p set id= 3 where id = 2;
+select pid, row_end from c for system_time all order by row_end, pid;
+drop table c, p;
+set timestamp= default;
+
 if ($have_debug)
 {
   --disable_query_log
@@ -1056,4 +1112,4 @@ if ($have_debug)
 
 --disable_prepare_warnings
 
---echo # End of 13.2 tests
+--echo # End of 13.3 tests

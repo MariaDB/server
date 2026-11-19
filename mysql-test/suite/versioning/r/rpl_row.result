@@ -171,6 +171,42 @@ connection slave;
 connection master;
 # End of 10.11 tests
 #
+# MDEV-42177 Historical row with row_end = 2038-01-19 03:14:07.999999 is
+#            stored in the CURRENT partition of a SYSTEM_TIME
+#            partitioned table
+#
+# Unversioned master, versioned slave: the replicated DELETE keeps the
+# generated blob of the old row, which depends on row_end and grows
+# for the history row
+connection master;
+set statement sql_log_bin=0 for
+create table t (id int primary key, a text) engine=innodb;
+connection slave;
+set statement sql_log_bin=0 for
+create table t (id int primary key, a text,
+rs timestamp(6) as row start invisible,
+re timestamp(6) as row end invisible,
+period for system_time (rs, re),
+v text as (concat(a, if(year(re) > 2100, '', repeat('x', 1000)))) virtual,
+key (v(20))) engine=innodb with system versioning;
+connection master;
+insert t (id, a) values (1, 'one'), (2, 'two');
+delete from t where id = 1;
+connection slave;
+check table t extended;
+Table	Op	Msg_type	Msg_text
+test.t	check	status	OK
+select id, a, length(v), re > now(6) as current
+from t for system_time all force index (v) order by id;
+id	a	length(v)	current
+1	one	1003	0
+2	two	3	1
+connection master;
+drop table t;
+connection slave;
+connection master;
+# End of 13.3 tests
+#
 # MDEV-25347 DML events for auto-partitioned tables are written into binary log twice
 #
 flush binary logs;

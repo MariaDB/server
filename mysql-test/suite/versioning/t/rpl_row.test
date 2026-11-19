@@ -166,4 +166,37 @@ drop table t;
 
 --echo # End of 10.11 tests
 
+--echo #
+--echo # MDEV-42177 Historical row with row_end = 2038-01-19 03:14:07.999999 is
+--echo #            stored in the CURRENT partition of a SYSTEM_TIME
+--echo #            partitioned table
+--echo #
+--echo # Unversioned master, versioned slave: the replicated DELETE keeps the
+--echo # generated blob of the old row, which depends on row_end and grows
+--echo # for the history row
+--connection master
+set statement sql_log_bin=0 for
+create table t (id int primary key, a text) engine=innodb;
+--connection slave
+set statement sql_log_bin=0 for
+create table t (id int primary key, a text,
+                rs timestamp(6) as row start invisible,
+                re timestamp(6) as row end invisible,
+                period for system_time (rs, re),
+                v text as (concat(a, if(year(re) > 2100, '', repeat('x', 1000)))) virtual,
+                key (v(20))) engine=innodb with system versioning;
+--connection master
+insert t (id, a) values (1, 'one'), (2, 'two');
+delete from t where id = 1;
+--sync_slave_with_master
+check table t extended;
+select id, a, length(v), re > now(6) as current
+from t for system_time all force index (v) order by id;
+--connection master
+drop table t;
+--sync_slave_with_master
+--connection master
+
+--echo # End of 13.3 tests
+
 --source rpl_common.inc

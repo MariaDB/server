@@ -4886,6 +4886,23 @@ public:
   inline my_time_t query_start() { return start_time; }
   inline ulong query_start_sec_part()
   { used|= QUERY_START_SEC_PART_USED; return start_time_sec_part; }
+  /**
+    Query start time for the system versioning row_start and row_end.
+
+    The pre-11.5 current-row marker (row_end at
+    TIMESTAMP_OLD_MAX_VALUE.999999) is still taken for a current row, so a
+    history row_end must not get this value. A statement at that exact
+    microsecond uses the one before it, for row_start too, so that the
+    history stays continuous.
+  */
+  my_timeval vers_query_start()
+  {
+    my_timeval tv= { query_start(), query_start_sec_part() };
+    if (tv.tv_sec == TIMESTAMP_OLD_MAX_VALUE &&
+        tv.tv_usec == TIME_MAX_SECOND_PART)
+      tv.tv_usec--;
+    return tv;
+  }
   MYSQL_TIME query_start_TIME();
   time_round_mode_t temporal_round_mode() const
   {

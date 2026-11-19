@@ -6203,7 +6203,7 @@ extern "C" bool thd_is_strict_mode(const MYSQL_THD thd)
 
 
 /**
-  Get query start time as SQL field data.
+  Get query start time as SQL field data for the system versioning fields.
   Needed by InnoDB.
   @param thd	Thread object
   @param buf	Buffer to hold start time data
@@ -6212,7 +6212,8 @@ void thd_get_query_start_data(THD *thd, char *buf)
 {
   Field_timestampf f((uchar *)buf, nullptr, 0, Field::NONE, &empty_clex_str,
                      nullptr, 6);
-  f.store_TIME(thd->query_start(), thd->query_start_sec_part());
+  const my_timeval tv= thd->vers_query_start();
+  f.store_TIME(tv.tv_sec, tv.tv_usec);
 }
 
 
