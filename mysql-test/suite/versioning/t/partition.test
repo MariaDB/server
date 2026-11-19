@@ -280,6 +280,11 @@ partition by system_time interval 6 day limit 98;
 create or replace table t1 (pk int) with system versioning
 partition by system_time interval 10 year partitions 4;
 
+--echo # MDEV-41644 An interval of 2^32 + 5 years is out of range, not 5 years
+--error ER_DATA_OUT_OF_RANGE
+create or replace table t1 (pk int) with system versioning
+partition by system_time interval 4294967301 year;
+
 --echo # INTERVAL and ALTER TABLE
 create or replace table t1 (i int) with system versioning
 partition by system_time interval 1 hour;

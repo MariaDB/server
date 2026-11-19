@@ -316,6 +316,10 @@ ERROR 42000: You have an error in your SQL syntax; check the manual that corresp
 create or replace table t1 (pk int) with system versioning
 partition by system_time interval 10 year partitions 4;
 ERROR 22003: TIMESTAMP value is out of range in 'INTERVAL'
+# MDEV-41644 An interval of 2^32 + 5 years is out of range, not 5 years
+create or replace table t1 (pk int) with system versioning
+partition by system_time interval 4294967301 year;
+ERROR 22003: TIMESTAMP value is out of range in 'INTERVAL'
 # INTERVAL and ALTER TABLE
 create or replace table t1 (i int) with system versioning
 partition by system_time interval 1 hour;
