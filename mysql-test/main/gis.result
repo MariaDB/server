@@ -5653,4 +5653,98 @@ NULL
 SELECT ST_GEOMFROMWKB (0x0104000000010000008201000000000000000000000000000000000000000000000000) as multipoint_bad_inner_bo;
 multipoint_bad_inner_bo
 NULL
+#
+# MDEV-42320 ST_PointN / ST_GeometryN / ST_InteriorRingN take N modulo 2^32
+#
+SET @ls= ST_GeomFromText('LINESTRING(0 0,2 2)');
+SET @poly= ST_GeomFromText('POLYGON((0 0,0 10,10 10,10 0,0 0),(4 4,4 6,6 6,6 4,4 4))');
+SET @gc= ST_GeomFromText('GEOMETRYCOLLECTION(POINT(0 0))');
+SET @mpt= ST_GeomFromText('MULTIPOINT(0 0,1 1)');
+SET @mls= ST_GeomFromText('MULTILINESTRING((0 0,1 1),(2 2,3 3))');
+SET @mpoly= ST_GeomFromText('MULTIPOLYGON(((0 0,0 1,1 1,0 0)))');
+# Valid indexes are not affected
+SELECT ST_AsText(ST_PointN(@ls, 1)) AS p1, ST_AsText(ST_PointN(@ls, 2)) AS p2,
+ST_AsText(ST_InteriorRingN(@poly, 1)) AS r1,
+ST_AsText(ST_GeometryN(@gc, 1)) AS g1,
+ST_AsText(ST_GeometryN(@mpt, 2)) AS mpt2,
+ST_AsText(ST_GeometryN(@mls, 2)) AS mls2,
+ST_AsText(ST_GeometryN(@mpoly, 1)) AS mpoly1;
+p1	p2	r1	g1	mpt2	mls2	mpoly1
+POINT(0 0)	POINT(2 2)	LINESTRING(4 4,4 6,6 6,6 4,4 4)	POINT(0 0)	POINT(1 1)	LINESTRING(2 2,3 3)	POLYGON((0 0,0 1,1 1,0 0))
+# Out of range indexes must return NULL
+SELECT ST_AsText(ST_PointN(@ls, 3)) AS p3,
+ST_AsText(ST_PointN(@ls, 0)) AS p0,
+ST_AsText(ST_PointN(@ls, 4294967296)) AS p2_32,
+ST_AsText(ST_PointN(@ls, 4294967297)) AS p2_32_1,
+ST_AsText(ST_PointN(@ls, 4294967298)) AS p2_32_2,
+ST_AsText(ST_PointN(@ls, -4294967295)) AS p_neg2_32_1,
+ST_AsText(ST_PointN(@ls, -1)) AS p_neg1;
+p3	p0	p2_32	p2_32_1	p2_32_2	p_neg2_32_1	p_neg1
+NULL	NULL	NULL	NULL	NULL	NULL	NULL
+SELECT ST_AsText(ST_PointN(@ls, 9223372036854775807)) AS p_max_signed,
+ST_AsText(ST_PointN(@ls, -9223372036854775807)) AS p_min_signed_plus1,
+ST_AsText(ST_PointN(@ls, -9223372036854775808)) AS p_min_signed,
+ST_AsText(ST_PointN(@ls, 18446744073709551615)) AS p_max_unsigned,
+ST_AsText(ST_PointN(@ls, 18446744069414584321)) AS p_max_unsigned_low1;
+p_max_signed	p_min_signed_plus1	p_min_signed	p_max_unsigned	p_max_unsigned_low1
+NULL	NULL	NULL	NULL	NULL
+SELECT ST_AsText(ST_PointN(@ls, CAST(-1 AS UNSIGNED))) AS p_unsigned_neg1;
+p_unsigned_neg1
+NULL
+Warnings:
+Note	1105	Cast to unsigned converted negative integer to it's positive complement
+SELECT ST_AsText(ST_InteriorRingN(@poly, 2)) AS r2,
+ST_AsText(ST_InteriorRingN(@poly, 4294967297)) AS r2_32_1;
+r2	r2_32_1
+NULL	NULL
+SELECT ST_AsText(ST_GeometryN(@gc, 2)) AS g2,
+ST_AsText(ST_GeometryN(@gc, 4294967297)) AS g2_32_1,
+ST_AsText(ST_GeometryN(@mpt, 4294967297)) AS mpt2_32_1,
+ST_AsText(ST_GeometryN(@mls, 4294967298)) AS mls2_32_2,
+ST_AsText(ST_GeometryN(@mpoly, 4294967297)) AS mpoly2_32_1;
+g2	g2_32_1	mpt2_32_1	mls2_32_2	mpoly2_32_1
+NULL	NULL	NULL	NULL	NULL
+# Legacy names use the same index checks
+SELECT ST_AsText(PointN(@ls, 1)) AS p1,
+ST_AsText(InteriorRingN(@poly, 1)) AS r1,
+ST_AsText(GeometryN(@gc, 1)) AS g1;
+p1	r1	g1
+POINT(0 0)	LINESTRING(4 4,4 6,6 6,6 4,4 4)	POINT(0 0)
+SELECT ST_AsText(PointN(@ls, 4294967297)) AS p_wrap,
+ST_AsText(InteriorRingN(@poly, 4294967297)) AS r_wrap,
+ST_AsText(GeometryN(@gc, 4294967297)) AS g_wrap,
+ST_AsText(PointN(@ls, -4294967295)) AS p_neg_wrap,
+ST_AsText(InteriorRingN(@poly, -4294967295)) AS r_neg_wrap,
+ST_AsText(GeometryN(@gc, -4294967295)) AS g_neg_wrap;
+p_wrap	r_wrap	g_wrap	p_neg_wrap	r_neg_wrap	g_neg_wrap
+NULL	NULL	NULL	NULL	NULL	NULL
+# Index from a column and a NULL index
+CREATE TABLE t1 (n BIGINT, u BIGINT UNSIGNED);
+INSERT INTO t1 VALUES
+(1, 2), (4294967297, 4294967298),
+(-4294967295, 18446744069414584321), (NULL, NULL),
+(0, 0), (4294967295, 4294967295), (4294967296, 4294967296),
+(-9223372036854775808, 9223372036854775808),
+(-9223372036854775807, 9223372036854775809),
+(9223372036854775807, 18446744073709551615);
+SELECT n, u,
+ST_AsText(ST_PointN(@ls, n)) AS pn,
+ST_AsText(ST_PointN(@ls, u)) AS pu,
+ST_AsText(ST_InteriorRingN(@poly, n)) AS rn,
+ST_AsText(ST_InteriorRingN(@poly, u)) AS ru,
+ST_AsText(ST_GeometryN(@mpt, n)) AS gn,
+ST_AsText(ST_GeometryN(@mpt, u)) AS gu
+FROM t1 ORDER BY n, u;
+n	u	pn	pu	rn	ru	gn	gu
+NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL
+-9223372036854775808	9223372036854775808	NULL	NULL	NULL	NULL	NULL	NULL
+-9223372036854775807	9223372036854775809	NULL	NULL	NULL	NULL	NULL	NULL
+-4294967295	18446744069414584321	NULL	NULL	NULL	NULL	NULL	NULL
+0	0	NULL	NULL	NULL	NULL	NULL	NULL
+1	2	POINT(0 0)	POINT(2 2)	LINESTRING(4 4,4 6,6 6,6 4,4 4)	NULL	POINT(0 0)	POINT(1 1)
+4294967295	4294967295	NULL	NULL	NULL	NULL	NULL	NULL
+4294967296	4294967296	NULL	NULL	NULL	NULL	NULL	NULL
+4294967297	4294967298	NULL	NULL	NULL	NULL	NULL	NULL
+9223372036854775807	18446744073709551615	NULL	NULL	NULL	NULL	NULL	NULL
+DROP TABLE t1;
 # End of 10.11 tests

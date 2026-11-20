@@ -844,13 +844,19 @@ String *Item_func_spatial_decomp_n::val_str(String *str)
   DBUG_ASSERT(fixed());
   String arg_val;
   String *swkb= args[0]->val_str(&arg_val);
-  long n= (long) args[1]->val_int();
+  Longlong_hybrid n= args[1]->to_longlong_hybrid();
   Geometry_buffer buffer;
   Geometry *geom= NULL;
   uint32 srid;
 
+  /*
+    point_n(), geometry_n() and interior_ring_n() take a uint32 index.
+    An index outside of that range cannot refer to an existing element,
+    so return NULL instead of letting it wrap around.
+  */
   if ((null_value=
        (args[0]->null_value || args[1]->null_value ||
+        n.neg() || n.abs() > UINT_MAX32 ||
 	!(geom= Geometry::construct(&buffer, swkb->ptr(), swkb->length())))))
     return 0;
 
@@ -863,17 +869,17 @@ String *Item_func_spatial_decomp_n::val_str(String *str)
   switch (decomp_func_n)
   {
     case SP_POINTN:
-      if (geom->point_n(n,str))
+      if (geom->point_n((uint32) n.value(), str))
         goto err;
       break;
 
     case SP_GEOMETRYN:
-      if (geom->geometry_n(n,str))
+      if (geom->geometry_n((uint32) n.value(), str))
         goto err;
       break;
 
     case SP_INTERIORRINGN:
-      if (geom->interior_ring_n(n,str))
+      if (geom->interior_ring_n((uint32) n.value(), str))
         goto err;
       break;
 
