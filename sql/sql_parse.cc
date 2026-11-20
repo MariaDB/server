@@ -2212,6 +2212,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command, THD *
       during execution of COM_REFRESH.
     */
     lex_start(thd);
+    /* REFRESH_MASTER has no TO clause here, like FLUSH MASTER */
+    thd->lex->next_binlog_file_number= 0;
     
     status_var_increment(thd->status_var.com_stat[SQLCOM_FLUSH]);
     ulonglong options= (ulonglong) (uchar) packet[0];
