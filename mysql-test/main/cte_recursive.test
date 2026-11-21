@@ -4251,4 +4251,73 @@ WITH RECURSIVE x AS (
     SELECT  1 > ( WITH cte AS ( SELECT 1 FROM x )  SELECT 1 FROM cte ) )
   SELECT 1 FROM x;
 
+--echo #
+--echo # MDEV-42347: Crash in handler::ha_delete_all_rows() for mutually
+--echo #             recursive CTEs
+--echo #
+
+create table folks(id int, name char(32), dob date, father int, mother int);
+insert into folks values
+  (1, 'Me', '2000-01-01', 2, 3),
+  (2, 'Dad', '1970-01-01', 4, 5),
+  (3, 'Mom', '1972-01-01', null, null),
+  (4, 'Grandpa', '1940-01-01', null, null),
+  (5, 'Grandma', '1941-01-01', null, null);
+
+--echo # Two selects of ancestor_couple_ids read coupled_ancestors
+with recursive
+ancestor_couple_ids (h_id, w_id) as
+(
+  select a.father, a.mother from coupled_ancestors a
+    where a.father is not null and a.mother is not null
+  union
+  select a.father, a.mother from coupled_ancestors a
+    where a.father is not null and a.mother is not null
+),
+coupled_ancestors (id, name, dob, father, mother) as
+(
+  select * from folks where name = 'Me'
+  union all
+  select p.* from folks p, ancestor_couple_ids fa where p.id = fa.h_id
+  union all
+  select p.* from folks p, ancestor_couple_ids ma where p.id = ma.w_id
+)
+select h.name, h.dob, w.name, w.dob
+  from ancestor_couple_ids c, coupled_ancestors h, coupled_ancestors w
+  where c.h_id = h.id and c.w_id = w.id;
+
+--echo # Only coupled_ancestors is used in the main query
+with recursive
+ancestor_couple_ids (h_id, w_id) as
+(
+  select a.father, a.mother from coupled_ancestors a
+    where a.father is not null and a.mother is not null
+),
+coupled_ancestors (id, name, dob, father, mother) as
+(
+  select * from folks where name = 'Me'
+  union all
+  select p.* from folks p, ancestor_couple_ids fa where p.id = fa.h_id
+  union all
+  select p.* from folks p, ancestor_couple_ids ma where p.id = ma.w_id
+)
+select * from coupled_ancestors;
+
+--echo # Two references to coupled_ancestors in one select
+with recursive
+ancestor_couple_ids (h_id, w_id) as
+(
+  select a.father, b.mother from coupled_ancestors a, coupled_ancestors b
+    where a.id = b.id and a.father is not null and b.mother is not null
+),
+coupled_ancestors (id, name, dob, father, mother) as
+(
+  select * from folks where name = 'Me'
+  union all
+  select p.* from folks p, ancestor_couple_ids fa where p.id = fa.h_id
+)
+select * from ancestor_couple_ids;
+
+drop table folks;
+
 --echo # End of 10.11 tests
