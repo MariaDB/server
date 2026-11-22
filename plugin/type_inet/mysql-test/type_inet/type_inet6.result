@@ -2430,3 +2430,39 @@ CAST(c1 AS INET6)
 ::1
 ::2
 DROP TABLE t1;
+#
+# MDEV-42360 Assertion `!tmp.is_null()' failed in cmp_item_fbt::cmp_not_null()
+# on DECODE_ORACLE comparing an INET6 value with a SET column
+#
+CREATE TABLE t1 (a INET6, s SET('x','y','z','::1'));
+INSERT INTO t1 VALUES
+('::1', 'x'), ('::1', '::1'), ('::1', ''),
+(NULL, 'x,z'), (NULL, ''), (NULL, NULL);
+SELECT a, s, DECODE_ORACLE(a, s, 'one', 'other') FROM t1;
+a	s	DECODE_ORACLE(a, s, 'one', 'other')
+::1	x	other
+::1	::1	one
+::1		other
+NULL	x,z	one
+NULL		one
+NULL	NULL	one
+Warnings:
+Warning	1292	Incorrect inet6 value: 'x'
+Warning	1292	Incorrect inet6 value: ''
+Warning	1292	Incorrect inet6 value: 'x,z'
+Warning	1292	Incorrect inet6 value: ''
+SELECT a, s, DECODE_ORACLE(a, s, 'one', CAST('::1' AS INET6),
+'later', 'other') AS decoded FROM t1;
+a	s	decoded
+::1	x	later
+::1	::1	one
+::1		later
+NULL	x,z	one
+NULL		one
+NULL	NULL	one
+Warnings:
+Warning	1292	Incorrect inet6 value: 'x'
+Warning	1292	Incorrect inet6 value: ''
+Warning	1292	Incorrect inet6 value: 'x,z'
+Warning	1292	Incorrect inet6 value: ''
+DROP TABLE t1;

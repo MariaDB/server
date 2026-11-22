@@ -1697,3 +1697,23 @@ INSERT INTO t1 VALUES ('00000000-0000-0000-0000-000000000000');
 SELECT * FROM t1 WHERE a IN ('','00000000-0000-0000-0000-000000000001');
 SELECT * FROM t1 WHERE a='';
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-42360 Assertion `!tmp.is_null()' failed in cmp_item_fbt::cmp_not_null()
+--echo # on DECODE_ORACLE comparing a UUID value with a SET column
+--echo #
+
+CREATE TABLE t1 (a UUID, s SET('x','y','z','00000000-0000-0000-0000-000000000001'));
+INSERT INTO t1 VALUES
+  ('00000000-0000-0000-0000-000000000001', 'x,z'),
+  ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000001'),
+  ('00000000-0000-0000-0000-000000000001', NULL),
+  ('00000000-0000-0000-0000-000000000001', ''),
+  (NULL, 'x,z'),
+  (NULL, ''),
+  (NULL, NULL);
+SELECT a, s, DECODE_ORACLE(a, s, 'one', 'other') FROM t1;
+SELECT a, s, DECODE_ORACLE(a, s, 'one',
+                         CAST('00000000-0000-0000-0000-000000000001' AS UUID),
+                         'later', 'other') AS decoded FROM t1;
+DROP TABLE t1;
