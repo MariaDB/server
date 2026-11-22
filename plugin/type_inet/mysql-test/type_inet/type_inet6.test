@@ -1765,5 +1765,26 @@ SELECT id, DECODE_ORACLE(s, i, 'same', 'diff') AS d FROM t1 ORDER BY id;
 DROP TABLE t1;
 
 --echo #
+--echo # MDEV-42360 Assertion `!tmp.is_null()' failed in cmp_item_fbt::cmp_not_null()
+--echo # on DECODE_ORACLE comparing an INET6 value with a SET column
+--echo #
+
+CREATE TABLE t1 (a INET6, s SET('x','y','z','::1'));
+INSERT INTO t1 VALUES
+  ('::1', 'x'), ('::1', '::1'), ('::1', ''),
+  (NULL, 'x,z'), (NULL, ''), (NULL, NULL);
+SELECT a, s, DECODE_ORACLE(a, s, 'one', 'other') FROM t1;
+SELECT a, s, DECODE_ORACLE(a, s, 'one', CAST('::1' AS INET6),
+                         'later', 'other') AS decoded FROM t1;
+DROP TABLE t1;
+
+--echo # Not only SET: any item whose val_str() returns the buffer it was
+--echo # given, such as LOWER() or CONCAT(), is checked too
+--echo # (literal_x is a control: a literal was already checked)
+SELECT DECODE_ORACLE(CAST('::' AS INET6), LOWER('X'), 'match', 'other') AS lower_x,
+       DECODE_ORACLE(CAST('::' AS INET6), CONCAT('x','y'), 'match', 'other') AS concat_xy,
+       DECODE_ORACLE(CAST('::' AS INET6), 'x', 'match', 'other') AS literal_x;
+
+--echo #
 --echo # End of 10.11 tests
 --echo #
