@@ -1604,3 +1604,67 @@ DROP TABLE t2;
 DROP TABLE t1;
 SET note_verbosity=DEFAULT;
 # End of 10.6 tests
+#
+# MDEV-42359 DECODE_ORACLE with two TIMESTAMP arguments hits
+# Assertion `0' in cmp_item_timestamp::cmp_not_null()
+#
+SET time_zone='+00:00';
+CREATE TABLE t1 (a TIMESTAMP(6) NULL, b TIMESTAMP(3) NULL);
+INSERT INTO t1 VALUES
+('2020-02-29 12:34:56', '2021-01-01 00:00:00'),
+('2020-02-29 12:34:56', '2020-02-29 12:34:56'),
+('2020-02-29 12:34:56.1', '2020-02-29 12:34:56.2'),
+('2020-02-29 12:34:56.123001', '2020-02-29 12:34:56.123'),
+('2020-02-29 12:34:56.123', '2020-02-29 12:34:56.123'),
+('2020-02-29 12:34:56', NULL),
+(NULL, '2020-02-29 12:34:56'),
+('0000-00-00 00:00:00', '0000-00-00 00:00:00'),
+('0000-00-00 00:00:00', '2020-02-29 12:34:56'),
+('2020-02-29 12:34:56', '0000-00-00 00:00:00'),
+(NULL, NULL);
+SELECT a, b, CASE a WHEN b THEN 'same' ELSE 'diff' END AS c,
+DECODE_ORACLE(a, b, 'same', 'diff') AS d,
+DECODE_ORACLE(a, b, 'same', NULL, 'null', 'diff') AS d_null,
+DECODE_ORACLE(a, b, 'first', a, 'second', 'diff') AS d_later
+FROM t1;
+a	b	c	d	d_null	d_later
+2020-02-29 12:34:56.000000	2021-01-01 00:00:00.000	diff	diff	diff	second
+2020-02-29 12:34:56.000000	2020-02-29 12:34:56.000	same	same	same	first
+2020-02-29 12:34:56.100000	2020-02-29 12:34:56.200	diff	diff	diff	second
+2020-02-29 12:34:56.123001	2020-02-29 12:34:56.123	diff	diff	diff	second
+2020-02-29 12:34:56.123000	2020-02-29 12:34:56.123	same	same	same	first
+2020-02-29 12:34:56.000000	NULL	diff	diff	diff	second
+NULL	2020-02-29 12:34:56.000	diff	diff	null	second
+0000-00-00 00:00:00.000000	0000-00-00 00:00:00.000	same	same	same	first
+0000-00-00 00:00:00.000000	2020-02-29 12:34:56.000	diff	diff	diff	second
+2020-02-29 12:34:56.000000	0000-00-00 00:00:00.000	diff	diff	diff	second
+NULL	NULL	diff	same	same	first
+SELECT DECODE_ORACLE(NOW(), NOW(), 'same', 'diff');
+DECODE_ORACLE(NOW(), NOW(), 'same', 'diff')
+same
+SET sql_mode=ORACLE;
+SELECT a, b, DECODE(a, b, 'same', 'diff') FROM t1;
+a	b	DECODE(a, b, 'same', 'diff')
+2020-02-29 12:34:56.000000	2021-01-01 00:00:00.000	diff
+2020-02-29 12:34:56.000000	2020-02-29 12:34:56.000	same
+2020-02-29 12:34:56.100000	2020-02-29 12:34:56.200	diff
+2020-02-29 12:34:56.123001	2020-02-29 12:34:56.123	diff
+2020-02-29 12:34:56.123000	2020-02-29 12:34:56.123	same
+2020-02-29 12:34:56.000000	NULL	diff
+NULL	2020-02-29 12:34:56.000	diff
+0000-00-00 00:00:00.000000	0000-00-00 00:00:00.000	same
+0000-00-00 00:00:00.000000	2020-02-29 12:34:56.000	diff
+2020-02-29 12:34:56.000000	0000-00-00 00:00:00.000	diff
+NULL	NULL	same
+SET sql_mode=DEFAULT;
+DROP TABLE t1;
+# Two different instants with the same local time (end of DST in MET)
+CREATE TABLE t1 (a TIMESTAMP, b TIMESTAMP);
+INSERT INTO t1 VALUES (FROM_UNIXTIME(1067128200), FROM_UNIXTIME(1067131800));
+SET time_zone='MET';
+SELECT a, b, a = b, DECODE_ORACLE(a, b, 'same', 'diff') FROM t1;
+a	b	a = b	DECODE_ORACLE(a, b, 'same', 'diff')
+2003-10-26 02:30:00	2003-10-26 02:30:00	0	diff
+DROP TABLE t1;
+SET time_zone=DEFAULT;
+# End of 10.11 tests
