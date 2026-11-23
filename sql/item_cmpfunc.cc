@@ -4369,6 +4369,22 @@ int cmp_item_timestamp::cmp(Item *arg)
 }
 
 
+/*
+  A Value cannot hold a TIMESTAMP (see cmp_not_null() above),
+  so compare the native values, like cmp() does.
+*/
+int cmp_item_timestamp::cmp_nulls_equal(THD *thd, const Type_handler *h,
+                                        Item *predicant, Item *arg)
+{
+  Timestamp_or_zero_datetime_native_null tmp(thd, arg, true);
+  if (m_null_value && tmp.is_null())
+    return FALSE; // Two nulls are equal
+  if (m_null_value || tmp.is_null())
+    return UNKNOWN;
+  return type_handler_timestamp2.cmp_native(m_native, tmp) != 0;
+}
+
+
 int cmp_item_timestamp::compare(const cmp_item *arg) const
 {
   auto tmp= static_cast<const cmp_item_timestamp *>(arg);

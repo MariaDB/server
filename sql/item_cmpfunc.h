@@ -1770,6 +1770,25 @@ public:
   */
   virtual int cmp(Item *item)= 0;
   virtual int cmp_not_null(const Value *value)= 0;
+  /**
+     Same as cmp(), but two NULLs are equal, e.g. as in DECODE_ORACLE().
+     @param h         the data type handler of the comparison
+     @param predicant the item whose value was stored by store_value()
+     @param arg       the item to compare to
+     @returns result (TRUE, FALSE or UNKNOWN) of
+     "stored argument's value <> arg's value"
+  */
+  virtual int cmp_nulls_equal(THD *thd, const Type_handler *h,
+                              Item *predicant, Item *arg)
+  {
+    ValueBuffer<MAX_FIELD_WIDTH> val;
+    h->Item_save_in_value(thd, arg, &val);
+    if (predicant->null_value && val.is_null())
+      return FALSE; // Two nulls are equal
+    if (predicant->null_value || val.is_null())
+      return UNKNOWN;
+    return cmp_not_null(&val);
+  }
   // for optimized IN with row
   virtual int compare(const cmp_item *item) const= 0;
   virtual cmp_item *make_same(THD *thd)= 0;
@@ -1946,6 +1965,8 @@ public:
   void store_value(Item *item) override;
   int cmp_not_null(const Value *val) override;
   int cmp(Item *arg) override;
+  int cmp_nulls_equal(THD *thd, const Type_handler *h,
+                      Item *predicant, Item *arg) override;
   int compare(const cmp_item *ci) const override;
   cmp_item *make_same(THD *thd) override;
 };
@@ -2190,15 +2211,10 @@ class Predicant_to_list_comparator
     DBUG_ASSERT(in_item);
     Item *predicant= args->arguments()[m_predicant_index];
     Item *arg= args->arguments()[m_comparators[i].m_arg_index];
-    ValueBuffer<MAX_FIELD_WIDTH> val;
     if (m_comparators[i].m_handler_index == i)
       in_item->store_value(predicant);
-    m_comparators[i].m_handler->Item_save_in_value(thd, arg, &val);
-    if (predicant->null_value && val.is_null())
-      return FALSE; // Two nulls are equal
-    if (predicant->null_value || val.is_null())
-      return UNKNOWN;
-    return in_item->cmp_not_null(&val);
+    return in_item->cmp_nulls_equal(thd, m_comparators[i].m_handler,
+                                    predicant, arg);
   }
   /**
     Predicant_to_value_comparator - a comparator for one pair (pred,valueN).
