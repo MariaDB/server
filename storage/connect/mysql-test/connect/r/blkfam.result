@@ -74,4 +74,11 @@ aaaa
 NULL
 cccc
 drop table t1;
+#
+# CONNECT: MAPFAM and UNZFAM overflow the line buffer
+#
+create table t1 (a char(10)) engine=connect table_type=dos file_name='long.txt' mapped=yes;
+select * from t1;
+ERROR HY000: Got error 122 'New line is too long' from CONNECT
+drop table t1;
 # End of 10.11 tests

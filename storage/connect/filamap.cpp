@@ -306,6 +306,9 @@ int MAPFAM::SkipRecord(PGLOBAL g, bool header)
   PDBUSER dup = (PDBUSER)g->Activityp->Aptr;
 
   // Skip this record
+  if (Mempos >= Top)
+    return RC_EF;
+
   while (*Mempos++ != '\n')					 		// What about Unix ???
 		if (Mempos == Top)
       return RC_EF;
@@ -324,7 +327,7 @@ int MAPFAM::SkipRecord(PGLOBAL g, bool header)
 /***********************************************************************/
 int MAPFAM::ReadBuffer(PGLOBAL g)
   {
-  int rc, len, n = 1;
+  int rc, len;
 
   // Are we at the end of the memory
 	if (Mempos >= Top) {
@@ -366,20 +369,14 @@ int MAPFAM::ReadBuffer(PGLOBAL g)
   } else
     Placed = false;
 
+  if (Mempos >= Top)
+    return RC_EF;                    // The remaining records were skipped
+
   // Immediately calculate next position (Used by DeleteDB)
-  while (*Mempos++ != '\n')          // What about Unix ???
-		if (Mempos == Top) {
-			n = 0;
-			break;
-		}	// endif Mempos
+  if ((len = NextLine(g, Fpos, Top, &Mempos)) < 0)
+    return RC_FX;
 
   // Set caller line buffer
-  len = (int)(Mempos - Fpos) - n;
-
-  // Don't rely on ENDING setting
-  if (len > 0 && *(Mempos - 2) == '\r')
-    len--;             // Line ends by CRLF
-
   memcpy(Tdbp->GetLine(), Fpos, len);
   Tdbp->GetLine()[len] = '\0';
   return RC_OK;

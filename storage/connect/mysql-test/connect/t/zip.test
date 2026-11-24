@@ -133,3 +133,18 @@ DROP TABLE t1,t2,t3,t4;
 --remove_file $MYSQLD_DATADIR/test/newcsv.zip
 --remove_file $MYSQLD_DATADIR/test/bios.zip
 --remove_file $MYSQLD_DATADIR/test/bios.json
+
+--echo #
+--echo # CONNECT: MAPFAM and UNZFAM overflow the line buffer
+--echo #
+create table t1 (a varchar(200)) engine=connect table_type=dos file_name='long.zip' option_list='ENTRY=long.txt' zipped=1;
+insert into t1 values ('a'),(repeat('x', 200)),('b');
+select length(a) from t1;
+drop table t1;
+create table t1 (a char(10)) engine=connect table_type=dos file_name='long.zip' option_list='ENTRY=long.txt' zipped=1;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--remove_file $MYSQLD_DATADIR/test/long.zip
+
+--echo # End of 10.11 tests

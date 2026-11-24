@@ -900,14 +900,14 @@ int UNZFAM::ReadBuffer(PGLOBAL g)
 {
 	int rc, len;
 
-	// Are we at the end of the memory
-	if (Mempos >= Top) {
+	// Are we at the end of the memory, skip empty entries
+	while (Mempos >= Top) {
 		if ((rc = zutp->nextEntry(g)) != RC_OK)
 			return rc;
 
 		Mempos = Memory = zutp->memory;
 		Top = Memory + zutp->size;
-	}	// endif Mempos
+	}	// endwhile Mempos
 
 #if 0
 	if (!Placed) {
@@ -945,15 +945,10 @@ int UNZFAM::ReadBuffer(PGLOBAL g)
 #endif
 
 	// Immediately calculate next position (Used by DeleteDB)
-	while (*Mempos++ != '\n');        // What about Unix ???
+	if ((len = NextLine(g, Fpos, Top, &Mempos)) < 0)
+		return RC_FX;
 
 	// Set caller line buffer
-	len = (Mempos - Fpos) - 1;
-
-	// Don't rely on ENDING setting
-	if (len > 0 && *(Mempos - 2) == '\r')
-		len--;             // Line ends by CRLF
-
 	memcpy(Tdbp->GetLine(), Fpos, len);
 	Tdbp->GetLine()[len] = '\0';
 	return RC_OK;

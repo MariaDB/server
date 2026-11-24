@@ -238,3 +238,19 @@ SELECT fn,uncsize,method FROM t4;
 fn	uncsize	method
 bios.json	6848	8
 DROP TABLE t1,t2,t3,t4;
+#
+# CONNECT: MAPFAM and UNZFAM overflow the line buffer
+#
+create table t1 (a varchar(200)) engine=connect table_type=dos file_name='long.zip' option_list='ENTRY=long.txt' zipped=1;
+insert into t1 values ('a'),(repeat('x', 200)),('b');
+select length(a) from t1;
+length(a)
+1
+200
+1
+drop table t1;
+create table t1 (a char(10)) engine=connect table_type=dos file_name='long.zip' option_list='ENTRY=long.txt' zipped=1;
+select * from t1;
+ERROR HY000: Got error 122 'New line is too long' from CONNECT
+drop table t1;
+# End of 10.11 tests

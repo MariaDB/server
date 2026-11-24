@@ -117,4 +117,18 @@ drop table t1;
 --remove_file $datadir/test/nl.txt
 --remove_file $datadir/test/nl.dop
 
+--echo #
+--echo # CONNECT: MAPFAM and UNZFAM overflow the line buffer
+--echo #
+--write_file $datadir/test/long.txt EOF eval
+a
+$(repeat("x", 200000))
+b
+EOF
+create table t1 (a char(10)) engine=connect table_type=dos file_name='long.txt' mapped=yes;
+--error ER_GET_ERRMSG
+select * from t1;
+drop table t1;
+--remove_file $datadir/test/long.txt
+
 --echo # End of 10.11 tests
