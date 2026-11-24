@@ -1197,16 +1197,16 @@ ulonglong ha_connect::table_flags() const
 } // end of table_flags
 
 /****************************************************************************/
-/*  Return the value of an option specified in an option list.              */
+/*  Find an option in an option list and copy its value into val.          */
+/*  Return true if the option was found.                                    */
 /****************************************************************************/
-PCSZ GetListOption(PGLOBAL g, PCSZ opname, PCSZ oplist, PCSZ def)
+static bool FindListOption(PCSZ opname, PCSZ oplist, char (&val)[256])
 {
   if (!oplist)
-    return (char*)def;
+    return false;
 
-	char  key[16], val[256];
+	char  key[16];
 	char *pv, *pn, *pk= (char*)oplist;
-	PCSZ  opval= def;
 	int   n;
 
 	while (*pk == ' ')
@@ -1245,16 +1245,25 @@ PCSZ GetListOption(PGLOBAL g, PCSZ opname, PCSZ oplist, PCSZ def)
 			val[0]= 0;
 		} // endif pv
 
-		if (!stricmp(opname, key)) {
-			opval= PlugDup(g, val);
-			break;
-		} else if (!pn)
+		if (!stricmp(opname, key))
+			return true;
+		else if (!pn)
 			break;
 
 		while (*(++pn) == ' ');
 	} // endfor pk
 
-  return opval;
+  return false;
+} // end of FindListOption
+
+/****************************************************************************/
+/*  Return the value of an option specified in an option list.              */
+/****************************************************************************/
+PCSZ GetListOption(PGLOBAL g, PCSZ opname, PCSZ oplist, PCSZ def)
+{
+	char val[256];
+
+	return FindListOption(opname, oplist, val) ? PlugDup(g, val) : def;
 } // end of GetListOption
 
 /****************************************************************************/
@@ -1307,6 +1316,20 @@ PCSZ GetStringTableOption(PGLOBAL g, PTOS options, PCSZ opname, PCSZ sdef)
 
   return opval ? (char*)opval : sdef;
 } // end of GetStringTableOption
+
+/****************************************************************************/
+/*  Return opval, the value of a structured table option, or, if it is not  */
+/*  set, the value of opname from the option list copied into buf. This is  */
+/*  the precedence of GetStringTableOption(), without a PGLOBAL.            */
+/****************************************************************************/
+static PCSZ GetTableOptionNoAlloc(PTOS options, PCSZ opname, PCSZ opval,
+                                  char (&buf)[256])
+{
+  if (!opval && FindListOption(opname, options->oplist, buf))
+    opval= buf;
+
+  return opval;
+} // end of GetTableOptionNoAlloc
 
 /****************************************************************************/
 /*  Return the value of a Boolean option or bdef if not specified.          */
@@ -4609,7 +4632,12 @@ static bool checkPrivileges(THD *thd, TABTYPE type, PTOS options,
 #if defined(BSON_SUPPORT)
     case TAB_BSON:
 #endif   // BSON_SUPPORT
-      if (options->filename && *options->filename) {
+    {
+      char lbuf[256];
+      PCSZ fn= GetTableOptionNoAlloc(options, "Filename", options->filename,
+                                     lbuf);
+
+      if (fn && *fn) {
 				if (!quick) {
 					char path[FN_REFLEN], dbpath[FN_REFLEN];
 
@@ -4622,7 +4650,7 @@ static bool checkPrivileges(THD *thd, TABTYPE type, PTOS options,
 						strcat(strcat(dbpath, db), "/");
 #endif  // !_WIN32
 
-					(void)fn_format(path, options->filename, dbpath, "",
+					(void)fn_format(path, fn, dbpath, "",
 						MY_RELATIVE_PATH | MY_UNPACK_FILENAME);
 
 					if (!is_secure_file_path(path)) {
@@ -4634,7 +4662,7 @@ static bool checkPrivileges(THD *thd, TABTYPE type, PTOS options,
 
 			} else
         return false;
-
+    }
 			// Fall through
 		case TAB_MYSQL:
 		case TAB_DIR:
@@ -5858,29 +5886,28 @@ static int connect_assisted_discovery(handlerton *, THD* thd,
 #endif   // REST_SUPPORT
 		} // endif ttp
 
-    if (fn && *fn)
-      switch (ttp) {
-        case TAB_CSV:
-        case TAB_FMT:
-        case TAB_DBF:
-        case TAB_XML:
-        case TAB_INI:
-        case TAB_VEC:
-        case TAB_REST:
-        case TAB_JSON:
+    switch (ttp) {
+      case TAB_CSV:
+      case TAB_FMT:
+      case TAB_DBF:
+      case TAB_XML:
+      case TAB_INI:
+      case TAB_VEC:
+      case TAB_REST:
+      case TAB_JSON:
 #if defined(BSON_SUPPORT)
-        case TAB_BSON:
+      case TAB_BSON:
 #endif   // BSON_SUPPORT
-          if (checkPrivileges(thd, ttp, topt, db)) {
-            snprintf(g->Message, sizeof(g->Message), "This operation requires the FILE privilege");
-            rc= HA_ERR_INTERNAL_ERROR;
-            goto err;
-          } // endif check_privileges
+        if (checkPrivileges(thd, ttp, topt, db)) {
+          snprintf(g->Message, sizeof(g->Message), "This operation requires the FILE privilege");
+          rc= HA_ERR_INTERNAL_ERROR;
+          goto err;
+        } // endif check_privileges
 
-          break;
-        default:
-          break;
-      } // endswitch ttp
+        break;
+      default:
+        break;
+    } // endswitch ttp
 
 		if (!tab) {
 			if (ttp == TAB_TBL) {
