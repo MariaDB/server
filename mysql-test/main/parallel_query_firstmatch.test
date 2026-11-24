@@ -76,6 +76,8 @@ SELECT d.name, COUNT(*) FROM dim d, fact f
   GROUP BY d.name;
 SELECT VARIABLE_VALUE > 0 AS ran_in_the_workers FROM information_schema.session_status
   WHERE VARIABLE_NAME = 'Parallel_queries_executed';
+# a mergeable view does not turn EXISTS into IN, so it would have no FirstMatch nest
+--disable_view_protocol
 FLUSH STATUS;
 SELECT f.id, f.val FROM dim d, fact f
   WHERE f.dim_id = d.id AND d.name = 'one' AND f.val < 10
@@ -83,6 +85,7 @@ SELECT f.id, f.val FROM dim d, fact f
   ORDER BY f.id;
 SELECT VARIABLE_VALUE > 0 AS ran_in_the_workers FROM information_schema.session_status
   WHERE VARIABLE_NAME = 'Parallel_queries_executed';
+--enable_view_protocol
 
 --echo #
 --echo # The other strategies are still refused: here DuplicateWeedout.
@@ -91,11 +94,13 @@ SET optimizer_switch='firstmatch=off,materialization=off,loosescan=off';
 EXPLAIN SELECT COUNT(*) FROM fact f
   WHERE f.val < 50 AND f.id IN (SELECT o.id FROM other o WHERE o.flag = 1);
 SET SESSION optimizer_trace=1;
+--disable_view_protocol
 --disable_result_log
 SELECT COUNT(*) FROM fact f
   WHERE f.val < 50 AND f.id IN (SELECT o.id FROM other o WHERE o.flag = 1);
 --source include/parallel_query_why.inc
 --enable_result_log
+--enable_view_protocol
 SET SESSION optimizer_trace=@save_trace;
 SET optimizer_switch=@save_switch;
 
