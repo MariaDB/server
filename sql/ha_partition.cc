@@ -9435,6 +9435,7 @@ int ha_partition::extra(enum ha_extra_function operation)
   }
   case HA_EXTRA_WRITE_CAN_REPLACE:
   case HA_EXTRA_WRITE_CANNOT_REPLACE:
+  case HA_EXTRA_WRITE_IS_REPLACE:
   {
     /*
       Informs handler that write_row() can replace rows which conflict
