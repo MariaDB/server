@@ -624,16 +624,19 @@ int MBKFAM::ReadBuffer(PGLOBAL g)
         goto next;
       } // endswitch rc
 
+    if (BlkPos[CurBlk] < 0 || BlkPos[CurBlk] >= Top - Memory) {
+      snprintf(g->Message, sizeof(g->Message), MSG(BAD_BLK_SIZE), CurBlk + 1);
+      return RC_FX;
+      } // endif BlkPos
+
     Fpos = Mempos = Memory + BlkPos[CurBlk];
   } // endif's
 
   // Immediately calculate next position (Used by DeleteDB)
-	while (*Mempos++ != '\n')          // What about Unix ???
-		if (Mempos == Top)
-			break;
+  if ((len = NextLine(g, Fpos, Top, &Mempos)) < 0)
+    return RC_FX;
 
   // Set caller line buffer
-  len = (int)(Mempos - Fpos) - Ending;
   memcpy(Tdbp->GetLine(), Fpos, len);
   Tdbp->GetLine()[len] = '\0';
   return RC_OK;

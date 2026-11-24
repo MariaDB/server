@@ -1111,8 +1111,13 @@ bool TDBDOS::GetBlockValues(PGLOBAL g)
 
     last = n[0];
     block = n[3];
-    blk = block + 1;
 
+    if (last < 0 || last > nrec || block < 0) {
+      snprintf(g->Message, sizeof(g->Message), MSG(OPT_NOT_MATCH), filename);
+      goto err;
+      } // endif last
+
+    blk = (size_t)block + 1;
     defp->To_Pos = (int*)PlugSubAlloc(g, NULL, blk * lg);
 
     if (fread(defp->To_Pos, lg, blk, opfile) != blk) {
