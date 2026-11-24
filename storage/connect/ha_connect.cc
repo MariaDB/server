@@ -4633,11 +4633,19 @@ static bool checkPrivileges(THD *thd, TABTYPE type, PTOS options,
     case TAB_BSON:
 #endif   // BSON_SUPPORT
     {
-      char lbuf[256];
-      PCSZ fn= GetTableOptionNoAlloc(options, "Filename", options->filename,
-                                     lbuf);
+      char lbuf[256], obuf[256];
+      PCSZ files[]= {
+        GetTableOptionNoAlloc(options, "Filename", options->filename, lbuf),
+        GetTableOptionNoAlloc(options, "Optname", options->optname, obuf)
+      };
+      bool  any= false;
 
-      if (fn && *fn) {
+      for (PCSZ fn : files) {
+        if (!fn || !*fn)
+          continue;
+
+        any= true;
+
 				if (!quick) {
 					char path[FN_REFLEN], dbpath[FN_REFLEN];
 
@@ -4660,7 +4668,9 @@ static bool checkPrivileges(THD *thd, TABTYPE type, PTOS options,
 
 				}	// endif !quick
 
-			} else
+      } // endfor fn
+
+      if (!any)
         return false;
     }
 			// Fall through
@@ -7342,6 +7352,9 @@ ha_connect::check_if_supported_inplace_alter(TABLE *altered_table,
 
   newopt= altered_table->s->option_struct;
   oldopt= table->s->option_struct;
+
+  if (check_privileges(thd, newopt, table->s->db.str))
+    DBUG_RETURN(HA_ALTER_ERROR);
 
   // If this is the start of a new query, cleanup the previous one
   if (xp->CheckCleanup()) {

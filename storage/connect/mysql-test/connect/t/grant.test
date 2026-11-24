@@ -150,4 +150,25 @@ DROP TABLE t1;
 DROP USER user@localhost;
 --remove_file $MYSQLTEST_VARDIR/tmp/secret.csv
 
+--echo # XFILE_NAME
+CREATE USER user@localhost;
+GRANT CREATE, ALTER, SELECT, DROP ON test.* TO user@localhost;
+--connect user,localhost,user
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+eval CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS
+  XFILE_NAME='$MYSQLTEST_VARDIR/tmp/t1';
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+eval CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS
+  OPTION_LIST='Optname=$MYSQLTEST_VARDIR/tmp/t1';
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS;
+--replace_result $MYSQLTEST_VARDIR VARDIR
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+eval ALTER TABLE t1 XFILE_NAME='$MYSQLTEST_VARDIR/tmp/t1';
+DROP TABLE t1;
+--disconnect user
+--connection default
+DROP USER user@localhost;
+
 --echo # End of 10.11 tests

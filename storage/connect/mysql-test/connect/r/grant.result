@@ -651,4 +651,23 @@ disconnect user;
 connection default;
 DROP TABLE t1;
 DROP USER user@localhost;
+# XFILE_NAME
+CREATE USER user@localhost;
+GRANT CREATE, ALTER, SELECT, DROP ON test.* TO user@localhost;
+connect user,localhost,user;
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS
+XFILE_NAME='VARDIR/tmp/t1';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS
+OPTION_LIST='Optname=VARDIR/tmp/t1';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DOS;
+Warnings:
+Warning	1105	No file name. Table will use t1.dos
+ALTER TABLE t1 XFILE_NAME='VARDIR/tmp/t1';
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+DROP TABLE t1;
+disconnect user;
+connection default;
+DROP USER user@localhost;
 # End of 10.11 tests

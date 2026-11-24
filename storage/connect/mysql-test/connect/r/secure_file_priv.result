@@ -13,4 +13,8 @@ CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DBF OPTION_LIST='File
 ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
 CREATE TABLE t1 ENGINE=CONNECT TABLE_TYPE=CSV OPTION_LIST='Filename=DATADIR/mysql/db.MAD';
 ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DBF FILE_NAME='SECUREDATADIR/t1.dbf' XFILE_NAME='DATADIR/t1';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+CREATE TABLE t1 (a INT NOT NULL) ENGINE=CONNECT TABLE_TYPE=DBF XFILE_NAME='DATADIR/t1';
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
 # End of 10.11 tests
