@@ -4112,6 +4112,24 @@ unpack_vcol_info_from_frm(THD *thd, TABLE *table,
   {
     *vcol_ptr= vcol_info= vcol_storage.vcol_info;   // Expression ok
     DBUG_ASSERT(vcol_info->expr);
+
+    /* Remember if a vcol uses something non-deterministic, like UUID() */
+    if (vcol_info->get_vcol_type() == VCOL_GENERATED_VIRTUAL ||
+        vcol_info->get_vcol_type() == VCOL_GENERATED_VIRTUAL_INDEXED)
+    {
+      if (lex.is_stmt_unsafe())
+        table->s->non_deterministic_vcol= true;
+      if (lex.default_used)
+        table->s->vcol_uses_default= true;
+    }
+    else if (vcol_info->get_vcol_type() == VCOL_DEFAULT &&
+             lex.is_stmt_unsafe())
+      table->s->unsafe_default= true;
+
+    /* DEFAULT(col) in a vcol evaluates the DEFAULT expression of col */
+    if (table->s->vcol_uses_default && table->s->unsafe_default)
+      table->s->non_deterministic_vcol= true;
+
     goto end;
   }
   *error_reported= TRUE;

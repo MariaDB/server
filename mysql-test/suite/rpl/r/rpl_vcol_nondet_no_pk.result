@@ -1,0 +1,26 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-10436 non-deterministic vcol does not force rbr
+#
+# UPDATE and DELETE on a table without a primary key. They are logged in
+# row format, so the slave has to find each row by its column values.
+# The UUID() column is computed again on the slave and never matches.
+#
+CREATE TABLE t1 (a INT, b VARCHAR(36) AS (UUID()) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES (1), (2), (3);
+UPDATE t1 SET a = a + 10 WHERE a = 1;
+DELETE FROM t1 WHERE a = 2;
+SELECT a FROM t1 ORDER BY a;
+a
+3
+11
+# The slave must have the same rows
+connection slave;
+SELECT a FROM t1 ORDER BY a;
+a
+3
+11
+connection master;
+DROP TABLE t1;
+include/rpl_end.inc
