@@ -6945,4 +6945,12 @@ DELIMITER ;
 /*!50106 SET TIME_ZONE= @save_time_zone */ ;
 use test;
 drop database `a'b`;
+#
+# mariadb-dump --default-character-set=auto wrote SET NAMES auto
+#
+create database db1;
+use db1;
+create table t1 (a int);
+use test;
+drop database db1;
 # End of 10.11 tests

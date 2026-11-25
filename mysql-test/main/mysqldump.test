@@ -3178,4 +3178,16 @@ alter database `a'b` character set utf8mb4 collate utf8mb4_bin;
 use test;
 drop database `a'b`;
 
+--echo #
+--echo # mariadb-dump --default-character-set=auto wrote SET NAMES auto
+--echo #
+create database db1;
+use db1;
+create table t1 (a int);
+--exec $MYSQL_DUMP --default-character-set=auto --databases db1 > $MYSQLTEST_VARDIR/tmp/auto.sql
+--exec $MYSQL < $MYSQLTEST_VARDIR/tmp/auto.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/auto.sql
+use test;
+drop database db1;
+
 --echo # End of 10.11 tests
