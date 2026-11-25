@@ -2193,4 +2193,74 @@ SET SESSION character_set_database=utf32;
 SELECT JSON_KEYS ('{"S":-1.0,"D": {"o":,"a": }}');
 SELECT JSON_KEYS('{"":1, "k2":2, "":3, "k2":4 }');
 SET SESSION character_set_database= default;
+
+--echo #
+--echo # MDEV-26448 CAST(expr AS JSON)
+--echo #
+select cast('{"a":1}' as json), cast('[1, 2]' as json), cast('"x"' as json);
+
+select cast(NULL as json), cast(1 as json), convert('[1]', json);
+select cast(json_object('a', 1) as json);
+
+# Verifying that CAST produces a json object
+select JSON_OBJECT("c", CAST('{"a":"b"}' as json));
+select JSON_OBJECT("c", '{"a":"b"}');
+
+--echo # print() must give cast(... as json), which can be parsed again
+explain extended select cast('{"a":1' as json);
+create table t1 (a text);
+insert into t1 values ('[1]'), ('[2]');
+explain extended select cast(a as json) from t1;
+drop table t1;
+
+--error ER_JSON_EOS
+select cast('{"a":1' as json);
+show warnings;
+
+create view v1 as select cast('{"a":1' as json) as j;
+show create view v1;
+--error ER_JSON_EOS
+select * from v1;
+drop view v1;
+create view v1 as select cast('[1]' as json) as j;
+show create view v1;
+select * from v1;
+drop view v1;
+
+--echo # Same column type as other JSON functions, no CHECK constraint
+create table t1 as select cast('[1]' as json) as j, json_compact('[1]') as c;
+show create table t1;
+drop table t1;
+
+create table t1 (a text, b longtext as (cast(a as json)) persistent);
+show create table t1;
+flush tables;
+show create table t1;
+insert into t1 (a) values ('{"a": 1}'), (NULL);
+--error ER_JSON_SYNTAX
+insert into t1 (a) values ('bad');
+--echo # IGNORE does not change the error to a warning
+--error ER_JSON_SYNTAX
+insert ignore into t1 (a) values ('bad');
+select a, b, json_valid(a) = (b is not null) from t1;
+drop table t1;
+
+--echo # Temporal values become JSON strings, as in JSON_OBJECT()
+select cast(date'2026-11-26' as json) as d,
+       cast(time'10:00:00.5' as json) as t,
+       cast(timestamp'2026-11-26 10:00:00' as json) as dt;
+select json_type(cast(date'2026-11-26' as json));
+create table t1 (d date, t time(3), dt datetime(6), ts timestamp(2) null);
+insert into t1 values ('2026-11-26', '10:00:00.123',
+                       '2026-11-26 10:00:00.000001', '2026-11-26 10:00:00.5'),
+                      (NULL, NULL, NULL, NULL);
+select cast(d as json), cast(t as json), cast(dt as json), cast(ts as json)
+from t1;
+select json_object('d', d) as o1, json_object('d', cast(d as json)) as o2
+from t1;
+select json_valid(cast(d as json)), json_valid(cast(t as json)),
+       json_valid(cast(dt as json)), json_valid(cast(ts as json)),
+       json_valid(cast(now() as json)) from t1;
+drop table t1;
+
 --echo # End of 10.11 Test

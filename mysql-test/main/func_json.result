@@ -3100,4 +3100,120 @@ SELECT JSON_KEYS('{"":1, "k2":2, "":3, "k2":4 }');
 JSON_KEYS('{"":1, "k2":2, "":3, "k2":4 }')
 ["", "k2"]
 SET SESSION character_set_database= default;
+#
+# MDEV-26448 CAST(expr AS JSON)
+#
+select cast('{"a":1}' as json), cast('[1, 2]' as json), cast('"x"' as json);
+cast('{"a":1}' as json)	cast('[1, 2]' as json)	cast('"x"' as json)
+{"a":1}	[1, 2]	"x"
+select cast(NULL as json), cast(1 as json), convert('[1]', json);
+cast(NULL as json)	cast(1 as json)	convert('[1]', json)
+NULL	1	[1]
+select cast(json_object('a', 1) as json);
+cast(json_object('a', 1) as json)
+{"a": 1}
+select JSON_OBJECT("c", CAST('{"a":"b"}' as json));
+JSON_OBJECT("c", CAST('{"a":"b"}' as json))
+{"c": {"a":"b"}}
+select JSON_OBJECT("c", '{"a":"b"}');
+JSON_OBJECT("c", '{"a":"b"}')
+{"c": "{\"a\":\"b\"}"}
+# print() must give cast(... as json), which can be parsed again
+explain extended select cast('{"a":1' as json);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	select cast('{"a":1' as json) AS `cast('{"a":1' as json)`
+create table t1 (a text);
+insert into t1 values ('[1]'), ('[2]');
+explain extended select cast(a as json) from t1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	2	100.00	
+Warnings:
+Note	1003	select cast(`test`.`t1`.`a` as json) AS `cast(a as json)` from `test`.`t1`
+drop table t1;
+select cast('{"a":1' as json);
+ERROR HY000: Unexpected end of JSON text in argument 1 to function 'cast_as_json'
+show warnings;
+Level	Code	Message
+Error	4037	Unexpected end of JSON text in argument 1 to function 'cast_as_json'
+create view v1 as select cast('{"a":1' as json) as j;
+show create view v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select cast('{"a":1' as json) AS `j`	utf8mb4	utf8mb4_general_ci
+select * from v1;
+ERROR HY000: Unexpected end of JSON text in argument 1 to function 'cast_as_json'
+drop view v1;
+create view v1 as select cast('[1]' as json) as j;
+show create view v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select cast('[1]' as json) AS `j`	utf8mb4	utf8mb4_general_ci
+select * from v1;
+j
+[1]
+drop view v1;
+# Same column type as other JSON functions, no CHECK constraint
+create table t1 as select cast('[1]' as json) as j, json_compact('[1]') as c;
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `j` varchar(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `c` varchar(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+drop table t1;
+create table t1 (a text, b longtext as (cast(a as json)) persistent);
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` text DEFAULT NULL,
+  `b` longtext GENERATED ALWAYS AS (cast(`a` as json)) STORED
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+flush tables;
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` text DEFAULT NULL,
+  `b` longtext GENERATED ALWAYS AS (cast(`a` as json)) STORED
+) ENGINE=MyISAM DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+insert into t1 (a) values ('{"a": 1}'), (NULL);
+insert into t1 (a) values ('bad');
+ERROR HY000: Syntax error in JSON text in argument 1 to function 'cast_as_json' at position 1
+# IGNORE does not change the error to a warning
+insert ignore into t1 (a) values ('bad');
+ERROR HY000: Syntax error in JSON text in argument 1 to function 'cast_as_json' at position 1
+select a, b, json_valid(a) = (b is not null) from t1;
+a	b	json_valid(a) = (b is not null)
+{"a": 1}	{"a": 1}	1
+NULL	NULL	NULL
+drop table t1;
+# Temporal values become JSON strings, as in JSON_OBJECT()
+select cast(date'2026-11-26' as json) as d,
+cast(time'10:00:00.5' as json) as t,
+cast(timestamp'2026-11-26 10:00:00' as json) as dt;
+d	t	dt
+"2026-11-26"	"10:00:00.5"	"2026-11-26 10:00:00"
+select json_type(cast(date'2026-11-26' as json));
+json_type(cast(date'2026-11-26' as json))
+STRING
+create table t1 (d date, t time(3), dt datetime(6), ts timestamp(2) null);
+insert into t1 values ('2026-11-26', '10:00:00.123',
+'2026-11-26 10:00:00.000001', '2026-11-26 10:00:00.5'),
+(NULL, NULL, NULL, NULL);
+select cast(d as json), cast(t as json), cast(dt as json), cast(ts as json)
+from t1;
+cast(d as json)	cast(t as json)	cast(dt as json)	cast(ts as json)
+"2026-11-26"	"10:00:00.123"	"2026-11-26 10:00:00.000001"	"2026-11-26 10:00:00.50"
+NULL	NULL	NULL	NULL
+select json_object('d', d) as o1, json_object('d', cast(d as json)) as o2
+from t1;
+o1	o2
+{"d": "2026-11-26"}	{"d": "2026-11-26"}
+{"d": null}	{"d": null}
+select json_valid(cast(d as json)), json_valid(cast(t as json)),
+json_valid(cast(dt as json)), json_valid(cast(ts as json)),
+json_valid(cast(now() as json)) from t1;
+json_valid(cast(d as json))	json_valid(cast(t as json))	json_valid(cast(dt as json))	json_valid(cast(ts as json))	json_valid(cast(now() as json))
+1	1	1	1	1
+NULL	NULL	NULL	NULL	1
+drop table t1;
 # End of 10.11 Test
