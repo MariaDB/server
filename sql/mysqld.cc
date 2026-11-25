@@ -3945,7 +3945,7 @@ static void my_malloc_size_cb_func(long long size, my_bool is_thread_specific)
 {
   THD *thd= current_thd;
 
-#ifndef DBUG_OFF
+#if !defined(DBUG_OFF) || defined(COUNT_MALLOC_CALLS)
   statistic_increment(malloc_calls, &LOCK_status);
 #endif
 
@@ -8090,7 +8090,7 @@ SHOW_VAR status_vars[]= {
   SHOW_FUNC_ENTRY("Key",       &show_default_keycache),
   {"optimizer_join_prefixes_check_calls",     (char*) offsetof(STATUS_VAR, optimizer_join_prefixes_check_calls), SHOW_LONG_STATUS},
   {"Last_query_cost",          (char*) offsetof(STATUS_VAR, last_query_cost), SHOW_DOUBLE_STATUS},
-#ifndef DBUG_OFF
+#if !defined(DBUG_OFF) || defined(COUNT_MALLOC_CALLS)
   {"malloc_calls",             (char*) &malloc_calls, SHOW_LONG},
 #endif
   {"Max_statement_time_exceeded", (char*) offsetof(STATUS_VAR, max_statement_time_exceeded), SHOW_LONG_STATUS},
