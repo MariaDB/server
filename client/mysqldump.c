@@ -2592,7 +2592,7 @@ static char *create_delimiter(char *query, char *delimiter_buff,
 static uint dump_events_for_db(char *db)
 {
   char       query_buff[QUERY_LENGTH];
-  char       db_name_buff[NAME_LEN*2+3], name_buff[NAME_LEN*2+3];
+  char       name_buff[NAME_LEN*2+3];
   char       *event_name;
   char       delimiter[QUERY_LENGTH];
   FILE       *sql_file= md_result_file;
@@ -2604,8 +2604,6 @@ static uint dump_events_for_db(char *db)
 
   DBUG_ENTER("dump_events_for_db");
   DBUG_PRINT("enter", ("db: '%s'", db));
-
-  mysql_real_escape_string(mysql, db_name_buff, db, (ulong)strlen(db));
 
   /* nice comments */
   print_comment(sql_file, 0,
@@ -2633,7 +2631,7 @@ static uint dump_events_for_db(char *db)
 
       /* Get database collation. */
 
-      if (fetch_db_collation(db_name_buff, db_cl_name, sizeof (db_cl_name)))
+      if (fetch_db_collation(db, db_cl_name, sizeof (db_cl_name)))
         goto err;
     }
 
@@ -2682,7 +2680,7 @@ static uint dump_events_for_db(char *db)
 
           if (mysql_num_fields(event_res) >= 7)
           {
-            if (switch_db_collation(sql_file, db_name_buff, delimiter,
+            if (switch_db_collation(sql_file, db, delimiter,
                                     db_cl_name, row[6], &db_cl_altered))
               goto err;
 
@@ -2733,7 +2731,7 @@ static uint dump_events_for_db(char *db)
 
             if (db_cl_altered)
             {
-              if (restore_db_collation(sql_file, db_name_buff, delimiter,
+              if (restore_db_collation(sql_file, db, delimiter,
                                        db_cl_name))
                 goto err;
             }

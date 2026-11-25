@@ -3164,4 +3164,18 @@ drop table t1;
 --error 1
 --exec $MYSQL_DUMP --xml --tab=$MYSQLTEST_VARDIR/tmp 2>&1
 
+--echo #
+--echo # MDEV-42459 mariadb-dump --events fails on a database whose name
+--echo # contains a quote
+--echo #
+create database `a'b`;
+use `a'b`;
+create event e1 on schedule every 1 year starts '2030-01-01' do select 1;
+# make the database collation differ from the one stored with the event,
+# so that the dump has to switch and restore it
+alter database `a'b` character set utf8mb4 collate utf8mb4_bin;
+--exec $MYSQL_DUMP --compact --events --databases "a'b" 2>&1
+use test;
+drop database `a'b`;
+
 --echo # End of 10.11 tests
