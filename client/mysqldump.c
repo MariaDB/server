@@ -624,6 +624,7 @@ static int dump_all_servers();
 static int dump_all_stats();
 static int dump_all_timezones();
 static char *quote_name_sz(const char *, char *, my_bool, size_t);
+static char *quote_for_equal_sz(const char *, char *, size_t);
 char check_if_ignore_table(const char *table_name, char *table_type);
 static char *primary_key_fields(const char *table_name);
 static my_bool get_view_structure(char *table, char* db);
@@ -1562,19 +1563,17 @@ get_binlog_gtid_pos(char *binlog_pos_file, char *binlog_pos_offset,
   MYSQL_RES *res;
   MYSQL_ROW row;
   int err;
-  char file_buf[FN_REFLEN*2+1], offset_buf[LONGLONG_LEN*2+1];
+  char file_buf[FN_REFLEN*2+3], offset_buf[LONGLONG_LEN*2+3];
   size_t len_pos_file= strlen(binlog_pos_file);
   size_t len_pos_offset= strlen(binlog_pos_offset);
 
   if (len_pos_file >= FN_REFLEN || len_pos_offset > LONGLONG_LEN)
     return 0;
-  mysql_real_escape_string(mysql, file_buf, binlog_pos_file, (ulong)len_pos_file);
-  mysql_real_escape_string(mysql, offset_buf, binlog_pos_offset, (ulong)len_pos_offset);
-  init_dynamic_string_checked(&query, "SELECT BINLOG_GTID_POS('", 256, 1024);
-  dynstr_append_checked(&query, file_buf);
-  dynstr_append_checked(&query, "', '");
-  dynstr_append_checked(&query, offset_buf);
-  dynstr_append_checked(&query, "')");
+  init_dynamic_string_checked(&query, "SELECT BINLOG_GTID_POS(", 256, 1024);
+  dynstr_append_checked(&query, quote_for_equal(binlog_pos_file, file_buf));
+  dynstr_append_checked(&query, ", ");
+  dynstr_append_checked(&query, quote_for_equal(binlog_pos_offset, offset_buf));
+  dynstr_append_checked(&query, ")");
 
   err= mysql_query_with_error_report(mysql, &res, 1, query.str);
   dynstr_free(&query);
@@ -2836,7 +2835,7 @@ static uint dump_routines_for_db(char *db)
   DBUG_ENTER("dump_routines_for_db");
   DBUG_PRINT("enter", ("db: '%s'", db));
 
-  mysql_real_escape_string(mysql, db_name_buff, db, (ulong)strlen(db));
+  quote_for_equal(db, db_name_buff);
 
   /* nice comments */
   print_comment(sql_file, 0,
@@ -2865,7 +2864,7 @@ static uint dump_routines_for_db(char *db)
   for (i= 0; i < upper_bound; i++)
   {
     my_snprintf(query_buff, sizeof(query_buff),
-                "SHOW %s STATUS WHERE Db = '%s'",
+                "SHOW %s STATUS WHERE Db = %s",
                 routine_type[i], db_name_buff);
 
     if (mysql_query_with_error_report(mysql, &routine_list_res, 2, query_buff))
@@ -5177,24 +5176,19 @@ static int dump_tablespaces_for_tables(char *db, char **table_names, int tables)
   int i;
   char name_buff[NAME_LEN*2+3];
 
-  mysql_real_escape_string(mysql, name_buff, db, (ulong)strlen(db));
-
   init_dynamic_string_checked(&dynamic_where, " AND TABLESPACE_NAME IN ("
                       "SELECT DISTINCT TABLESPACE_NAME FROM"
                       " INFORMATION_SCHEMA.PARTITIONS"
                       " WHERE"
-                      " TABLE_SCHEMA='", 256, 1024);
-  dynstr_append_checked(&dynamic_where, name_buff);
-  dynstr_append_checked(&dynamic_where, "' AND TABLE_NAME IN (");
+                      " TABLE_SCHEMA=", 256, 1024);
+  dynstr_append_checked(&dynamic_where, quote_for_equal(db, name_buff));
+  dynstr_append_checked(&dynamic_where, " AND TABLE_NAME IN (");
 
   for (i=0 ; i<tables ; i++)
   {
-    mysql_real_escape_string(mysql, name_buff,
-                             table_names[i], (ulong)strlen(table_names[i]));
-
-    dynstr_append_checked(&dynamic_where, "'");
-    dynstr_append_checked(&dynamic_where, name_buff);
-    dynstr_append_checked(&dynamic_where, "',");
+    dynstr_append_checked(&dynamic_where,
+                          quote_for_equal(table_names[i], name_buff));
+    dynstr_append_checked(&dynamic_where, ",");
   }
   dynstr_trunc(&dynamic_where, 1);
   dynstr_append_checked(&dynamic_where,"))");
@@ -5220,11 +5214,9 @@ static int dump_tablespaces_for_databases(char** databases)
   for (i=0 ; databases[i]!=NULL ; i++)
   {
     char db_name_buff[NAME_LEN*2+3];
-    mysql_real_escape_string(mysql, db_name_buff,
-                             databases[i], (ulong)strlen(databases[i]));
-    dynstr_append_checked(&dynamic_where, "'");
-    dynstr_append_checked(&dynamic_where, db_name_buff);
-    dynstr_append_checked(&dynamic_where, "',");
+    dynstr_append_checked(&dynamic_where,
+                          quote_for_equal(databases[i], db_name_buff));
+    dynstr_append_checked(&dynamic_where, ",");
   }
   dynstr_trunc(&dynamic_where, 1);
   dynstr_append_checked(&dynamic_where,"))");
