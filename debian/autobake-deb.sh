@@ -55,7 +55,7 @@ remove_uring()
 
 disable_libfmt()
 {
-  # 7.0+ required
+  # 8.0+ required
   sed '/libfmt-dev/d' -i debian/control
 }
 
