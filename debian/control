@@ -24,7 +24,7 @@ Build-Depends:
  libcurl4-openssl-dev | libcurl4-dev,
  libedit-dev,
  libedit-dev:native,
- libfmt-dev (>= 7.0.0),
+ libfmt-dev (>= 8.0.0),
  libjemalloc-dev [linux-any],
  libjudy-dev,
  libkrb5-dev,
