@@ -6552,7 +6552,7 @@ static int get_bin_log_name(MYSQL *mysql_con,
   MYSQL_ROW row;
 
   if (mysql_query(mysql_con, "SHOW MASTER STATUS") ||
-      !(res= mysql_store_result(mysql)))
+      !(res= mysql_store_result(mysql_con)))
     return 1;
 
   if (!(row= mysql_fetch_row(res)))
