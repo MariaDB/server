@@ -2103,6 +2103,25 @@ static my_bool test_if_special_chars(const char *str)
 
 
 /*
+  Copy a multi-byte character as is, its second byte can look like
+  a quote or a backslash.
+
+  Returns 0 if it is not a multi-byte character.
+*/
+static int copy_mb_char(char **to, const char **name, const char *name_end)
+{
+  int len= my_ci_charlen(charset_info, (const uchar*) *name,
+                         (const uchar*) name_end);
+  if (len <= 1)
+    return 0;
+  memcpy(*to, *name, len);
+  *to+= len;
+  *name+= len;
+  return 1;
+}
+
+
+/*
   quote_name_sz(name, buff, force, buff_size)
 
   Quotes a string, if it requires quoting. To force quoting regardless
@@ -2125,13 +2144,16 @@ static char *quote_name_sz(const char *name, char *buff, my_bool force,
 {
   char *to= buff;
   char qtype= (opt_compatible_mode & MASK_ANSI_QUOTES) ? '\"' : '`';
-  const char *end= buff + buff_size - 4;
+  const char *end= buff + buff_size - 6;
+  const char *name_end= name + strlen(name);
 
   if (!force && !opt_quoted && !test_if_special_chars(name))
     return (char*) name;
   *to++= qtype;
   while (*name && to < end)
   {
+    if (copy_mb_char(&to, &name, name_end))
+      continue;
     if (*name == qtype)
       *to++= qtype;
     *to++= *name++;
@@ -2169,16 +2191,21 @@ static char *quote_for_like_sz(const char *name, char *buff, size_t buff_size)
 {
   char *to= buff;
   const char *end= buff + buff_size - 6;
+  const char *name_end= name + strlen(name);
   *to++= '\'';
   while (*name && to < end)
   {
+    if (copy_mb_char(&to, &name, name_end))
+      continue;
     if (*name == '\\')
     {
       *to++='\\';
       *to++='\\';
       *to++='\\';
     }
-    else if (*name == '\'' || *name == '_'  || *name == '%')
+    else if (*name == '\'')
+      *to++= '\'';
+    else if (*name == '_'  || *name == '%')
       *to++= '\\';
     *to++= *name++;
   }
@@ -2190,12 +2217,15 @@ static char *quote_for_like_sz(const char *name, char *buff, size_t buff_size)
 static char *quote_for_equal_sz(const char *name, char *buff, size_t buff_size)
 {
   char *to= buff;
-  const char *end= buff + buff_size - 4;
+  const char *end= buff + buff_size - 6;
+  const char *name_end= name + strlen(name);
   *to++= '\'';
   while (*name && to < end)
   {
+    if (copy_mb_char(&to, &name, name_end))
+      continue;
     if (*name == '\\')
-      *to++='\\';
+      *to++= '\\';
     else if (*name == '\'')
       *to++= '\'';
     *to++= *name++;
@@ -2203,7 +2233,6 @@ static char *quote_for_equal_sz(const char *name, char *buff, size_t buff_size)
   to[0]= '\'';
   to[1]= 0;
   return buff;
-
 }
 
 
