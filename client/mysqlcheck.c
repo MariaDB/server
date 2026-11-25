@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2001, 2013, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2024, MariaDB
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1035,6 +1035,16 @@ static void __attribute__((noinline)) print_result()
   DBUG_ENTER("print_result");
 
   res = mysql_use_result(sock);
+
+  /* Table, Op, Msg_type, Msg_text */
+  if (!res || mysql_num_fields(res) < 4)
+  {
+    fprintf(stderr, "%s: Invalid reply: %u columns, expected 4\n",
+            my_progname, res ? mysql_num_fields(res) : 0);
+    mysql_free_result(res);
+    safe_exit(EX_MYSQLERR);
+    DBUG_VOID_RETURN;
+  }
 
   prev[0] = '\0';
   prev_alter[0]= 0;
