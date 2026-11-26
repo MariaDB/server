@@ -4,8 +4,28 @@
 set @f= concat('$MYSQL_TMP_DIR/', repeat('./', 1500), 'x'), @o= '$MYSQL_TMP_DIR/o';
 select length(bfile_bjson(@f, @o)) - length(@f) as len, right(bfile_bjson(@f, @o), 30) as msg;
 len	msg
-47	./x: No such file or directory
+NULL	NULL
+Warnings:
+Warning	1105	Access denied: FILE privilege or secure_file_priv violation
+Warning	1105	Access denied: FILE privilege or secure_file_priv violation
 select length(jfile_bjson(@f, @o)) - length(@f) as len, right(jfile_bjson(@f, @o), 30) as msg;
 len	msg
-47	./x: No such file or directory
+NULL	NULL
+Warnings:
+Warning	1105	Access denied: FILE privilege or secure_file_priv violation
+Warning	1105	Access denied: FILE privilege or secure_file_priv violation
+#
+# MDEV-42513 MY_SAFE_PATH in fn_format() does not catch truncated directories
+#
+set @f= concat('$MYSQL_TMP_DIR/', repeat('./', 300), repeat('../', 30), '$MYSQLD_DATADIR', 'secret.json');
+select json_file(@f, 0);
+json_file(@f, 0)
+NULL
+Warnings:
+Warning	1105	Access denied: FILE privilege or secure_file_priv violation
+select bson_file(@f, 0);
+bson_file(@f, 0)
+NULL
+Warnings:
+Warning	1105	Access denied: FILE privilege or secure_file_priv violation
 # End of 10.11 tests

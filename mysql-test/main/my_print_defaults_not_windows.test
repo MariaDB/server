@@ -1,0 +1,32 @@
+# the directory path is longer than MAX_PATH on Windows
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-42513 MY_SAFE_PATH in fn_format() does not catch truncated directories
+--echo #
+--mkdir $MYSQLTEST_VARDIR/tmp/inc
+--perl
+my $t= "$ENV{MYSQLTEST_VARDIR}/tmp";
+my $d= "$t/inc/" . "d" x 200 . "/" . "e" x 200;
+mkdir "$t/inc/" . "d" x 200 or die;
+mkdir $d or die;
+open F, ">", "$d/" . "a" x 100 . ".cnf" or die;
+print F "[client]\nincluded\n";
+close F;
+open F, '>', "$t/long_name.cnf" or die;
+print F "!includedir $d\n";
+close F;
+EOF
+--replace_result $MYSQLTEST_REAL_VARDIR MYSQLTEST_VARDIR
+--error 2
+--exec $MYSQL_MY_PRINT_DEFAULTS --defaults-file=$MYSQLTEST_VARDIR/tmp/long_name.cnf client 2>&1
+--perl
+my $t= "$ENV{MYSQLTEST_VARDIR}/tmp";
+my $d= "$t/inc/" . "d" x 200;
+unlink "$d/" . "e" x 200 . "/" . "a" x 100 . ".cnf", "$t/long_name.cnf" or die;
+rmdir "$d/" . "e" x 200 or die;
+rmdir $d or die;
+rmdir "$t/inc" or die;
+EOF
+
+--echo # End of 10.11 tests

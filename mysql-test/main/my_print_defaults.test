@@ -176,4 +176,23 @@ EOF
 --exec $MYSQL_MY_PRINT_DEFAULTS --defaults-file=$cnf_file client 2>&1
 --remove_file $cnf_file
 
+--echo #
+--echo # MDEV-42513 MY_SAFE_PATH in fn_format() does not catch truncated directories
+--echo #
+--perl
+my $t= $ENV{MYSQL_TMP_DIR};
+open F, '>', "$t/long_dir.cnf" or die;
+print F "!includedir $t/" . "./" x 300 . "\n";
+close F;
+EOF
+--error 2
+--exec $MYSQL_MY_PRINT_DEFAULTS --defaults-file=$MYSQL_TMP_DIR/long_dir.cnf client > $MYSQL_TMP_DIR/long_dir.out 2>&1
+--perl
+my $t= $ENV{MYSQL_TMP_DIR};
+open F, '<', "$t/long_dir.out" or die;
+while (<F>) { s/.*(Can't read dir of ').*/$1...'/; print; }
+close F;
+unlink "$t/long_dir.out", "$t/long_dir.cnf" or die;
+EOF
+
 --echo # End of 10.11 test

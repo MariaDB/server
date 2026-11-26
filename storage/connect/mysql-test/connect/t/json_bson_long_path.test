@@ -12,6 +12,19 @@
 select length(bfile_bjson(@f, @o)) - length(@f) as len, right(bfile_bjson(@f, @o), 30) as msg;
 select length(jfile_bjson(@f, @o)) - length(@f) as len, right(jfile_bjson(@f, @o), 30) as msg;
 
+--echo #
+--echo # MDEV-42513 MY_SAFE_PATH in fn_format() does not catch truncated directories
+--echo #
+let $MYSQLD_DATADIR= `select @@datadir`;
+--write_file $MYSQLD_DATADIR/secret.json
+["secret"]
+EOF
+--replace_result $MYSQL_TMP_DIR MYSQL_TMP_DIR $MYSQLD_DATADIR MYSQLD_DATADIR
+--evalp set @f= concat('$MYSQL_TMP_DIR/', repeat('./', 300), repeat('../', 30), '$MYSQLD_DATADIR', 'secret.json')
+select json_file(@f, 0);
+select bson_file(@f, 0);
+--remove_file $MYSQLD_DATADIR/secret.json
+
 --source json_udf2.inc
 --source bson_udf2.inc
 

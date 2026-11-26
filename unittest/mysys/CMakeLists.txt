@@ -1,4 +1,5 @@
 # Copyright (c) 2006, 2013, Oracle and/or its affiliates. All rights reserved.
+# Copyright (c) 2011, 2026, MariaDB plc.
 # 
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -13,7 +14,7 @@
 # along with this program; if not, write to the Free Software
 # Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1335 USA
 
-MY_ADD_TESTS(base64 bitmap byte_order crc32 dynstring lf my_atomic my_getopt
+MY_ADD_TESTS(base64 bitmap byte_order crc32 dynstring fn_format lf my_atomic my_dir my_getopt
   my_malloc my_rdtsc my_symlink queues stack_allocation stacktrace
   waiting_threads
   LINK_LIBRARIES mysys)
