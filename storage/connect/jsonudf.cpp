@@ -2097,10 +2097,10 @@ char *jsonvalue(UDF_INIT *initid, UDF_ARGS *args, char *result,
 			PJVAL jvp = MakeValue(g, args, 0);
 
 			if (!(str = Serialize(g, jvp, NULL, 0)))
-				str = strcpy(result, g->Message);
+				str = g->Message;
 
 		} else
-			str = strcpy(result, g->Message);
+			str = g->Message;
 
 		// Keep result of constant function
 		g->Xchk = (initid->const_item) ? str : NULL;
@@ -2143,10 +2143,10 @@ char *json_make_array(UDF_INIT *initid, UDF_ARGS *args, char *result,
 			arp->InitArray(g);
 
 			if (!(str = Serialize(g, arp, NULL, 0)))
-				str = strcpy(result, g->Message);
+				str = g->Message;
 
 		} else
-			str = strcpy(result, g->Message);
+			str = g->Message;
 
 		// Keep result of constant function
 		g->Xchk = (initid->const_item) ? str : NULL;
@@ -2694,7 +2694,7 @@ char *json_make_object(UDF_INIT *initid, UDF_ARGS *args, char *result,
 		} // endif CheckMemory
 
 		if (!str)
-			str = strcpy(result, g->Message);
+			str = g->Message;
 
 		// Keep result of constant function
 		g->Xchk = (initid->const_item) ? str : NULL;
@@ -2744,7 +2744,7 @@ char *json_object_nonull(UDF_INIT *initid, UDF_ARGS *args, char *result,
 		} // endif CheckMemory
 
 		if (!str)
-			str = strcpy(result, g->Message);
+			str = g->Message;
 
 		// Keep result of constant function
 		g->Xchk = (initid->const_item) ? str : NULL;
@@ -2796,7 +2796,7 @@ char *json_object_key(UDF_INIT *initid, UDF_ARGS *args, char *result,
 		} // endif CheckMemory
 
 		if (!str)
-			str = strcpy(result, g->Message);
+			str = g->Message;
 
 		// Keep result of constant function
 		g->Xchk = (initid->const_item) ? str : NULL;
@@ -3247,7 +3247,7 @@ char *json_array_grp(UDF_INIT *initid, UDF_ARGS *, char *result,
 		str = NULL;
 
 	if (!str)
-		str = strcpy(result, g->Message);
+		str = g->Message;
 
 	*res_length = strlen(str);
   return str;
@@ -3318,7 +3318,7 @@ char *json_object_grp(UDF_INIT *initid, UDF_ARGS *, char *result,
     PUSH_WARNING("Result truncated to json_grp_size values");
 
   if (!objp || !(str = Serialize(g, objp, NULL, 0)))
-    str = strcpy(result, g->Message);
+    str = g->Message;
 
   *res_length = strlen(str);
   return str;
@@ -5920,7 +5920,7 @@ char *json_serialize(UDF_INIT *initid, UDF_ARGS *args, char *result,
 			JsonSubSet(g);
 
 			if (!(str = Serialize(g, bsp->Jsp, NULL, 0)))
-				str = strcpy(result, g->Message);
+				str = g->Message;
 
 			// Keep result of constant function
 			g->Xchk = (initid->const_item) ? str : NULL;
@@ -6007,7 +6007,6 @@ char *jfile_convert(UDF_INIT* initid, UDF_ARGS* args, char* result,
 		*error = 1;
 		*res_length = 0;
 	} else {
-		strcpy(result, str);
 		*res_length = strlen(str);
 	}	// endif str
 
@@ -6085,9 +6084,9 @@ char *jfile_bjson(UDF_INIT *initid, UDF_ARGS *args, char *result,
 		FILE *fin;
 
 		if (!(fin = global_fopen(g, msgid, fn, "rt")))
-			str = strcpy(result, g->Message);
+			str = g->Message;
 		else if (!(fout = global_fopen(g, msgid, ofn, "wb")))
-			str = strcpy(result, g->Message);
+			str = g->Message;
 		else if ((buf = (char*)PlgDBSubAlloc(g, NULL, lrecl)) &&
 						 (binszp = (size_t*)PlgDBSubAlloc(g, NULL, sizeof(size_t)))) {
 			JsonMemSave(g);
@@ -6100,9 +6099,9 @@ char *jfile_bjson(UDF_INIT *initid, UDF_ARGS *args, char *result,
 					if (!fgets(buf, lrecl, fin)) {
 						if (!feof(fin)) {
 							snprintf(g->Message, sizeof(g->Message), "Error %d reading %zu bytes from %s", errno, lrecl, fn);
-							str = strcpy(result, g->Message);
+							str = g->Message;
 						}	else
-							str = strcpy(result, ofn);
+							str = ofn;
 
 					} else if ((len = strlen(buf))) {
 						if ((jsp = ParseJson(g, buf, len))) {
@@ -6115,16 +6114,16 @@ char *jfile_bjson(UDF_INIT *initid, UDF_ARGS *args, char *result,
 							if (fwrite(binszp, sizeof(binszp), 1, fout) != 1) {
 								snprintf(g->Message, sizeof(g->Message), "Error %d writing %zu bytes to %s",
 																		errno, sizeof(binszp), ofn);
-								str = strcpy(result, g->Message);
+								str = g->Message;
 							} else if (fwrite(jsp, *binszp, 1, fout) != 1) {
 								snprintf(g->Message, sizeof(g->Message), "Error %d writing %zu bytes to %s",
 																		errno, *binszp, ofn);
-								str = strcpy(result, g->Message);
+								str = g->Message;
 							} else
 								loop = true;
 
 						} else {
-							str = strcpy(result, g->Message);
+							str = g->Message;
 						}	// endif jsp
 
 					} else
@@ -6133,13 +6132,13 @@ char *jfile_bjson(UDF_INIT *initid, UDF_ARGS *args, char *result,
 				} while (loop);
 
 			} catch (int) {
-				str = strcpy(result, g->Message);
+				str = g->Message;
 			} catch (const char* msg) {
-				str = strcpy(result, msg);
+				str = (char*) msg;
 			} // end catch
 
 		} else
-			str = strcpy(result, g->Message);
+			str = g->Message;
 
 		if (fin) fclose(fin);
 		if (fout) fclose(fout);
@@ -6149,7 +6148,7 @@ char *jfile_bjson(UDF_INIT *initid, UDF_ARGS *args, char *result,
 
 	if (!str) {
 		if (g->Message[0] != '\0')
-			str = strcpy(result, g->Message);
+			str = g->Message;
 		else
 			str = strcpy(result, "Unexpected error");
 

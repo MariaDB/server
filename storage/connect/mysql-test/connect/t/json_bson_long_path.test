@@ -1,0 +1,18 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-42508 CONNECT: json/bson udfs overflow the result buffer
+--echo #
+--source json_udf.inc
+--source bson_udf.inc
+
+--replace_result $MYSQL_TMP_DIR MYSQL_TMP_DIR
+--evalp set @f= concat('$MYSQL_TMP_DIR/', repeat('./', 1500), 'x'), @o= '$MYSQL_TMP_DIR/o'
+select length(bfile_bjson(@f, @o)) - length(@f) as len, right(bfile_bjson(@f, @o), 30) as msg;
+select length(jfile_bjson(@f, @o)) - length(@f) as len, right(jfile_bjson(@f, @o), 30) as msg;
+
+--source json_udf2.inc
+--source bson_udf2.inc
+
+--echo # End of 10.11 tests
