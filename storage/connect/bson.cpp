@@ -2,6 +2,7 @@
 /*  Name: bson.cpp   Version 1.0                                       */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2020         */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*                                                                     */
 /*  This file contains the BJSON classes functions.                    */
 /***********************************************************************/
@@ -641,9 +642,7 @@ PSZ BDOC::Serialize(PGLOBAL g, PBVAL bvp, char* fn, int pretty)
       fclose(fs);
       str = (err) ? NULL : strcpy(g->Message, "Ok");
     } else if (!err) {
-      str = ((JOUTSTR*)jp)->Strp;
-      jp->WriteChr('\0');
-      PlugSubAlloc(g, NULL, ((JOUTSTR*)jp)->N);
+      str = ((JOUTSTR*)jp)->Finalize();
     } else if (G->Message[0])
         strcpy(g->Message, "Error in Serialize");
       else

@@ -889,11 +889,8 @@ PSZ JSNX::Locate(PGLOBAL g, PJSON jsp, PJVAL jvp, int k)
 			if (!g->Message[0])
 				snprintf(g->Message, sizeof(g->Message), "Invalid json tree");
 
-		} else if (Found) {
-			Jp->WriteChr('\0');
-			PlugSubAlloc(g, NULL, Jp->N);
-			str = Jp->Strp;
-		} // endif's
+		} else if (Found)
+			str = Jp->Finalize();
 
 	} catch (int n) {
 		if (trace(1))
@@ -1016,9 +1013,7 @@ PSZ JSNX::LocateAll(PGLOBAL g, PJSON jsp, PJVAL jvp, int mx)
 				Jp->N--;
 
 			Jp->WriteChr(']');
-			Jp->WriteChr('\0');
-			PlugSubAlloc(g, NULL, Jp->N);
-			str = Jp->Strp;
+			str = Jp->Finalize();
 		} else if (!g->Message[0])
 			snprintf(g->Message, sizeof(g->Message), "Invalid json tree");
 
@@ -3909,6 +3904,9 @@ my_bool jsonlocate_init(UDF_INIT *initid, UDF_ARGS *args, char *message)
 			more += (ulong)*(longlong*)args->args[2];
         }
 	CalcLen(args, false, reslen, memlen);
+
+	// The longest path to length ratio is for [0], 3 characters for 2 brackets
+	reslen = (ulong)MY_MIN(AddSize(reslen, reslen / 2 + 1), (size_t)ULONG_MAX);
 
 	// TODO: calculate this
 	if (IsJson(args, 0) == 3)

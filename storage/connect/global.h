@@ -191,6 +191,8 @@ typedef struct _global {            /* Global structure                */
   char      Message[MAX_STR];				/* Message (result, error, trace)  */
 	size_t    More;										/* Used by jsonudf                 */
 	size_t    Saved_Size;             /* Saved work area to_free         */
+  char     *Serbuf;                 /* Serialized string not fitting   */
+                                    /* in the work area                */
 	bool      Createas;               /* To pass multi to ext tables     */
   void     *Xchk;                   /* indexes in create/alter         */
   short     Alchecked;              /* Checked for ALTER               */

@@ -168,6 +168,7 @@ PGLOBAL PlugInit(LPCSTR Language, size_t worksize)
 	g->N = 0;
 	g->More = 0;
 	g->Saved_Size = 0;
+	g->Serbuf = NULL;
 	strcpy(g->Message, "");
 
 	/*******************************************************************/
@@ -538,6 +539,8 @@ void FreeSarea(PGLOBAL g)
 		g->Sarea_Size = 0;
 	} // endif Sarea
 
+	free(g->Serbuf);
+	g->Serbuf = NULL;
 	return;
 } // end of FreeSarea
 

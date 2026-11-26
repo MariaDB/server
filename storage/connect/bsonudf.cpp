@@ -1125,11 +1125,8 @@ PSZ BJNX::Locate(PGLOBAL g, PBVAL jsp, PBVAL jvp, int k)
 			if (!g->Message[0])
 				snprintf(g->Message, sizeof(g->Message), "Invalid json tree");
 
-		} else if (Found) {
-			Jp->WriteChr('\0');
-			PlugSubAlloc(g, NULL, Jp->N);
-			str = Jp->Strp;
-		} // endif's
+		} else if (Found)
+			str = Jp->Finalize();
 
 	} catch (int n) {
 		xtrc(1, "Exception %d: %s\n", n, g->Message);
@@ -1251,9 +1248,7 @@ PSZ BJNX::LocateAll(PGLOBAL g, PBVAL jsp, PBVAL bvp, int mx)
 				Jp->N--;
 
 			Jp->WriteChr(']');
-			Jp->WriteChr('\0');
-			PlugSubAlloc(g, NULL, Jp->N);
-			str = Jp->Strp;
+			str = Jp->Finalize();
 		} else if (!g->Message[0])
 			snprintf(g->Message, sizeof(g->Message), "Invalid json tree");
 
@@ -3158,6 +3153,9 @@ my_bool bsonlocate_init(UDF_INIT* initid, UDF_ARGS* args, char* message) {
 	} // endifs args
 
 	CalcLen(args, false, reslen, memlen);
+
+	// The longest path to length ratio is for [0], 3 characters for 2 brackets
+	reslen = (ulong)MY_MIN(AddSize(reslen, reslen / 2 + 1), (size_t)ULONG_MAX);
 
 	// TODO: calculate this
 	if (IsArgJson(args, 0) == 3)

@@ -2,6 +2,7 @@
 /*  Name: json.cpp   Version 1.6                                       */
 /*                                                                     */
 /*  (C) Copyright to the author Olivier BERTRAND          2014 - 2021  */
+/*  (C) Copyright MariaDB plc                             2026         */
 /*                                                                     */
 /*  This file contains the JSON classes functions.                     */
 /***********************************************************************/
@@ -318,9 +319,7 @@ PSZ Serialize(PGLOBAL g, PJSON jsp, char* fn, int pretty) {
         str = g->Message;
       }
     } else if (!err) {
-      str = ((JOUTSTR*)jp)->Strp;
-      jp->WriteChr('\0');
-      PlugSubAlloc(g, NULL, ((JOUTSTR*)jp)->N);
+      str = ((JOUTSTR*)jp)->Finalize();
     } else {
       if (!g->Message[0])
         snprintf(g->Message, sizeof(g->Message), "Error in Serialize");
@@ -350,9 +349,48 @@ JOUTSTR::JOUTSTR(PGLOBAL g) : JOUT(g) {
 
   N = 0;
   Max = pph->FreeBlk;
-  Max = (Max > 32) ? Max - 32 : Max;
+  Max = (Max > 32) ? Max - 32 : Max & ~(size_t)7;
   Strp = (char*)PlugSubAlloc(g, NULL, 0);  // Size not know yet
+  Reserve(0);
 } // end of JOUTSTR constructor
+
+/***********************************************************************/
+/* Make room for len more characters and the terminating null.         */
+/* The string is built in the free part of the work area. If it does  */
+/* not fit there, it is moved to g->Serbuf, which grows as needed,     */
+/* stays valid until the next string moved there and is freed with    */
+/* the work area.                                                      */
+/***********************************************************************/
+void JOUTSTR::Reserve(size_t len) {
+  if (N + len < Max)
+    return;
+
+  size_t size = MY_MAX(2 * Max, N + len + 1);
+  char  *p = (char*)realloc(g->Serbuf, size);
+
+  if (!p) {
+    snprintf(g->Message, sizeof(g->Message), MSG(MALLOC_ERROR), "realloc");
+    throw 1234;
+  } // endif p
+
+  if (Strp != g->Serbuf)
+    memcpy(p, Strp, N);
+
+  g->Serbuf = Strp = p;
+  Max = size;
+} // end of Reserve
+
+/***********************************************************************/
+/* Terminate the Serialize string and return it.                       */
+/***********************************************************************/
+PSZ JOUTSTR::Finalize(void) {
+  Strp[N] = 0;
+
+  if (Strp != g->Serbuf)
+    PlugSubAlloc(g, NULL, N + 1);
+
+  return Strp;
+} // end of Finalize
 
 /***********************************************************************/
 /* Concatenate a string to the Serialize string.                       */
@@ -361,9 +399,7 @@ bool JOUTSTR::WriteStr(const char* s) {
   if (s) {
     size_t len = strlen(s);
 
-    if (N + len > Max)
-      return true;
-
+    Reserve(len);
     memcpy(Strp + N, s, len);
     N += len;
     return false;
@@ -376,9 +412,7 @@ bool JOUTSTR::WriteStr(const char* s) {
 /* Concatenate a character to the Serialize string.                    */
 /***********************************************************************/
 bool JOUTSTR::WriteChr(const char c) {
-  if (N + 1 > Max)
-    return true;
-
+  Reserve(1);
   Strp[N++] = c;
   return false;
 } // end of WriteChr
