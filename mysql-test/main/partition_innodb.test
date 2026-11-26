@@ -1163,4 +1163,30 @@ update t set c = 'bar';
 drop table t;
 set session transaction isolation level repeatable read;
 
+--echo #
+--echo # MDEV-41877 INSERT or UPDATE that fails with ERROR 1690 from the
+--echo # partition function still writes the row on MyISAM, debug builds assert
+--echo #
+CREATE TABLE t1 (a BIGINT) ENGINE=InnoDB PARTITION BY HASH (-a) PARTITIONS 3;
+--error ER_DATA_OUT_OF_RANGE
+INSERT INTO t1 VALUES (-9223372036854775808);
+--error ER_DATA_OUT_OF_RANGE
+INSERT INTO t1 VALUES (1), (-9223372036854775808), (2);
+--error ER_DATA_OUT_OF_RANGE
+INSERT IGNORE INTO t1 VALUES (1), (-9223372036854775808), (2);
+--disable_view_protocol
+SELECT * FROM t1;
+--enable_view_protocol
+DROP TABLE t1;
+
+CREATE TABLE t1 (a DECIMAL(30,0)) ENGINE=InnoDB
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (0),
+ PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT IGNORE INTO t1 VALUES (1), (100000000000000000000), (2);
+--disable_view_protocol
+SELECT * FROM t1;
+--enable_view_protocol
+DROP TABLE t1;
+
 --echo # End of 10.11 tests

@@ -1102,4 +1102,31 @@ flush tables;
 update t set c = 'bar';
 drop table t;
 set session transaction isolation level repeatable read;
+#
+# MDEV-41877 INSERT or UPDATE that fails with ERROR 1690 from the
+# partition function still writes the row on MyISAM, debug builds assert
+#
+CREATE TABLE t1 (a BIGINT) ENGINE=InnoDB PARTITION BY HASH (-a) PARTITIONS 3;
+INSERT INTO t1 VALUES (-9223372036854775808);
+ERROR 22003: BIGINT value is out of range in '-`test`.`t1`.`a`'
+INSERT INTO t1 VALUES (1), (-9223372036854775808), (2);
+ERROR 22003: BIGINT value is out of range in '-`test`.`t1`.`a`'
+INSERT IGNORE INTO t1 VALUES (1), (-9223372036854775808), (2);
+ERROR 22003: BIGINT value is out of range in '-`test`.`t1`.`a`'
+SELECT * FROM t1;
+a
+DROP TABLE t1;
+CREATE TABLE t1 (a DECIMAL(30,0)) ENGINE=InnoDB
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (0),
+PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT IGNORE INTO t1 VALUES (1), (100000000000000000000), (2);
+Warnings:
+Warning	1916	Got overflow when converting '100000000000000000000' to INT. Value truncated
+Warning	1526	Table has no partition for value 9223372036854775807
+SELECT * FROM t1;
+a
+1
+2
+DROP TABLE t1;
 # End of 10.11 tests
