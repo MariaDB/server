@@ -464,8 +464,12 @@ CREATE TABLE t1 (
 INSERT INTO t1 (pk,i) VALUES (1,1);
 TRUNCATE TABLE t1;
 INSERT IGNORE INTO t1 (pk,i) VALUES (1,127);
---error ER_WARN_DATA_OUT_OF_RANGE
+# The old STORED value must not be recomputed when replacing the row.
 REPLACE INTO t1 (pk,i) VALUES (1,2);
+SELECT * FROM t1;
+--error ER_WARN_DATA_OUT_OF_RANGE
+REPLACE INTO t1 (pk,i) VALUES (1,127);
+SELECT * FROM t1;
 DROP TABLE t1;
 SET @sql_mode=@old_sql_mode;
 

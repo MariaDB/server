@@ -814,4 +814,27 @@ set @@system_versioning_alter_history= @old_system_versioning_alter_history;
 drop table t1;
 
 --echo # End of 11.6 tests
+
+--echo #
+--echo # Recompute STORED columns when existing columns become system fields
+--echo #
+create table t1 (
+  a int,
+  rs timestamp(6) not null default '2000-01-01 00:00:00',
+  re timestamp(6) not null default '2000-01-02 00:00:00',
+  b timestamp(6) as (rs) stored,
+  c timestamp(6) as (re) stored
+);
+insert into t1 (a) values (1);
+set timestamp= unix_timestamp('2000-01-03 00:00:00');
+alter table t1
+  modify rs timestamp(6) as row start,
+  modify re timestamp(6) as row end,
+  add period for system_time (rs, re),
+  add system versioning,
+  algorithm=copy;
+select b=rs as start_matches, c=re as end_matches from t1;
+set timestamp=default;
+drop table t1;
+
 --source suite/versioning/common_finish.inc

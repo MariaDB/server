@@ -13089,6 +13089,7 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
   bool bulk_insert_started= 0;
   Field *to_row_start= NULL, *to_row_end= NULL, *from_row_end= NULL;
   MYSQL_TIME query_start;
+  MY_BITMAP vcol_recompute_set;
   DBUG_ENTER("copy_data_between_tables");
 
   /*
@@ -13097,6 +13098,39 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
     suspend those wakeups temporarily.
   */
   Suspend_subsequent_commits suspended_wfc(thd);
+
+  /*
+    Build vcol_recompute_set, a bitmap identifying STORED virtual columns
+    that must be reevaluated. STORED virtual columns not present in this
+    bitmap are copied from the old table.
+
+    The first pass adds all new or changed columns, both ordinary and
+    generated.
+
+    The second pass checks the dependencies of generated columns and
+    adds generated columns affected by those changes.
+
+    Start with the ROW START and ROW END columns, which implicitly
+    receive new values when adding system versioning:
+      ALTER TABLE t
+        MODIFY rs TIMESTAMP(6) AS ROW START,
+        MODIFY re TIMESTAMP(6) AS ROW END,
+        ADD PERIOD FOR SYSTEM_TIME (rs, re),
+        ADD SYSTEM VERSIONING;
+  */
+  if (to->vfield)
+  {
+    my_bitmap_map *buffer=
+      thd->alloc<my_bitmap_map>(bitmap_word_count(to->s->fields));
+    if (!buffer)
+      DBUG_RETURN(-1);
+    my_bitmap_init(&vcol_recompute_set, buffer, to->s->fields);
+    if (make_versioned)
+    {
+      bitmap_set_bit(&vcol_recompute_set, to->s->vers.start_fieldno);
+      bitmap_set_bit(&vcol_recompute_set, to->s->vers.end_fieldno);
+    }
+  }
 
   // Relay_log_info is too big to put on a stack
   if (!(rli_buff= thd->alloc(sizeof(Relay_log_info))) ||
@@ -13155,6 +13189,31 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
   for (Field **ptr=to->field ; *ptr ; ptr++)
   {
     def=it++;
+    /*
+      Continue building vcol_recompute_set. Add this column if:
+      1. it is newly added;
+      2. it is a regular column whose definition changed;
+      3. it is a virtual column whose definition or expression changed;
+      4. it is a virtual column using DEFAULT(), and ALTER may change a
+         column definition or default anywhere in the table.
+    */
+    if (to->vfield &&
+        (!def->field ||
+         !(def->field->field_name.streq((*ptr)->field_name) &&
+           def->field->is_equal(*def) && def->field->eq_def(*ptr) &&
+           def->field->field_length == (*ptr)->field_length &&
+           !((def->field->flags ^ (*ptr)->flags) &
+             (NOT_NULL_FLAG | UNSIGNED_FLAG | ZEROFILL_FLAG)) &&
+           ((!def->field->vcol_info && !(*ptr)->vcol_info) ||
+            (def->field->vcol_info && (*ptr)->vcol_info &&
+             (*ptr)->vcol_info->is_equal(def->field->vcol_info, true) &&
+             /* DEFAULT() can change even when the copied row value does not. */
+             (!(alter_info->flags &
+                (ALTER_CHANGE_COLUMN | ALTER_CHANGE_COLUMN_DEFAULT)) ||
+              !(*ptr)->vcol_info->expr->walk(&Item::check_func_default_processor,
+                                             nullptr, WALK_SUBQUERY)))))))
+      bitmap_set_bit(&vcol_recompute_set, (*ptr)->field_index);
+
     if (def->field)
     {
       if (*ptr == to->next_number_field)
@@ -13187,6 +13246,32 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
       */
       if ((*ptr)->default_value)
         *(dfield_ptr++)= *ptr;
+    }
+  }
+
+  /*
+    Finalize vcol_recompute_set. Propagate changed definitions to dependent
+    generated columns before deciding which STORED values can be copied.
+  */
+  if (to->vfield)
+  {
+    MY_BITMAP *saved_write_set= to->write_set;
+    to->write_set= &vcol_recompute_set;
+    to->mark_virtual_columns_for_write(false);
+    to->write_set= saved_write_set;
+
+    it.rewind();
+    for (Field **ptr= to->field; *ptr; ptr++)
+    {
+      def= it++;
+      Field *field= *ptr;
+      if (field->vcol_info && field->vcol_info->is_stored() &&
+          !bitmap_is_set(&vcol_recompute_set, field->field_index))
+      {
+        /* Unchanged STORED values are copied instead of evaluated. */
+        bitmap_set_bit(from->read_set, def->field->field_index);
+        (copy_end++)->set(field, def->field, 0);
+      }
     }
   }
 
@@ -13272,9 +13357,6 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
 
   /* Tell handler that we have values for all columns in the to table */
   to->use_all_columns();
-  /* Add virtual columns to vcol_set to ensure they are updated */
-  if (to->vfield)
-    to->mark_virtual_columns_for_write(TRUE);
   if (init_read_record(&info, thd, from, (SQL_SELECT *) 0, file_sort, 1, 1,
                        FALSE))
     goto err;
@@ -13364,8 +13446,17 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
       if (to->default_field)
         to->update_default_fields(ignore);
       if (to->vfield)
-        to->update_virtual_fields(to->file, VCOL_UPDATE_FOR_WRITE);
-
+      {
+        MY_BITMAP *saved_write_set= to->write_set;
+        to->write_set= &vcol_recompute_set;
+        int vcol_error= to->update_virtual_fields(to->file, VCOL_UPDATE_FOR_WRITE);
+        to->write_set= saved_write_set;
+        if (unlikely(vcol_error))
+        {
+          error= 1;
+          break;
+        }
+      }
       /* This will set thd->is_error() if fatal failure */
       if (to->verify_constraints(ignore) == VIEW_CHECK_SKIP)
         continue;
@@ -13738,7 +13829,7 @@ bool mysql_recreate_table(THD *thd, TABLE_LIST *table_list,
   create_info.recreate_identical_table= 1;
   create_info.repair= 1;     // Don't write ALTER TABLE to ddl log
   /* Force alter table to recreate table */
-  alter_info.flags= (ALTER_CHANGE_COLUMN | ALTER_RECREATE);
+  alter_info.flags= ALTER_RECREATE;
   alter_info.partition_flags= thd->lex->alter_info.partition_flags;
 
   if (table_copy && !(alter_info.partition_flags & ALTER_PARTITION_ADMIN))
