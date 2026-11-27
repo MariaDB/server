@@ -8217,12 +8217,16 @@ int setup_wild(THD *thd, TABLE_LIST *tables, List<Item> &fields,
     {
       uint elem= fields.elements;
       bool any_privileges= ((Item_field *) item)->any_privileges;
-      Item_subselect *subsel= thd->lex->current_select->master_unit()->item;
+      SELECT_LEX_UNIT *unit= thd->lex->current_select->master_unit();
+      Item_subselect *subsel= unit->item;
       if (subsel &&
-          subsel->substype() == Item_subselect::EXISTS_SUBS)
+          subsel->substype() == Item_subselect::EXISTS_SUBS &&
+          !unit->is_unit_op())
       {
         /*
           It is EXISTS(SELECT * ...) and we can replace * by any constant.
+          Not when the SELECT is part of a UNION, INTERSECT or EXCEPT: the
+          set operation counts and compares the columns of all its SELECTs.
 
           Item_int do not need fix_fields() because it is basic constant.
         */
