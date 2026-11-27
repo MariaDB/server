@@ -57,6 +57,17 @@ a	b
 1	NULL
 2	NULL
 drop table t2;
+# MDEV-10584 The general log event has the passwords masked
+create user u1@localhost identified by 'pw1';
+# A statement that fails to parse has no general log event
+create user u2@localhost identified byy 'pw2';
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'byy 'pw2'' at line 1
+# log_raw sends the statement as received
+set @old_log_raw= @@global.log_raw;
+set global log_raw= on;
+alter user u1@localhost identified by 'pw3';
+set global log_raw= @old_log_raw;
+drop user u1@localhost;
 uninstall plugin audit_null;
 Warnings:
 Warning	1620	Plugin is busy and will be uninstalled on shutdown
@@ -113,5 +124,26 @@ root[root] @ localhost []	mysql.table_stats : write
 root[root] @ localhost []	mysql.column_stats : write
 root[root] @ localhost []	mysql.index_stats : write
 root[root] @ localhost []	test.t2 : drop
+root[root] @ localhost []	>> create user u1@localhost identified by '<secret>'
+root[root] @ localhost []	mysql.db : write
+root[root] @ localhost []	mysql.tables_priv : write
+root[root] @ localhost []	mysql.columns_priv : write
+root[root] @ localhost []	mysql.procs_priv : write
+root[root] @ localhost []	mysql.proxies_priv : write
+root[root] @ localhost []	mysql.roles_mapping : write
+root[root] @ localhost []	mysql.global_priv : write
+root[root] @ localhost []	>> set @old_log_raw= @@global.log_raw
+root[root] @ localhost []	>> set global log_raw= on
+root[root] @ localhost []	>> alter user u1@localhost identified by 'pw3'
+root[root] @ localhost []	mysql.global_priv : write
+root[root] @ localhost []	>> set global log_raw= @old_log_raw
+root[root] @ localhost []	>> drop user u1@localhost
+root[root] @ localhost []	mysql.db : write
+root[root] @ localhost []	mysql.tables_priv : write
+root[root] @ localhost []	mysql.columns_priv : write
+root[root] @ localhost []	mysql.procs_priv : write
+root[root] @ localhost []	mysql.proxies_priv : write
+root[root] @ localhost []	mysql.roles_mapping : write
+root[root] @ localhost []	mysql.global_priv : write
 root[root] @ localhost []	>> uninstall plugin audit_null
 root[root] @ localhost []	mysql.plugin : write

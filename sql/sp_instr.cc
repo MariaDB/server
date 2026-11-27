@@ -1198,7 +1198,12 @@ sp_instr_stmt::execute(THD *thd, uint *nextp)
   DBUG_ENTER("sp_instr_stmt::execute");
   DBUG_PRINT("info", ("command: %d", m_lex_keeper.sql_command()));
 
-  MYSQL_SET_STATEMENT_TEXT(thd->m_statement_psi, m_query.str, static_cast<uint>(m_query.length));
+  if (m_query_for_log.str)
+    MYSQL_SET_STATEMENT_TEXT(thd->m_statement_psi, m_query_for_log.str,
+                             static_cast<uint>(m_query_for_log.length));
+  else
+    MYSQL_SET_STATEMENT_TEXT(thd->m_statement_psi, m_query.str,
+                             static_cast<uint>(m_query.length));
 
 #if defined(ENABLED_PROFILING)
   /* This s-p instr is profilable and will be captured. */
@@ -1215,7 +1220,10 @@ sp_instr_stmt::execute(THD *thd, uint *nextp)
       (the order of query cache and subst_spvars calls is irrelevant because
       queries with SP vars can't be cached)
     */
-    general_log_write(thd, COM_QUERY, thd->query(), thd->query_length());
+    if (m_query_for_log.str)
+      thd->set_query_for_log(m_query_for_log);
+    LEX_CSTRING log= thd->query_for_log();
+    general_log_write(thd, COM_QUERY, log.str, log.length);
 
     if (query_cache_send_result_to_client(thd, thd->query(),
                                           thd->query_length()) <= 0)
