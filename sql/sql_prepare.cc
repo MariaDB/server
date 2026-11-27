@@ -3056,6 +3056,7 @@ void mysql_sql_stmt_prepare(THD *thd)
     logs properly.
   */
   thd->set_query(orig_query);
+  thd->attach_deferred_query_for_log();
   if (res)
   {
     /* Statement map deletes the statement on erase */
@@ -3148,6 +3149,7 @@ bool mysql_sql_stmt_execute_immediate(THD *thd,
     logs properly.
   */
   thd->set_query_inner(orig_query);
+  thd->attach_deferred_query_for_log();
   stmt->lex->restore_set_statement_var();
   delete stmt;
   DBUG_RETURN(rc);
@@ -4495,6 +4497,22 @@ bool Prepared_statement::prepare(const char *packet, uint packet_len)
     DBUG_RETURN(TRUE);
 
   /*
+    While the source of PREPARE or EXECUTE IMMEDIATE is prepared, the
+    processlist and performance_schema show the outer statement with the
+    source hidden, which stays hidden if the source may hold a password.
+    Other prepared text is shown masked once it is parsed.
+  */
+#ifdef HAVE_PSI_STATEMENT_INTERFACE
+  const CSET_STRING outer_query= thd->query_string;
+#endif
+  const LEX_CSTRING hidden= thd->m_deferred_log_pending ?
+                            thd->m_deferred_log_hidden :
+                            thd->query_string.masked();
+  if (thd->m_deferred_log_pending)
+    MYSQL_SET_STATEMENT_TEXT(thd->m_statement_psi, hidden.str,
+                             (uint) hidden.length);
+
+  /*
     alloc_query() uses thd->mem_root && thd->query, so we should call
     both of backup_statement() and backup_query_arena() here.
   */
@@ -4507,6 +4525,8 @@ bool Prepared_statement::prepare(const char *packet, uint packet_len)
     thd->restore_active_arena(this, &stmt_backup);
     DBUG_RETURN(TRUE);
   }
+  if (hidden.str)
+    thd->set_query_for_log(hidden);
 
   /* Store the current PATH */
   m_sql_path= thd->variables.path.lex_cstring(thd->mem_root);
@@ -4549,6 +4569,26 @@ bool Prepared_statement::prepare(const char *packet, uint packet_len)
   error= (parse_sql(thd, & parser_state, NULL) ||
           thd->is_error() ||
           init_param_array(this));
+  LEX_CSTRING masked= null_clex_str;
+  if (parser_state.m_lip.has_secrets() &&
+      mask_secrets(thd->mem_root, thd->query(), thd->query_length(),
+                   parser_state.m_lip.m_secrets, &masked))
+    error= true;
+  /* The source of a nested PREPARE or EXECUTE IMMEDIATE is not parsed */
+  const bool hide_source= error || parser_state.m_lip.has_secrets() ||
+                          parser_state.m_lip.m_prepare_source;
+  if (thd->m_deferred_log_pending && !hide_source)
+  {
+    MYSQL_SET_STATEMENT_TEXT(thd->m_statement_psi, outer_query.str(),
+                             (uint) outer_query.length());
+    thd->reset_query_for_log();
+  }
+  else if (!hidden.str && masked.str)
+  {
+    thd->set_query_for_log(masked);
+    stmt_backup.query_string.set_masked(masked);
+  }
+  thd->write_deferred_general_log(hide_source);
   if (likely(!error) && param_count)
     lex->subquery_with_placeholder= lex->subquery_has_placeholder();
 
@@ -4663,6 +4703,8 @@ bool Prepared_statement::prepare(const char *packet, uint packet_len)
   error|= cleanup_stmt(true);
 
   thd->restore_backup_statement(this, &stmt_backup);
+  /* The hidden text belongs to the caller, keep only our own copy */
+  query_string.set_masked(masked);
   thd->stmt_arena= old_stmt_arena;
   thd->cur_stmt= save_cur_stmt;
 
@@ -4673,7 +4715,8 @@ bool Prepared_statement::prepare(const char *packet, uint packet_len)
     state= Query_arena::STMT_PREPARED;
     flags&= ~ (uint) IS_IN_USE;
 
-    MYSQL_SET_PS_TEXT(m_prepared_stmt, query(), query_length());
+    MYSQL_SET_PS_TEXT(m_prepared_stmt, query_for_log().str,
+                      (uint) query_for_log().length);
 
     /* 
       Log COM_EXECUTE to the general log. Note, that in case of SQL
@@ -4691,7 +4734,8 @@ bool Prepared_statement::prepare(const char *packet, uint packet_len)
       the general log.
     */
     if (thd->spcont == NULL)
-      general_log_write(thd, COM_STMT_PREPARE, query(), query_length());
+      general_log_write(thd, COM_STMT_PREPARE, query_for_log().str,
+                        query_for_log().length);
   }
   // The same format as for triggers to compare
   hr_prepare_time= my_hrtime();
@@ -5300,6 +5344,8 @@ Prepared_statement::reprepare()
     MYSQL_REPREPARE_PS(m_prepared_stmt);
     swap_prepared_statement(&copy);
     swap_parameter_array(param_array, copy.param_array, param_count);
+    /* The masked copy in thd is in the old memory, which copy frees */
+    thd->set_query(query_string);
 #ifdef DBUG_ASSERT_EXISTS
     is_reprepared= TRUE;
 #endif
@@ -5320,7 +5366,7 @@ Prepared_statement::reprepare()
        Now we have to restore the query_string in the so the
        audit plugin later gets the meaningful notification.
     */
-    thd->set_query(query(), query_length());
+    thd->set_query(query_string);
   }
   return error;
 }
@@ -5556,8 +5602,11 @@ bool Prepared_statement::execute(String *expanded_query, bool open_cursor,
   /*
     Expanded query is needed for slow logging, so we want thd->query
     to point at it even after we restore from backup. This is ok, as
-    expanded query was allocated in thd->mem_root.
+    expanded query was allocated in thd->mem_root. Its masked copy, the
+    prepared text, goes with it.
   */
+  if (query_string.masked().str)
+    thd->set_query_for_log(query_string.masked());
   stmt_backup.set_query_inner(thd->query_string);
 
   /*
@@ -5581,16 +5630,20 @@ bool Prepared_statement::execute(String *expanded_query, bool open_cursor,
     Execute     <statement SQL text>
 
     This is considered user-friendly, since in the
-    second log entry we output values of parameter markers.
+    second log entry we output values of parameter markers. For a
+    statement that holds a password it shows the masked prepared text,
+    with the markers.
 
     Do not print anything if this is an SQL prepared statement and
     we're inside a stored procedure (also called Dynamic SQL) --
     sub-statements inside stored procedures are not logged into
     the general log.
   */
-
   if (thd->spcont == nullptr)
-    general_log_write(thd, COM_STMT_EXECUTE, thd->query(), thd->query_length());
+  {
+    LEX_CSTRING log= thd->query_for_log();
+    general_log_write(thd, COM_STMT_EXECUTE, log.str, log.length);
+  }
 
   if (open_cursor)
     error= mysql_open_cursor(thd, result_arg, cursor_arg,

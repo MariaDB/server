@@ -864,6 +864,88 @@ Lex_input_stream::reset(char *buffer, size_t length)
   in_comment=NO_COMMENT;
   m_underscore_cs= NULL;
   m_cpp_ptr= m_cpp_buf;
+  m_last_text_start= NULL;
+  m_last_text_end= NULL;
+  m_secrets.empty();
+  m_prepare_source= NULL;
+}
+
+
+bool Lex_input_stream::add_secret(const char *after)
+{
+  if (!m_last_text_start || m_last_text_start < after)
+  {
+    /* The grammar must call this right after the password literal */
+    DBUG_ASSERT(0);
+    my_error(ER_INTERNAL_ERROR, MYF(0), "secret not found in the query text");
+    return true;
+  }
+  Lex_cstring *secret= m_thd->alloc<Lex_cstring>(1);
+  if (!secret)
+    return true;
+  *secret= Lex_cstring(m_last_text_start + 1, m_last_text_end - 1);
+  return m_secrets.push_back(secret, m_thd->mem_root);
+}
+
+
+/**
+  Copy text with each of the secrets inside it replaced by <secret>.
+  The secrets must be in text order and must not overlap.
+
+  @retval false  OK. to->str is NULL if text holds no secret.
+  @retval true   Out of memory, or a secret outside the text
+*/
+
+bool mask_secrets(MEM_ROOT *mem_root, const char *text, size_t length,
+                  const List<Lex_cstring> &secrets, LEX_CSTRING *to)
+{
+  static const LEX_CSTRING placeholder=
+    { STRING_WITH_LEN(SECRET_PLACEHOLDER) };
+  const char *end= text + length, *pos= text;
+  List_iterator_fast<Lex_cstring> it(const_cast<List<Lex_cstring>&>(secrets));
+  char *buf, *dst;
+  *to= null_clex_str;
+
+  DBUG_EXECUTE_IF("mask_secrets_fail",
+                  { my_error(ER_OUT_OF_RESOURCES, MYF(0)); return true; });
+  if (!(dst= buf= (char*) alloc_root(mem_root, length + secrets.elements *
+                                           placeholder.length + 1)))
+    return true;
+  while (const Lex_cstring *secret= it++)
+  {
+    if (secret->str < pos || secret->str + secret->length > end)
+    {
+      DBUG_ASSERT(0);
+      my_error(ER_INTERNAL_ERROR, MYF(0), "secret outside the query text");
+      return true;
+    }
+    memcpy(dst, pos, secret->str - pos);
+    dst+= secret->str - pos;
+    memcpy(dst, placeholder.str, placeholder.length);
+    dst+= placeholder.length;
+    pos= secret->str + secret->length;
+  }
+  if (pos == text)
+    return false;
+  memcpy(dst, pos, end - pos);
+  dst+= end - pos;
+  *dst= 0;
+  to->str= buf;
+  to->length= dst - buf;
+  return false;
+}
+
+
+/*
+  Copy text up to the source of PREPARE .. FROM or EXECUTE IMMEDIATE,
+  with the source and anything after it shown as <secret>.
+*/
+
+LEX_CSTRING hide_prepare_source(THD *thd, const char *text,
+                                const char *source)
+{
+  static const LEX_CSTRING hidden= { STRING_WITH_LEN(" " SECRET_PLACEHOLDER) };
+  return thd->strcat(Lex_cstring(text, source), hidden);
 }
 
 
@@ -2470,6 +2552,8 @@ int Lex_input_stream::lex_one_token(YYSTYPE *yylval, THD *thd)
       body_utf8_append_escape(thd, &yylval->lex_string_with_metadata,
                                    strcs, m_cpp_text_end, sep);
       m_underscore_cs= NULL;
+      m_last_text_start= m_tok_start;
+      m_last_text_end= m_ptr;
       return(TEXT_STRING);
     }
     case MY_LEX_COMMENT:                       //  Comment
@@ -12551,6 +12635,47 @@ bool LEX::new_sp_instr_stmt(THD *thd,
   if (!(i= new (thd->mem_root) sp_instr_stmt(sphead->instructions(),
                                              spcont, this, qbuff)))
     return true;
+
+  Lex_input_stream *lip= &thd->m_parser_state->m_lip;
+  if (lip->has_secrets())
+  {
+    /*
+      Keep the secrets of this statement only, moved from the lexer
+      buffer into qbuff
+    */
+    List<Lex_cstring> secrets;
+    List_iterator_fast<Lex_cstring> it(lip->m_secrets);
+    while (const Lex_cstring *s= it++)
+    {
+      if (s->str < suffix.str ||
+          s->str + s->length > suffix.str + suffix.length)
+        continue;
+      Lex_cstring *moved= thd->alloc<Lex_cstring>(1);
+      if (!moved)
+        return true;
+      *moved= Lex_cstring(qbuff.str + prefix.length + (s->str - suffix.str),
+                          s->length);
+      if (secrets.push_back(moved, thd->mem_root))
+        return true;
+    }
+    if (!secrets.is_empty() &&
+        mask_secrets(thd->mem_root, qbuff.str, qbuff.length, secrets,
+                     &i->m_query_for_log))
+      return true;
+  }
+
+  /* The source is parsed only when the routine runs, so it is always hidden */
+  if ((sql_command == SQLCOM_PREPARE ||
+       sql_command == SQLCOM_EXECUTE_IMMEDIATE) &&
+      lip->m_prepare_source > suffix.str &&
+      lip->m_prepare_source <= suffix.str + suffix.length)
+  {
+    size_t length= prefix.length + (lip->m_prepare_source - suffix.str);
+    i->m_query_for_log= hide_prepare_source(thd, qbuff.str,
+                                            qbuff.str + length);
+    if (!i->m_query_for_log.str)
+      return true;
+  }
 
   return sphead->add_instr(i);
 }

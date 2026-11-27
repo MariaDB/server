@@ -1445,6 +1445,15 @@ Event_job_data::execute(THD *thd, bool drop)
                         dbname.str, name.str);
       goto end;
     }
+    /* The processlist shows the body with its passwords masked */
+    if (parser_state.m_lip.has_secrets())
+    {
+      LEX_CSTRING masked;
+      if (mask_secrets(thd->mem_root, thd->query(), thd->query_length(),
+                       parser_state.m_lip.m_secrets, &masked))
+        goto end;
+      thd->set_query_for_log(masked);
+    }
   }
 
   {

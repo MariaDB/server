@@ -51,11 +51,9 @@ SELECT argument FROM mysql.general_log WHERE command_type != 'Execute' AND argum
 SELECT argument FROM mysql.general_log WHERE command_type != 'Execute' AND argument LIKE '%`tbl_b`%';
 argument
 select `akey`,`val` from `auto_test_remote`.`tbl_a` where `akey` = 4
-SELECT argument FROM mysql.general_log WHERE command_type != 'Execute' AND argument LIKE '%`tbl_a`%' ;
-SELECT argument FROM mysql.general_log WHERE command_type != 'Execute' AND argument LIKE '%`tbl_b`%'
+SELECT argument FROM mysql.general_log WHERE command_type != 'Execute' AND argument LIKE '%`tbl_a`%' 
 argument
 select `bkey`,`akey` from `auto_test_remote`.`tbl_b` where `bkey` = 5
-SELECT argument FROM mysql.general_log WHERE command_type != 'Execute' AND argument LIKE '%`tbl_a`%' ;
 SELECT argument FROM mysql.general_log WHERE command_type != 'Execute' AND argument LIKE '%`tbl_b`%'
 SELECT akey, val FROM tbl_a ORDER BY akey ;
 SELECT bkey, akey FROM tbl_b ORDER BY bkey;

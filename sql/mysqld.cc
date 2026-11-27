@@ -380,6 +380,7 @@ handlerton *opt_binlog_engine_hton;
 bool opt_bin_log_compress;
 uint opt_bin_log_compress_min_len;
 my_bool opt_log, debug_assert_if_crashed_table= 0, opt_help= 0;
+my_bool opt_log_raw= 0;
 my_bool opt_validate_config= 0;
 my_bool validate_config_has_warnings= 0;
 my_bool debug_assert_on_not_freed_memory= 0;

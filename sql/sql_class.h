@@ -272,6 +272,12 @@ class CSET_STRING
 private:
   LEX_STRING string;
   CHARSET_INFO *cs;
+  /*
+    The query with its passwords masked, for the logs, the processlist
+    and performance_schema. A CSET_STRING built from a raw pointer has
+    none, so code that resets or cuts a masked query must carry it over.
+  */
+  LEX_CSTRING m_masked= {NULL, 0};
 public:
   CSET_STRING() : cs(&my_charset_bin)
   {
@@ -289,6 +295,8 @@ public:
   inline char *str() const { return string.str; }
   inline size_t length() const { return string.length; }
   CHARSET_INFO *charset() const { return cs; }
+  const LEX_CSTRING &masked() const { return m_masked; }
+  void set_masked(const LEX_CSTRING &masked_arg) { m_masked= masked_arg; }
 
   friend LEX_STRING * thd_query_string (MYSQL_THD thd);
 };
@@ -1903,6 +1911,12 @@ public:
     return query_string.str() + query_string.length();
   }
   CHARSET_INFO *query_charset() const { return query_string.charset(); }
+  LEX_CSTRING query_for_log() const
+  {
+    if (query_string.masked().str)
+      return query_string.masked();
+    return Lex_cstring(query(), query_length());
+  }
   void set_query_inner(const CSET_STRING &string_arg)
   {
     query_string= string_arg;
@@ -5965,10 +5979,42 @@ public:
     set_query_inner(string_arg);
     mysql_mutex_unlock(&LOCK_thd_data);
 
-    PSI_CALL_set_thread_info(query(), query_length());
+    PSI_CALL_set_thread_info(query_for_log().str,
+                             (uint) query_for_log().length);
   }
-  void reset_query()               /* Mutex protected */
-  { set_query(CSET_STRING()); }
+  void reset_query()
+  {
+    set_query(CSET_STRING());      /* Mutex protected */
+    m_deferred_log= null_clex_str;
+    m_deferred_log_hidden= null_clex_str;
+    m_deferred_log_pending= false;
+  }
+
+  /*
+    The general log row of PREPARE .. FROM / EXECUTE IMMEDIATE waits until
+    the source is parsed, because the source may hold passwords. A hidden
+    source then waits until the outer query is back.
+  */
+  LEX_CSTRING m_deferred_log= {NULL, 0};
+  LEX_CSTRING m_deferred_log_hidden= {NULL, 0};
+  bool m_deferred_log_pending= false;
+
+  void set_query_for_log(const LEX_CSTRING &masked) /* Mutex protected */
+  {
+    mysql_mutex_lock(&LOCK_thd_data);
+    query_string.set_masked(masked);
+    mysql_mutex_unlock(&LOCK_thd_data);
+    PSI_CALL_set_thread_info(query_for_log().str,
+                             (uint) query_for_log().length);
+  }
+  void reset_query_for_log()
+  {
+    if (query_string.masked().str)              /* Only this thread sets it */
+      set_query_for_log(null_clex_str);
+  }
+  void write_deferred_general_log(bool hide_source);
+  void attach_deferred_query_for_log();
+
   void set_query_and_id(char *query_arg, uint32 query_length_arg,
                         CHARSET_INFO *cs, query_id_t new_query_id);
   void set_query_id(query_id_t new_query_id)
