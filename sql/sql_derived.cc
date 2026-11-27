@@ -1368,7 +1368,7 @@ bool mysql_derived_fill(THD *thd, LEX *lex, TABLE_LIST *derived)
     }
   }
 err:
-  if (res || (!derived_is_recursive && !lex->describe && !unit->uncacheable))
+  if (!derived_is_recursive && (res || (!lex->describe && !unit->uncacheable)))
     unit->cleanup();
   lex->current_select= save_current_select;
 

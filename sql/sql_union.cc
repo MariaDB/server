@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2017, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2020, MariaDB Corporation.
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -30,6 +30,7 @@
 #include "filesort.h"                           // filesort_free_buffers
 #include "sql_view.h"
 #include "sql_cte.h"
+#include "sql_parse.h"
 #include "item_windowfunc.h"
 
 bool mysql_union(THD *thd, LEX *lex, select_result *result,
@@ -2529,6 +2530,9 @@ bool st_select_lex_unit::exec_recursive()
   TABLE_LIST *rec_tbl;
 
   DBUG_ENTER("st_select_lex_unit::exec_recursive");
+
+  if (check_stack_overrun(thd, STACK_MIN_SIZE * 2, &rec_tbl))
+    DBUG_RETURN(1);
 
   executed= 1;
   create_explain_query_if_not_exists(thd->lex, thd->mem_root);
