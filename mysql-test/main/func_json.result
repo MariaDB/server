@@ -3216,4 +3216,175 @@ json_valid(cast(d as json))	json_valid(cast(t as json))	json_valid(cast(dt as js
 1	1	1	1	1
 NULL	NULL	NULL	NULL	1
 drop table t1;
+#
+# MDEV-39972 Incorrect result of [last] of JSON
+#
+create table t1 (j longtext);
+insert into t1 values ('[1,2]'),('[1,2,3]'),('[4,5,6]'),('[1,2,3,4,5]');
+select j, json_extract(j,'$[last]') as e_last, json_extract(j,'$[-2]') as e_neg,
+json_extract(j,'$[1 to last]') as e_range,
+json_contains_path(j,'one','$[last]') as cp,
+json_search(j,'one','2',NULL,'$[last]') as s from t1;
+j	e_last	e_neg	e_range	cp	s
+[1,2]	2	1	[2]	1	"$[1]"
+[1,2,3]	3	2	[2, 3]	1	NULL
+[4,5,6]	6	5	[5, 6]	1	NULL
+[1,2,3,4,5]	5	4	[2, 3, 4, 5]	1	NULL
+select count(json_extract(j,'$[last]')) as e_last,
+sum(json_contains_path(j,'one','$[last]')) as cp,
+count(json_search(j,'one','2',NULL,'$[last]')) as s from t1;
+e_last	cp	s
+4	4	1
+# A range with only positive bounds doesn't need the array sizes
+select j, json_extract(j,'$[0 to 1]') as e_range,
+json_contains_path(j,'one','$[1 to 2]') as cp_range,
+json_search(j,'one','3',NULL,'$[1 to 2]') as s_range from t1;
+j	e_range	cp_range	s_range
+[1,2]	[1, 2]	1	NULL
+[1,2,3]	[1, 2]	1	"$[2]"
+[4,5,6]	[4, 5]	1	NULL
+[1,2,3,4,5]	[1, 2]	1	"$[2]"
+select * from json_table('[1,2,3]','$[0 to 1]' columns(v int path '$')) jt;
+v
+1
+2
+drop table t1;
+# A path without a negative index must not use array sizes that
+# were never counted
+select json_extract(j,'$[last]') as e_last,
+json_extract(j,'$[4294967295]') as e_big,
+json_contains_path(j,'one','$[4294967295]') as cp_big,
+json_search(j,'one','3',NULL,'$[4294967295]') as s_big
+from (select '[1,2,3]' as j) dt;
+e_last	e_big	cp_big	s_big
+3	NULL	NULL	NULL
+Warnings:
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_extract' at position 12
+Warning	4042	Syntax error in JSON path in argument 3 to function 'json_contains_path' at position 12
+Warning	4042	Syntax error in JSON path in argument 5 to function 'json_search' at position 12
+# Test cases from MDEV-39972, MDEV-41795 and MDEV-33874
+create table t1 (id int primary key, j json);
+insert into t1 values (1,'["x","target"]'),(2,'["x","y","target"]');
+select id, json_extract(j,'$[last]') as extracted_last,
+json_search(j,'one','target',NULL,'$[last]') as searched_last
+from t1 order by id;
+id	extracted_last	searched_last
+1	"target"	"$[1]"
+2	"target"	"$[2]"
+drop table t1;
+create table t1 (pk int primary key, j varchar(100), p varchar(30));
+insert into t1 values (1,'[10,20,30]','$[last]'),(2,'[40]','$[last]'),
+(3,'[50,60]','$[last]'),(4,'[]','$[last]');
+select pk,
+json_contains_path(j,'one','$[last]') as const_contains,
+json_contains_path(j,'one',p) as dynamic_contains,
+json_extract(j,'$[last]') as const_extract,
+json_extract(j,p) as dynamic_extract from t1 order by pk;
+pk	const_contains	dynamic_contains	const_extract	dynamic_extract
+1	1	1	30	30
+2	1	1	40	40
+3	1	1	60	60
+4	0	0	NULL	NULL
+prepare stmt from "select pk,
+json_contains_path(j,'one','$[last]') as const_contains,
+json_contains_path(j,'one',p) as dynamic_contains,
+json_extract(j,'$[last]') as const_extract,
+json_extract(j,p) as dynamic_extract from t1 order by pk";
+execute stmt;
+pk	const_contains	dynamic_contains	const_extract	dynamic_extract
+1	1	1	30	30
+2	1	1	40	40
+3	1	1	60	60
+4	0	0	NULL	NULL
+execute stmt;
+pk	const_contains	dynamic_contains	const_extract	dynamic_extract
+1	1	1	30	30
+2	1	1	40	40
+3	1	1	60	60
+4	0	0	NULL	NULL
+deallocate prepare stmt;
+drop table t1;
+create table t1 (id int primary key, path json);
+insert into t1 values (1,'["117","1706","4754"]'),
+(2,'["117","1706","4754","4758","11956"]'),
+(3,'["117","1706","4754"]');
+select id, json_extract(path,'$[2 to last]') as e_range from t1 order by id;
+id	e_range
+1	["4754"]
+2	["4754", "4758", "11956"]
+3	["4754"]
+drop table t1;
+#
+# MDEV-40971 JSON Path Array Index 32-bit Integer Truncation Wraparound
+#
+# The largest and smallest indexes that fit
+select json_extract('[10,20]','$[2147483647]') as max_index,
+json_extract('[10,20]','$[-2147483648]') as min_index,
+json_extract('[10,20]','$[last-2147483647]') as min_last,
+json_extract('[10,20]','$[0 to 2147483647]') as max_range;
+max_index	min_index	min_last	max_range
+NULL	NULL	NULL	[10, 20]
+# Indexes that don't fit are path syntax errors
+select json_extract('[10,20]','$[2147483648]');
+json_extract('[10,20]','$[2147483648]')
+NULL
+Warnings:
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_extract' at position 12
+select json_extract('[10,20]','$[4294967297]');
+json_extract('[10,20]','$[4294967297]')
+NULL
+Warnings:
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_extract' at position 12
+select json_extract('[10,20]','$[-2147483649]');
+json_extract('[10,20]','$[-2147483649]')
+NULL
+Warnings:
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_extract' at position 13
+select json_extract('[10,20]','$[last-2147483648]');
+json_extract('[10,20]','$[last-2147483648]')
+NULL
+Warnings:
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_extract' at position 17
+select json_extract('[10,20]','$[0 to 4294967296]');
+json_extract('[10,20]','$[0 to 4294967296]')
+NULL
+Warnings:
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_extract' at position 17
+select json_extract('[[1,2]]','$[0][4294967297]');
+json_extract('[[1,2]]','$[0][4294967297]')
+NULL
+Warnings:
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_extract' at position 15
+# Test cases from MDEV-40971
+select json_extract('[10,20]','$[4294967296]') as e1,
+json_extract('[10,20]','$[4294967298]') as e2,
+json_extract('[10,20]','$[8589934592]') as e3,
+json_extract('[10,20]','$[-4294967295]') as e4;
+e1	e2	e3	e4
+NULL	NULL	NULL	NULL
+Warnings:
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_extract' at position 12
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_extract' at position 12
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_extract' at position 12
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_extract' at position 13
+# MDEV-40986 The edit functions must not change another element
+select json_set('[10,20,30]','$[4294967297]',99) as s,
+json_replace('[10,20,30]','$[4294967297]',99) as r,
+json_remove('[10,20,30]','$[4294967297]') as rm,
+json_contains_path('[10,20,30]','one','$[4294967297]') as cp;
+s	r	rm	cp
+NULL	NULL	NULL	NULL
+Warnings:
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_set' at position 12
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_replace' at position 12
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_remove' at position 12
+Warning	4042	Syntax error in JSON path in argument 3 to function 'json_contains_path' at position 12
+# Test cases from MDEV-40986
+select json_array_insert('[10,20,30]','$[4294967297]',99) as ai,
+json_insert('[10,20,30]','$[4294967299]',99) as i;
+ai	i
+NULL	NULL
+Warnings:
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_array_insert' at position 12
+Warning	4042	Syntax error in JSON path in argument 2 to function 'json_insert' at position 12
 # End of 10.11 Test

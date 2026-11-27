@@ -209,17 +209,28 @@ int json_path_parts_compare(
         int res = 0;
         if (a->type & JSON_PATH_WILD)
           res = 1;
-        else if (a->type & JSON_PATH_ARRAY_RANGE && array_sizes)
+        else if (a->type & JSON_PATH_ARRAY_RANGE)
         {
-            int start = (a->n_item >= 0) ? a->n_item
-                         : array_sizes[b - temp_b] + a->n_item;
-            int end   = (a->n_item_end >= 0) ? a->n_item_end
-                                   : array_sizes[b - temp_b] + a->n_item_end;
-            res = (b->n_item >= start && b->n_item <= end);
+          /*
+            A negative bound counts from the end of the array and needs
+            the array size. The sizes are only counted for paths with
+            negative indexes; for other paths array_sizes is null or its
+            content is undefined. A range with only positive bounds is
+            not allowed to use array_sizes.
+          */
+          int start= a->n_item, end= a->n_item_end;
+          if ((start >= 0 && end >= 0) || array_sizes)
+          {
+            if (start < 0)
+              start+= array_sizes[b - temp_b];
+            if (end < 0)
+              end+= array_sizes[b - temp_b];
+            res= (b->n_item >= start && b->n_item <= end);
+          }
         }
         else if (a->n_item >= 0)
           res = (a->n_item == b->n_item);
-        else if (a->n_item < 0 && array_sizes)
+        else if (array_sizes)
           res = (a->n_item == b->n_item - array_sizes[b - temp_b]);
 
         if (res)
@@ -1256,12 +1267,12 @@ String *Item_func_json_extract::read_json(String *str,
          goto return_null;
        }
        c_path->parsed= c_path->constant;
-       has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
       }
     }
 
     if (args[n_arg]->null_value)
       goto return_null;
+    has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
   }
 
   possible_multiple_values= arg_count > 2 ||
@@ -1284,13 +1295,22 @@ String *Item_func_json_extract::read_json(String *str,
 
   while (json_get_path_next(&je, &p) == 0)
   {
+    /*
+      json_get_path_next() returns an array before its elements, and
+      has_negative_path doesn't change during the scan. So when it is
+      set, the size of every array on the path to the current value was
+      counted when that array was returned. The current value itself
+      doesn't need its own size, only its parents.
+    */
     if (has_negative_path && je.value_type == JSON_VALUE_ARRAY &&
         json_skip_array_and_count(&je,
                                   array_size_counter + (p.last_step - p.steps)))
       goto error;
 
+    /* The array sizes are only counted for paths with negative indexes */
     if (!(count_path= path_exact(paths, arg_count-1, &p, je.value_type,
-                                 array_size_counter)))
+                                 has_negative_path ? array_size_counter :
+                                                     NULL)))
       continue;
 
     value= je.value_begin;
@@ -1912,7 +1932,6 @@ bool Item_func_json_contains_path::val_bool()
   for (n_arg=2; n_arg < arg_count; n_arg++)
   {
     json_path_with_flags *c_path= paths + n_arg - 2;
-    c_path->p.types_used= JSON_PATH_KEY_NULL;
     if (!c_path->parsed)
     {
       String *s_p= args[n_arg]->val_str(tmp_paths + (n_arg-2));
@@ -1925,11 +1944,11 @@ bool Item_func_json_contains_path::val_bool()
          goto null_return;
        }
        c_path->parsed= c_path->constant;
-       has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
       }
     }
     if (args[n_arg]->null_value)
       goto null_return;
+    has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
   }
 
   json_get_path_start(&je, js->charset(),(const uchar *) js->ptr(),
@@ -1956,7 +1975,8 @@ bool Item_func_json_contains_path::val_bool()
     json_path_with_flags *c_path= paths;
     for (; n_path > 0; n_path--, c_path++)
     {
-      if (json_path_compare(&c_path->p, &p, je.value_type, array_sizes) >= 0)
+      if (json_path_compare(&c_path->p, &p, je.value_type,
+                            has_negative_path ? array_sizes : NULL) >= 0)
       {
         if (mode_one)
         {
@@ -4240,7 +4260,6 @@ String *Item_func_json_search::val_str(String *str)
   for (n_arg=4; n_arg < arg_count; n_arg++)
   {
     json_path_with_flags *c_path= paths + n_arg - 4;
-    c_path->p.types_used= JSON_PATH_KEY_NULL;
     if (!c_path->parsed)
     {
       String *s_p= args[n_arg]->val_str(tmp_paths + (n_arg-4));
@@ -4253,11 +4272,11 @@ String *Item_func_json_search::val_str(String *str)
          goto null_return;
        }
        c_path->parsed= c_path->constant;
-       has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
       }
     }
     if (args[n_arg]->null_value)
       goto null_return;
+    has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
   }
 
   json_get_path_start(&je, js->charset(),(const uchar *) js->ptr(),
@@ -4272,7 +4291,8 @@ String *Item_func_json_search::val_str(String *str)
     if (json_value_scalar(&je))
     {
       if ((arg_count < 5 ||
-           path_ok(paths, arg_count - 4, &p, je.value_type, array_sizes)) &&
+           path_ok(paths, arg_count - 4, &p, je.value_type,
+                   has_negative_path ? array_sizes : NULL)) &&
           compare_json_value_wild(&je, s_str) != 0)
       {
         ++n_path_found;
