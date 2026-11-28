@@ -1,4 +1,4 @@
-name: Run additional MTR suites on Windows
+name: Additional MTR suites on Windows
 
 on:
   push:
@@ -73,10 +73,9 @@ jobs:
         run: |
           $env:PATH = "C:\Strawberry\perl\bin;$env:PATH;C:\Program Files (x86)\Windows Kits\10\Debuggers\x64"
           $parallel = 4
-          # create case-sensitive directory to run tests in
+          # create a directory to run tests in
           $tmp = (Get-Item $env:TEMP).FullName
           $tmp = $tmp -replace '\\','/'
           $cidir = "$tmp/ci"
           mkdir $cidir
-          fsutil file setCaseSensitiveInfo $cidir enable
           perl bld\mysql-test\mysql-test-run.pl --force --max-test-fail=0 --big --parallel=$parallel --suite=rpl --vardir=$cidir/var --verbose-restart --retry=2
