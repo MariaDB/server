@@ -241,8 +241,10 @@ public:
                          is_optimized_query(false), is_single_row(false),
                          abort_scan(false), fp_state(FP_INACTIVE),
                          projection_fields(NULL), partial_cond(NULL),
-                         full_cond(NULL), max_rows(HA_POS_ERROR),
-                         sent_rows(0) {}
+                         full_cond(NULL), having_cond(NULL),
+                         max_rows(HA_POS_ERROR), offset_rows(0),
+                         sent_rows(0), rows_skipped(0), matching_rows(0),
+                         calc_found_rows(false) {}
 
   bool no_rows;
   /*
@@ -267,8 +269,13 @@ public:
   LOOKUP_FIELD_VALUES lookup_field_vals;
   Item *partial_cond;
   Item *full_cond;  /* complete original WHERE/HAVING, for fast-path row filtering */
+  Item *having_cond; /* HAVING without GROUP BY, evaluated per row */
   ha_rows max_rows;         /* LIMIT / @@sql_select_limit cap */
-  ha_rows sent_rows;        /* Matching rows streamed on the fast path */
+  ha_rows offset_rows;      /* OFFSET skip before sending */
+  ha_rows sent_rows;        /* Rows streamed on the fast path */
+  ha_rows rows_skipped;     /* Matching rows skipped for OFFSET */
+  ha_rows matching_rows;    /* Rows passing filters (for SQL_CALC_FOUND_ROWS) */
+  bool calc_found_rows;
 
   bool has_db_lookup_value()
   {
