@@ -87,7 +87,7 @@ SELECT DISTINCT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql';
 
 --echo #
---echo # Test 8: HAVING clause - should use fallback path
+--echo # Test 8: HAVING without GROUP BY - fast path
 --echo #
 --replace_regex /`tables`/`TABLES`/ /"tables"/"TABLES"/
 EXPLAIN FORMAT=JSON SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
@@ -107,8 +107,9 @@ SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' AND TABLE_CATALOG = 'nope';
 
 --echo #
---echo # Test 10: LIMIT n > 1 without ORDER BY - not the single-row early-exit
---echo # case, so is_simple_is_query() rejects it -> fallback path
+--echo # Test 10: LIMIT n > 1 without ORDER BY - fast path.
+--echo # The rows that LIMIT picks depend on the order of the tables in the
+--echo # directory, so only count them here. See MDEV-42161 below.
 --echo #
 --replace_regex /`tables`/`TABLES`/ /"tables"/"TABLES"/
 EXPLAIN FORMAT=JSON SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
@@ -118,7 +119,7 @@ SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' LIMIT 3
 ) t;
 
---echo # Test 11: LIMIT 1 OFFSET 1 - offset_limit set -> fallback path
+--echo # Test 11: LIMIT 1 OFFSET 1 - fast path
 --echo # (regression coverage: fast path must not skip the offset row)
 --echo #
 --replace_regex /`tables`/`TABLES`/ /"tables"/"TABLES"/
@@ -129,7 +130,7 @@ SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' LIMIT 1 OFFSET 1
 ) t;
 
---echo # Test 12: SQL_CALC_FOUND_ROWS - OPTION_FOUND_ROWS set -> fallback path
+--echo # Test 12: SQL_CALC_FOUND_ROWS - fast path
 --echo # (regression coverage: fast path must not short-circuit the full scan
 --echo # needed for an accurate FOUND_ROWS() count)
 --echo #
@@ -148,7 +149,8 @@ SELECT FOUND_ROWS();
 --enable_ps_protocol
 
 --echo #
---echo # Test 13: SELECT * - non-field item shape rejected -> fallback path
+--echo # Test 13: SELECT * - some columns need the table to be opened
+--echo # (open_full_table), so this is still the fallback path
 --echo #
 --replace_regex /`tables`/`TABLES`/ /"tables"/"TABLES"/
 EXPLAIN FORMAT=JSON SELECT * FROM INFORMATION_SCHEMA.TABLES
@@ -553,3 +555,207 @@ TRUNCATE mysql.slow_log;
 DROP TABLE t1, t2, t3;
 
 --echo # End of 13.2 tests
+
+--echo #
+--echo # MDEV-42161: remove limitations from I_S streaming optimization
+--echo #
+# The tests use a schema of their own and select columns that are the same
+# for all its tables, because without ORDER BY the order of the rows depends
+# on the file system and on the build type.
+# Handler_tmp_write shows which path was really taken: the rows are written
+# to the temporary table of the I_S table on the fallback path only.
+# FOUND_ROWS() and the status depend on the previous statement, so skip the
+# protocols that add statements.
+--disable_ps_protocol
+--disable_view_protocol
+--disable_cursor_protocol
+CREATE DATABASE mdev42161;
+CREATE TABLE mdev42161.t1(a INT);
+CREATE TABLE mdev42161.t2(a INT);
+CREATE TABLE mdev42161.t3(a INT);
+CREATE TABLE mdev42161.t4(a INT);
+CREATE TABLE mdev42161.t5(a INT);
+
+--echo # Constants, expressions and function calls in the SELECT list
+--replace_regex /`tables`/`TABLES`/ /"tables"/"TABLES"/ /("cost": )[^, \n]*/\1"COST_REPLACED"/
+EXPLAIN FORMAT=JSON
+SELECT TABLE_NAME, 'x' AS tag, UPPER(TABLE_NAME), CHAR_LENGTH(TABLE_SCHEMA) + 1
+FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1';
+FLUSH STATUS;
+SELECT TABLE_NAME, 'x' AS tag, UPPER(TABLE_NAME), CHAR_LENGTH(TABLE_SCHEMA) + 1
+FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1';
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+
+--echo # A user variable in the SELECT list is evaluated once per row
+SET @n= 0;
+SELECT @n:= @n + 1 AS n FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1';
+SELECT @n;
+SET @n= 0;
+SELECT TABLE_SCHEMA, @n:= @n + 1 AS n FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161';
+SELECT @n;
+
+--echo # LIMIT
+FLUSH STATUS;
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 3;
+SELECT FOUND_ROWS();
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 0;
+SELECT FOUND_ROWS();
+
+--echo # LIMIT with OFFSET: FOUND_ROWS() also counts the skipped rows
+FLUSH STATUS;
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 2 OFFSET 1;
+SELECT FOUND_ROWS();
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 10 OFFSET 4;
+SELECT FOUND_ROWS();
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 10 OFFSET 7;
+SELECT FOUND_ROWS();
+--echo # The same on the fallback path
+FLUSH STATUS;
+SELECT SQL_BUFFER_RESULT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 2 OFFSET 1;
+SELECT FOUND_ROWS();
+--replace_regex /[1-9][0-9]*/ROWS/
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+--echo # OFFSET picks different rows: all five names are seen exactly once
+CREATE TABLE test.seen(name VARCHAR(64) PRIMARY KEY);
+--let $i= 0
+while ($i < 5)
+{
+  --let $name= `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 1 OFFSET $i`
+  --disable_query_log
+  --eval INSERT INTO test.seen VALUES ('$name')
+  --enable_query_log
+  --inc $i
+}
+SELECT name FROM test.seen ORDER BY name;
+DROP TABLE test.seen;
+
+--echo # SQL_CALC_FOUND_ROWS with LIMIT and OFFSET
+FLUSH STATUS;
+SELECT SQL_CALC_FOUND_ROWS TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 1;
+SELECT FOUND_ROWS();
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+SELECT SQL_CALC_FOUND_ROWS TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 2 OFFSET 1;
+SELECT FOUND_ROWS();
+SELECT SQL_CALC_FOUND_ROWS TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME <> 't3' LIMIT 1 OFFSET 10;
+SELECT FOUND_ROWS();
+
+--echo # HAVING without GROUP BY, also with LIMIT and OFFSET
+--replace_regex /`tables`/`TABLES`/ /"tables"/"TABLES"/ /("cost": )[^, \n]*/\1"COST_REPLACED"/
+EXPLAIN FORMAT=JSON SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_NAME = 't2';
+FLUSH STATUS;
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_NAME = 't2';
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+--sorted_result
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_NAME IN ('t2', 't4', 'nope');
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_SCHEMA LIKE 'mdev%' LIMIT 2;
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_NAME = 't2' LIMIT 1 OFFSET 1;
+SELECT SQL_CALC_FOUND_ROWS TABLE_SCHEMA, TABLE_NAME <> 't3' AS x
+FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING x LIMIT 2 OFFSET 1;
+SELECT FOUND_ROWS();
+
+--echo # An error in HAVING, in WHERE or in the SELECT list is not lost,
+--echo # also when the table is found by its name
+--error ER_DATA_OUT_OF_RANGE
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1'
+HAVING CHAR_LENGTH(TABLE_NAME) + 9223372036854775807 > 0;
+--error ER_DATA_OUT_OF_RANGE
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161'
+HAVING CHAR_LENGTH(TABLE_NAME) + 9223372036854775807 > 0;
+--error ER_DATA_OUT_OF_RANGE
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1'
+  AND CHAR_LENGTH(TABLE_CATALOG) + 9223372036854775807 > 0;
+SET @n= 0;
+--error ER_DATA_OUT_OF_RANGE
+SELECT @n:= @n + 1, CHAR_LENGTH(TABLE_NAME) + 9223372036854775807
+FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1';
+--echo # The row was not evaluated a second time
+SELECT @n;
+--echo # The same error on the fallback path
+--error ER_DATA_OUT_OF_RANGE
+SELECT SQL_BUFFER_RESULT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1'
+HAVING CHAR_LENGTH(TABLE_NAME) + 9223372036854775807 > 0;
+
+--echo # Temporary tables are listed first; LIMIT and errors apply to them
+CREATE TEMPORARY TABLE mdev42161.tmp1(a INT);
+FLUSH STATUS;
+SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 1;
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' LIMIT 10 OFFSET 1;
+--error ER_DATA_OUT_OF_RANGE
+SELECT CHAR_LENGTH(TABLE_NAME) + 9223372036854775807
+FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 'tmp1';
+DROP TEMPORARY TABLE mdev42161.tmp1;
+
+--echo # Prepared statement with LIMIT ?, ?
+PREPARE stmt FROM 'SELECT SQL_CALC_FOUND_ROWS TABLE_SCHEMA
+  FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? LIMIT ?, ?';
+SET @db= 'mdev42161', @off= 1, @lim= 2;
+EXECUTE stmt USING @db, @off, @lim;
+SELECT FOUND_ROWS();
+SET @off= 3, @lim= 10;
+FLUSH STATUS;
+EXECUTE stmt USING @db, @off, @lim;
+SELECT FOUND_ROWS();
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+SET @off= 0, @lim= 0;
+EXECUTE stmt USING @db, @off, @lim;
+SELECT FOUND_ROWS();
+DEALLOCATE PREPARE stmt;
+
+--echo # @@sql_select_limit with OFFSET-less query and HAVING
+SET @@session.sql_select_limit= 2;
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' HAVING TABLE_SCHEMA <> 'x';
+SET @@session.sql_select_limit= DEFAULT;
+
+--echo # These still use the fallback path, as they need the whole result
+--echo # or another result sink: UNION ALL, window functions, SELECT ... INTO
+FLUSH STATUS;
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1'
+UNION ALL
+SELECT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't2';
+SELECT TABLE_SCHEMA, ROW_NUMBER() OVER () AS rn FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161';
+SELECT TABLE_NAME INTO @name FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mdev42161' AND TABLE_NAME = 't1';
+SELECT @name;
+--replace_regex /[1-9][0-9]*/ROWS/
+SHOW SESSION STATUS LIKE 'Handler_tmp_write';
+
+DROP DATABASE mdev42161;
+--enable_cursor_protocol
+--enable_view_protocol
+--enable_ps_protocol
+
+--echo # End of 13.3 tests
