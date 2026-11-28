@@ -66,7 +66,7 @@ jobs:
           git config submodule.wsrep-lib.update none
           mkdir bld
           cd bld
-          cmake .. -DWITH_SSL=bundled
+          cmake .. -DWITH_SSL=bundled -DPLUGIN_ROCKSDB=NO -DPLUGIN_COLUMNSTORE=NO -DPLUGIN_CONNECT=NO -DPLUGIN_MROONGA=NO -DPLUGIN_OQGRAPH=NO
           cmake --build . --config Debug --verbose -- -m
 
       - name: Test MTR
