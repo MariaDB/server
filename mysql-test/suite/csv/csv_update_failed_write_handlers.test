@@ -1,0 +1,84 @@
+--source include/have_debug.inc
+--source include/have_csv.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-42539 UPDATE of a CSV row to over 2 GB fails with Errcode 14,
+--echo # and the row is lost
+--echo #
+--echo # A failed write must not leave the temporary file open, otherwise the
+--echo # next UPDATE or DELETE of the table, which goes through another
+--echo # handler, writes to a file descriptor that it never opened.
+--echo #
+
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES ('1','1'),('2','2'),('3','3'),('4','4'),('5','5');
+
+--connect (con1,localhost,root)
+--connect (con2,localhost,root)
+
+--let $round= 1
+while ($round <= 4)
+{
+  --connection con1
+  if ($round <= 2)
+  {
+    --echo # Round $round: the write of the only matched row fails
+    SET debug_dbug= '+d,csv_update_row_partial_write';
+  }
+  if ($round > 2)
+  {
+    --echo # Round $round: the write fails, and the temporary file can not be cleaned
+    SET debug_dbug= '+d,csv_update_row_partial_write,csv_update_row_truncate_fail';
+  }
+  --error 3
+  UPDATE t1 SET b= REPEAT('b',50) WHERE a= '2';
+  SET debug_dbug= '';
+
+  --echo # Keep the table of this connection in use, so that the other
+  --echo # connection has to use another handler of the table
+  LOCK TABLES t1 READ;
+
+  --connection con2
+  if ($round == 1)
+  {
+    --send UPDATE t1 SET a= 'x' WHERE a= '3'
+  }
+  if ($round == 2)
+  {
+    --send DELETE FROM t1 WHERE a= '4'
+  }
+  if ($round == 3)
+  {
+    --send UPDATE t1 SET a= 'y' WHERE a= 'x'
+  }
+  if ($round == 4)
+  {
+    --send DELETE FROM t1 WHERE a= '5'
+  }
+
+  --connection default
+  --let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state = 'Waiting for table level lock'
+  --source include/wait_condition.inc
+
+  --connection con1
+  UNLOCK TABLES;
+  --connection con2
+  --reap
+
+  --connection default
+  SELECT a, b FROM t1 ORDER BY a;
+  CHECK TABLE t1;
+  FLUSH TABLES;
+  SELECT a, b FROM t1 ORDER BY a;
+  CHECK TABLE t1;
+
+  --inc $round
+}
+
+--disconnect con1
+--disconnect con2
+--connection default
+DROP TABLE t1;
+
+--echo # End of 10.11 tests

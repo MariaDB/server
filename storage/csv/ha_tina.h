@@ -82,6 +82,12 @@ class ha_tina final : public handler
   uint32 chain_size;
   uint local_data_file_version;  /* Saved version of the data file used */
   bool records_is_known, found_end_of_file;
+  /*
+    Set when a failed update_row() could not remove its partial row from
+    the update temp file. rnd_end() then drops the temp file instead of
+    merging it into the data file.
+  */
+  bool update_aborted;
   MEM_ROOT blobroot;
 
 private:
@@ -89,6 +95,8 @@ private:
 
   bool get_write_pos(my_off_t *end_pos, tina_set *closest_hole);
   int open_update_temp_file_if_needed();
+  void discard_update_temp_file();
+  void undo_update_row_write();
   int init_tina_writer();
   int init_data_file();
 
@@ -173,7 +181,7 @@ public:
   void update_status();
 
   /* The following methods were added just for TINA */
-  int encode_quote(const uchar *buf);
+  int encode_quote(const uchar *buf, size_t *length);
   int find_current_row(uchar *buf);
   int chain_append();
 };

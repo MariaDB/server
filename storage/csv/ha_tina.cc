@@ -46,6 +46,7 @@ TODO:
 #include "sql_priv.h"
 #include "sql_class.h"                          // SSV
 #include <mysql/psi/mysql_file.h>
+#include "mysys_err.h"                          // EE_WRITE
 #include "ha_tina.h"
 #include "probes_mysql.h"
 
@@ -524,8 +525,9 @@ ha_tina::ha_tina(handlerton *hton, TABLE_SHARE *table_arg)
     They are not probably completely right.
   */
   current_position(0), next_position(0), local_saved_data_file_length(0),
-  file_buff(0), chain_alloced(0), chain_size(DEFAULT_CHAIN_LENGTH),
-  local_data_file_version(0), records_is_known(0)
+  file_buff(0), update_temp_file(-1), chain_alloced(0),
+  chain_size(DEFAULT_CHAIN_LENGTH), local_data_file_version(0),
+  records_is_known(0), update_aborted(false)
 {
   /* Set our original buffers from pre-allocated memory */
   buffer.set((char*)byte_buffer, IO_SIZE, &my_charset_bin);
@@ -537,22 +539,37 @@ ha_tina::ha_tina(handlerton *hton, TABLE_SHARE *table_arg)
 
 
 /*
+  The longest row that encode_quote() can produce. The row is kept in a
+  String, whose length is a 32 bit value, and String::realloc() rounds the
+  requested size up and adds a few bytes to it.
+*/
+static const ulonglong CSV_MAX_ROW_LENGTH= (ulonglong) UINT_MAX32 - 64;
+
+
+/*
   Encode a buffer into the quoted format.
+
+  RETURN
+    0                  OK, the row is in buffer and *length is its length
+    HA_ERR_TO_BIG_ROW  the encoded row does not fit into the buffer
+    HA_ERR_OUT_OF_MEM  no memory for the encoded row
 */
 
-int ha_tina::encode_quote(const uchar *buf)
+int ha_tina::encode_quote(const uchar *buf, size_t *length)
 {
   char attribute_buffer[1024];
   String attribute(attribute_buffer, sizeof(attribute_buffer),
                    &my_charset_bin);
   bool ietf_quotes= table_share->option_struct->ietf_quotes;
   MY_BITMAP *org_bitmap= dbug_tmp_use_all_columns(table, &table->read_set);
+  ulonglong max_length= CSV_MAX_ROW_LENGTH;
+  int rc= 0;
   buffer.length(0);
 
-  for (Field **field=table->field ; *field ; field++)
+  DBUG_EXECUTE_IF("csv_small_max_row_length", max_length= 100;);
+
+  for (Field **field=table->field ; *field && !rc ; field++)
   {
-    const char *ptr;
-    const char *end_ptr;
     const bool was_null= (*field)->is_null();
 
     /*
@@ -570,62 +587,94 @@ int ha_tina::encode_quote(const uchar *buf)
     if (was_null)
       (*field)->set_null();
 
-    if ((*field)->str_needs_quotes())
+    const bool needs_quotes= (*field)->str_needs_quotes();
+    const char *ptr= attribute.ptr();
+    const char *end_ptr= attribute.length() + ptr;
+
+    /*
+      Count the exact length of the encoded value. A value that needs
+      quotes gets two of them, and each of the characters ", \r, \ and
+      \n is written as two characters.
+    */
+    ulonglong value_length= attribute.length();
+    if (needs_quotes)
     {
-      ptr= attribute.ptr();
-      end_ptr= attribute.length() + ptr;
+      value_length= 2;
+      for (const char *c= ptr; c < end_ptr; c++)
+        value_length+= (*c == '"' || *c == '\r' || *c == '\\' ||
+                        *c == '\n') ? 2 : 1;
+    }
 
-      /*
-        Ensure that buffer is big enough. This will also speed things up
-        as we don't have to do any new allocation in the loop below
-      */
-      if (buffer.realloc(buffer.length() + attribute.length()*2+2))
-        return 0;                              // Failure
+    /*
+      The value is followed by a comma, and the last comma is replaced by
+      the line feed in the end. Check the size before reserving it, as the
+      String can not hold more than 4 GB.
+    */
+    if ((ulonglong) buffer.length() + value_length + 1 > max_length)
+    {
+      rc= HA_ERR_TO_BIG_ROW;
+      break;
+    }
 
-      buffer.append('"');
+    /*
+      Ensure that buffer is big enough for the value and the comma. Nothing
+      below can fail or need a new allocation, as it is written to the
+      space that is reserved here.
+    */
+    if (buffer.realloc((size_t) (buffer.length() + value_length + 1)))
+    {
+      rc= HA_ERR_OUT_OF_MEM;
+      break;
+    }
 
+    char *to= (char*) buffer.ptr() + buffer.length();
+    if (needs_quotes)
+    {
+      *to++= '"';
       for (; ptr < end_ptr; ptr++)
       {
         if (*ptr == '"')
         {
-          buffer.append(ietf_quotes ? '"' : '\\');
-          buffer.append('"');
+          *to++= ietf_quotes ? '"' : '\\';
+          *to++= '"';
         }
         else if (*ptr == '\r')
         {
-          buffer.append('\\');
-          buffer.append('r');
+          *to++= '\\';
+          *to++= 'r';
         }
         else if (*ptr == '\\')
         {
-          buffer.append('\\');
-          buffer.append('\\');
+          *to++= '\\';
+          *to++= '\\';
         }
         else if (*ptr == '\n')
         {
-          buffer.append('\\');
-          buffer.append('n');
+          *to++= '\\';
+          *to++= 'n';
         }
         else
-          buffer.append(*ptr);
+          *to++= *ptr;
       }
-      buffer.append('"');
+      *to++= '"';
     }
     else
     {
-      buffer.append(attribute);
+      memcpy(to, ptr, attribute.length());
+      to+= attribute.length();
     }
-
-    buffer.append(',');
+    *to++= ',';
+    buffer.length((uint32) (to - buffer.ptr()));
   }
-  // Remove the comma, add a line feed
-  buffer.length(buffer.length() - 1);
-  buffer.append('\n');
-
-  //buffer.replace(buffer.length(), 0, "\n", 1);
 
   dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
-  return (buffer.length());
+  if (rc)
+    return rc;
+
+  // Replace the last comma with a line feed
+  ((char*) buffer.ptr())[buffer.length() - 1]= '\n';
+  *length= buffer.length();
+  return 0;
 }
 
 /*
@@ -643,24 +692,33 @@ int ha_tina::chain_append()
     if ((off_t)(chain_ptr - chain) == (chain_size -1))
     {
       my_off_t location= chain_ptr - chain;
-      chain_size += DEFAULT_CHAIN_LENGTH;
+      uint32 new_chain_size= chain_size + DEFAULT_CHAIN_LENGTH;
+      tina_set *new_chain;
+      /*
+        On failure keep the old chain and its size, as they are still
+        in use by the rows that are already marked.
+      */
       if (chain_alloced)
       {
-        if ((chain= (tina_set *) my_realloc(csv_key_memory_tina_set,
-                                            (uchar*)chain,
-                                            chain_size * sizeof(tina_set),
-                                            MYF(MY_WME))) == NULL)
+        if (!(new_chain= (tina_set *) my_realloc(csv_key_memory_tina_set,
+                                                 (uchar*)chain,
+                                                 new_chain_size *
+                                                 sizeof(tina_set),
+                                                 MYF(MY_WME))))
           return -1;
       }
       else
       {
-        tina_set *ptr= (tina_set *) my_malloc(csv_key_memory_tina_set,
-                                              chain_size * sizeof(tina_set),
-                                              MYF(MY_WME));
-        memcpy(ptr, chain, DEFAULT_CHAIN_LENGTH * sizeof(tina_set));
-        chain= ptr;
+        if (!(new_chain= (tina_set *) my_malloc(csv_key_memory_tina_set,
+                                                new_chain_size *
+                                                sizeof(tina_set),
+                                                MYF(MY_WME))))
+          return -1;
+        memcpy(new_chain, chain, DEFAULT_CHAIN_LENGTH * sizeof(tina_set));
         chain_alloced++;
       }
+      chain= new_chain;
+      chain_size= new_chain_size;
       chain_ptr= chain + location;
     }
     chain_ptr->begin= current_position;
@@ -1022,27 +1080,39 @@ int ha_tina::close(void)
 
 /*
   This is an INSERT. At the moment this handler just seeks to the end
-  of the file and appends the data. In an error case it really should
-  just truncate to the original position (this is not done yet).
+  of the file and appends the data. If the write fails, the file is
+  truncated back to the end of the last complete row.
 */
 int ha_tina::write_row(const uchar * buf)
 {
-  int size;
+  size_t size;
+  int rc;
   DBUG_ENTER("ha_tina::write_row");
 
   if (share->crashed)
       DBUG_RETURN(HA_ERR_CRASHED_ON_USAGE);
 
-  size= encode_quote(buf);
+  if ((rc= encode_quote(buf, &size)))
+    DBUG_RETURN(rc);
 
   if (!share->tina_write_opened)
     if (init_tina_writer())
       DBUG_RETURN(-1);
 
+  DBUG_EXECUTE_IF("csv_write_row_partial_write",
+                  {
+                    (void) mysql_file_write(share->tina_write_filedes,
+                                            (uchar*) buffer.ptr(), size / 2,
+                                            MYF(0));
+                    my_error(EE_WRITE, MYF(0),
+                             my_filename(share->tina_write_filedes), ENOSPC);
+                    goto err_truncate;
+                  });
+
    /* use pwrite, as concurrent reader could have changed the position */
   if (mysql_file_write(share->tina_write_filedes, (uchar*)buffer.ptr(), size,
                        MYF(MY_WME | MY_NABP)))
-    DBUG_RETURN(-1);
+    goto err_truncate;
 
   /* update local copy of the max position to see our own changes */
   local_saved_data_file_length+= size;
@@ -1057,6 +1127,18 @@ int ha_tina::write_row(const uchar * buf)
 
   stats.records++;
   DBUG_RETURN(0);
+
+err_truncate:
+  /*
+    Remove what was written of the row. Otherwise the next row would be
+    appended to it. Writers of the table are serialized, so the data file
+    ends at local_saved_data_file_length here. If it can not be truncated,
+    mark the table as crashed, so that it is repaired before the next use.
+  */
+  if (mysql_file_chsize(share->tina_write_filedes,
+                        local_saved_data_file_length, 0, MYF(0)))
+    share->crashed= TRUE;
+  DBUG_RETURN(-1);
 }
 
 
@@ -1080,44 +1162,111 @@ int ha_tina::open_update_temp_file_if_needed()
 }
 
 /*
+  Close and remove the update temp file, which holds nothing worth keeping.
+  The next update_row() creates it again.
+*/
+void ha_tina::discard_update_temp_file()
+{
+  char updated_fname[FN_REFLEN];
+
+  mysql_file_close(update_temp_file, MYF(0));
+  update_temp_file= -1;
+  mysql_file_delete(csv_key_file_update,
+                    fn_format(updated_fname, share->table_name, "", CSN_EXT,
+                              MY_REPLACE_EXT | MY_UNPACK_FILENAME),
+                    MYF(0));
+  share->update_file_opened= FALSE;
+  temp_file_length= 0;
+}
+
+
+/*
+  Called when update_row() failed to write a row to the update temp file.
+  Remove whatever was written of it, so that rnd_end() does not glue the
+  other rows to a partial one.
+*/
+void ha_tina::undo_update_row_write()
+{
+  bool failed= mysql_file_chsize(update_temp_file, temp_file_length, 0,
+                                 MYF(0)) ||
+               mysql_file_seek(update_temp_file, temp_file_length,
+                               MY_SEEK_SET, MYF(0)) == MY_FILEPOS_ERROR;
+
+  DBUG_EXECUTE_IF("csv_update_row_truncate_fail", failed= TRUE;);
+
+  if (failed)
+  {
+    /*
+      The end of the last good row is not known any more. Do not merge
+      the temp file into the data file in rnd_end(), as the data file
+      has not been changed yet and still has all the rows.
+    */
+    update_aborted= TRUE;
+  }
+  else if (chain_ptr == chain)
+  {
+    /*
+      No row has been updated or deleted by this statement, so there is
+      nothing in the temp file. Remove it, otherwise it would stay open
+      (see share->update_file_opened), while rnd_end() does nothing when
+      the chain is empty.
+    */
+    discard_update_temp_file();
+  }
+}
+
+
+/*
   This is called for an update.
-  Make sure you put in code to increment the auto increment.
-  Currently auto increment is not being
-  fixed since autoincrements have yet to be added to this table handler.
-  This will be called in a table scan right before the previous ::rnd_next()
-  call.
+  Any other row of the statement that was updated before the failure is
+  kept, as for other engines without transactions.
 */
 int ha_tina::update_row(const uchar * old_data, const uchar * new_data)
 {
-  int size;
-  int rc= -1;
+  size_t size;
+  int rc;
   DBUG_ENTER("ha_tina::update_row");
 
-  size= encode_quote(new_data);
+  if ((rc= encode_quote(new_data, &size)))
+    DBUG_RETURN(rc);
 
   /*
-    During update we mark each updating record as deleted 
-    (see the chain_append()) then write new one to the temporary data file. 
+    During update we write the new record to the temporary data file,
+    then mark the updating record as deleted (see the chain_append()).
     At the end of the sequence in the rnd_end() we append all non-marked
     records from the data file to the temporary data file then rename it.
     The temp_file_length is used to calculate new data file length.
-  */
-  if (chain_append())
-    goto err;
 
+    The old record is marked as deleted only after the new one has been
+    written, so that a failed write does not lose the old record.
+  */
   if (open_update_temp_file_if_needed())
-    goto err;
+    DBUG_RETURN(-1);
+
+  rc= -1;
+
+  DBUG_EXECUTE_IF("csv_update_row_partial_write",
+                  {
+                    (void) mysql_file_write(update_temp_file,
+                                            (uchar*) buffer.ptr(), size / 2,
+                                            MYF(0));
+                    my_error(EE_WRITE, MYF(0), my_filename(update_temp_file),
+                             ENOSPC);
+                    goto err_undo;
+                  });
 
   if (mysql_file_write(update_temp_file, (uchar*)buffer.ptr(), size,
                        MYF(MY_WME | MY_NABP)))
-    goto err;
+    goto err_undo;
+
+  if (chain_append())
+    goto err_undo;
+
   temp_file_length+= size;
-  rc= 0;
+  DBUG_RETURN(0);
 
-  /* UPDATE should never happen on the log tables */
-  DBUG_ASSERT(!share->is_log_table);
-
-err:
+err_undo:
+  undo_update_row_write();
   DBUG_PRINT("info",("rc = %d", rc));
   DBUG_RETURN(rc);
 }
@@ -1386,6 +1535,18 @@ int ha_tina::rnd_end()
   DBUG_ENTER("ha_tina::rnd_end");
 
   records_is_known= found_end_of_file;
+
+  if (update_aborted)
+  {
+    /*
+      A failed update_row() left the update temp file in an unknown state.
+      The data file is not changed yet, so just drop the temp file: the
+      statement has changed nothing.
+    */
+    update_aborted= FALSE;
+    discard_update_temp_file();
+    DBUG_RETURN(0);
+  }
 
   if ((chain_ptr - chain)  > 0)
   {

@@ -1,0 +1,157 @@
+#
+# MDEV-42539 UPDATE of a CSV row to over 2 GB fails with Errcode 14,
+# and the row is lost
+#
+# A failed write must not leave the temporary file open, otherwise the
+# next UPDATE or DELETE of the table, which goes through another
+# handler, writes to a file descriptor that it never opened.
+#
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES ('1','1'),('2','2'),('3','3'),('4','4'),('5','5');
+connect  con1,localhost,root;
+connect  con2,localhost,root;
+connection con1;
+# Round 1: the write of the only matched row fails
+SET debug_dbug= '+d,csv_update_row_partial_write';
+UPDATE t1 SET b= REPEAT('b',50) WHERE a= '2';
+ERROR HY000: Error writing file './test/t1.CSN' (Errcode: 28 "No space left on device")
+SET debug_dbug= '';
+# Keep the table of this connection in use, so that the other
+# connection has to use another handler of the table
+LOCK TABLES t1 READ;
+connection con2;
+UPDATE t1 SET a= 'x' WHERE a= '3';
+connection default;
+connection con1;
+UNLOCK TABLES;
+connection con2;
+connection default;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+4	4
+5	5
+x	3
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+FLUSH TABLES;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+4	4
+5	5
+x	3
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+connection con1;
+# Round 2: the write of the only matched row fails
+SET debug_dbug= '+d,csv_update_row_partial_write';
+UPDATE t1 SET b= REPEAT('b',50) WHERE a= '2';
+ERROR HY000: Error writing file './test/t1.CSN' (Errcode: 28 "No space left on device")
+SET debug_dbug= '';
+# Keep the table of this connection in use, so that the other
+# connection has to use another handler of the table
+LOCK TABLES t1 READ;
+connection con2;
+DELETE FROM t1 WHERE a= '4';
+connection default;
+connection con1;
+UNLOCK TABLES;
+connection con2;
+connection default;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+5	5
+x	3
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+FLUSH TABLES;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+5	5
+x	3
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+connection con1;
+# Round 3: the write fails, and the temporary file can not be cleaned
+SET debug_dbug= '+d,csv_update_row_partial_write,csv_update_row_truncate_fail';
+UPDATE t1 SET b= REPEAT('b',50) WHERE a= '2';
+ERROR HY000: Error writing file './test/t1.CSN' (Errcode: 28 "No space left on device")
+SET debug_dbug= '';
+# Keep the table of this connection in use, so that the other
+# connection has to use another handler of the table
+LOCK TABLES t1 READ;
+connection con2;
+UPDATE t1 SET a= 'y' WHERE a= 'x';
+connection default;
+connection con1;
+UNLOCK TABLES;
+connection con2;
+connection default;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+5	5
+y	3
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+FLUSH TABLES;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+5	5
+y	3
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+connection con1;
+# Round 4: the write fails, and the temporary file can not be cleaned
+SET debug_dbug= '+d,csv_update_row_partial_write,csv_update_row_truncate_fail';
+UPDATE t1 SET b= REPEAT('b',50) WHERE a= '2';
+ERROR HY000: Error writing file './test/t1.CSN' (Errcode: 28 "No space left on device")
+SET debug_dbug= '';
+# Keep the table of this connection in use, so that the other
+# connection has to use another handler of the table
+LOCK TABLES t1 READ;
+connection con2;
+DELETE FROM t1 WHERE a= '5';
+connection default;
+connection con1;
+UNLOCK TABLES;
+connection con2;
+connection default;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+y	3
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+FLUSH TABLES;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+y	3
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+disconnect con1;
+disconnect con2;
+connection default;
+DROP TABLE t1;
+# End of 10.11 tests

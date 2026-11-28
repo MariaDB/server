@@ -1,0 +1,29 @@
+#
+# MDEV-42539 UPDATE of a CSV row to over 2 GB fails with Errcode 14,
+# and the row is lost
+#
+SET @save_max_allowed_packet= @@global.max_allowed_packet;
+SET GLOBAL max_allowed_packet= 1073741824;
+connect  con1,localhost,root;
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES ('1','1'),('2','2'),('3','3');
+UPDATE t1 SET a= REPEAT('a',1073741824), b= REPEAT('b',1073741824)
+WHERE a= '2';
+SELECT COUNT(*), SUM(LENGTH(a)), SUM(LENGTH(b)) FROM t1;
+COUNT(*)	SUM(LENGTH(a))	SUM(LENGTH(b))
+3	1073741826	1073741826
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+INSERT INTO t1 VALUES (REPEAT('c',1073741824), REPEAT('d',1073741824));
+SELECT COUNT(*), SUM(LENGTH(a)), SUM(LENGTH(b)) FROM t1;
+COUNT(*)	SUM(LENGTH(a))	SUM(LENGTH(b))
+4	2147483650	2147483650
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+disconnect con1;
+connection default;
+SET GLOBAL max_allowed_packet= @save_max_allowed_packet;
+# End of 10.11 tests

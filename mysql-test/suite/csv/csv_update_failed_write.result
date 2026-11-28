@@ -1,0 +1,135 @@
+#
+# MDEV-42539 UPDATE of a CSV row to over 2 GB fails with Errcode 14,
+# and the row is lost
+#
+# The failed write is injected, it is a real "Error writing file"
+# error (number 3), as the one from the file layer.
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES ('1','1'),('2','2'),('3','3');
+SET @save_debug_dbug= @@debug_dbug;
+SET debug_dbug= '+d,csv_update_row_partial_write';
+UPDATE t1 SET a= REPEAT('a',100), b= REPEAT('b',100) WHERE a= '2';
+ERROR HY000: Error writing file './test/t1.CSN' (Errcode: 28 "No space left on device")
+SET debug_dbug= @save_debug_dbug;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+3	3
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+UPDATE t1 SET a= 'x' WHERE a= '2';
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+3	3
+x	2
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+#
+# The second row of the statement fails to be written, the first row
+# has been written before: it stays updated, the other rows are not
+# touched, and no part of the failed row is left in the table.
+#
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES (1,1),(2,2),(3,3),(4,4);
+CREATE TRIGGER tr BEFORE UPDATE ON t1 FOR EACH ROW
+BEGIN
+SET @n= @n + 1;
+IF @n = 2 THEN SET SESSION debug_dbug= "+d,csv_update_row_partial_write"; END IF;
+END|
+SET @n= 0;
+UPDATE t1 SET b= REPEAT("z",50);
+ERROR HY000: Error writing file './test/t1.CSN' (Errcode: 28 "No space left on device")
+SET debug_dbug= @save_debug_dbug;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+2	2
+3	3
+4	4
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+INSERT INTO t1 VALUES (5,5);
+UPDATE t1 SET b= 'u' WHERE a= 4;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz
+2	2
+3	3
+4	u
+5	5
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+#
+# The same, but the failed row can not be removed from the temporary
+# file either. Then the whole statement is dropped, and the table
+# keeps the rows it had before it.
+#
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES (1,1),(2,2),(3,3),(4,4);
+CREATE TRIGGER tr BEFORE UPDATE ON t1 FOR EACH ROW
+BEGIN
+SET @n= @n + 1;
+IF @n = 2 THEN
+SET SESSION debug_dbug= "+d,csv_update_row_partial_write,csv_update_row_truncate_fail";
+END IF;
+END|
+SET @n= 0;
+UPDATE t1 SET b= REPEAT("z",50);
+ERROR HY000: Error writing file './test/t1.CSN' (Errcode: 28 "No space left on device")
+SET debug_dbug= @save_debug_dbug;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+3	3
+4	4
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+INSERT INTO t1 VALUES (5,5);
+UPDATE t1 SET b= 'u' WHERE a= 4;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+3	3
+4	u
+5	5
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# The only row fails and the temporary file can not be cleaned
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES (1,1),(2,2),(3,3);
+SET debug_dbug= '+d,csv_update_row_partial_write,csv_update_row_truncate_fail';
+UPDATE t1 SET b= REPEAT('z',50) WHERE a= 2;
+ERROR HY000: Error writing file './test/t1.CSN' (Errcode: 28 "No space left on device")
+SET debug_dbug= @save_debug_dbug;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	2
+3	3
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+UPDATE t1 SET b= 'u' WHERE a= 2;
+SELECT a, b FROM t1 ORDER BY a;
+a	b
+1	1
+2	u
+3	3
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+# End of 10.11 tests
