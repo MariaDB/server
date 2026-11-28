@@ -3406,7 +3406,7 @@ uint32 Gis_geometry_collection::get_data_size() const
   n_objects= uint4korr(data);
   data+= 4;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return GET_SIZE_ERROR;
 
   while (n_objects--)
@@ -3441,7 +3441,7 @@ bool Gis_geometry_collection::init_from_wkt(Gis_read_stream *trs, String *wkb)
     return 1;
   wkb->length(wkb->length()+4);			// Reserve space for points
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   if (!(next_sym= trs->next_symbol()))
@@ -3540,7 +3540,7 @@ uint Gis_geometry_collection::init_from_wkb(const char *wkb, uint len,
     return 0;
   n_geom= wkb_get_uint(wkb, bo);
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&wkb_orig))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &wkb_orig))
     return 0;
 
   if (res->reserve(4, 512))
@@ -3628,7 +3628,7 @@ bool Gis_geometry_collection::get_data_as_wkt(String *txt,
   n_objects= uint4korr(data);
   data+= 4;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   if (n_objects == 0)
@@ -3675,7 +3675,7 @@ bool Gis_geometry_collection::get_data_as_json(String *txt, uint max_dec_digits,
   n_objects= uint4korr(data);
   data+= 4;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   bool any_objects= false;
@@ -3722,7 +3722,7 @@ bool Gis_geometry_collection::get_mbr(MBR *mbr, const char **end) const
   if (n_objects == 0)
     goto exit;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   while (n_objects--)
@@ -3763,7 +3763,7 @@ int Gis_geometry_collection::area(double *ar,  const char **end) const
   if (n_objects == 0)
     goto exit;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   while (n_objects--)
@@ -3806,7 +3806,7 @@ int Gis_geometry_collection::geom_length(double *len, const char **end) const
   if (n_objects == 0)
     goto exit;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   while (n_objects--)
@@ -3906,7 +3906,7 @@ bool Gis_geometry_collection::dimension(uint32 *res_dim, const char **end) const
   n_objects= uint4korr(data);
   data+= 4;
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
     return 1;
 
   *res_dim= 0;
@@ -3955,7 +3955,7 @@ int Gis_geometry_collection::store_shapes(Gcalc_shape_transporter *trn) const
     return 0;
   }
 
-  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, &buffer))
    return 1;
 
   if (trn->start_collection(n_objects))

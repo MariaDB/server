@@ -7730,7 +7730,7 @@ bool
  */
 __attribute__((optimize("-O0")))
 #endif
-check_stack_overrun(THD *thd, long margin, uchar *buf __attribute__((unused)))
+check_stack_overrun(THD *thd, long margin, void *buf __attribute__((unused)))
 {
   long stack_used;
   DBUG_ASSERT(thd == current_thd);
