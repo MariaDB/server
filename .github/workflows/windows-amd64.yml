@@ -1,4 +1,4 @@
-name: Additional MTR suites on Windows
+name: More MTR on Windows
 
 on:
   push:
@@ -12,8 +12,24 @@ on:
 
 jobs:
   build:
+    name: ${{ matrix.name }}
+
+    strategy:
+      # Let both variants run to completion even if one of them fails
+      fail-fast: false
+      matrix:
+        include:
+          - name: small run
+            parallel: 6
+            mtr_extra_args: ''
+          - name: big-only run
+            parallel: 4
+            mtr_extra_args: '--big --big'
+
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}
+      # The matrix variant must be part of the group, otherwise
+      # the two parallel jobs would cancel each other
+      group: ${{ github.workflow }}-${{ github.ref }}-${{ matrix.name }}
       cancel-in-progress: true
 
     runs-on: windows-2025
@@ -66,16 +82,34 @@ jobs:
           git config submodule.wsrep-lib.update none
           mkdir bld
           cd bld
-          cmake .. -DWITH_SSL=bundled -DPLUGIN_ROCKSDB=NO -DPLUGIN_COLUMNSTORE=NO -DPLUGIN_CONNECT=NO -DPLUGIN_MROONGA=NO -DPLUGIN_OQGRAPH=NO
+          cmake .. -DWITH_SSL=bundled `
+            -DPLUGIN_COLUMNSTORE=NO `
+            -DPLUGIN_CONNECT=NO `
+            -DPLUGIN_MROONGA=NO `
+            -DPLUGIN_OQGRAPH=NO `
+            -DPLUGIN_ROCKSDB=NO `
+            -DPLUGIN_SPIDER=NO `
+            -DPLUGIN_SPHINX=NO
           cmake --build . --config Debug --verbose -- -m
 
       - name: Test MTR
         run: |
           $env:PATH = "C:\Strawberry\perl\bin;$env:PATH;C:\Program Files (x86)\Windows Kits\10\Debuggers\x64"
-          $parallel = 4
+          $parallel = ${{ matrix.parallel }}
+          # Split extra options into an array; an empty value yields
+          # no arguments at all when splatted below
+          $extra = @("${{ matrix.mtr_extra_args }}" -split '\s+' | Where-Object { $_ })
           # create a directory to run tests in
           $tmp = (Get-Item $env:TEMP).FullName
           $tmp = $tmp -replace '\\','/'
           $cidir = "$tmp/ci"
           mkdir $cidir
-          perl bld\mysql-test\mysql-test-run.pl --force --max-test-fail=0 --big --parallel=$parallel --suite=rpl --vardir=$cidir/var --verbose-restart --retry=2
+          perl bld\mysql-test\mysql-test-run.pl `
+            --force `
+            --max-test-fail=0 `
+            --parallel=$parallel `
+            --suite=rpl `
+            --vardir=$cidir/var `
+            --verbose-restart `
+            --retry=2 `
+            @extra
