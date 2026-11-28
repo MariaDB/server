@@ -14,13 +14,13 @@
 SET @@GLOBAL.rpl_semi_sync_master_wait_no_slave= 0;
 SET @@GLOBAL.rpl_semi_sync_master_enabled= 1;
 SET @@SESSION.gtid_domain_id= 1;
-RESET MASTER;
+--source include/reset_master.inc
 
 --connect (master2, 127.0.0.1, root, , , $SERVER_MYPORT_2)
 SET @@GLOBAL.rpl_semi_sync_master_wait_no_slave= 0;
 SET @@GLOBAL.rpl_semi_sync_master_enabled= 1;
 SET @@SESSION.gtid_domain_id= 2;
-RESET MASTER;
+--source include/reset_master.inc
 
 --connect (slave, 127.0.0.1, root, , , $SERVER_MYPORT_3)
 --disable_warnings
