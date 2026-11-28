@@ -538,9 +538,13 @@ ha_tina::ha_tina(handlerton *hton, TABLE_SHARE *table_arg)
 
 /*
   Encode a buffer into the quoted format.
+
+  RETURN
+    Length of the encoded row in buffer, or 0 on failure. A row always
+    ends with a line feed, so 0 is never a valid length.
 */
 
-int ha_tina::encode_quote(const uchar *buf)
+size_t ha_tina::encode_quote(const uchar *buf)
 {
   char attribute_buffer[1024];
   String attribute(attribute_buffer, sizeof(attribute_buffer),
@@ -579,8 +583,12 @@ int ha_tina::encode_quote(const uchar *buf)
         Ensure that buffer is big enough. This will also speed things up
         as we don't have to do any new allocation in the loop below
       */
-      if (buffer.realloc(buffer.length() + attribute.length()*2+2))
+      if (buffer.realloc((size_t) buffer.length() +
+                         (size_t) attribute.length() * 2 + 2))
+      {
+        dbug_tmp_restore_column_map(&table->read_set, org_bitmap);
         return 0;                              // Failure
+      }
 
       buffer.append('"');
 
@@ -1027,13 +1035,14 @@ int ha_tina::close(void)
 */
 int ha_tina::write_row(const uchar * buf)
 {
-  int size;
+  size_t size;
   DBUG_ENTER("ha_tina::write_row");
 
   if (share->crashed)
       DBUG_RETURN(HA_ERR_CRASHED_ON_USAGE);
 
-  size= encode_quote(buf);
+  if (!(size= encode_quote(buf)))
+    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
 
   if (!share->tina_write_opened)
     if (init_tina_writer())
@@ -1089,28 +1098,43 @@ int ha_tina::open_update_temp_file_if_needed()
 */
 int ha_tina::update_row(const uchar * old_data, const uchar * new_data)
 {
-  int size;
+  size_t size;
   int rc= -1;
   DBUG_ENTER("ha_tina::update_row");
 
-  size= encode_quote(new_data);
+  if (!(size= encode_quote(new_data)))
+    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
 
   /*
-    During update we mark each updating record as deleted 
-    (see the chain_append()) then write new one to the temporary data file. 
+    During update we write the new record to the temporary data file,
+    then mark the updating record as deleted (see the chain_append()).
     At the end of the sequence in the rnd_end() we append all non-marked
     records from the data file to the temporary data file then rename it.
     The temp_file_length is used to calculate new data file length.
-  */
-  if (chain_append())
-    goto err;
 
+    The old record is marked as deleted only after the new one has been
+    written, so that a failed write does not lose the old record.
+  */
   if (open_update_temp_file_if_needed())
     goto err;
 
+  DBUG_EXECUTE_IF("csv_update_row_partial_write",
+                  {
+                    (void) mysql_file_write(update_temp_file,
+                                            (uchar*) buffer.ptr(), size / 2,
+                                            MYF(0));
+                    my_error(ER_ERROR_ON_WRITE, MYF(0), "update_temp_file",
+                             ENOSPC);
+                    goto err_truncate;
+                  });
+
   if (mysql_file_write(update_temp_file, (uchar*)buffer.ptr(), size,
                        MYF(MY_WME | MY_NABP)))
-    goto err;
+    goto err_truncate;
+
+  if (chain_append())
+    goto err_truncate;
+
   temp_file_length+= size;
   rc= 0;
 
@@ -1120,6 +1144,16 @@ int ha_tina::update_row(const uchar * old_data, const uchar * new_data)
 err:
   DBUG_PRINT("info",("rc = %d", rc));
   DBUG_RETURN(rc);
+
+err_truncate:
+  /*
+    Remove whatever part of the new record was written, so that
+    rnd_end() does not glue the remaining records to a partial one.
+  */
+  (void) mysql_file_chsize(update_temp_file, temp_file_length, 0, MYF(0));
+  (void) mysql_file_seek(update_temp_file, temp_file_length, MY_SEEK_SET,
+                         MYF(0));
+  goto err;
 }
 
 

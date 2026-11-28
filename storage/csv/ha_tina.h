@@ -173,7 +173,7 @@ public:
   void update_status();
 
   /* The following methods were added just for TINA */
-  int encode_quote(const uchar *buf);
+  size_t encode_quote(const uchar *buf);
   int find_current_row(uchar *buf);
   int chain_append();
 };
