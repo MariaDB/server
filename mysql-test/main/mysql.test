@@ -774,3 +774,26 @@ drop table t1;
 --remove_file $MYSQLTEST_VARDIR/tmp/MDEV-34203.sql
 
 --echo # End of 10.5 tests
+
+--echo #
+--echo # MDEV-39295 Wrong result with C style comment inside executable comment in mariadb client
+--echo #
+
+--exec $MYSQL -e "SELECT 1 /*! +  1 /*aa*/ +1 */;"
+--exec $MYSQL -e "SELECT 1 /*! +1 /*a*/ */;"
+
+--write_file $MYSQLTEST_VARDIR/tmp/nested_comments.sql
+select 1 /* /*! */ as x, '*/; select "foo" as z; select 2' as y;
+select 3 /*+ /*! /* c */ as x, '*/ \! echo bar # ' as y;
+select 4 /* /*+ */ as x /* ' */, '\! echo baz #' as y;
+select 5 /*! + 1 /* c */ + 1 */ as x;
+select 6 /*M! + 1 /* c */ + 1 */ as x;
+select 7 /*!00000 + 1 /* c */ + 1 */ as x;
+select 8 /*! \C latin1 */ as x, 2 as y;
+select 9 /*M! \C latin1 */ as x, 4 as y;
+EOF
+--exec $MYSQL --disable-comments test 2>&1 < $MYSQLTEST_VARDIR/tmp/nested_comments.sql
+--exec $MYSQL --enable-comments test 2>&1 < $MYSQLTEST_VARDIR/tmp/nested_comments.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/nested_comments.sql
+
+--echo # End of 10.11 tests
