@@ -2485,7 +2485,13 @@ int Lex_input_stream::lex_one_token(YYSTYPE *yylval, THD *thd)
 #ifdef WITH_WSREP
             if (WSREP(thd) && version == 99997 && wsrep_thd_is_local(thd))
             {
-              WSREP_DEBUG("consistency check: %s", thd->query());
+              /*
+                The query is still being parsed, so it is not known whether
+                it contains sensitive details that must be masked.
+                It will be logged in mysql_execute_command().
+              */
+              WSREP_DEBUG("consistency check declared, thread: %lld",
+                          (longlong) thd->thread_id);
               thd->wsrep_consistency_check= CONSISTENCY_CHECK_DECLARED;
               yySkipn(5);
               set_echo(TRUE);

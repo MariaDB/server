@@ -10772,7 +10772,7 @@ TC_LOG_BINLOG::log_and_order(THD *thd, my_xid xid, bool all,
   binlog_cache_mngr *cache_mngr= thd->binlog_setup_trx_data();
   if (!cache_mngr)
   {
-    WSREP_DEBUG("Skipping empty log_xid: %s", thd->query());
+    WSREP_DEBUG("Skipping empty log_xid: %s", wsrep_thd_query(thd));
     DBUG_RETURN(0);
   }
 
@@ -12487,7 +12487,7 @@ void wsrep_thd_binlog_trx_reset(THD * thd)
     cache_mngr->reset(false, true);
     if (!cache_mngr->stmt_cache.empty())
     {
-      WSREP_DEBUG("pending events in stmt cache, sql: %s", thd->query());
+      WSREP_DEBUG("pending events in stmt cache, sql: %s", wsrep_thd_query(thd));
       cache_mngr->stmt_cache.reset();
     }
   }
