@@ -3308,3 +3308,45 @@ n	XMLISVALID(doc, @s)
 CALL p_attrgroup_chain(5000, '<r a="x"/>');
 ERROR HY000: Invalid XML schema, attributeGroup g2952 is too deep.
 DROP PROCEDURE p_attrgroup_chain;
+
+MDEV-42418 XMLISVALID: maxOccurs with trailing garbage, or above 2^63, is parsed wrongly
+
+SELECT XMLISVALID('<r><a/><a/></r>', '
+    <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r">
+            <xs:complexType>
+                <xs:sequence>
+                    <xs:element name="a" type="xs:string" maxOccurs="2x"/>
+                </xs:sequence>
+            </xs:complexType>
+        </xs:element>
+    </xs:schema>');
+ERROR HY000: Incorrect XML value: 'XML Schema parse error at line 6 pos 74: '
+SELECT XMLISVALID('<r><a/><a/></r>', '
+    <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r">
+            <xs:complexType>
+                <xs:sequence>
+                    <xs:element name="a" type="xs:string" minOccurs="3" maxOccurs="2"/>
+                </xs:sequence>
+            </xs:complexType>
+        </xs:element>
+    </xs:schema>');
+ERROR HY000: Incorrect XML value: 'XML Schema parse error at line 6 pos 88: '
+SELECT XMLISVALID('<r><a/><a/></r>', '
+    <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r">
+            <xs:complexType>
+                <xs:sequence>
+                    <xs:element name="a" type="xs:string" maxOccurs="9223372036854775808"/>
+                </xs:sequence>
+            </xs:complexType>
+        </xs:element>
+    </xs:schema>');
+XMLISVALID('<r><a/><a/></r>', '
+    <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r">
+            <xs:complexType>
+                <xs:sequence>
+                    <xs:element name="a" type="xs:string" maxOccurs="92233
+1

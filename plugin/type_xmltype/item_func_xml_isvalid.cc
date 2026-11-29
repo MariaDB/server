@@ -358,7 +358,18 @@ public:
   bool value(MY_XML_VALIDATION_DATA *st, const char *attr, size_t len) override
   {
     char *tmp= (char *) attr + len;
-    m_value_int= (longlong) my_strtoll10(attr, &tmp, &m_error);
+    ulonglong ul= (ulonglong) my_strtoll10(attr, &tmp, &m_error);
+
+    if (m_error)
+      return MY_XML_ERROR;
+
+    for (; (size_t) (tmp-attr) < len; tmp++)
+    {
+      if (!my_isspace(&my_charset_latin1, *tmp))
+        return MY_XML_ERROR;
+    }
+
+    m_value_int= ul >= LONGLONG_MAX ? LONGLONG_MAX : (longlong) ul;
 
     (void) XMLSchema_tag_attribute::value(st, attr, len);
 
@@ -1954,6 +1965,13 @@ public:
 
   bool enter_tag(MY_XML_VALIDATION_DATA *st,
                  const char *attr, size_t len) override;
+  bool leave(MY_XML_VALIDATION_DATA *st,
+             const char *attr, size_t len) override
+  {
+    if (m_minOccurs.m_value_int > m_maxOccurs.m_value_int)
+      return true;
+    return XMLSchema_tag::leave(st, attr, len);
+  }
   int check_type(int nesting_depth) override
   {
     List_iterator_fast<XMLSchema_tag> it(m_tags_list);
@@ -2478,6 +2496,13 @@ public:
     declare_attribute(&m_atr_minOccurs);
     declare_attribute(&m_atr_maxOccurs);
     declare_attribute(&m_atr_form);
+  }
+  bool leave(MY_XML_VALIDATION_DATA *st,
+             const char *attr, size_t len) override
+  {
+    if (m_atr_minOccurs.m_value_int > m_atr_maxOccurs.m_value_int)
+      return true;
+    return XMLSchema_element_global::leave(st, attr, len);
   }
   bool validate_prepare(MY_XML_VALIDATION_DATA *st) override
   {

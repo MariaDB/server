@@ -3318,3 +3318,43 @@ CALL p_attrgroup_chain(1000, '<r b="x"/>');
 CALL p_attrgroup_chain(5000, '<r a="x"/>');
 DROP PROCEDURE p_attrgroup_chain;
 
+--echo
+--echo MDEV-42418 XMLISVALID: maxOccurs with trailing garbage, or above 2^63, is parsed wrongly
+--echo
+
+--error ER_WRONG_VALUE
+SELECT XMLISVALID('<r><a/><a/></r>', '
+    <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r">
+            <xs:complexType>
+                <xs:sequence>
+                    <xs:element name="a" type="xs:string" maxOccurs="2x"/>
+                </xs:sequence>
+            </xs:complexType>
+        </xs:element>
+    </xs:schema>');
+
+--error ER_WRONG_VALUE
+SELECT XMLISVALID('<r><a/><a/></r>', '
+    <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r">
+            <xs:complexType>
+                <xs:sequence>
+                    <xs:element name="a" type="xs:string" minOccurs="3" maxOccurs="2"/>
+                </xs:sequence>
+            </xs:complexType>
+        </xs:element>
+    </xs:schema>');
+
+SELECT XMLISVALID('<r><a/><a/></r>', '
+    <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="r">
+            <xs:complexType>
+                <xs:sequence>
+                    <xs:element name="a" type="xs:string" maxOccurs="9223372036854775808"/>
+                </xs:sequence>
+            </xs:complexType>
+        </xs:element>
+    </xs:schema>');
+
+
