@@ -172,6 +172,16 @@ static int append_tab(String *js, int depth, int tab_size)
   return 0;
 }
 
+/*
+  Compare the steps [a ... a_end] of a search path with the steps
+  [b ... b_end] of the path to the current value.
+
+  array_sizes[i] is the size of the array at step i of the b path. It is
+  only needed for negative indexes and 'last' in the a path, and the
+  caller only counts the sizes for such paths. So array_sizes is
+  allowed to be NULL only if the a path has no negative indexes.
+*/
+
 int json_path_parts_compare(
     const json_path_step_t *a, const json_path_step_t *a_end,
     const json_path_step_t *b, const json_path_step_t *b_end,
@@ -211,27 +221,25 @@ int json_path_parts_compare(
           res = 1;
         else if (a->type & JSON_PATH_ARRAY_RANGE)
         {
-          /*
-            A negative bound counts from the end of the array and needs
-            the array size. The sizes are only counted for paths with
-            negative indexes; for other paths array_sizes is null or its
-            content is undefined. A range with only positive bounds is
-            not allowed to use array_sizes.
-          */
+          /* A negative bound counts from the end of the array */
           int start= a->n_item, end= a->n_item_end;
-          if ((start >= 0 && end >= 0) || array_sizes)
+          if (start < 0 || end < 0)
           {
+            DBUG_ASSERT(array_sizes);
             if (start < 0)
               start+= array_sizes[b - temp_b];
             if (end < 0)
               end+= array_sizes[b - temp_b];
-            res= (b->n_item >= start && b->n_item <= end);
           }
+          res= (b->n_item >= start && b->n_item <= end);
         }
         else if (a->n_item >= 0)
           res = (a->n_item == b->n_item);
-        else if (array_sizes)
+        else
+        {
+          DBUG_ASSERT(array_sizes);
           res = (a->n_item == b->n_item - array_sizes[b - temp_b]);
+        }
 
         if (res)
           goto step_fits;

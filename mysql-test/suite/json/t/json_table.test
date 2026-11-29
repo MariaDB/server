@@ -1120,10 +1120,12 @@ SELECT COLLATION(virtual_table_from_json.property) FROM JSON_TABLE((SELECT colum
 
 DROP TABLE table_with_longtext_column;
 DROP DATABASE collation_testing;
+USE test;
 
 --echo #
 --echo # MDEV-39969: JSON_TABLE conversion of numeric values to BIT
 --echo #
+
 SELECT ord, b+0 AS bit_value
 FROM JSON_TABLE('[0,1]', '$[*]'
   COLUMNS (ord FOR ORDINALITY, b BIT(1) PATH '$')) AS jt ORDER BY ord;
@@ -1182,4 +1184,71 @@ FROM JSON_TABLE('[{}]', '$[*]'
 SELECT b+0 AS bit_value
 FROM JSON_TABLE('[{}]', '$[*]'
   COLUMNS (b BIT(8) PATH '$.missing' DEFAULT 'A' ON EMPTY)) AS jt;
+
+--echo #
+--echo # MDEV-39938 JSON_TABLE row path and NESTED PATH ignore negative
+--echo # indexes and 'last'
+--echo #
+
+select n, v, j from json_table('[10,20,30,40]', '$[1 to 2]'
+  columns(n for ordinality, v int path '$', j json path '$')) as jt;
+select n, v from json_table('[10,20,30]', '$[-1]'
+  columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('[10,20,30]', '$[last]'
+  columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('[10,20,30]', '$[last-1]'
+  columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('[10,20,30]', '$[1 to last]'
+  columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('[10,20,30]', '$[-2 to -1]'
+  columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('{"a":[10,20,30]}', '$.a[last]'
+  columns(n for ordinality, v int path '$')) as jt;
+--echo # Each array has its own size
+select n, v from json_table('[{"a":[1,2]},{"a":[3,4,5]},{"a":[]}]',
+  '$[*].a[last]' columns(n for ordinality, v int path '$')) as jt;
+select n, v from json_table('[[1,[2,3]],[4,5,[6,7,8]]]', '$[last][last][0]'
+  columns(n for ordinality, v int path '$')) as jt;
+--echo # NESTED PATH
+select * from json_table('[{"a":[1,2,3]}]', '$[*]'
+  columns(c int path '$.a[last]',
+          nested path '$.a[last]' columns (v int path '$'))) as jt;
+select * from json_table('[{"a":[1,2,3]}]', '$[*]'
+  columns(nested path '$.a[0 to 1]' columns (v int path '$'))) as jt;
+select * from json_table('[{"a":[1,2,3]},{"a":[4,5]}]', '$[*]'
+  columns(n for ordinality,
+          nested path '$.a[last-1 to last]' columns (v int path '$'))) as jt;
+select * from json_table('{"x":[[1,2],[3,4,5]]}', '$.x[last]'
+  columns(nested path '$[-1]' columns (v int path '$'))) as jt;
+--echo # Invalid JSON is still reported
+--error ER_JSON_EOS
+select * from json_table('[1,2', '$[last]'
+  columns(v int path '$')) as jt;
+
+--echo #
+--echo # Arrays of different sizes in the rows of a table
+--echo #
+create table t2 (id int, j varchar(100));
+insert into t2 values (1,'[1,2]'),
+                      (2,'[1,2,3]'),
+                      (3,'[]'),
+                      (4,'[7]');
+select id, n, v from t2, json_table(t2.j, '$[last]'
+  columns(n for ordinality, v int path '$')) as jt order by id;
+
+insert into t2 values (5,'{"a":[1,2]}'),
+                      (6,'{"a":[3,4,5]}'),
+                      (7,'{"a":[]}'),
+                      (8,'{"a":[9]}');
+select id, v from t2, json_table(t2.j, '$'
+  columns(nested path '$.a[last]' columns (v int path '$'))) as jt
+  where id > 4 order by id;
+drop table t2;
+--echo #
+--echo # Invalid JSON under a negative NESTED PATH
+--echo #
+--error ER_JSON_EOS
+select * from json_table('[{"a":[1,2,3]},{"a":[4,5', '$[*]'
+  columns(nested path '$.a[last]' columns (v int path '$'))) as jt;
+
 --echo # End of 10.11 test
