@@ -43,5 +43,8 @@ connection master;
 include/save_master_gtid.inc
 connection slave;
 include/sync_with_master_gtid.inc
+include/stop_slave.inc
+CHANGE MASTER TO master_heartbeat_period= DEFAULT, master_ssl_verify_server_cert= DEFAULT;
+include/start_slave.inc
 set @@global.slave_net_timeout= @restore_slave_net_timeout;
 include/rpl_end.inc
