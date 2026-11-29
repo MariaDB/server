@@ -14,3 +14,18 @@ CREATE VIEW v1 AS SELECT a MOD 10 FROM t1;
 SHOW CREATE VIEW v1;
 DROP VIEW v1;
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-38504 Server crashes when setting a column default value to oracle sql_mode
+--echo #
+
+SET sql_mode=ORACLE;
+CREATE TABLE t1 (a CHAR DEFAULT @@sql_mode);
+DROP TABLE t1;
+CREATE TABLE t1 (a VARCHAR(200) DEFAULT @@sql_mode);
+INSERT INTO t1 VALUES (DEFAULT);
+SELECT a FROM t1;
+DROP TABLE t1;
+SET sql_mode=DEFAULT;
+
+--echo # End of 10.11 tests
