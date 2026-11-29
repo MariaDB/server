@@ -934,3 +934,18 @@ DROP TABLE t1;
 
 --echo # End of 12.3 tests
 
+--echo #
+--echo # MDEV-42405 XMLISVALID accepts malformed comments: "<!-->" and "--" inside a comment.
+--echo #
+
+SET @xml='<a> <!--> <b>b</b><c>c</c></a>';
+SELECT extractValue(@xml,'/a/b');
+
+SET @xml='<a> <!-- one -- two --> <b>b</b><c>c</c></a>';
+SELECT extractValue(@xml,'/a/b');
+
+SET @xml='<a> <!-- xx --> <b>b</b><c>c</c></a>';
+SELECT extractValue(@xml,'/a/b');
+
+SET @xml='<a> <!-- one - two --> <b>b</b><c>c</c></a>';
+SELECT extractValue(@xml,'/a/b');

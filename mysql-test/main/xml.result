@@ -1124,6 +1124,8 @@ Warning	1525	Incorrect XML value: 'parse error at line 1 pos 2: END-OF-INPUT une
 SELECT UPDATEXML(CONVERT(_latin1'<!--' USING utf8),'1','1');
 UPDATEXML(CONVERT(_latin1'<!--' USING utf8),'1','1')
 NULL
+Warnings:
+Warning	1525	Incorrect XML value: 'parse error at line 1 pos 5: comment not closed.'
 #
 # Bug#11766725 (bug#59901): EXTRACTVALUE STILL BROKEN AFTER FIX FOR BUG #44332
 #
@@ -1443,3 +1445,26 @@ a
 1
 DROP TABLE t1;
 # End of 12.3 tests
+#
+# MDEV-42405 XMLISVALID accepts malformed comments: "<!-->" and "--" inside a comment.
+#
+SET @xml='<a> <!--> <b>b</b><c>c</c></a>';
+SELECT extractValue(@xml,'/a/b');
+extractValue(@xml,'/a/b')
+NULL
+Warnings:
+Warning	1525	Incorrect XML value: 'parse error at line 1 pos 31: comment not closed.'
+SET @xml='<a> <!-- one -- two --> <b>b</b><c>c</c></a>';
+SELECT extractValue(@xml,'/a/b');
+extractValue(@xml,'/a/b')
+NULL
+Warnings:
+Warning	1525	Incorrect XML value: 'parse error at line 1 pos 16: '--' is not allowed inside a comment'
+SET @xml='<a> <!-- xx --> <b>b</b><c>c</c></a>';
+SELECT extractValue(@xml,'/a/b');
+extractValue(@xml,'/a/b')
+b
+SET @xml='<a> <!-- one - two --> <b>b</b><c>c</c></a>';
+SELECT extractValue(@xml,'/a/b');
+extractValue(@xml,'/a/b')
+b

@@ -29,6 +29,7 @@
 #define MY_XML_GT	'>'
 #define MY_XML_SLASH	'/'
 #define MY_XML_COMMENT	'C'
+#define MY_XML_ERR_COMMENT	'X'
 #define MY_XML_TEXT	'T'
 #define MY_XML_PROCESSING_INSTRUCTION  '?'
 #define MY_XML_CDATA    'A'
@@ -134,14 +135,30 @@ static int my_xml_scan(MY_XML_PARSER *p,MY_XML_ATTR *a)
   
   if (!my_xml_parser_prefix_cmp(p, C_STRING_WITH_LEN("<!--")))
   {
+    p->cur+= 4;
     for (; p->cur < p->end; p->cur++)
     {
-      if (!my_xml_parser_prefix_cmp(p, C_STRING_WITH_LEN("-->")))
+      if (!my_xml_parser_prefix_cmp(p, C_STRING_WITH_LEN("--")))
       {
-        p->cur+= 3;
-        break;
+        p->cur+= 2;
+        if (my_xml_parser_prefix_cmp(p, C_STRING_WITH_LEN(">")))
+        {
+          /* Double '--' are not allowed inside a comment. */
+          snprintf(p->errstr, sizeof(p->errstr),
+                   "'--' is not allowed inside a comment");
+          lex=MY_XML_ERR_COMMENT;
+          goto ret;
+        }
+        p->cur++;
+        goto comment_closed;
       }
     }
+    snprintf(p->errstr, sizeof(p->errstr),
+             "comment not closed.");
+    lex=MY_XML_ERR_COMMENT;
+    goto ret;
+
+comment_closed:
     a->end=p->cur;
     lex=MY_XML_COMMENT;
   }
@@ -457,6 +474,9 @@ int my_xml_parse(MY_XML_PARSER *p,const char *str, size_t len)
         p->item_counter++;
         continue;
       }
+
+      if (MY_XML_ERR_COMMENT == lex)
+        return MY_XML_ERROR;
       
       if (MY_XML_PROCESSING_INSTRUCTION == lex)
       {
