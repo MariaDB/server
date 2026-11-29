@@ -107,8 +107,8 @@ GRANT CREATE ROUTINE ON bug42217_db.* TO 'create_rout_db'@'localhost'
         IDENTIFIED BY 'create_rout_db' WITH GRANT OPTION;
 connection slave;
 connection master;
-connect  create_rout_db_master, localhost, create_rout_db, create_rout_db, bug42217_db,$MASTER_MYPORT,;
-connect  create_rout_db_slave, localhost, create_rout_db, create_rout_db, bug42217_db, $SLAVE_MYPORT,;
+connect  create_rout_db_master, localhost, create_rout_db, create_rout_db, bug42217_db,$MASTER_MYPORT,$MASTER_MYSOCK;
+connect  create_rout_db_slave, localhost, create_rout_db, create_rout_db, bug42217_db, $SLAVE_MYPORT,$SLAVE_MYSOCK;
 connection create_rout_db_master;
 USE bug42217_db;
 CREATE FUNCTION upgrade_del_func() RETURNS CHAR(30)
@@ -154,6 +154,7 @@ END	latin1	latin1_swedish_ci	utf8mb4_uca1400_ai_ci
 SELECT upgrade_del_func();
 upgrade_del_func()
 INSIDE upgrade_del_func()
+disconnect create_rout_db_slave;
 connection slave;
 DELETE FROM mysql.procs_priv;
 FLUSH PRIVILEGES;
@@ -186,7 +187,6 @@ Host	Db	User	Routine_name	Routine_type	Grantor	Proc_priv	Timestamp
 SELECT upgrade_alter_func();
 ERROR HY000: The user specified as a definer ('create_rout_db'@'localhost') does not exist
 disconnect create_rout_db_master;
-disconnect create_rout_db_slave;
 connection master;
 USE bug42217_db;
 DROP FUNCTION upgrade_del_func;
