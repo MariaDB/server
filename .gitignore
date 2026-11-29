@@ -13,6 +13,7 @@
 *.mri.tpl
 /.cproject
 /.project
+/.serena
 .gdb_history
 .vs/
 /.settings/
@@ -172,6 +173,7 @@ sql-bench/test-alter-table
 sql-bench/test-big-tables
 sql-bench/test-connect
 sql-bench/test-create
+sql-bench/test-json
 sql-bench/test-insert
 sql-bench/test-select
 sql-bench/test-table-elimination
