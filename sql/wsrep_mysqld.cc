@@ -988,6 +988,12 @@ void wsrep_thr_init()
   DBUG_VOID_RETURN;
 }
 
+/* A cluster address which makes the node to bootstrap a new cluster */
+static bool wsrep_cluster_address_is_bootstrap(const char *address)
+{
+  return !strcmp(address, "gcomm://");
+}
+
 void wsrep_init_startup (bool sst_first)
 {
   if (wsrep_init()) unireg_abort(1);
@@ -1010,9 +1016,20 @@ void wsrep_init_startup (bool sst_first)
   if (!wsrep_cluster_address_exists()) return;
 
   /*
-    Read value of wsrep_new_cluster before wsrep_start_replication(),
-    the value is reset to FALSE inside wsrep_start_replication.
+    If the --wsrep-new-cluster flag is not used, check wsrep_cluster_address:
+    it should match gcomm:// only to be considered as bootstrap node.
+    This logic is used in galera.
+
+    wsrep_new_cluster is a startup-only flag: the code initializing the
+    server state after replication has started (wsrep_init_globals()) reads
+    it, and the startup code resets it after that. Setting it here, and not
+    in wsrep_start_replication(), keeps runtime changes of
+    wsrep_cluster_address from leaving it set.
   */
+  if (!wsrep_new_cluster &&
+      wsrep_cluster_address_is_bootstrap(wsrep_cluster_address))
+    wsrep_new_cluster= true;
+
   if (!wsrep_start_replication(wsrep_cluster_address)) unireg_abort(1);
 
   wsrep_create_rollbacker();
@@ -1205,17 +1222,14 @@ bool wsrep_start_replication(const char *wsrep_cluster_address)
 
   DBUG_ASSERT(wsrep_cluster_address[0]);
 
-  // --wsrep-new-cluster flag is not used, checking wsrep_cluster_address
-  // it should match gcomm:// only to be considered as bootstrap node.
-  // This logic is used in galera.
-  if (!wsrep_new_cluster && 
-      (strlen(wsrep_cluster_address) == 8) &&
-      !strncmp(wsrep_cluster_address, "gcomm://", 8)) 
-  {
-    wsrep_new_cluster= true;
-  }
-
-  bool const bootstrap(TRUE == wsrep_new_cluster);
+  /*
+    Bootstrap if requested at startup (--wsrep-new-cluster) or if the address
+    is gcomm://. This must not modify wsrep_new_cluster: it is a startup-only
+    flag and a later runtime change of wsrep_cluster_address to a real
+    address must not bootstrap a new cluster (MDEV-41902).
+  */
+  bool const bootstrap(wsrep_new_cluster ||
+                       wsrep_cluster_address_is_bootstrap(wsrep_cluster_address));
 
   WSREP_INFO("Start replication");
 
