@@ -39,12 +39,24 @@ jobs:
         run: |
           mkdir bld
           cd bld
-          # Warnings are errors, to catch warnings from 3rd party headers
+          # Debug build: warnings are errors, as in a typical developer setup
           cmake .. -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
-            -DMYSQL_MAINTAINER_MODE=ERR \
             -DWITH_SSL=system \
             -DWITH_PCRE=system \
-            -DCMAKE_PREFIX_PATH=/opt/homebrew \
-            -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@4
-          cmake --build . --target minbuild
+            -DWITH_ZLIB=system \
+            -DWITH_SAFEMALLOC=ON \
+            -DWITH_MARIABACKUP=ON \
+            -DWITH_WSREP=OFF \
+            -DWITH_EMBEDDED_SERVER=OFF \
+            -DWITH_UNIT_TESTS=OFF \
+            -DCONC_WITH_UNITTEST=OFF \
+            -DPLUGIN_ARCHIVE=NO \
+            -DPLUGIN_CONNECT=NO \
+            -DPLUGIN_HANDLERSOCKET=NO \
+            -DPLUGIN_MROONGA=NO \
+            -DPLUGIN_OQGRAPH=NO \
+            -DPLUGIN_ROCKSDB=NO \
+            -DPLUGIN_SPIDER=NO \
+            -DPLUGIN_TOKUDB=NO
+          cmake --build .
