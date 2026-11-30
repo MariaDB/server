@@ -42,10 +42,11 @@ jobs:
           cd bld
           # Warnings are errors, to catch warnings coming from system headers
           cmake .. -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_BUILD_TYPE=Debug \
             -DMYSQL_MAINTAINER_MODE=ERR \
             -DWITH_SSL=system \
             -DWITH_PCRE=system \
+            -DWITH_WSREP=OFF \
             -DCMAKE_PREFIX_PATH=/opt/homebrew \
             -DOPENSSL_ROOT_DIR=/opt/homebrew/opt/openssl@4
           cmake --build . --target minbuild
