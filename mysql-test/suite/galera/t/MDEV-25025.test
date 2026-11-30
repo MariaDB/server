@@ -1,0 +1,24 @@
+--source include/galera_cluster.inc
+
+#
+# MDEV-25025: lowering repl.max_ws_size to a very small value and then
+# running DDL on a table with AUTO_INCREMENT column.
+#
+
+CREATE TABLE t1(pk INT AUTO_INCREMENT PRIMARY KEY);
+SET GLOBAL wsrep_provider_options='repl.max_ws_size=512';
+
+# The TOI write set of DROP TABLE (mostly the binlog event framing) exceeds the limit
+--error ER_UNKNOWN_ERROR
+DROP TABLE t1;
+
+# Cleanup
+--disable_query_log
+SET GLOBAL wsrep_provider_options='repl.max_ws_size=2147483647';
+--enable_query_log
+DROP TABLE t1;
+
+CALL mtr.add_suppression("WSREP: Maximum writeset size exceeded by");
+CALL mtr.add_suppression("WSREP: TO isolation error");
+
+--source include/galera_end.inc
