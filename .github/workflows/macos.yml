@@ -33,6 +33,9 @@ jobs:
           clang++ -E -x c++ - -v < /dev/null 2>&1 | sed -n '/search starts here/,/End of search/p'
 
       - name: Build
+        env:
+          # zlib is keg-only; without this the SDK's zlib is picked up
+          PKG_CONFIG_PATH: /opt/homebrew/opt/zlib/lib/pkgconfig
         run: |
           mkdir bld
           cd bld
