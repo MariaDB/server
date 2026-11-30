@@ -48,3 +48,38 @@ select * from t1;
 ERROR HY000: Incorrect information in file: './test/t1.frm'
 drop table t1;
 # End of 10.11 tests
+#
+# MDEV-20865 extra2 short-form length beyond the segment end
+#
+create table t1 (a int) engine=myisam;
+flush tables;
+show create table t1;
+ERROR HY000: Incorrect information in file: './test/t1.frm'
+drop table t1;
+#
+# MDEV-20865 application period name length beyond the value end,
+#            the rest of the value still consistent
+#
+create table t1 (s date, e date, period for p(s, e)) engine=myisam;
+flush tables;
+show create table t1;
+ERROR HY000: Incorrect information in file: './test/t1.frm'
+drop table t1;
+#
+# MDEV-20865 application period constraint name length beyond the
+#            value end, the rest of the value still consistent
+#
+create table t1 (s date, e date, period for p(s, e)) engine=myisam;
+flush tables;
+show create table t1;
+ERROR HY000: Incorrect information in file: './test/t1.frm'
+drop table t1;
+#
+# MDEV-20865 application period name takes the whole value
+#
+create table t1 (s date, e date, period for p(s, e)) engine=myisam;
+flush tables;
+show create table t1;
+ERROR HY000: Incorrect information in file: './test/t1.frm'
+drop table t1;
+# End of 13.3 tests

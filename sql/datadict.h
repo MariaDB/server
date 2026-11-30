@@ -77,17 +77,25 @@ enum extra2_index_flags
   EXTRA2_IGNORED_KEY
 };
 
+/*
+  Read the length of an extra2 value at *pos and advance *pos past the length
+  bytes. Return 0 if the length is malformed or the value does not fit before
+  end; *pos is unspecified then. The long form needs two length bytes and at
+  least 256 bytes of value, so two remaining bytes cannot hold it.
+*/
 inline size_t extra2_read_len(const uchar **pos, const uchar *end)
 {
+  if (*pos >= end)
+    return 0;
   size_t length= *(*pos)++;
   if (length)
-    return length;
+    return length <= static_cast<size_t>(end - *pos) ? length : 0;
 
-  if ((*pos) + 2 >= end)
+  if (end - *pos <= 2)
     return 0;
   length= uint2korr(*pos);
   (*pos)+= 2;
-  if (length < 256 || *pos + length > end)
+  if (length < 256 || length > static_cast<size_t>(end - *pos))
     return 0;
   return length;
 }

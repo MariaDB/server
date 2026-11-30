@@ -2482,10 +2482,14 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
     const uchar *pos= extra2.application_period.str;
     const uchar *end= pos + extra2.application_period.length;
     period.name.length= extra2_read_len(&pos, end);
+    if (!period.name.length)
+      goto err;
     period.name.str= strmake_root(&mem_root, (char*)pos, period.name.length);
     pos+= period.name.length;
 
     period.constr_name.length= extra2_read_len(&pos, end);
+    if (!period.constr_name.length)
+      goto err;
     period.constr_name.str= strmake_root(&mem_root, (char*)pos,
                                          period.constr_name.length);
     pos+= period.constr_name.length;
