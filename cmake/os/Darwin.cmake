@@ -18,14 +18,13 @@
 # Homebrew puts headers of all installed libraries in one directory, and some
 # library lookups add it as a plain -I, which shadows the SYSTEM OpenSSL path
 # and lets -Werror fail on warnings in 3rd party headers. Make it a system
-# include directory. Flags are used rather than INCLUDE_DIRECTORIES, because
-# subprojects (libmariadb) do not inherit the latter, and the compiler ignores
-# a -I that is also given as -isystem.
+# include directory. Compile options are used rather than INCLUDE_DIRECTORIES,
+# because subprojects (libmariadb) do not inherit the latter, and the compiler
+# ignores a -I that is also given as -isystem.
 EXECUTE_PROCESS(COMMAND brew --prefix
   OUTPUT_VARIABLE HOMEBREW_PREFIX
   OUTPUT_STRIP_TRAILING_WHITESPACE
   ERROR_QUIET)
 IF(HOMEBREW_PREFIX AND IS_DIRECTORY "${HOMEBREW_PREFIX}/include")
-  SET(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -isystem ${HOMEBREW_PREFIX}/include")
-  SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -isystem ${HOMEBREW_PREFIX}/include")
+  ADD_COMPILE_OPTIONS(-isystem "${HOMEBREW_PREFIX}/include")
 ENDIF()
