@@ -919,6 +919,8 @@ THD::THD(my_thread_id id, bool is_wsrep_applier)
   system_thread= NON_SYSTEM_THREAD;
   killed_for_exceeding_limit_rows_warning_given= 0;
   shared_thd= 0;
+  tmp_space_owner= 0;
+  tmp_space_shared= 0;
   tmp_table_binlog_handled= 0;
   in_binlog_commit= 0;
   cleanup_done= free_connection_done= abort_on_warning= got_warning= 0;

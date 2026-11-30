@@ -4011,14 +4011,17 @@ static int temp_file_size_cb_func(struct tmp_file_tracking *track,
   DBUG_ASSERT(thd);
   if (thd)
   {
+    if (unlikely(thd->tmp_space_owner))
+      thd= thd->tmp_space_owner;
+    const bool lock= thd->shared_thd || thd->tmp_space_shared;
+    if (unlikely(lock))
+      mysql_mutex_lock(&thd->LOCK_thd_data);
     /*
       This has to be true as thd must contain all tmp space used and
       any thus must have been called before with an allocation of
       track->previous_file_size.
     */
     DBUG_ASSERT(thd->status_var.tmp_space_used >= track->previous_file_size);
-    if (unlikely(thd->shared_thd))
-      mysql_mutex_lock(&thd->LOCK_thd_data);
 
     global_tmp_space_used+= size_change;
     if (size_change > 0)
@@ -4059,7 +4062,7 @@ static int temp_file_size_cb_func(struct tmp_file_tracking *track,
     track->previous_file_size= track->file_size;
 
 exit:
-    if (unlikely(thd->shared_thd))
+    if (unlikely(lock))
       mysql_mutex_unlock(&thd->LOCK_thd_data);
   }
   DBUG_RETURN(error);

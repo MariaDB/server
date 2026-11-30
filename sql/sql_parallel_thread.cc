@@ -421,6 +421,15 @@ bool pwt_thread::init_worker_thd(THD *parent_thd, int worker_nr)
   thd->variables.pseudo_thread_id=          o_pseudo_thread_id;
 
   /*
+    Charge the temporary space this worker uses to the session, so that
+    max_tmp_session_space_usage is checked against what the whole query uses,
+    however the rows are divided between the workers. The manager has marked
+    its THD shared (tmp_space_shared) for as long as the workers exist.
+  */
+  DBUG_ASSERT(parent_thd->tmp_space_shared);
+  thd->tmp_space_owner= parent_thd;
+
+  /*
     A worker evaluates this session's expressions, so it is running this
     session's query and has to say so. Items that hold a value for the
     duration of one statement keep it against the query id they computed it
@@ -557,19 +566,14 @@ void pwt_thread_with_stats::thread_func_end()
     global counters -- clear_for_flush_status is the offset that leaves those
     fields alone, and the snapshot drops its copy of it.
 
-    Temporary-file space does move, and has to. temp_file_size_cb_func() charges
-    whichever thread grows an on-disk temp table and credits whichever thread
-    shrinks or frees it, and for a worker's container those are this thread and
-    the manager. Left here, the balance would trip ~THD's assertion on the way
-    out; left here and then credited to the manager at free time, it would take
-    the manager's below zero. So hand it over with the counters, and zero it
-    here -- add_to_status() in quiesce_workers() puts it where the credit will
-    land, and that runs before free_containers().
+    Temporary-file space was never counted here: init_worker_thd() made the
+    session its owner, so temp_file_size_cb_func() charged and credited it
+    there directly.
   */
+  DBUG_ASSERT(thd->status_var.tmp_space_used == 0);
   stats= thd->status_var;
   stats.global_memory_used= 0;
   thd->set_status_var_init(clear_for_flush_status);
-  thd->status_var.tmp_space_used= 0;
   pwt_thread::thread_func_end();
 }
 

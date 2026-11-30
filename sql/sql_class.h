@@ -3553,6 +3553,15 @@ public:
   /* Several threads may share this thd. Used with parallel repair */
   bool shared_thd;
   /*
+    Temporary space this THD uses is charged to tmp_space_owner instead, when
+    set: a parallel query worker charges the session that runs the query, so
+    that max_tmp_session_space_usage limits the query as a whole.
+    tmp_space_shared says other threads charge this THD, so its counters are
+    updated under LOCK_thd_data. See temp_file_size_cb_func().
+  */
+  THD *tmp_space_owner;
+  bool tmp_space_shared;
+  /*
     Mark if query was logged as statement or to mark that there was no
     changes in the table.  Used to check if tmp table changes are
     properly logged.

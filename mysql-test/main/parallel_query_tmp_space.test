@@ -32,6 +32,12 @@ SET SESSION max_tmp_session_space_usage=65536;
 SELECT b FROM t1;
 SET SESSION max_tmp_session_space_usage=default;
 
+--echo # a session limit each worker stays under but the team together does not
+SET SESSION max_tmp_session_space_usage=2*1024*1024;
+--error HA_ERR_LOCAL_TMP_SPACE_FULL
+SELECT b FROM t1;
+SET SESSION max_tmp_session_space_usage=default;
+
 --echo # a server limit far below what one worker needs
 SET @save_total= @@global.max_tmp_total_space_usage;
 SET GLOBAL max_tmp_total_space_usage=65536;

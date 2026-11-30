@@ -16,6 +16,11 @@ SET SESSION max_tmp_session_space_usage=65536;
 SELECT b FROM t1;
 ERROR HY000: Local temporary space limit reached
 SET SESSION max_tmp_session_space_usage=default;
+# a session limit each worker stays under but the team together does not
+SET SESSION max_tmp_session_space_usage=2*1024*1024;
+SELECT b FROM t1;
+ERROR HY000: Local temporary space limit reached
+SET SESSION max_tmp_session_space_usage=default;
 # a server limit far below what one worker needs
 SET @save_total= @@global.max_tmp_total_space_usage;
 SET GLOBAL max_tmp_total_space_usage=65536;

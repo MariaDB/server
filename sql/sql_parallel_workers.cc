@@ -324,6 +324,12 @@ int pwt_manager::init_parallel_workers(THD *thd, JOIN *join,
   }
 
   reaped= false;
+  /*
+    The workers charge their temporary space to this THD (see
+    pwt_thread::init_worker_thd()), so its counters are updated from their
+    threads as well as this one until every worker has been joined.
+  */
+  thd->tmp_space_shared= true;
 
   for (i= 0; i < n; i++)
   {
@@ -465,6 +471,7 @@ cleanup_workers:
   */
   for (uint j= 0; j < nworkers(); j++)
     workers[j]->abort_worker();
+  thd->tmp_space_shared= false;           // every worker has been joined
   /*
     Release the transport's hold on the containers before freeing them: a sink
     may still be naming a worker THD that is now gone.
@@ -657,6 +664,7 @@ void pwt_manager::quiesce_workers()
         &exec.jointabs[0]->tracker->r_chunks_resplit);
   }
   reaped= true;
+  thd->tmp_space_shared= false;           // every worker has been joined
   DBUG_VOID_RETURN;
 }
 
