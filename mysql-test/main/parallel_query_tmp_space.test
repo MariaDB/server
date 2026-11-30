@@ -1,0 +1,47 @@
+# MDEV-39492 Parallel Query: worker containers rebuilt on disk count against the temporary space limits
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source include/not_embedded.inc
+SET SESSION optimizer_parallel_setup_cost= 0;
+SET SESSION optimizer_parallel_row_cost= 0;
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(200)) ENGINE=InnoDB;
+INSERT INTO t1 SELECT seq, CONCAT(REPEAT('x',180), seq) FROM seq_1_to_20000;
+SET SESSION parallel_worker_threads=4;
+SET SESSION tmp_memory_table_size=65536;
+SET SESSION max_heap_table_size=65536;
+
+--disable_ps_protocol
+
+--echo # no limit: every worker's container is rebuilt on disk
+FLUSH STATUS;
+--disable_result_log
+SELECT b FROM t1;
+--enable_result_log
+--let $dt= query_get_value(SHOW SESSION STATUS LIKE 'Created_tmp_disk_tables', Value, 1)
+--let $pq= query_get_value(SHOW SESSION STATUS LIKE 'Parallel_queries_executed', Value, 1)
+--let $mx= query_get_value(SHOW SESSION STATUS LIKE 'Max_tmp_space_used', Value, 1)
+--echo # ran in the workers, rebuilt on disk, the space counted (expect 1 1 1)
+--disable_query_log
+--eval SELECT $pq > 0 AS ran_in_the_workers, $dt > 0 AS rebuilt_on_disk, $mx > 0 AS space_counted
+--enable_query_log
+
+--echo # a session limit far below what one worker needs
+SET SESSION max_tmp_session_space_usage=65536;
+--error HA_ERR_LOCAL_TMP_SPACE_FULL
+SELECT b FROM t1;
+SET SESSION max_tmp_session_space_usage=default;
+
+--echo # a server limit far below what one worker needs
+SET @save_total= @@global.max_tmp_total_space_usage;
+SET GLOBAL max_tmp_total_space_usage=65536;
+--error HA_ERR_GLOBAL_TMP_SPACE_FULL
+SELECT b FROM t1;
+SET GLOBAL max_tmp_total_space_usage= @save_total;
+
+--enable_ps_protocol
+
+SET SESSION tmp_memory_table_size=default;
+SET SESSION max_heap_table_size=default;
+SET SESSION parallel_worker_threads=default;
+DROP TABLE t1;

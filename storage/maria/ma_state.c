@@ -798,15 +798,17 @@ int _ma_set_share_data_file_length(MARIA_HA *info, ulonglong new_length)
   }
   if (!share->internal_table)
     mysql_mutex_unlock(&share->intern_lock);
-  else
+  /*
+    A tracked table is a temporary one. It is usually internal, but not when
+    more than one thread uses it (HA_OPEN_GLOBAL_TMP_TABLE, which is how a
+    parallel query worker's result container is opened), and its growth has to
+    be reported either way: otherwise it is never counted against
+    max_tmp_session_space_usage or max_tmp_total_space_usage.
+  */
+  if (updated && _ma_update_tmp_file_size(&share->track_data, new_length))
   {
-    if (updated &&
-        _ma_update_tmp_file_size(&share->track_data,
-                                 share->state.state.data_file_length))
-    {
-      share->state.changed|= STATE_DATA_FILE_FULL;
-      return 1;
-    }
+    share->state.changed|= STATE_DATA_FILE_FULL;
+    return 1;
   }
   return 0;
 }
