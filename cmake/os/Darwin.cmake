@@ -17,14 +17,21 @@
 
 # Homebrew puts headers of all installed libraries in one directory, and some
 # library lookups add it as a plain -I, which shadows the SYSTEM OpenSSL path
-# and lets -Werror fail on warnings in 3rd party headers. Make it a system
-# include directory. Compile options are used rather than INCLUDE_DIRECTORIES,
-# because subprojects (libmariadb) do not inherit the latter, and the compiler
-# ignores a -I that is also given as -isystem.
-EXECUTE_PROCESS(COMMAND brew --prefix
-  OUTPUT_VARIABLE HOMEBREW_PREFIX
-  OUTPUT_STRIP_TRAILING_WHITESPACE
-  ERROR_QUIET)
-IF(HOMEBREW_PREFIX AND IS_DIRECTORY "${HOMEBREW_PREFIX}/include")
-  ADD_COMPILE_OPTIONS(-isystem "${HOMEBREW_PREFIX}/include")
+# and lets -Werror fail on warnings in 3rd party headers.
+# Make it a system include directory. The standard include directories are
+# used rather than INCLUDE_DIRECTORIES, because subprojects (libmariadb) do not
+# inherit the latter. CMake also drops a plain -I of the same directory.
+OPTION(IGNORE_HOMEBREW_INCLUDE_PATH
+  "Do not treat the Homebrew include directory as a system one" OFF)
+IF(NOT IGNORE_HOMEBREW_INCLUDE_PATH)
+  EXECUTE_PROCESS(COMMAND brew --prefix
+    OUTPUT_VARIABLE HOMEBREW_PREFIX
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  IF(HOMEBREW_PREFIX AND IS_DIRECTORY "${HOMEBREW_PREFIX}/include")
+    FOREACH(lang C CXX ASM)
+      LIST(APPEND CMAKE_${lang}_STANDARD_INCLUDE_DIRECTORIES
+        "${HOMEBREW_PREFIX}/include")
+    ENDFOREACH()
+  ENDIF()
 ENDIF()
