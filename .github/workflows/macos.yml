@@ -39,10 +39,10 @@ jobs:
         run: |
           mkdir bld
           cd bld
-          # Warnings only: list everything coming from system headers
+          # Warnings are errors, to catch warnings from 3rd party headers
           cmake .. -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DMYSQL_MAINTAINER_MODE=WARN \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DMYSQL_MAINTAINER_MODE=ERR \
             -DWITH_SSL=system \
             -DWITH_PCRE=system \
             -DCMAKE_PREFIX_PATH=/opt/homebrew \
