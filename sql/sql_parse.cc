@@ -6350,11 +6350,14 @@ check_rename_table(THD *thd, TABLE_LIST *first_table,
                     FALSE)))
       return 1;
 
-    if (table->table &&
-        table->table->s->is_gtt())
+    if (table->table && table->table->s->is_gtt_instance())
     {
-      my_error(ER_TABLE_IN_USE, MYF(0), table->db.str, table->alias.str);
-      return 1;
+      /*
+        A GTT instance of this connection. RENAME TABLE renames the GTT
+        definition. The instance is dropped by mysql_rename_tables()
+        after the table names are locked.
+      */
+      table->table= table->next_local->table= NULL;
     }
   }
 

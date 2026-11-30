@@ -110,11 +110,11 @@ create global temporary table t (x int) on commit preserve rows;
 create table liker (y int);
 lock tables t write, liker read;
 insert t values (1);
---error ER_TABLE_IN_USE
+--error ER_TABLE_NOT_LOCKED
 alter table t add y int;
---error ER_TABLE_IN_USE
+--error ER_LOCK_OR_ACTIVE_TRANSACTION
 rename table t to t_new;
---error ER_TABLE_IN_USE
+--error ER_TABLE_NOT_LOCKED
 drop table t;
 --error ER_TABLE_NOT_LOCKED
 create or replace global temporary table t (y int);
@@ -127,8 +127,10 @@ create global temporary table t_new (y int);
 --echo # FLUSH TABLE ignores GTTs
 flush table t;
 select * from t;
---error ER_BAD_TABLE_ERROR
+--echo # DROP TEMPORARY TABLE drops only the instance
 drop temporary table t;
+select * from t;
+insert t values (1);
 --echo # TRUNCATE only affects the instance and is allowed
 truncate t;
 select * from t;
@@ -547,4 +549,279 @@ drop table t0, t1, t2;
 
 --disconnect con1
 --connection default
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # Verify rules for creating global temporary tables in combination
+--echo # with local temporary tables
+--echo #
+#
+# How GTT works with temporary tables
+# A temporary table and a gtt instance cannot exists at the same time
+# CREATE TEMPORARY TABLE xxx will fail if:
+# - Temporary table xxx already exist
+# - An instance of an GTT table with name xxx exists
+# - If either of the above cases is true in, the statement will fail
+#   and the conflicting tables are untouched
+# CREATE TEMPORARY TABLE IF NOT EXIST will fail without an error in
+# the same cases. No tables are touched
+# CREATE TEMPORARY TABLE xxx will shadow an existing GTT table definition.
+# CREATE OR REPLACE TEMPORARY TABLE XXX will replace any existing temporary
+# tables and GTT tables
+# CREATE OR REPLACE GLOBAL TEMPORARY xxx will delete all existing local
+# GTT instances of xxx. Any local temporary tables xxx should be untouched
+#
+
+create or replace global temporary table t1 (a int) on commit preserve rows;
+insert into t1 values(1);
+select * from t1;
+--error ER_TABLE_EXISTS_ERROR
+create temporary table t1 (b int);
+select * from t1;
+create temporary table if not exists t1 (b int);
+select * from t1;
+create or replace temporary table t1 (b int);
+insert into t1 values(2);
+select * from t1;
+drop table t1;
+# insert into GTT
+insert into t1 values(3);
+select * from t1;
+create or replace temporary table t1 (c int);
+insert into t1 values (4);
+create or replace global temporary table t1 (d int) on commit preserve rows;
+# Read from local
+select * from t1;
+drop table t1;
+# Insert and read from GTT
+insert into t1 values(5);
+select * from t1;
+drop table t1;
+
+--echo #
+--echo # Edge cases for CREATE TEMPORARY TABLE with a GTT instance
+--echo #
+
+create table t2 (x int);
+insert into t2 values (10);
+create global temporary table t1 (a int) on commit preserve rows;
+
+--echo # CREATE OR REPLACE ... LIKE replaces the instance
+insert into t1 values(1);
+create or replace temporary table t1 like t2;
+select * from t1;
+drop temporary table t1;
+
+--echo # CREATE OR REPLACE ... SELECT replaces the instance
+insert into t1 values(1);
+create or replace temporary table t1 select * from t2;
+select * from t1;
+drop temporary table t1;
+
+--echo # CREATE ... SELECT fails, IF NOT EXISTS gives a note
+--echo # The instance is untouched in both cases
+insert into t1 values(1);
+--error ER_TABLE_EXISTS_ERROR
+create temporary table t1 select * from t2;
+create temporary table if not exists t1 select * from t2;
+select * from t1;
+
+--echo # The instance cannot be replaced while it is a source
+--error ER_TABLE_IN_USE
+create or replace temporary table t1 select * from t1;
+--error ER_TABLE_IN_USE
+create or replace table t1 select * from t1;
+select * from t1;
+
+--echo # CREATE OR REPLACE TEMPORARY under LOCK TABLES
+lock tables t2 read;
+create or replace temporary table t1 (b int);
+insert into t1 values (2);
+select * from t1;
+unlock tables;
+drop temporary table t1;
+drop table t1;
+
+--echo # ON COMMIT DELETE ROWS: the instance exists until commit
+create global temporary table t1 (a int) on commit delete rows;
+begin;
+insert into t1 values(1);
+--error ER_TABLE_EXISTS_ERROR
+create temporary table t1 (b int);
+select * from t1;
+commit;
+create temporary table t1 (b int);
+insert into t1 values (2);
+select * from t1;
+drop temporary table t1;
+drop table t1, t2;
+
+--echo #
+--echo # DROP TEMPORARY TABLE on a GTT drops only the session's instance
+--echo #
+
+--source include/count_sessions.inc
+create global temporary table t1 (a int) on commit preserve rows;
+--echo # No instance: unknown table, IF EXISTS gives a note
+--error ER_BAD_TABLE_ERROR
+drop temporary table t1;
+drop temporary table if exists t1;
+--echo # The instance is dropped, the definition is kept
+insert into t1 values (1);
+drop temporary table t1;
+select * from t1;
+show create table t1;
+insert into t1 values (2);
+drop temporary table if exists t1;
+select * from t1;
+
+--echo # Other connections keep their instances
+insert into t1 values (3);
+connect (con1,localhost,root,,);
+insert into t1 values (4);
+connection default;
+drop temporary table t1;
+select * from t1;
+connection con1;
+select * from t1;
+drop temporary table t1;
+disconnect con1;
+connection default;
+
+--echo # A GTT instance and a local temporary table in one statement
+create temporary table t2 (b int);
+insert into t1 values (5);
+drop temporary table t1, t2;
+select * from t1;
+--error ER_NO_SUCH_TABLE
+select * from t2;
+
+--echo # A local temporary table that shadows a GTT definition
+truncate table t1;
+create temporary table t1 (b int);
+insert into t1 values (6);
+drop temporary table t1;
+select * from t1;
+show create table t1;
+
+--echo # DROP TEMPORARY of a base table is still an error
+create table t3 (c int);
+--error ER_BAD_TABLE_ERROR
+drop temporary table t3;
+drop table t3;
+
+--echo # DROP TEMPORARY under LOCK TABLES
+lock tables t1 read;
+insert into t1 values (7);
+drop temporary table t1;
+select * from t1;
+unlock tables;
+drop table t1;
+
+--echo # ON COMMIT DELETE ROWS inside a transaction
+create global temporary table t1 (a int) engine=innodb
+  on commit delete rows;
+begin;
+insert into t1 values (1);
+drop temporary table t1;
+select * from t1;
+insert into t1 values (2);
+select * from t1;
+commit;
+select * from t1;
+drop table t1;
+
+--echo # Default ON COMMIT DELETE ROWS without a transaction:
+--echo # the autocommit of the INSERT drops the instance
+
+create global temporary table t1 (a int) engine=innodb;
+insert into t1 values (1);
+select * from t1;
+--error ER_BAD_TABLE_ERROR
+drop temporary table t1;
+drop temporary table if exists t1;
+select * from t1;
+drop table t1;
+
+--echo # Default engine and default ON COMMIT, without a transaction
+create global temporary table t1 (a int);
+insert into t1 values (1);
+select * from t1;
+--error ER_BAD_TABLE_ERROR
+drop temporary table t1;
+drop temporary table if exists t1;
+select * from t1;
+drop table t1;
+
+--echo # ROLLBACK does not bring back a dropped instance
+--echo # SELECT creates a new empty one
+
+create global temporary table t1 (a int) engine=innodb
+  on commit preserve rows;
+insert into t1 values (1);
+begin;
+insert into t1 values (2);
+drop temporary table t1;
+rollback;
+select * from t1;
+drop temporary table t1;
+drop table t1;
+
+--echo # DROP TEMPORARY SEQUENCE on a GTT instance
+create global temporary table t1 (a int) on commit preserve rows;
+insert into t1 values (1);
+--error ER_UNKNOWN_SEQUENCES
+drop temporary sequence t1;
+drop temporary sequence if exists t1;
+--echo # The instance is kept
+select * from t1;
+drop temporary table t1;
+
+--echo # DROP TEMPORARY in a stored function, instance not in use
+delimiter $$;
+create function f1() returns int
+begin
+  drop temporary table t1;
+  return 1;
+end;
+$$
+delimiter ;$$
+insert into t1 values (2);
+--disable_ps2_protocol
+select f1();
+--enable_ps2_protocol
+select * from t1;
+
+--echo # DROP TEMPORARY in a stored function, instance used by the caller
+insert into t1 values (3);
+--error ER_CANT_REOPEN_TABLE
+select a, f1() from t1;
+--echo # The instance is kept
+select * from t1;
+drop function f1;
+
+--echo # Same, with a local temporary table that is dropped first
+delimiter $$;
+create function f1() returns int
+begin
+  drop temporary table t2, t1;
+  return 1;
+end;
+$$
+delimiter ;$$
+create temporary table t2 (b int);
+--error ER_CANT_REOPEN_TABLE
+select a, f1() from t1;
+select * from t1;
+--error ER_NO_SUCH_TABLE
+select * from t2;
+drop function f1;
+drop temporary table t1;
+drop table t1;
+
+--echo # End of 13.3 tests
+
+#
+# Cleanup
+#
 --source include/wait_until_count_sessions.inc

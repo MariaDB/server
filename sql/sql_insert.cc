@@ -5006,8 +5006,11 @@ TABLE *select_create::create_table_from_items(THD *thd, List<Item> *items,
   
   if (unlikely(!(table= table_list->table)))
   {
-    if (likely(!thd->is_error()))             // CREATE ... IF NOT EXISTS
-      my_ok(thd);                             //   succeed, but did nothing
+    if (likely(!thd->is_error()))
+    {
+      /* CREATE ... IF NOT EXISTS succeed, but did nothing */
+      my_ok(thd);
+    }
     ddl_log_complete(&ddl_log_state_rm);
     ddl_log_complete(&ddl_log_state_create);
     DBUG_RETURN(NULL);
@@ -5022,7 +5025,7 @@ TABLE *select_create::create_table_from_items(THD *thd, List<Item> *items,
     works with temporary tables that will be logged later if needed.
   */
   save_table_creation_was_logged= table->s->table_creation_was_logged;
-  table->s->table_creation_was_logged= !table->s->is_gtt() ? 1 : 2;
+  table->s->table_creation_was_logged= !table->s->is_gtt() ? 1 : 0;
 
   /*
     mysql_lock_tables() below should never fail with request to reopen table

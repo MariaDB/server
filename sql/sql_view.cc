@@ -468,6 +468,13 @@ bool mysql_create_view(THD *thd, TABLE_LIST *views,
     goto err_no_relink;
   }
 
+  /* Drop a GTT instance with the view name, see drop_gtt_instance() */
+  if (thd->drop_gtt_instance(view->db, view->table_name) < 0)
+  {
+    res= TRUE;
+    goto err_no_relink;
+  }
+
 #ifdef WITH_WSREP
   /* Resolve should we replicate creation of the view.
      It should be replicated if storage engine(s) associated

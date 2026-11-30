@@ -6004,10 +6004,18 @@ public:
                               const LEX_CSTRING *table_name);
   bool drop_tmp_table_share(TABLE *table, TMP_TABLE_SHARE *share,
                             bool delete_table);
+  int drop_gtt_instance(TMP_TABLE_SHARE *share);
+  int drop_gtt_instance(const Lex_ident_db &db,
+                        const Lex_ident_table &table_name);
   bool drop_temporary_table(TABLE *table, bool *is_trans, bool delete_table);
   bool rm_temporary_table(handlerton *hton, const char *path);
   void mark_tmp_tables_as_free_for_reuse();
   void mark_tmp_table_as_free_for_reuse(TABLE *table);
+  inline void mark_tmp_table_as_free_for_reuse(TABLE_LIST *table)
+  {
+    mark_tmp_table_as_free_for_reuse(table->table);
+    table->table= NULL;
+  }
 
   TMP_TABLE_SHARE* save_tmp_table_share(TABLE *table);
   void restore_tmp_table_share(TMP_TABLE_SHARE *share);

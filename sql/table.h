@@ -851,10 +851,12 @@ struct TABLE_SHARE
     This is set for all normal tables and for temporary tables that have
     the CREATE TABLE statement binary logged.
 
-    0 table is not in the binary log (not logged temporary table)
+    0 table is not in the binary log (not logged temporary table or
+      GTT instance; GTT instances are never logged)
     1 table create was logged (normal table or logged temp table)
     2 table create was logged but not all changes are in the binary log.
-      ROW LOGGING will be used for the table.
+      ROW LOGGING will be used for the table. This is always the case
+      for a GTT definition.
   */
   uint table_creation_was_logged;
 
