@@ -4242,8 +4242,18 @@ void* start_wsrep_THD(void *arg)
 
   switch (thd_args->thread_type()) {
     case WSREP_APPLIER_THREAD:
-      DBUG_ASSERT(wsrep_running_applier_threads > 0);
-      wsrep_running_applier_threads--;
+      /* check_exit_status() (wsrep_high_priority_service.cc) already
+         decremented wsrep_running_applier_threads for this thread, in
+         the same critical section it decided this thread must exit in,
+         so a wsrep_slave_threads increase in the window between that
+         decision and this thread actually getting here sees the
+         post-exit count. Decrementing it again here would count this
+         thread twice. */
+      if (!thd->wsrep_applier_is_exiting)
+      {
+        DBUG_ASSERT(wsrep_running_applier_threads > 0);
+        wsrep_running_applier_threads--;
+      }
       break;
     case WSREP_ROLLBACKER_THREAD:
       DBUG_ASSERT(wsrep_running_rollbacker_threads > 0);
