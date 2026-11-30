@@ -7214,6 +7214,24 @@ void ha_partition::swap_blobs(uchar * rec_buf, Ordered_blob_storage ** storage, 
 {
   uint *ptr, *end;
   uint blob_n= 0;
+  if (keyread_enabled())
+  {
+    /*
+      keyread fills only index columns, and a blob is never one of them
+      (BLOB and long unique hash keys never get part_of_key, see table.cc).
+      Mark the blobs as unset, so MSAN or Valgrind reports any read of them.
+    */
+#ifdef HAVE_MEM_CHECK
+    for (ptr= table->s->blob_field, end= ptr + table->s->blob_fields;
+         ptr != end; ++ptr)
+    {
+      Field *blob= table->field[*ptr];
+      MEM_UNDEFINED(rec_buf + blob->offset(table->record[0]),
+                    blob->pack_length());
+    }
+#endif
+    return;
+  }
   table->move_fields(table->field, rec_buf, table->record[0]);
   for (ptr= table->s->blob_field, end= ptr + table->s->blob_fields;
        ptr != end; ++ptr, ++blob_n)
