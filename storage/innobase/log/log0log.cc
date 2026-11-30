@@ -788,6 +788,10 @@ void log_t::header_rewrite(lsn_t old_first_lsn) noexcept
               DB_SUCCESS)
             break;
 # elif defined __linux__
+#  ifndef FALLOC_FL_ZERO_RANGE
+          /* musl libc fails to declare this Linux 3.15 symbol */
+#   define FALLOC_FL_ZERO_RANGE 0x10
+#  endif
           if (!fallocate(log.m_file, FALLOC_FL_ZERO_RANGE,
                          off_t(offset), off_t(size)))
             break;
