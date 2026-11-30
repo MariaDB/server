@@ -126,3 +126,19 @@ select create_options from information_schema.tables where table_name='t1';
 drop table t1;
 
 --echo # End of 10.6 tests
+
+--echo #
+--echo # MDEV-42662 CREATE TABLE with extra2 data over 64K hits assertion in
+--echo #            extra2_write_len()
+--echo #
+set sql_mode='ignore_bad_table_options';
+set @s= concat('create table t1 (a int) o1=''', repeat('x', 30000),
+               ''' o2=''', repeat('x', 30000),
+               ''' o3=''', repeat('x', 30000), '''');
+prepare stmt from @s;
+--error ER_TABLE_DEFINITION_TOO_BIG
+execute stmt;
+deallocate prepare stmt;
+set sql_mode=default;
+
+--echo # End of 10.11 tests

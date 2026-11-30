@@ -398,7 +398,19 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
     extra2_size+= 1 + extra2_str_size(gis_extra2_len);
 
   if (field_data_type_info_image.length())
+  {
+    if (field_data_type_info_image.length() > 0xFFFF)
+    {
+      my_printf_error(ER_CANT_CREATE_TABLE,
+                      "Cannot create table %`s: "
+                      "field data type info image is too large. "
+                      "Decrease the number of columns with "
+                      "extended data types.",
+                      MYF(0), table.str);
+      DBUG_RETURN(frm);
+    }
     extra2_size+= 1 + extra2_str_size(field_data_type_info_image.length());
+  }
 
   if (create_info->versioned())
   {
@@ -433,6 +445,18 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
   frm.length= FRM_HEADER_SIZE;                  // fileinfo;
   frm.length+= extra2_size + 4;                 // mariadb extra2 frm segment
 
+  /*
+    frm.length is the key-info offset here. It is stored in 2 bytes at
+    fileinfo+6, so it must not exceed UINT_MAX16.
+
+    extra2_size and each extra2 segment length are smaller than it and also
+    stored in 2 bytes, so this check covers them too.
+  */
+  if (frm.length > UINT_MAX16)
+  {
+    my_error(ER_TABLE_DEFINITION_TOO_BIG, MYF(0), table.str);
+    DBUG_RETURN(frm);
+  }
   int2store(fileinfo+4, extra2_size);
   int2store(fileinfo+6, frm.length);            // Position to key information
   frm.length+= key_buff_length;
@@ -483,16 +507,6 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
 
   if (field_data_type_info_image.length())
   {
-    if (field_data_type_info_image.length() > 0xFFFF)
-    {
-      my_printf_error(ER_CANT_CREATE_TABLE,
-                      "Cannot create table %`s: "
-                      "field data type info image is too large. "
-                      "Decrease the number of columns with "
-                      "extended data types.",
-                      MYF(0), table.str);
-      goto err;
-    }
     *pos= EXTRA2_FIELD_DATA_TYPE_INFO;
     pos= extra2_write_str(pos + 1, &field_data_type_info_image);
   }
