@@ -3031,7 +3031,7 @@ static int wsrep_TOI_begin(THD *thd, const char *db, const char *table,
     switch (cs.current_error())
     {
     case wsrep::e_size_exceeded_error:
-      my_error(ER_UNKNOWN_ERROR, MYF(0), "Maximum writeset size exceeded");
+      my_message(ER_UNKNOWN_ERROR, "Maximum writeset size exceeded", MYF(0));
       break;
     case wsrep::e_deadlock_error:
       my_error(ER_LOCK_DEADLOCK, MYF(0));
