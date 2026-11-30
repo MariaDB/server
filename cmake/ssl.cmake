@@ -124,7 +124,7 @@ MACRO (MYSQL_CHECK_SSL)
         SET(OPENSSL_ROOT_DIR ${WITH_SSL_PATH} ${WITH_SSL_PATH}/lib64)
       ENDIF()
     ENDIF()
-    FIND_PACKAGE(OpenSSL)
+    FIND_PACKAGE(OpenSSL 1.1.1...99.99.99)
     SET_PACKAGE_PROPERTIES(OpenSSL PROPERTIES TYPE RECOMMENDED)
     IF(OPENSSL_FOUND)
       SET(OPENSSL_LIBRARY ${OPENSSL_SSL_LIBRARY})
@@ -148,8 +148,7 @@ MACRO (MYSQL_CHECK_SSL)
       SET(SSL_DEFINES "-DHAVE_OPENSSL")
 
       ADD_LIBRARY(mariadb_ssl INTERFACE)
-      TARGET_LINK_LIBRARIES(mariadb_ssl INTERFACE
-        OpenSSL::SSL OpenSSL::Crypto)
+      TARGET_LINK_LIBRARIES(mariadb_ssl INTERFACE OpenSSL::SSL OpenSSL::Crypto)
       # Put the include dir on the target itself (not only transitively via
       # OpenSSL::SSL) so $<TARGET_PROPERTY:mariadb_ssl,INTERFACE_INCLUDE_DIRECTORIES>
       # also works for consumers that need the openssl headers but do not link
