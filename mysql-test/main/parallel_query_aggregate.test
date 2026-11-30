@@ -258,6 +258,8 @@ CREATE TABLE t9 (a INT PRIMARY KEY, w VARCHAR(4000), n INT,
                  d DECIMAL(10,2)) ENGINE=InnoDB;
 INSERT INTO t9 SELECT seq, CONCAT(REPEAT('x',600), seq % 50), seq % 13, seq/4
   FROM seq_1_to_20000;
+# 4M is 1M for each of the 4 workers, which share max_heap_table_size between them
+SET SESSION max_heap_table_size= 4*1024*1024;
 --disable_ps_protocol
 FLUSH STATUS;
 --disable_result_log
@@ -280,6 +282,7 @@ SET SESSION parallel_worker_threads=4;
 --eval SELECT $ser = $par AS same_answer
 --enable_query_log
 DROP TABLE t9;
+SET SESSION max_heap_table_size= default;
 
 SET SESSION parallel_worker_threads=default;
 DROP TABLE t1;

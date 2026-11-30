@@ -2472,7 +2472,8 @@ bool pwt_manager::setup_worker_preagg(THD *thd, pwt_worker *worker)
     Aggregates accumulate into this table which the manager reads.
     A pre-aggregating worker produces one row per group.
   */
-  if (layout.make_container_from(thd, defn, &worker->exec.result, group))
+  if (layout.make_container_from(thd, defn, &worker->exec.result,
+                                 /*for_worker=*/ true, group))
     return true;
 
   /*
@@ -3081,7 +3082,7 @@ bool pwt_manager::setup_scan_only_proj(THD *thd, pwt_worker *worker)
 
 bool pwt_manager::setup_sort_stage(THD *thd)
 {
-  if (layout.make_container(thd, &sort_container, nullptr))
+  if (layout.make_container(thd, &sort_container, /*for_worker=*/ false))
   {
     my_error(ER_INTERNAL_ERROR, MYF(0),
              "parallel query: could not build the sort container");

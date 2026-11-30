@@ -310,6 +310,19 @@ int pwt_manager::init_parallel_workers(THD *thd, JOIN *join,
       (layout.plan_sorts && setup_sort_stage(thd)))
     goto cleanup_workers;
 
+  /*
+    The workers share one temporary table's worth of memory between them
+    rather than holding one each. Left alone when the session has no limit
+    (tmp_memory_table_size at its maximum) or forces temporary tables to disk
+    (0), and never rounded down to 0, which would force them to disk too.
+  */
+  {
+    const ulonglong mem= thd->variables.tmp_memory_table_size;
+    const ulonglong heap= MY_MIN(mem, thd->variables.max_heap_table_size);
+    layout.worker_heap_bytes= (mem == ~(ulonglong) 0 || heap == 0) ? 0 :
+                              MY_MAX(heap / n, 1);
+  }
+
   reaped= false;
 
   for (i= 0; i < n; i++)
@@ -382,7 +395,8 @@ int pwt_manager::init_parallel_workers(THD *thd, JOIN *join,
 
     if (scan_only)
     {
-      if (layout.make_container(thd, &worker->exec.result, ship_group) ||
+      if (layout.make_container(thd, &worker->exec.result,
+                                /*for_worker=*/ true, ship_group) ||
           !(worker->sink= source->make_sink(thd, i, &worker->exec.result)) ||
           setup_scan_only_proj(thd, worker))
       {
@@ -394,7 +408,8 @@ int pwt_manager::init_parallel_workers(THD *thd, JOIN *join,
     else if (setup_worker_join(thd, worker) ||
              setup_worker_jointabs(thd, worker) ||
              (!layout.grouped &&
-              layout.make_container(thd, &worker->exec.result, ship_group)) ||
+              layout.make_container(thd, &worker->exec.result,
+                                    /*for_worker=*/ true, ship_group)) ||
              setup_worker_preagg(thd, worker) ||
              !(worker->sink= source->make_sink(thd, i, &worker->exec.result)) ||
              clone_worker_exprs(thd, worker))

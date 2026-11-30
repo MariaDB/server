@@ -167,6 +167,15 @@ public:
   uint              n_copy_back;
 
   uint              reclength;      // record image size, bytes
+
+  /*
+    The in-memory size of one worker's container: the session's
+    min(tmp_memory_table_size, max_heap_table_size) divided among the workers
+    (pwt_manager::init_parallel_workers()), so that the team holds no more in
+    memory between them than one temporary table of the session would. 0
+    leaves a worker's container at the session's own size.
+  */
+  ulonglong         worker_heap_bytes;
   JOIN              *join;          // the join this layout serves
 
   /*
@@ -264,7 +273,8 @@ public:
   bool              plan_sorts;
 
   pwt_row_layout():
-    copy_back(nullptr), n_copy_back(0), reclength(0), join(nullptr),
+    copy_back(nullptr), n_copy_back(0), reclength(0), worker_heap_bytes(0),
+    join(nullptr),
     n_ship_base(0), n_sums(0), mgr_sums(nullptr), partial_items(nullptr),
     group_defn(nullptr), group_pos(nullptr), n_group(0),
     group_parts(0), group_length(0), group_null_parts(0),
@@ -313,9 +323,10 @@ public:
 
   /*
     One more container of this same layout, for a worker to project into, with
-    column descriptions of its own. Returns true on error.
+    column descriptions of its own. for_worker sizes it to worker_heap_bytes
+    rather than the session's own limit. Returns true on error.
   */
-  bool make_container(THD *thd, pwt_row_container *out,
+  bool make_container(THD *thd, pwt_row_container *out, bool for_worker,
                       ORDER *group= nullptr);
   /*
     The same, from a definition list of the caller's own rather than the
@@ -325,7 +336,7 @@ public:
     them, and end_update() fills it through those pairs.
   */
   bool make_container_from(THD *thd, List<Item> &defn, pwt_row_container *out,
-                           ORDER *group);
+                           bool for_worker, ORDER *group);
   void free_container(THD *thd, pwt_row_container *c);
 
   /* Where the consumer receives a record image. */

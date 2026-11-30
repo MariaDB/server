@@ -294,7 +294,7 @@ bool pwt_row_layout::build(THD *thd, JOIN *join_arg, TABLE **tables,
       my_error(ER_OUTOFMEMORY, MYF(0), (int) (n_group * sizeof(ORDER)));
       DBUG_RETURN(true);
     }
-    if (make_container(thd, &recv, group))
+    if (make_container(thd, &recv, /*for_worker=*/ false, group))
     {
       my_error(ER_INTERNAL_ERROR, MYF(0),
                "parallel query: failed to build the result row container");
@@ -526,15 +526,35 @@ ORDER *pwt_row_layout::clone_group_defn(THD *thd)
 */
 
 bool pwt_row_layout::make_container(THD *thd, pwt_row_container *out,
-                                    ORDER *group)
+                                    bool for_worker, ORDER *group)
 {
-  return make_container_from(thd, result_defn, out, group);
+  return make_container_from(thd, result_defn, out, for_worker, group);
 }
+
+
+/*
+  Set tmp_memory_table_size to a worker's share for as long as one of its
+  containers is being built, and put the session's own value back after.
+*/
+
+class pwt_worker_heap_size
+{
+  THD *thd;
+  ulonglong saved;
+public:
+  pwt_worker_heap_size(THD *thd_arg, ulonglong bytes):
+    thd(thd_arg), saved(thd_arg->variables.tmp_memory_table_size)
+  {
+    if (bytes)
+      thd->variables.tmp_memory_table_size= bytes;
+  }
+  ~pwt_worker_heap_size() { thd->variables.tmp_memory_table_size= saved; }
+};
 
 
 bool pwt_row_layout::make_container_from(THD *thd, List<Item> &defn,
                                          pwt_row_container *out,
-                                         ORDER *group)
+                                         bool for_worker, ORDER *group)
 {
   /*
     out needs its own TMP_TABLE_PARAM because
@@ -578,6 +598,14 @@ bool pwt_row_layout::make_container_from(THD *thd, List<Item> &defn,
     than the projection walks over.
   */
   const ulonglong opts= join->select_options | TMP_TABLE_ALL_COLUMNS;
+  /*
+    A worker's container gets the worker's share of the in-memory size. Both
+    create_tmp_table() (share->max_rows) and the HEAP engine, when
+    instantiate_tmp_table() creates the table (max_table_size), size it from
+    the THD's tmp_memory_table_size, so the share has to be in place for both.
+    The THD is the manager's: every container is built on its thread.
+  */
+  pwt_worker_heap_size heap_size(thd, for_worker ? worker_heap_bytes : 0);
   TABLE *t= create_tmp_table(thd, param, defn,
                              group, false, grouped,
                              opts, HA_POS_ERROR,

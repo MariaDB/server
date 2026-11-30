@@ -1,4 +1,5 @@
 SET SESSION optimizer_parallel_setup_cost= 0;
+SET SESSION max_heap_table_size= 4*1024*1024;
 CREATE TABLE t1 (a INT PRIMARY KEY, w VARCHAR(4000), n INT, s CHAR(3),
 KEY(s)) ENGINE=InnoDB;
 INSERT INTO t1 SELECT seq, CONCAT('v',seq%7), seq%13, CONCAT('s',seq%5)
@@ -83,4 +84,5 @@ why
 NULL
 SET SESSION optimizer_trace= @save_trace;
 SET SESSION parallel_worker_threads=default;
+SET SESSION max_heap_table_size= default;
 DROP TABLE t1;

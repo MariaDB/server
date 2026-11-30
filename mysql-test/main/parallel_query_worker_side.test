@@ -13,6 +13,8 @@
 --source include/not_embedded.inc
 # the tables here are too small to repay the workers' setup cost; make the parallel scan free
 SET SESSION optimizer_parallel_setup_cost= 0;
+# 4M is 1M for each of the 4 workers, which share max_heap_table_size between them
+SET SESSION max_heap_table_size= 4*1024*1024;
 
 CREATE TABLE t1 (a INT, b INT, c VARCHAR(20)) ENGINE=InnoDB;
 INSERT INTO t1
@@ -174,4 +176,5 @@ SELECT JSON_EXTRACT(trace, '$**.chosen_for_parallel_scan') IS NOT NULL
 SET optimizer_trace= @save_ot;
 
 SET SESSION parallel_worker_threads= @save;
+SET SESSION max_heap_table_size= default;
 DROP TABLE t1;

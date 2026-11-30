@@ -215,9 +215,10 @@ void parallel_estimate_shipped_groups(JOIN *join)
 
     A row costs optimizer_parallel_row_cost while the worker's container
     is in memory. The container is a temporary table that create_tmp_table()
-    starts as a HEAP table of at most min(tmp_memory_table_size,
-    max_heap_table_size) bytes and converts to Aria on disk when that is
-    exceeded, after which every row written and read back goes through the
+    starts as a HEAP table and converts to Aria on disk when it fills. The
+    workers share min(tmp_memory_table_size, max_heap_table_size) bytes
+    between them, one parallel_worker_threads'th each
+    (pwt_row_layout::worker_heap_bytes); past that, after which every row written and read back goes through the
     page cache, so the rows past what the workers' containers hold in
     memory cost DISK_TEMPTABLE_LOOKUP_COST more each. The width of a shipped
     row is the plan's tables' used field lengths added together -- the
@@ -226,7 +227,7 @@ void parallel_estimate_shipped_groups(JOIN *join)
     how a HEAP table stores a VARCHAR, and not capped at the engine's mean
     row length as the join buffer's estimate is. The busiest worker holds
     rows / parallel_divisor of the rows, so the containers hold
-    parallel_divisor times one container's worth in memory between them.
+    parallel_divisor times one worker's share in memory between them.
 
     optimizer_parallel_row_cost set to 0 switches the charge off, the disk
     tier included: a test that wants a plan divided whatever it ships sets
@@ -261,7 +262,11 @@ double parallel_ship_cost(JOIN *join, double joined_rows,
       width+= (double) tab->get_max_used_fieldlength();
   const double heap_bytes= (double) MY_MIN(thd->variables.tmp_memory_table_size,
                                            thd->variables.max_heap_table_size);
-  const double in_memory= width > 0.0 ? workers * heap_bytes / width : rows;
+  /* Each worker's share, as init_parallel_workers() divides it. */
+  const double share=
+    thd->variables.tmp_memory_table_size == ~(ulonglong) 0 ? heap_bytes :
+    heap_bytes / MY_MAX((double) thd->variables.parallel_worker_threads, 1.0);
+  const double in_memory= width > 0.0 ? workers * share / width : rows;
   const double spilled= MY_MAX(rows - in_memory, 0.0);
 
   *rows_spilled= spilled;
