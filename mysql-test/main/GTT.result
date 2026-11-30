@@ -116,11 +116,11 @@ create table liker (y int);
 lock tables t write, liker read;
 insert t values (1);
 alter table t add y int;
-ERROR HY000: Table `test`.`t` is in use.
+ERROR HY000: Table 't' was not locked with LOCK TABLES
 rename table t to t_new;
-ERROR HY000: Table `test`.`t` is in use.
+ERROR HY000: Can't execute the given command because you have active locked tables or an active transaction
 drop table t;
-ERROR HY000: Table `test`.`t` is in use.
+ERROR HY000: Table 't' was not locked with LOCK TABLES
 create or replace global temporary table t (y int);
 ERROR HY000: Table 't' was not locked with LOCK TABLES
 create or replace table t (y int);
@@ -134,8 +134,11 @@ flush table t;
 select * from t;
 x
 1
+# DROP TEMPORARY TABLE drops only the instance
 drop temporary table t;
-ERROR 42S02: Unknown table 't'
+select * from t;
+x
+insert t values (1);
 # TRUNCATE only affects the instance and is allowed
 truncate t;
 select * from t;
@@ -627,3 +630,292 @@ truncate t2;
 drop table t0, t1, t2;
 disconnect con1;
 connection default;
+#
+# Verify rules for creating global temporary tables in combination
+# with local temporary tables
+#
+create or replace global temporary table t1 (a int) on commit preserve rows;
+insert into t1 values(1);
+select * from t1;
+a
+1
+create temporary table t1 (b int);
+ERROR 42S01: Table 't1' already exists
+select * from t1;
+a
+1
+create temporary table if not exists t1 (b int);
+Warnings:
+Note	1050	Table 't1' already exists
+select * from t1;
+a
+1
+create or replace temporary table t1 (b int);
+insert into t1 values(2);
+select * from t1;
+b
+2
+drop table t1;
+insert into t1 values(3);
+select * from t1;
+a
+3
+create or replace temporary table t1 (c int);
+insert into t1 values (4);
+create or replace global temporary table t1 (d int) on commit preserve rows;
+select * from t1;
+c
+4
+drop table t1;
+insert into t1 values(5);
+select * from t1;
+d
+5
+drop table t1;
+#
+# Edge cases for CREATE TEMPORARY TABLE with a GTT instance
+#
+create table t2 (x int);
+insert into t2 values (10);
+create global temporary table t1 (a int) on commit preserve rows;
+# CREATE OR REPLACE ... LIKE replaces the instance
+insert into t1 values(1);
+create or replace temporary table t1 like t2;
+select * from t1;
+x
+drop temporary table t1;
+# CREATE OR REPLACE ... SELECT replaces the instance
+insert into t1 values(1);
+create or replace temporary table t1 select * from t2;
+select * from t1;
+x
+10
+drop temporary table t1;
+# CREATE ... SELECT fails, IF NOT EXISTS gives a note
+# The instance is untouched in both cases
+insert into t1 values(1);
+create temporary table t1 select * from t2;
+ERROR 42S01: Table 't1' already exists
+create temporary table if not exists t1 select * from t2;
+Warnings:
+Note	1050	Table 't1' already exists
+select * from t1;
+a
+1
+# The instance cannot be replaced while it is a source
+create or replace temporary table t1 select * from t1;
+ERROR HY000: Table `test`.`t1` is in use.
+create or replace table t1 select * from t1;
+ERROR HY000: Table `test`.`t1` is in use.
+select * from t1;
+a
+1
+# CREATE OR REPLACE TEMPORARY under LOCK TABLES
+lock tables t2 read;
+create or replace temporary table t1 (b int);
+insert into t1 values (2);
+select * from t1;
+b
+2
+unlock tables;
+drop temporary table t1;
+drop table t1;
+# ON COMMIT DELETE ROWS: the instance exists until commit
+create global temporary table t1 (a int) on commit delete rows;
+begin;
+insert into t1 values(1);
+create temporary table t1 (b int);
+ERROR 42S01: Table 't1' already exists
+select * from t1;
+a
+1
+commit;
+create temporary table t1 (b int);
+insert into t1 values (2);
+select * from t1;
+b
+2
+drop temporary table t1;
+drop table t1, t2;
+#
+# DROP TEMPORARY TABLE on a GTT drops only the session's instance
+#
+create global temporary table t1 (a int) on commit preserve rows;
+# No instance: unknown table, IF EXISTS gives a note
+drop temporary table t1;
+ERROR 42S02: Unknown table 'test.t1'
+drop temporary table if exists t1;
+Warnings:
+Note	1051	Unknown table 'test.t1'
+# The instance is dropped, the definition is kept
+insert into t1 values (1);
+drop temporary table t1;
+select * from t1;
+a
+show create table t1;
+Table	Create Table
+t1	CREATE GLOBAL TEMPORARY TABLE `t1` (
+  `a` int(11) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT PRESERVE ROWS
+insert into t1 values (2);
+drop temporary table if exists t1;
+select * from t1;
+a
+# Other connections keep their instances
+insert into t1 values (3);
+connect  con1,localhost,root,,;
+insert into t1 values (4);
+connection default;
+drop temporary table t1;
+select * from t1;
+a
+connection con1;
+select * from t1;
+a
+4
+drop temporary table t1;
+disconnect con1;
+connection default;
+# A GTT instance and a local temporary table in one statement
+create temporary table t2 (b int);
+insert into t1 values (5);
+drop temporary table t1, t2;
+select * from t1;
+a
+select * from t2;
+ERROR 42S02: Table 'test.t2' doesn't exist
+# A local temporary table that shadows a GTT definition
+truncate table t1;
+create temporary table t1 (b int);
+insert into t1 values (6);
+drop temporary table t1;
+select * from t1;
+a
+show create table t1;
+Table	Create Table
+t1	CREATE GLOBAL TEMPORARY TABLE `t1` (
+  `a` int(11) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT PRESERVE ROWS
+# DROP TEMPORARY of a base table is still an error
+create table t3 (c int);
+drop temporary table t3;
+ERROR 42S02: Unknown table 'test.t3'
+drop table t3;
+# DROP TEMPORARY under LOCK TABLES
+lock tables t1 read;
+insert into t1 values (7);
+drop temporary table t1;
+select * from t1;
+a
+unlock tables;
+drop table t1;
+# ON COMMIT DELETE ROWS inside a transaction
+create global temporary table t1 (a int) engine=innodb
+on commit delete rows;
+begin;
+insert into t1 values (1);
+drop temporary table t1;
+select * from t1;
+a
+insert into t1 values (2);
+select * from t1;
+a
+2
+commit;
+select * from t1;
+a
+drop table t1;
+# Default ON COMMIT DELETE ROWS without a transaction:
+# the autocommit of the INSERT drops the instance
+create global temporary table t1 (a int) engine=innodb;
+insert into t1 values (1);
+select * from t1;
+a
+drop temporary table t1;
+ERROR 42S02: Unknown table 'test.t1'
+drop temporary table if exists t1;
+Warnings:
+Note	1051	Unknown table 'test.t1'
+select * from t1;
+a
+drop table t1;
+# Default engine and default ON COMMIT, without a transaction
+create global temporary table t1 (a int);
+insert into t1 values (1);
+select * from t1;
+a
+drop temporary table t1;
+ERROR 42S02: Unknown table 'test.t1'
+drop temporary table if exists t1;
+Warnings:
+Note	1051	Unknown table 'test.t1'
+select * from t1;
+a
+drop table t1;
+# ROLLBACK does not bring back a dropped instance
+# SELECT creates a new empty one
+create global temporary table t1 (a int) engine=innodb
+on commit preserve rows;
+insert into t1 values (1);
+begin;
+insert into t1 values (2);
+drop temporary table t1;
+rollback;
+select * from t1;
+a
+drop temporary table t1;
+drop table t1;
+# DROP TEMPORARY SEQUENCE on a GTT instance
+create global temporary table t1 (a int) on commit preserve rows;
+insert into t1 values (1);
+drop temporary sequence t1;
+ERROR 42S02: Unknown SEQUENCE: 'test.t1'
+drop temporary sequence if exists t1;
+Warnings:
+Note	4090	'test.t1' is not a SEQUENCE
+# The instance is kept
+select * from t1;
+a
+1
+drop temporary table t1;
+# DROP TEMPORARY in a stored function, instance not in use
+create function f1() returns int
+begin
+drop temporary table t1;
+return 1;
+end;
+$$
+insert into t1 values (2);
+select f1();
+f1()
+1
+select * from t1;
+a
+# DROP TEMPORARY in a stored function, instance used by the caller
+insert into t1 values (3);
+select a, f1() from t1;
+ERROR HY000: Can't reopen table: 't1'
+# The instance is kept
+select * from t1;
+a
+3
+drop function f1;
+# Same, with a local temporary table that is dropped first
+create function f1() returns int
+begin
+drop temporary table t2, t1;
+return 1;
+end;
+$$
+create temporary table t2 (b int);
+select a, f1() from t1;
+ERROR HY000: Can't reopen table: 't1'
+select * from t1;
+a
+3
+select * from t2;
+ERROR 42S02: Table 'test.t2' doesn't exist
+drop function f1;
+drop temporary table t1;
+drop table t1;
+# End of 13.3 tests

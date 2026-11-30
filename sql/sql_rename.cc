@@ -156,6 +156,21 @@ bool mysql_rename_tables(THD *thd, TABLE_LIST *table_list, bool silent,
                        0))
     goto err;
 
+  /*
+    DDL drops all GTT instances of this connection that have the same
+    name as a table in the statement, both old and new names, before
+    the operation. This is done after the table names are locked, so
+    that a RENAME that fails because of locking keeps the instances.
+  */
+  if (thd->has_open_global_temporary_tables())
+  {
+    for (TABLE_LIST *tl= table_list; tl; tl= tl->next_local)
+    {
+      if (thd->drop_gtt_instance(tl->db, tl->table_name) < 0)
+        goto err;
+    }
+  }
+
   error=0;
   bzero(&ddl_log_state, sizeof(ddl_log_state));
 

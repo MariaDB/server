@@ -1165,7 +1165,7 @@ bool mysql_rm_table(THD *thd,TABLE_LIST *tables, bool if_exists,
 {
   bool error;
   Drop_table_error_handler err_handler;
-  TABLE_LIST *table;
+  TABLE_LIST *table, **prev;
   DBUG_ENTER("mysql_rm_table");
 
   /* Disable drop of enabled log tables, must be done before name locking */
@@ -1174,16 +1174,17 @@ bool mysql_rm_table(THD *thd,TABLE_LIST *tables, bool if_exists,
     if (check_if_log_table(table, TRUE, "DROP"))
       DBUG_RETURN(true);
 
-    if (is_temporary_table(table) && table->table->s->is_gtt())
+    if (is_temporary_table(table) && table->table->s->is_gtt() &&
+        !drop_temporary)
     {
-      if (drop_temporary)
-        my_error(ER_BAD_TABLE_ERROR, MYF(0), table->alias.str);
-      else
-        my_error(ER_TABLE_IN_USE, MYF(0), table->db.str, table->alias.str);
-      DBUG_RETURN(true);
+      /*
+        A pre-opened GTT instance. DROP TABLE drops the GTT definition.
+        The instance is dropped below, after the definition is locked.
+        DROP TEMPORARY TABLE drops only the instance, like a local
+        temporary table, in mysql_rm_table_no_locks().
+      */
+      thd->mark_tmp_table_as_free_for_reuse(table);
     }
-    DBUG_ASSERT(is_temporary_table(table) ||
-                !thd->find_tmp_table_share(table, TMP_TABLE_GLOBAL));
   }
 
   if (!drop_temporary)
@@ -1203,10 +1204,7 @@ bool mysql_rm_table(THD *thd,TABLE_LIST *tables, bool if_exists,
         {
           if (table->open_type == OT_TEMPORARY_OR_BASE &&
             is_temporary_table(table) && !table->table->s->sequence)
-          {
-            thd->mark_tmp_table_as_free_for_reuse(table->table);
-            table->table= NULL;
-          }
+            thd->mark_tmp_table_as_free_for_reuse(table);
         }
       }
       if (lock_table_names(thd, tables, NULL,
@@ -1251,6 +1249,47 @@ bool mysql_rm_table(THD *thd,TABLE_LIST *tables, bool if_exists,
         }
       }
     }
+    /*
+      Drop the GTT instances of this connection. This is done after the
+      tables are locked, so that a DROP that fails because of locking
+      keeps the instance. If the GTT definition does not exist anymore
+      (it was dropped by another connection), only the instance is
+      dropped and the table is removed from the list.
+    */
+    if (thd->has_open_global_temporary_tables())
+    {
+      for (prev= &tables; (table= *prev); )
+      {
+        int res;
+        /*
+          Pre-opened GTT instances were detached in the first loop.
+          A remaining temporary table is a local temporary table.
+        */
+        if (!is_temporary_table(table) &&
+            (res= thd->drop_gtt_instance(table->db, table->table_name)))
+        {
+          if (res < 0)
+            DBUG_RETURN(true);
+          if (!ha_table_exists(thd, &table->db, &table->table_name))
+          {
+            push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE,
+                                ER_GTT_ORPHAN_INSTANCE_DROPPED,
+                                ER_THD(thd, ER_GTT_ORPHAN_INSTANCE_DROPPED),
+                                table->db.str, table->table_name.str);
+            *prev= table->next_local;           // Only the instance existed
+            continue;
+          }
+        }
+        prev= &table->next_local;
+      }
+      if (!tables)
+      {
+        if (!dont_log_query)
+          my_ok(thd);
+        DBUG_RETURN(false);
+      }
+    }
+
     /* We remove statistics for table last, after we have the DDL lock */
     for (table= tables; table; table= table->next_local)
     {
@@ -4639,30 +4678,6 @@ err:
   DBUG_RETURN(NULL);
 }
 
-static
-my_bool
-check_global_temporary_tables_for_create(THD *thd,
-                                         const
-                                         Table_specification_st *create_info,
-                                         const Lex_ident_db &db,
-                                         const Lex_ident_table &table_name)
-{
-  if (!create_info->or_replace())
-    return FALSE;
-
-  const TABLE *table= create_info->table;
-  if ((table && table->s->is_gtt_instance()) ||
-      thd->find_temporary_table(db, table_name, THD::TMP_TABLE_ANY,
-                                TMP_TABLE_GLOBAL))
-  {
-    my_error(ER_TABLE_IN_USE, MYF(0), db.str, table_name.str);
-    return TRUE;
-  }
-
-  return FALSE;
-}
-
-
 /**
   Create a table
 
@@ -4717,7 +4732,9 @@ int create_table_impl(THD *thd,
   handler	*file= 0;
   int		error= 1;
   bool          frm_only= create_table_mode == C_ALTER_TABLE_FRM_ONLY;
-  bool          internal_tmp_table= create_table_mode == C_ALTER_TABLE || frm_only;
+  bool          internal_tmp_table= (create_table_mode == C_ALTER_TABLE ||
+                                     frm_only);
+  TABLE *tmp_table= 0;
   DBUG_ENTER("create_table_impl");
   DBUG_PRINT("enter", ("db: '%s'  table: '%s'  tmp: %d  path: %s",
                        db.str, table_name.str, internal_tmp_table, path.str));
@@ -4767,11 +4784,18 @@ int create_table_impl(THD *thd,
     /*
       If a table exists, it must have been pre-opened. Try looking for one
       in-use in THD::all_temp_tables list of TABLE_SHAREs.
+      Note that it is impossible to both have a local temporary table and
+      a GTT instance.
     */
-    TABLE *tmp_table= internal_tmp_table ? NULL :
-                  thd->find_temporary_table(db, table_name, THD::TMP_TABLE_ANY,
-                                            TMP_TABLE_LOCAL);
-
+    if (!internal_tmp_table)
+    {
+      tmp_table= thd->find_temporary_table(db, table_name, THD::TMP_TABLE_ANY,
+                                           TMP_TABLE_LOCAL);
+      if (!tmp_table && thd->has_open_global_temporary_tables())
+        tmp_table= thd->find_temporary_table(db, table_name,
+                                             THD::TMP_TABLE_ANY,
+                                             TMP_TABLE_GLOBAL);
+    }
     if (tmp_table)
     {
       bool table_creation_was_logged= tmp_table->s->table_creation_was_logged;
@@ -4783,7 +4807,13 @@ int create_table_impl(THD *thd,
         */
         tmp_table->pos_in_table_list->table= NULL;
         create_info->table= NULL;
-        if (thd->drop_temporary_table(tmp_table, NULL, true))
+        if (tmp_table->s->is_gtt_instance())
+        {
+          thd->mark_tmp_table_as_free_for_reuse(tmp_table);
+          if (thd->drop_gtt_instance((TMP_TABLE_SHARE*) tmp_table->s) < 0)
+            goto err;
+        }
+        else if (thd->drop_temporary_table(tmp_table, NULL, true))
           goto err;
       }
       else if (options.if_not_exists())
@@ -4828,7 +4858,8 @@ int create_table_impl(THD *thd,
         ha_table_exists(thd, &db, &table_name,
                         &create_info->org_tabledef_version, &db_type))
     {
-      if (ha_check_if_updates_are_ignored(thd, db_type, "CREATE"))
+      if (db_type != create_info->db_type &&
+          ha_check_if_updates_are_ignored(thd, db_type, "CREATE"))
       {
         /* Don't create table. CREATE will still be logged in binary log */
         error= 0;
@@ -4858,6 +4889,17 @@ int create_table_impl(THD *thd,
           thd->transaction->stmt.m_unsafe_rollback_flags=
             save_unsafe_rollback_flags;
         }
+        /*
+          Drop the GTT instance of this connection with the same name
+          before the table, see THD::drop_gtt_instance()
+
+          The target of a non-temporary CREATE is opened with
+          OT_BASE_ONLY, so a GTT instance can only be open here as a
+          source of the statement. drop_gtt_instance() then gives
+          ER_TABLE_IN_USE.
+        */
+        if (!internal_tmp_table && thd->drop_gtt_instance(db, table_name) < 0)
+          goto err;
         /* Remove normal table without logging. Keep tables locked */
         if (mysql_rm_table_no_locks(thd, &table_list, &thd->db,
                                     ddl_log_state_rm,
@@ -4903,6 +4945,16 @@ int create_table_impl(THD *thd,
         my_error(ER_TABLE_EXISTS_ERROR, MYF(0), table_name.str);
         goto err;
       }
+    }
+    else if (!internal_tmp_table &&
+             thd->drop_gtt_instance(db, table_name) < 0)
+    {
+      /*
+        The table does not exist, but this connection may have an orphan
+        GTT instance with the same name. It is dropped, see
+        THD::drop_gtt_instance().
+      */
+      goto err;
     }
   }
 
@@ -5329,10 +5381,6 @@ bool mysql_create_table(THD *thd, TABLE_LIST *create_table,
     mdl_ticket= create_table->table->mdl_ticket;
   }
 
-  if (check_global_temporary_tables_for_create(thd, create_info,
-                                               create_table->db,
-                                               create_table->table_name))
-    DBUG_RETURN(true);
   /* Got lock. */
   DEBUG_SYNC(thd, "locked_table_name");
 
@@ -5869,13 +5917,6 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
     }
   }
 
-  if (check_global_temporary_tables_for_create(thd, create_info,
-                                               table->db, table->alias))
-  {
-    res= 1;
-    goto err;
-  }
-
   src_table->table->use_all_columns();
 
   DEBUG_SYNC(thd, "create_table_like_after_open");
@@ -6365,12 +6406,8 @@ my_bool open_global_temporary_table(THD *thd, TABLE_SHARE *source,
     TMP_TABLE_SHARE *share= (TMP_TABLE_SHARE*)table->s;
 
     share->table_type= TABLE_TYPE_NORMAL;
-    /*
-      The GTT instance holds no MDL lock on the GTT definition. The
-      instance is local to this connection, like a local temporary
-      table, so other connections can ALTER or DROP the definition.
-    */
-    share->table_creation_was_logged= 2;        // No binlog logging
+    /* GTT instances are never logged in the binary log */
+    share->table_creation_was_logged= 0;
     closefrm(&global_table);
   }
 
@@ -11030,6 +11067,7 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
   bool table_creation_was_logged= 0;
   bool binlog_as_create_select= 0, log_if_exists= 0;
   uint tables_opened;
+  TMP_TABLE_SHARE *gtt_instance= NULL;
   handlerton *new_db_type= create_info->db_type, *old_db_type;
   ha_rows copied=0, deleted=0;
   LEX_CUSTRING frm= {0,0};
@@ -11139,6 +11177,19 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
 
   DEBUG_SYNC(thd, "alter_table_before_open_tables");
 
+  /*
+    ALTER TABLE, CREATE INDEX and DROP INDEX of a GTT change the GTT
+    definition. A pre-opened GTT instance of this connection is detached
+    so that the definition is opened. The instance is dropped after the
+    definition is locked.
+  */
+  if (table_list->table && table_list->table->s->is_gtt_instance() &&
+      (thd->sql_command_flags() & CF_ALTER_TABLE))
+  {
+    gtt_instance= (TMP_TABLE_SHARE*) table_list->table->s;
+    thd->mark_tmp_table_as_free_for_reuse(table_list);
+  }
+
   thd->open_options|= HA_OPEN_FOR_ALTER;
   thd->mdl_backup_ticket= 0;
   error= open_tables(thd, &table_list, &tables_opened, 0,
@@ -11222,14 +11273,6 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
 
   if (table->s->is_gtt())
   {
-    if (thd->find_tmp_table_share(table_list, TMP_TABLE_GLOBAL))
-    {
-      // The table is opened in the same connection.
-      my_error(ER_TABLE_IN_USE, MYF(0), table_list->db.str,
-                                        table_list->alias.str);
-      DBUG_RETURN(true);
-    }
-
     if (alter_info->requested_lock == Alter_info::ALTER_TABLE_LOCK_DEFAULT)
       alter_info->requested_lock= Alter_info::ALTER_TABLE_LOCK_EXCLUSIVE;
 
@@ -11239,6 +11282,13 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
                alter_info->lock(), "LOCK=EXCLUSIVE");
       DBUG_RETURN(true);
     }
+
+    /*
+      ALTER TABLE drops the GTT instance of this connection, see
+      THD::drop_gtt_instance(). The GTT definition is locked here.
+    */
+    if (gtt_instance && thd->drop_gtt_instance(gtt_instance) < 0)
+      DBUG_RETURN(true);
 
     lock_wait_timeout= 0; // Oracle compatibility
   }
@@ -11321,6 +11371,9 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
         my_error(ER_TABLE_EXISTS_ERROR, MYF(0), alter_ctx.new_alias.str);
         DBUG_RETURN(true);
       }
+      /* Drop a GTT instance with the new name, see drop_gtt_instance() */
+      if (thd->drop_gtt_instance(alter_ctx.new_db, alter_ctx.new_name) < 0)
+        DBUG_RETURN(true);
     }
     else
     {
@@ -11369,6 +11422,9 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
         my_error(ER_TABLE_EXISTS_ERROR, MYF(0), alter_ctx.new_alias.str);
         DBUG_RETURN(true);
       }
+      /* Drop a GTT instance with the new name, see drop_gtt_instance() */
+      if (thd->drop_gtt_instance(alter_ctx.new_db, alter_ctx.new_name) < 0)
+        DBUG_RETURN(true);
     }
   }
 
@@ -13967,11 +14023,6 @@ bool Sql_cmd_create_table_like::execute(THD *thd)
       goto end_with_restore_list;
     }
 
-
-    if (check_global_temporary_tables_for_create(thd, &create_info,
-                                                 create_table->db,
-                                                 create_table->table_name))
-      goto end_with_restore_list;
 
     /* Ensure we don't try to create something from which we select from */
     if (create_info.or_replace() && !create_info.tmp_table())

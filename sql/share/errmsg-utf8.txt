@@ -12362,3 +12362,5 @@ ER_WARN_CONFLICTING_COMPOUND_INDEX_HINT_FOR_KEY
         eng "Hint %s is ignored as conflicting/duplicated (an index hint of the same type or opposite kind has already been specified for the key)"
 ER_TABLE_IN_USE
         eng "Table %sQ.%sQ is in use."
+ER_GTT_ORPHAN_INSTANCE_DROPPED
+        eng "Orphan global temporary table instance %sQ.%sQ dropped"

@@ -707,6 +707,64 @@ bool THD::drop_temporary_table(TABLE *table, bool *is_trans, bool delete_table)
   DBUG_RETURN(drop_tmp_table_share(table, share, delete_table));
 }
 
+/**
+  Drop a global temporary table (GTT) instance of this connection
+
+  A DDL statement drops all GTT instances of the connection that have
+  the same name as a table in the statement, before the operation and
+  after the table names are locked. DDL statements commit first, so
+  only instances of ON COMMIT PRESERVE ROWS tables can exist here.
+  GTT instances are never logged in the binary log.
+
+  @param share  The GTT instance. A pre-opened TABLE of it must have
+                been marked as free for reuse.
+
+  @return  1  The GTT instance was dropped
+  @return -1  Error. The instance is used by the current statement, for
+              example as the source of CREATE TABLE ... SELECT.
+*/
+
+int THD::drop_gtt_instance(TMP_TABLE_SHARE *share)
+{
+  TABLE *tab;
+  DBUG_ENTER("THD::drop_gtt_instance");
+  DBUG_ASSERT(share->is_gtt_instance());
+
+  All_share_tables_list::Iterator it(share->all_tmp_tables);
+  while ((tab= it++))
+  {
+    if (tab->query_id == query_id)
+    {
+      my_error(ER_TABLE_IN_USE, MYF(0), share->db.str,
+               share->table_name.str);
+      DBUG_RETURN(-1);
+    }
+  }
+  reset_sp_cache= true;
+  DBUG_RETURN(drop_tmp_table_share(NULL, share, true) ? -1 : 1);
+}
+
+
+/**
+  Drop the GTT instance of this connection that has the given name
+
+  @return  0  There was no GTT instance with this name
+  @return  1  The GTT instance was dropped
+  @return -1  Error, see drop_gtt_instance(TMP_TABLE_SHARE *)
+*/
+
+int THD::drop_gtt_instance(const Lex_ident_db &db,
+                           const Lex_ident_table &table_name)
+{
+  TMP_TABLE_SHARE *share;
+
+  if (!has_open_global_temporary_tables() ||
+      !(share= find_tmp_table_share(db, table_name, TMP_TABLE_GLOBAL)))
+    return 0;
+  return drop_gtt_instance(share);
+}
+
+
 bool THD::drop_tmp_table_share(TABLE *table, TMP_TABLE_SHARE *share,
                                bool delete_table)
 {
