@@ -260,6 +260,23 @@ void pwt_thread::init_and_run_thread_func()
   // This is similar to what destroy_worker_thd() does:
   server_threads.erase(worker_thd);
   /*
+    mysql_thread_create() gave this pthread a performance schema thread of its
+    own, and pfs_spawn_thread() does not remove it when the thread function
+    returns: a thread is expected to do that itself, which my_thread_end()
+    does for one that called my_thread_init(). This one never did -- the
+    mysys_var it runs on is the THD's, and destroy_background_thd() ends that
+    one with the PSI thread switched out of the way. Left alone, every worker
+    stays in performance_schema.threads after it is gone, and the pins of its
+    lock-free hashes are never returned, so a file-hash node it deleted --
+    the files of a container it rebuilt on disk -- sits in their purgatory
+    and is never freed.
+
+    Removed here, as the thread pool does (threadpool_remove_connection()):
+    before the THD is destroyed, and while its mysys_var is still attached,
+    because the pins point at that mysys_var's stack bound.
+  */
+  PSI_CALL_delete_current_thread();
+  /*
     executing thd_detach_thd sets my_thread_var to null, stopping our ability
     use the normal mutex mechanisms, so we operate this outside the locked
     region on a copy of our THD pointer

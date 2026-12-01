@@ -1,0 +1,23 @@
+SET SESSION optimizer_parallel_setup_cost= 0;
+SET SESSION optimizer_parallel_row_cost= 0;
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(200)) ENGINE=InnoDB;
+INSERT INTO t1 SELECT seq, CONCAT(REPEAT('x',180), seq) FROM seq_1_to_20000;
+SET SESSION parallel_worker_threads=4;
+SET SESSION tmp_memory_table_size=65536;
+SET SESSION max_heap_table_size=65536;
+FLUSH STATUS;
+SELECT b FROM t1;
+SELECT b FROM t1;
+SELECT b FROM t1;
+# ran in the workers, rebuilt on disk (expect 1 1)
+ran_in_the_workers	rebuilt_on_disk
+1	1
+# every worker has gone, and so has its performance schema thread
+SELECT COUNT(*) FROM performance_schema.threads
+WHERE name = 'thread/sql/Parallel Worker';
+COUNT(*)
+0
+SET SESSION tmp_memory_table_size=default;
+SET SESSION max_heap_table_size=default;
+SET SESSION parallel_worker_threads=default;
+DROP TABLE t1;

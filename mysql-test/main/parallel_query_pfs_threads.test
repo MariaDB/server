@@ -1,0 +1,35 @@
+# MDEV-40012 Parallel Query: a finished worker leaves nothing behind in the performance schema
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source include/have_perfschema.inc
+--source include/not_embedded.inc
+SET SESSION optimizer_parallel_setup_cost= 0;
+SET SESSION optimizer_parallel_row_cost= 0;
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(200)) ENGINE=InnoDB;
+INSERT INTO t1 SELECT seq, CONCAT(REPEAT('x',180), seq) FROM seq_1_to_20000;
+SET SESSION parallel_worker_threads=4;
+SET SESSION tmp_memory_table_size=65536;
+SET SESSION max_heap_table_size=65536;
+
+FLUSH STATUS;
+--disable_result_log
+SELECT b FROM t1;
+SELECT b FROM t1;
+SELECT b FROM t1;
+--enable_result_log
+--let $pq= query_get_value(SHOW SESSION STATUS LIKE 'Parallel_queries_executed', Value, 1)
+--let $dt= query_get_value(SHOW SESSION STATUS LIKE 'Created_tmp_disk_tables', Value, 1)
+--echo # ran in the workers, rebuilt on disk (expect 1 1)
+--disable_query_log
+--eval SELECT $pq > 0 AS ran_in_the_workers, $dt > 0 AS rebuilt_on_disk
+--enable_query_log
+
+--echo # every worker has gone, and so has its performance schema thread
+SELECT COUNT(*) FROM performance_schema.threads
+  WHERE name = 'thread/sql/Parallel Worker';
+
+SET SESSION tmp_memory_table_size=default;
+SET SESSION max_heap_table_size=default;
+SET SESSION parallel_worker_threads=default;
+DROP TABLE t1;
