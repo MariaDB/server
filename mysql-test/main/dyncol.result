@@ -2006,4 +2006,12 @@ ex
 SELECT COLUMN_CHECK(COLUMN_CREATE(1, 0.1234567890123456789012345678901234567890123456789 AS decimal)) AS ex;
 ex
 1
+#
+# MDEV-42462 COLUMN_ADD() returns uninitialized heap bytes from the name pool of a crafted dynamic-column blob
+#
+SELECT HEX(COLUMN_ADD(X'040100090008000300000000000000000071801276', 'b', 'x')) AS r;
+ERROR HY000: Encountered illegal format of dynamic column string
+SELECT COLUMN_CHECK(X'040100090008000300000000000000000071801276') AS r;
+r
+0
 # End of 10.11 tests
