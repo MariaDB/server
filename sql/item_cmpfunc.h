@@ -1183,6 +1183,7 @@ public:
     str->append(func_name_cstring());
     print_args(str, 0, query_type);
   }
+  table_map not_null_tables() const override { return 0; }
 
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -1415,6 +1416,7 @@ public:
   {
     return fix_length_and_dec2_eliminate_null(args + 1);
   }
+  table_map not_null_tables() const override { return 0; }
 
 protected:
   Item *shallow_copy(THD *thd) const override

@@ -180,6 +180,7 @@ public:
   }
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_is_ipv4>(thd, this); }
+  table_map not_null_tables() const override { return 0; }
 
   bool val_bool() override;
 };
@@ -203,6 +204,7 @@ public:
   }
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_is_ipv6>(thd, this); }
+  table_map not_null_tables() const override { return 0; }
 
   bool val_bool() override;
 };
@@ -226,6 +228,8 @@ public:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_is_ipv4_compat>(thd, this); }
   bool val_bool() override;
+  table_map not_null_tables() const override { return 0; }
+
 };
 
 
@@ -247,6 +251,8 @@ public:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_is_ipv4_mapped>(thd, this); }
   bool val_bool() override;
+  table_map not_null_tables() const override { return 0; }
+
 };
 
 #endif // ITEM_INETFUNC_INCLUDED

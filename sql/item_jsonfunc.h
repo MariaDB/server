@@ -413,6 +413,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("json_array") };
     return name;
   }
+  table_map not_null_tables() const override { return 0; }
 
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -474,6 +475,7 @@ public:
     static LEX_CSTRING name= {STRING_WITH_LEN("json_object") };
     return name;
   }
+  table_map not_null_tables() const override { return 0; }
 
 protected:
   Item *shallow_copy(THD *thd) const override
@@ -511,6 +513,7 @@ public:
     return name;
   }
   String *val_str(String *) override;
+  table_map not_null_tables() const override { return 0; }
 
 protected:
   Item *shallow_copy(THD *thd) const override

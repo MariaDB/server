@@ -2355,6 +2355,7 @@ public:
   String *val_str(String *) override;
   void print(String *str, enum_query_type query_type) override;
   enum Functype functype() const override { return DYNCOL_FUNC; }
+  table_map not_null_tables() const override { return 0; }
 
 protected:
   Item *shallow_copy(THD *thd) const override
