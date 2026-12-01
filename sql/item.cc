@@ -11380,6 +11380,13 @@ bool Item_trigger_row::check_cols(uint n)
 
 bool Item_trigger_row::is_null()
 {
+  /*
+    The row comparators (cmp_item_row::store_value()) set null_value when
+    some column is NULL, the same as for Item_row, and IN with the row
+    relies on that to not compare a row with NULL in it.
+  */
+  if (null_value)
+    return true;
   for (uint i= 0; i < m_cols; i++)
   {
     if (!m_item_array[i]->is_null())

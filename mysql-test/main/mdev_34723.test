@@ -1436,3 +1436,15 @@ CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW SET @v = DEFAULT(OLD);
 UPDATE t SET a = 3;
 
 DROP TABLE t;
+
+--echo #
+--echo # MDEV-42697: SIGSEGV in sortcmp / cmp_item_row::compare on NEW IN
+--echo # (..., OLD) in trigger when OLD has a NULL string column
+--echo #
+CREATE TABLE t (a CHAR(3), b CHAR(3));
+CREATE TABLE t2 (x INT);
+INSERT INTO t VALUES (NULL, 'a');
+CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW SET @v = (SELECT COUNT(*) FROM t2 WHERE NEW IN (('x', 'a'), OLD));
+UPDATE t SET b = 'b';
+DROP TABLE t;
+DROP TABLE t2;
