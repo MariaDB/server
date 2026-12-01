@@ -843,7 +843,13 @@ bool sp_lex_instr::setup_table_fields_for_trigger(
   {
     trg_field->setup_field(thd, sp->m_trg->base->get_subject_table(),
                            &sp->m_trg->subject_table_grants);
-    result= trg_field->fix_fields_if_needed(thd, (Item **)0);
+    /*
+      Keep the first failure and don't fix the following items after it.
+      The fields of all items are still set up, because the items are moved
+      to the instruction's list below and used later.
+    */
+    if (!result)
+      result= trg_field->fix_fields_if_needed(thd, (Item **)0);
   }
 
   /*
@@ -1369,7 +1375,8 @@ sp_instr_set::execute(THD *thd, uint *nextp)
 
   int ret= m_lex_keeper.validate_lex_and_exec_core(thd, nextp, true, this);
   /*
-    The items of a DEFAULT clause are on no free list, so they are not cleaned
+    The items of the DEFAULT clause of a cursor ROW TYPE variable
+    (m_default_items) are on no free list, so they are not cleaned
     up at the end of the statement as the other items are. The state built
     while evaluating them (the fields of an Item_trigger_row for OLD/NEW, the
     comparators on them, the state of subqueries) is allocated on a mem_root

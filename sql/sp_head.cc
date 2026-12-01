@@ -3352,15 +3352,24 @@ int sp_head::add_instr_core(sp_instr *instr)
       SQL_I_List<Item_trigger_row> *instr_trig_row_list=
         instr->get_instr_trig_row_list();
 
-      DBUG_ASSERT(instr_trig_row_list != nullptr);
-
-      if (instr_trig_row_list)
+      /*
+        Every instruction that can have Item_trigger_row items in its
+        statement has a list for them. If this one doesn't, don't leave the
+        items in m_cur_instr_trig_row_items, where they would be attached
+        to the next instruction that has a list.
+      */
+      if (!instr_trig_row_list)
       {
-        m_cur_instr_trig_row_items.save_and_clear(instr_trig_row_list);
-        m_trg_table_row.insert(
-          instr_trig_row_list,
-          &instr_trig_row_list->first->next_trig_row_list);
+        DBUG_ASSERT(0);
+        my_error(ER_INTERNAL_ERROR, MYF(0),
+                 "Item_trigger_row items in an instruction without a list");
+        return 1;
       }
+
+      m_cur_instr_trig_row_items.save_and_clear(instr_trig_row_list);
+      m_trg_table_row.insert(
+        instr_trig_row_list,
+        &instr_trig_row_list->first->next_trig_row_list);
     }
   }
   return insert_dynamic(&m_instr, (uchar*)&instr);

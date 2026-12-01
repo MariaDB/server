@@ -11216,7 +11216,15 @@ bool Item_trigger_row::fix_fields(THD *thd, Item **it)
     Item **col= thd->alloc<Item*>(1);
     if (!col || !(*col= new (thd->mem_root) Item_field(thd, cxt, m_name)))
       return true;
-    if (!(*col)->fix_fields(thd, col))
+    /*
+      Don't raise the error of the lookup, so that it is not left in the
+      condition list when NEW/OLD is the trigger row.
+    */
+    Dummy_error_handler no_such_column;
+    thd->push_internal_handler(&no_such_column);
+    bool failed= (*col)->fix_fields(thd, col);
+    thd->pop_internal_handler();
+    if (!failed)
     {
       m_resolved_as_column= true;
       thd->change_item_tree(it, *col);
@@ -11224,12 +11232,15 @@ bool Item_trigger_row::fix_fields(THD *thd, Item **it)
     }
     /*
       Only "no such column" means that NEW/OLD is the trigger row. Any other
-      error (e.g. the column name is ambiguous) is a real error of the query.
+      error (e.g. the column name is ambiguous) is a real error of the query,
+      which the handler has swallowed: look the column up again to raise it.
     */
-    if (!thd->is_error() ||
-        thd->get_stmt_da()->get_sql_errno() != ER_BAD_FIELD_ERROR)
+    if (no_such_column.got_error() != ER_BAD_FIELD_ERROR)
+    {
+      if ((*col= new (thd->mem_root) Item_field(thd, cxt, m_name)))
+        (*col)->fix_fields(thd, col);
       return true;
-    thd->clear_error();
+    }
   }
 
   m_thd= thd;
@@ -11286,11 +11297,14 @@ bool Item_trigger_row::populate_with_trigger_fields(THD *thd)
   {
     field= field_iterator.field();
     /*
-      Take every column, like ROW TYPE OF <table> does, so that NEW/OLD and
-      such a variable have the same number of columns. Only the columns that
-      can't be named are skipped: the internal ones (e.g. the hash of a long
-      unique) and the system versioning ones (row_start/row_end), which can't
-      be assigned.
+      Skip the columns that the user can't see or assign: the internal ones
+      (INVISIBLE_FULL, e.g. the hash of a long unique) and the implicit
+      system versioning ones (INVISIBLE_SYSTEM, row_start/row_end).
+
+      Note that ROW TYPE OF <table> doesn't skip them (see
+      Table_ident::resolve_table_rowtype_ref()), so on such a table NEW/OLD
+      have fewer columns than a ROW TYPE OF <table> variable, and assigning
+      one to the other fails with ER_OPERAND_COLUMNS.
     */
     if (field->invisible == INVISIBLE_FULL ||
         field->invisible == INVISIBLE_SYSTEM)
@@ -11325,8 +11339,13 @@ bool Item_trigger_row::set_value(THD *thd, sp_rcontext *ctx, Item **it)
   if (!(value= thd->sp_fix_func_item(it)))
     return true;
 
+  /*
+    Like a ROW variable (Field_row::sp_prepare_and_store_item()), NEW/OLD
+    takes only a row, even if the table has one column: a scalar value, or
+    a subquery returning one column, is an error.
+  */
   if ((result_fields= value->cols()) != cols() ||
-       (cols() != 1 && value->cmp_type() != ROW_RESULT))
+       value->cmp_type() != ROW_RESULT)
   {
     my_error(ER_OPERAND_COLUMNS, MYF(0), cols());
     return true;
@@ -11337,32 +11356,17 @@ bool Item_trigger_row::set_value(THD *thd, sp_rcontext *ctx, Item **it)
   if (thd->is_error())
     return true;
 
-  if ((*it)->cmp_type() != ROW_RESULT)
+  for (; i < m_cols && i < result_fields; i++)
   {
-    if (!m_cols)
-    {
-      my_error(ER_OPERAND_COLUMNS, MYF(0), cols());
-      return true;
-    }
-    trigger_field= static_cast<Item_trigger_field*>(m_item_array[0]);
-    if (trigger_field->set_value(thd, it))
+    trigger_field= static_cast<Item_trigger_field*>(m_item_array[i]);
+    /*
+      A generated column is computed from the other columns, so it
+      takes no value from the row.
+    */
+    if (!trigger_field->field->vcol_info &&
+        trigger_field->set_value(thd, (*it)->addr(i)))
       return true;
   }
-  else
-  {
-    for (; i < m_cols && i < result_fields; i++)
-    {
-      trigger_field= static_cast<Item_trigger_field*>(m_item_array[i]);
-      /*
-        A generated column is computed from the other columns, so it
-        takes no value from the row.
-      */
-      if (!trigger_field->field->vcol_info &&
-          trigger_field->set_value(thd, (*it)->addr(i)))
-        return true;
-    }
-  }
-
   return false;
 }
 
@@ -11391,18 +11395,18 @@ bool Item_trigger_row::check_cols(uint n)
 bool Item_trigger_row::is_null()
 {
   /*
-    The row comparators (cmp_item_row::store_value()) set null_value when
-    some column is NULL, the same as for Item_row, and IN with the row
-    relies on that to not compare a row with NULL in it.
+    The same as Item_row::is_null(): a row is NULL when some of its columns
+    is NULL. cmp_item_row::store_value() sets null_value in that case, and IN
+    with a row relies on that to not compare a row with NULL in it.
   */
   if (null_value)
     return true;
   for (uint i= 0; i < m_cols; i++)
   {
-    if (!m_item_array[i]->is_null())
-      return false;
+    if (m_item_array[i]->is_null())
+      return true;
   }
-  return true;
+  return false;
 }
 
 String* Item_trigger_row::val_str(String *str)

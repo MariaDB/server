@@ -583,7 +583,7 @@ DROP procedure p;
 CREATE TABLE t (a INT);
 CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = NEW;
 INSERT INTO t VALUES (1);
-ERROR 21000: Operand should contain 1 column(s)
+ERROR 42000: Variable 'MESSAGE_TEXT' can't be set to the value of 'NULL'
 DROP TABLE t;
 CREATE TABLE t (a INT);
 INSERT INTO t VALUES (1);
@@ -605,23 +605,29 @@ CREATE TABLE t (a INT);
 INSERT INTO t VALUES (1);
 CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = NEW;
 UPDATE t SET a = 2;
-ERROR 21000: Operand should contain 1 column(s)
+ERROR 42000: Variable 'MYSQL_ERRNO' can't be set to the value of 'NULL'
 DROP TABLE t;
 CREATE TABLE t2 (a INT, b INT);
 INSERT INTO t2 VALUES (1,2);
 CREATE TRIGGER tr2 BEFORE UPDATE ON t2 FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = NEW;
 UPDATE t2 SET a = 7;
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'MESSAGE_TEXT' can't be set to the value of 'NULL'
 DROP TABLE t2;
 #
-# MDEV-41831: SET NEW = (SELECT ...) in a BEFORE INSERT trigger
-# fails with ER_OPERAND_COLUMNS (1241) on a single-column table
+# MDEV-41831: NEW is a row, like a ROW variable: on a single-column
+# table SET NEW = <scalar> and SET NEW = (SELECT <one column>) are
+# errors
 CREATE TABLE t (a INT);
 CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW = (SELECT 5);
 INSERT INTO t VALUES (1);
+ERROR 21000: Operand should contain 1 column(s)
+DROP TRIGGER tr;
+CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET NEW = 5;
+INSERT INTO t VALUES (1);
+ERROR 21000: Operand should contain 1 column(s)
+DROP TRIGGER tr;
 SELECT * FROM t;
 a
-5
 DROP TABLE t;
 #
 # MDEV-41826: Crash in Table_triggers_list::mark_fields_used on
@@ -870,12 +876,12 @@ CREATE TABLE t1 (a INT, b INT);
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW
 SIGNAL SQLSTATE '45000' SET CLASS_ORIGIN= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'CLASS_ORIGIN' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'MESSAGE_TEXT' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 DROP TABLE t1;
 #
@@ -951,51 +957,51 @@ DROP TABLE t1;
 CREATE TABLE t1 (a INT, b INT);
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET CLASS_ORIGIN= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'CLASS_ORIGIN' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET SUBCLASS_ORIGIN= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'SUBCLASS_ORIGIN' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET CONSTRAINT_CATALOG= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'CONSTRAINT_CATALOG' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET CONSTRAINT_SCHEMA= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'CONSTRAINT_SCHEMA' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET CONSTRAINT_NAME= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'CONSTRAINT_NAME' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET CATALOG_NAME= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'CATALOG_NAME' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET SCHEMA_NAME= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'SCHEMA_NAME' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET TABLE_NAME= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'TABLE_NAME' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET COLUMN_NAME= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'COLUMN_NAME' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET CURSOR_NAME= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'CURSOR_NAME' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'MESSAGE_TEXT' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO= NEW;
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'MYSQL_ERRNO' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW
 BEGIN
@@ -1003,7 +1009,7 @@ DECLARE EXIT HANDLER FOR SQLEXCEPTION RESIGNAL SET CLASS_ORIGIN= NEW;
 SIGNAL SQLSTATE '45000';
 END $$
 INSERT INTO t1 VALUES (1,2);
-ERROR 21000: Operand should contain 2 column(s)
+ERROR 42000: Variable 'CLASS_ORIGIN' can't be set to the value of 'NULL'
 DROP TRIGGER tr;
 DROP TABLE t1;
 #
@@ -1307,3 +1313,39 @@ CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW SET @x = (SELECT SUM(NEW));
 UPDATE t SET a = 2;
 ERROR 21000: Operand should contain 1 column(s)
 DROP TABLE t;
+#
+# MDEV-34723: resolving NEW as the trigger row in a query with a FROM
+# clause must not leave an "Unknown column" condition behind
+#
+CREATE TABLE t1 (a INT, b INT);
+CREATE TABLE t2 (a INT, b INT);
+INSERT INTO t2 VALUES (1,2);
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW
+SET @c = (SELECT COUNT(*) FROM t2 WHERE (a,b) = NEW);
+INSERT INTO t1 VALUES (1,2);
+GET DIAGNOSTICS @n = NUMBER;
+SELECT @c, @n;
+@c	@n
+1	0
+DROP TABLE t1, t2;
+#
+# MDEV-34723: (x,y) IN (..., NEW) is not converted to a TVC, the second
+# execution of the trigger crashed
+#
+CREATE TABLE t1 (a INT, b INT);
+CREATE TABLE t2 (x INT, y INT);
+INSERT INTO t2 VALUES (1,2);
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW
+SET @v = (SELECT COUNT(*) FROM t2 WHERE (x,y) IN ((1,2),(3,4),NEW));
+SET @save_threshold= @@in_predicate_conversion_threshold;
+SET in_predicate_conversion_threshold= 2;
+INSERT INTO t1 VALUES (1,2);
+SELECT @v;
+@v
+1
+INSERT INTO t1 VALUES (1,2);
+SELECT @v;
+@v
+1
+SET in_predicate_conversion_threshold= @save_threshold;
+DROP TABLE t1, t2;

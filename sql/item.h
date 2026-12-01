@@ -7955,22 +7955,24 @@ public:
   without the field represents the entire row.
 
   Idea behind implementation:
-  Item_trigger_row can be thought of as list of Item_trigger_field.
-  While parsing, if we are in a trigger and see NEW and OLD
-  during set, make a lazy definition for it.
-  Then Create instruction of type sp_instr_set_trigger_row and add it
-  to sp_head::m_instr. Basically, treat it similar to
-  NEW.<field> and OLD.<field>
+  Item_trigger_row can be thought of as a list of Item_trigger_field.
+  The Item_trigger_field objects are created in fix_fields() (see
+  populate_with_trigger_fields()), one for each column of the table that
+  the user can see, and are stored in m_item_array. The internal columns
+  (INVISIBLE_FULL, e.g. the hash of a long unique) and the implicit system
+  versioning columns (INVISIBLE_SYSTEM) are skipped.
 
-  When executing the instruction, create Item_trigger_field objects for
-  each field of the table and store them in m_item_array.
-  Once the list is ready, we can call set_value() on each Item_trigger_Field
-  and assign appropirate value.
+  NEW or OLD can appear anywhere an expression can, and the parser creates
+  an Item_trigger_row for each of them (see
+  LEX::create_and_link_Item_trigger_field_or_row()). For SET NEW = ... it also
+  creates an instruction of type sp_instr_set_trigger_row and adds it to
+  sp_head::m_instr (see LEX::set_trigger_new_row()). The assignment then
+  calls set_value() on each Item_trigger_field to assign the appropriate
+  value.
 
-  The constructor of Item_trigger_row has all the
-  parameters similar to Item_trigger_field because
-  it will be used to create Item_trigger_field objects durin
-  Item_trigger_row::fix_fields().
+  The constructor of Item_trigger_row has all the parameters similar to
+  Item_trigger_field because it is used to create the Item_trigger_field
+  objects in Item_trigger_row::fix_fields().
 */
 
 class Item_trigger_row : public Item_splocal
@@ -7997,8 +7999,9 @@ private:
   Name_resolution_context *cxt;
 
   /**
-    The Item_trigger_field items of the row, one per column. Allows to get
-    the i-th one in O(1) (see addr() and element_index()).
+    The Item_trigger_field items of the row, one per column that is not
+    skipped (see the comment of the class). Allows to get the i-th one in
+    O(1) (see addr() and element_index()).
     Built by populate_with_trigger_fields().
   */
   Item **m_item_array;

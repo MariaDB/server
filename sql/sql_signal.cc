@@ -166,13 +166,6 @@ static int assign_condition_item(MEM_ROOT *mem_root, const char* name, THD *thd,
   }
 
   str= set->val_str(& str_value);
-  if (!str)
-  {
-    /* val_str() failed; make sure that an error is reported */
-    if (!thd->is_error())
-      thd->raise_error_printf(ER_WRONG_VALUE_FOR_VAR, name, "NULL");
-    DBUG_RETURN(1);
-  }
   truncated= assign_fixed_string(mem_root, & my_charset_utf8mb3_bin, 64, ci, str);
   if (truncated)
   {
@@ -227,9 +220,26 @@ int Sql_cmd_common_signal::eval_signal_informations(THD *thd, Sql_condition *con
        i <= LAST_DIAG_SET_PROPERTY;
        i++)
   {
-    if ((set= m_set_signal_information.m_item[i]) &&
-        set->fix_fields_if_needed(thd, &m_set_signal_information.m_item[i]))
-      goto end;
+    if ((set= m_set_signal_information.m_item[i]))
+    {
+      if (set->fix_fields_if_needed(thd, &m_set_signal_information.m_item[i]))
+        goto end;
+      /*
+        A row (e.g. NEW or OLD in a trigger) is not a value that can be
+        assigned to a condition item. Report it like a NULL value, whatever
+        the contents of the row are.
+      */
+      Dummy_error_handler not_a_scalar;
+      thd->push_internal_handler(&not_a_scalar);
+      bool is_row= set->check_cols(1);
+      thd->pop_internal_handler();
+      if (is_row)
+      {
+        thd->raise_error_printf(ER_WRONG_VALUE_FOR_VAR,
+                                Diag_condition_item_names[i].str, "NULL");
+        goto end;
+      }
+    }
   }
 
   /*
@@ -269,13 +279,6 @@ int Sql_cmd_common_signal::eval_signal_informations(THD *thd, Sql_condition *con
     bool truncated;
     String utf8_text;
     str= set->val_str(& str_value);
-    if (!str)
-    {
-      if (!thd->is_error())
-        thd->raise_error_printf(ER_WRONG_VALUE_FOR_VAR,
-                                "MESSAGE_TEXT", "NULL");
-      goto end;
-    }
     truncated= assign_fixed_string(thd->mem_root, & my_charset_utf8mb3_bin,
                                    MYSQL_ERRMSG_SIZE,
                                    & utf8_text, str);
@@ -314,8 +317,6 @@ int Sql_cmd_common_signal::eval_signal_informations(THD *thd, Sql_condition *con
       goto end;
     }
     longlong code= set->val_int();
-    if (thd->is_error())
-      goto end;
     if ((code <= 0) || (code > MAX_MYSQL_ERRNO))
     {
       str= set->val_str(& str_value);

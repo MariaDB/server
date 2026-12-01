@@ -613,6 +613,12 @@ private:
   bool setup_table_fields_for_trigger(
     THD *thd, sp_head *sp,
     SQL_I_List<Item_trigger_field> *next_trig_items_list);
+  /*
+    Unlike setup_table_fields_for_trigger(), this returns void: it only binds
+    the Item_trigger_row items to the subject table (setup_field()), and the
+    columns of the row are fixed later by Item_trigger_row::fix_fields(),
+    which is where an error can happen. So there is nothing to report here.
+  */
   void setup_table_row_for_trigger(
     THD *thd, sp_head *sp,
     SQL_I_List<Item_trigger_row> *next_trig_items_list_row);
@@ -1831,8 +1837,9 @@ class sp_instr_cursor_copy_struct: public sp_lex_instr
 
   /**
     The items created on parsing the DEFAULT clause (m_def and everything it
-    refers to, including the items of its subqueries). They are not freed
-    on re-parsing the instruction, so they are on no free list, and are
+    refers to, including the items of its subqueries). They are kept off the
+    free list of the instruction, so that re-parsing the instruction (which
+    frees the items of the free list) does not free them. Instead they are
     cleaned up explicitly after every execution, as the items of any other
     statement are. See sp_head::add_instr(sp_instr_cursor_copy_struct*).
   */

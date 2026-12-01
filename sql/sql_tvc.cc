@@ -579,7 +579,7 @@ bool Item_func_in::create_value_list_for_tvc(THD *thd,
 
     if (is_list_of_rows)
     {
-      Item_row *row_list= (Item_row *)(args[i]);
+      Item *row_list= args[i];
 
       if (!row_list)
         return true;
@@ -1126,6 +1126,17 @@ uint32 Item_func_in::max_length_of_left_expr()
 
 bool Item_func_in::to_be_transformed_into_in_subq(THD *thd)
 {
+  /*
+    NEW/OLD of a trigger is not an Item_row, and its columns are re-created
+    on every execution of the trigger, so they can't be kept in a TVC that
+    lives longer than one execution.
+  */
+  for (uint i= 0; i < arg_count; i++)
+  {
+    if (args[i]->type() == Item::TRIGGER_ROW_ITEM)
+      return false;
+  }
+
   bool is_row_list= args[1]->type() == Item::ROW_ITEM;
   uint values_count= arg_count-1;
 
@@ -1149,7 +1160,7 @@ bool Item_func_in::to_be_transformed_into_in_subq(THD *thd)
     }
     else
     {
-      Item_row *row_list= (Item_row *)(args[i]);
+      Item *row_list= args[i];
       for (uint j=0; j < row_list->cols(); j++)
       {
         if (row_list->element_index(j)->type() == Item::PARAM_ITEM)
