@@ -10915,7 +10915,7 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
   */
   KEY *key_info;
   uint key_count;
-  bool table_creation_was_logged= 0;
+  uint table_creation_was_logged= 0;
   bool binlog_as_create_select= 0, log_if_exists= 0;
   uint tables_opened;
   handlerton *new_db_type= create_info->db_type, *old_db_type;
@@ -12204,11 +12204,35 @@ alter_copy:
       int tmp_error;
       thd->binlog_xid= thd->query_id;
       ddl_log_update_xid(&ddl_log_state, thd->binlog_xid);
-      tmp_error= write_bin_log_with_if_exists(thd, true, false, log_if_exists);
+      if (table_creation_was_logged == 1 ||
+          thd->is_current_stmt_binlog_disabled())
+        tmp_error= write_bin_log_with_if_exists(thd, true, false,
+                                                log_if_exists);
+      else
+      {
+        /*
+          The table is not up to date on the slave, so the ALTER could fail
+          or give a different result there. Drop the slave's copy of the
+          table instead. The new table is not logged.
+        */
+        StringBuffer<FN_REFLEN> query(system_charset_info);
+        query.append(STRING_WITH_LEN("DROP TEMPORARY TABLE IF EXISTS "));
+        append_identifier(thd, &query, &alter_ctx.db);
+        query.append('.');
+        append_identifier(thd, &query, &alter_ctx.table_name);
+        query.append(generated_by_server);
+        tmp_error= thd->binlog_query(THD::STMT_QUERY_TYPE,
+                                     query.ptr(), query.length(),
+                                     /* is_trans */ FALSE,
+                                     /* direct */ FALSE,
+                                     /* suppress_use */ TRUE,
+                                     0) > 0;
+        table_creation_was_logged= 0;
+      }
       thd->binlog_xid= 0;
       if (tmp_error)
         goto err_cleanup;
-      new_table->s->table_creation_was_logged= 1;
+      new_table->s->table_creation_was_logged= table_creation_was_logged;
     }
     goto end_temporary;
   }

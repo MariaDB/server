@@ -1,0 +1,97 @@
+#
+# ALTER TABLE on a temporary table whose CREATE was logged to the binary log
+#
+
+--source include/have_innodb.inc
+--source include/have_binlog_format_mixed.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-40861 Table-rebuilding DDL on a not-up-to-date temp table
+--echo #            resets the binlog state
+--echo # MDEV-38770 Replication failure upon operations on temporary table
+--echo #            with create_tmp_table_binlog_formats=STATEMENT,MIXED
+--echo #
+
+SET create_tmp_table_binlog_formats= 'STATEMENT,MIXED';
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+
+--echo # The slave's copy of the table is up to date: ALTER is logged and
+--echo # statements that read the table are still logged as statements
+CREATE TEMPORARY TABLE tmp (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO tmp VALUES (1,10),(2,20);
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+ALTER TABLE tmp ADD COLUMN c INT;
+INSERT INTO t1 SELECT a, b FROM tmp;
+--source include/show_binlog_events.inc
+--sync_slave_with_master
+SHOW STATUS LIKE 'Slave_open_temp_tables';
+--let $diff_tables= master:t1, slave:t1
+--source include/diff_tables.inc
+--connection master
+DROP TEMPORARY TABLE tmp;
+DELETE FROM t1;
+
+--echo # UPDATE IGNORE is not logged, so the slave's copy of the table is not
+--echo # up to date. ALTER drops the slave's copy instead of being logged, and
+--echo # statements that read the table are logged in row format
+CREATE TEMPORARY TABLE tmp (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO tmp VALUES (1,10),(2,20);
+UPDATE IGNORE tmp SET b= b + 500 WHERE a = 1;
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+ALTER TABLE tmp FORCE;
+INSERT INTO t1 SELECT a, b FROM tmp;
+--source include/show_binlog_events.inc
+--sync_slave_with_master
+SHOW STATUS LIKE 'Slave_open_temp_tables';
+--let $diff_tables= master:t1, slave:t1
+--source include/diff_tables.inc
+--connection master
+DROP TEMPORARY TABLE tmp;
+DELETE FROM t1;
+
+--echo # ALTER that fails on the slave's copy of the table
+CREATE TEMPORARY TABLE tmp (a INT);
+INSERT INTO tmp VALUES (1),(1);
+UPDATE IGNORE tmp SET a = 2;
+DELETE FROM tmp;
+ALTER TABLE tmp ADD PRIMARY KEY (a);
+--sync_slave_with_master
+SHOW STATUS LIKE 'Slave_open_temp_tables';
+--connection master
+DROP TEMPORARY TABLE tmp;
+
+--echo # ALTER with RENAME drops the slave's copy under its old name, so a
+--echo # new table with that name can be created
+CREATE TEMPORARY TABLE tmp (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO tmp VALUES (1,10),(2,20);
+UPDATE IGNORE tmp SET b= b + 500 WHERE a = 1;
+ALTER TABLE tmp ADD COLUMN c INT, RENAME TO tmp2;
+DROP TEMPORARY TABLE tmp2;
+CREATE TEMPORARY TABLE tmp (a INT);
+--sync_slave_with_master
+SHOW STATUS LIKE 'Slave_open_temp_tables';
+--connection master
+DROP TEMPORARY TABLE tmp;
+
+--echo # OPTIMIZE recreates the table without logging, so the table stays
+--echo # not up to date and statements that read it are logged in row format
+CREATE TEMPORARY TABLE tmp (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO tmp VALUES (1,10),(2,20);
+UPDATE IGNORE tmp SET b= b + 500 WHERE a = 1;
+OPTIMIZE TABLE tmp;
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+INSERT INTO t1 SELECT a, b FROM tmp;
+--source include/show_binlog_events.inc
+--sync_slave_with_master
+SHOW STATUS LIKE 'Slave_open_temp_tables';
+--let $diff_tables= master:t1, slave:t1
+--source include/diff_tables.inc
+--connection master
+DROP TEMPORARY TABLE tmp;
+
+DROP TABLE t1;
+--sync_slave_with_master
+SHOW STATUS LIKE 'Slave_open_temp_tables';
+
+--source include/rpl_end.inc
