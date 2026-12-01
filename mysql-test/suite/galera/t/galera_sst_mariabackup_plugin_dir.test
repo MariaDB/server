@@ -25,6 +25,11 @@
 --source include/have_innodb.inc
 --source include/have_mariabackup.inc
 
+# node_2 gets forced through SST below, which can reassign auto_increment_offset
+--let $node_1 = node_1
+--let $node_2 = node_2
+--source include/auto_increment_offset_save.inc
+
 --connection node_2
 --let $node2_datadir = `SELECT @@datadir`
 --let $node2_sst_addr = `SELECT @@global.wsrep_sst_receive_address`
@@ -60,6 +65,7 @@ perl;
   use strict;
   use warnings;
   use File::Basename;
+  use File::Copy;
   use IO::Socket::INET;
   use POSIX ":sys_wait_h";
 
@@ -111,6 +117,15 @@ perl;
                      "last_lsn = 0\nrecover_binlog_info = 0\n";
   my $backup_cnf = "[mysqld]\nplugin_dir=$attacker_plugins\n" .
                    "plugin_load=mdev42091_poc=mdev42091_poc\n";
+
+  # not testing auth; skip the joiner's secret requirement instead of
+  # forging it too. --defaults-extra-file is ignored once --defaults-file
+  # is given, so append to a copy of it instead of layering a second file
+  my $joiner_cnf = "$attack/joiner.cnf";
+  copy($defaults_file, $joiner_cnf) or die $!;
+  open(my $jcf, '>>', $joiner_cnf) or die $!;
+  print $jcf "\n[sst]\nsst-mariabackup-allow-unauthenticated-donor=1\n";
+  close($jcf);
 
   for my $dir ($stage1, $stage2) {
     open(my $fh, '>', "$dir/mariadb_backup_galera_info") or die $!; print $fh $coords; close $fh;
@@ -195,7 +210,7 @@ perl;
          '--role', 'joiner',
          '--address', $addr,
          '--datadir', "$datadir/",
-         '--defaults-file', $defaults_file,
+         '--defaults-file', $joiner_cnf,
          '--defaults-group-suffix', '.2',
          '--parent', $parent_pid,
          '--progress', '0',
@@ -238,6 +253,8 @@ EOF
 --let SEARCH_FILE = $prepare_log
 --let SEARCH_PATTERN = mdev42091_poc
 --let SEARCH_ABORT = NOT FOUND
+# match count isn't stable across platforms, only presence matters
+--replace_regex /FOUND [0-9]+ /FOUND N /
 --source include/search_pattern_in_file.inc
 
 # the attacker's chosen directory must never be searched or referenced,
@@ -267,5 +284,7 @@ EOF
 --connection node_1
 --let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size'
 --source include/wait_condition.inc
+
+--source include/auto_increment_offset_restore.inc
 
 --source include/galera_end.inc
