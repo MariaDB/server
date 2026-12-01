@@ -1,0 +1,77 @@
+connection node_2;
+connection node_1;
+#
+# MDEV-42510 Galera: mariabackup and SST copy corrupt Aria tables
+#
+connection node_1;
+CALL mtr.add_suppression("WSREP: BACKUP STAGE BLOCK_COMMIT failed");
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=MyISAM;
+connect  node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+connect  node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+connection node_2;
+# Applier: InnoDB INSERT during BLOCK_DDL
+connection node_1;
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+BACKUP STAGE BLOCK_DDL;
+connection node_2;
+INSERT INTO t1 VALUES (1);
+connection node_1b;
+connection node_1;
+BACKUP STAGE BLOCK_COMMIT;
+BACKUP STAGE END;
+# Local TOI: ALTER TABLE during BLOCK_DDL
+connection node_1b;
+connection node_1;
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+BACKUP STAGE BLOCK_DDL;
+connection node_1a;
+ALTER TABLE t1 COMMENT 'local';
+connection node_1b;
+connection node_1;
+BACKUP STAGE BLOCK_COMMIT;
+ERROR HY000: Backup stage 'BLOCK_COMMIT' failed
+BACKUP STAGE END;
+connection node_1a;
+# Applier: ALTER TABLE during BLOCK_DDL
+connection node_1b;
+connection node_1;
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+BACKUP STAGE BLOCK_DDL;
+connection node_2;
+ALTER TABLE t1 COMMENT 'applier';
+connection node_1b;
+connection node_1;
+BACKUP STAGE BLOCK_COMMIT;
+ERROR HY000: Backup stage 'BLOCK_COMMIT' failed
+BACKUP STAGE END;
+SELECT TABLE_COMMENT FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME = 't1';
+TABLE_COMMENT
+applier
+# Applier: REPLICATE_MYISAM INSERT during BLOCK_DDL
+connection node_1b;
+connection node_1;
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+BACKUP STAGE BLOCK_DDL;
+connection node_2;
+INSERT INTO t2 VALUES (1);
+connection node_1b;
+connection node_1;
+BACKUP STAGE BLOCK_COMMIT;
+ERROR HY000: Backup stage 'BLOCK_COMMIT' failed
+BACKUP STAGE END;
+SELECT COUNT(*) FROM t2;
+COUNT(*)
+1
+connection node_1b;
+disconnect node_1a;
+disconnect node_1b;
+connection node_1;
+DROP TABLE t1, t2;
+# End of 10.11 tests

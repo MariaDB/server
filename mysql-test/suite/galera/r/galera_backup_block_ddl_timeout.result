@@ -1,0 +1,32 @@
+connection node_2;
+connection node_1;
+#
+# MDEV-42510 Galera: mariabackup and SST copy corrupt Aria tables
+#
+connection node_1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+SET SESSION wsrep_sync_wait= 0;
+BACKUP STAGE START;
+BACKUP STAGE FLUSH;
+connect  node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_on= OFF;
+SET DEBUG_SYNC= 'alter_opened_table SIGNAL ddl_held WAIT_FOR ddl_go';
+ALTER TABLE t1 COMMENT 'local';
+connection node_1;
+SET DEBUG_SYNC= 'now WAIT_FOR ddl_held';
+SET SESSION lock_wait_timeout= 1;
+BACKUP STAGE BLOCK_DDL;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+SET SESSION lock_wait_timeout= DEFAULT;
+SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment';
+VARIABLE_VALUE
+Synced
+SET DEBUG_SYNC= 'now SIGNAL ddl_go';
+connection node_1a;
+disconnect node_1a;
+connection node_1;
+BACKUP STAGE BLOCK_DDL;
+BACKUP STAGE END;
+SET DEBUG_SYNC= 'RESET';
+DROP TABLE t1;
+# End of 10.11 tests

@@ -3643,28 +3643,49 @@ static void wsrep_abort_granted(THD* request_thd,
 
   * If requester is not wsrep thread it must wait for MDL to be released.
   * If requester is not TOI or applying it must wait for MDL to be released.
+  * If granted thread holds a backup lock, a DDL or DML request sets
+    THD::wsrep_backup_conflict of the granted thread.
+  * If granted thread holds a backup lock and pauses the provider, the
+    granted lock does not block the requester. The pause waits for the
+    requester, so a wait would deadlock.
 
   @param  requestor_ctx        The MDL context of the requestor
-  @param  ticket               MDL ticket for the requested lock
+  @param  type                 The requested lock type
+  @param  ticket               Granted MDL ticket that conflicts
   @param  key                  The key of the object (data) being protected
 
+  @retval true   The granted ticket does not block the requester
+  @retval false  The granted ticket blocks the requester
 */
-void wsrep_handle_mdl_conflict(MDL_context *requestor_ctx,
+bool wsrep_handle_mdl_conflict(MDL_context *requestor_ctx,
+                               enum_mdl_type type,
                                const MDL_ticket *ticket,
                                const MDL_key *key)
 {
   THD *request_thd= requestor_ctx->get_thd();
 
-  /* Note here request_thd == current_thd */
   /* Fallback to the non-wsrep behaviour */
-  if (!WSREP(request_thd)) return;
+  if (!WSREP(request_thd)) return false;
 
   /* Fallback to non-wsrep behaviour if request is not TOI or
      applying.
   */
-  if (!wsrep_thd_is_BF(request_thd, FALSE)) return; // requestor needs to wait
+  if (!wsrep_thd_is_BF(request_thd, FALSE)) return false; // requestor needs to wait
 
   THD *granted_thd= ticket->get_ctx()->get_thd();
+
+  /* BF threads and backup locks: see wsrep_backup.h */
+  if (key->mdl_namespace() == MDL_key::BACKUP)
+  {
+    if (type == MDL_BACKUP_DDL || type == MDL_BACKUP_DML)
+      granted_thd->wsrep_backup_conflict= true;
+    if (granted_thd->wsrep_backup_paused)
+    {
+      wsrep_mdl_log(WSREP_MDL_DEBUG, "MDL conflict, provider paused for backup",
+                    request_thd, granted_thd, ticket, key);
+      return true;
+    }
+  }
 
   THD_STAGE_INFO(request_thd, stage_waiting_isolation);
 
@@ -3737,6 +3758,7 @@ void wsrep_handle_mdl_conflict(MDL_context *requestor_ctx,
   mysql_mutex_unlock(&granted_thd->LOCK_thd_data);
   mysql_mutex_unlock(&granted_thd->LOCK_thd_kill);
   DEBUG_SYNC(request_thd, "after_wsrep_thd_abort");
+  return false;
 }
 
 /**/
