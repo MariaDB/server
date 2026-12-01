@@ -545,6 +545,12 @@ extern bool   jointab_can_be_parallel_scanned(JOIN_TAB *tab, bool trace= false);
 extern bool   can_parallel_scan_jointab_access(JOIN_TAB *join_tab,
                                              bool trace= false);
 extern bool   pwt_decline(JOIN *join, bool trace, const char *why);
+extern bool   pwt_decline_tab(JOIN *join, bool trace, JOIN_TAB *tab,
+                              const char *why);
+extern void   pwt_trace_chosen(JOIN *join, JOIN_TAB *first);
+extern void   pwt_trace_declined(JOIN *join, JOIN_TAB *first);
+extern Item*  pwt_table_cond(JOIN_TAB *tab);
+extern Item*  pwt_cache_scan_cond(JOIN_TAB *tab);
 extern bool   pwt_scan_only_enabled();
 extern void   parallel_join_check(JOIN *join);
 

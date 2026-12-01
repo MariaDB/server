@@ -74,6 +74,8 @@ SET(SQL_EMBEDDED_SOURCES emb_qcache.cc libmysqld.c lib_sql.cc
            ../sql/opt_group_by_cardinality.cc
            ../sql/sql_parallel_workers.cc
            ../sql/sql_parallel_execution.cc
+           ../sql/sql_parallel_planner.cc
+           ../sql/sql_parallel_trace.cc
            ../sql/sql_parallel_costs.cc
            ../sql/sql_parallel_transport.cc
            ../sql/sql_parallel_thread.cc
