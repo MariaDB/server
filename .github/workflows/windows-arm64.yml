@@ -52,7 +52,7 @@ jobs:
       - name: Test MTR
         run: |
           $env:PATH = "C:\Strawberry\perl\bin;$env:PATH;C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64"
-          $parallel = 2
+          $parallel = 8
           # create case-sensitive directory to run tests in
           $cidir = "$env:RUNNER_TEMP/ci" -replace '\\','/'
           mkdir $cidir
