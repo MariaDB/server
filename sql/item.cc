@@ -11198,15 +11198,20 @@ bool Item_trigger_row::fix_fields(THD *thd, Item **it)
     Item *col= new (thd->mem_root) Item_field(thd, cxt, m_name);
     if (!col)
       return true;
-    Dummy_error_handler no_errors;
-    thd->push_internal_handler(&no_errors);
-    bool not_found= col->fix_fields(thd, &col);
-    thd->pop_internal_handler();
-    if (!not_found)
+    if (!col->fix_fields(thd, &col))
     {
+      m_resolved_as_column= true;
       thd->change_item_tree(it, col);
       return false;
     }
+    /*
+      Only "no such column" means that NEW/OLD is the trigger row. Any other
+      error (e.g. the column name is ambiguous) is a real error of the query.
+    */
+    if (!thd->is_error() ||
+        thd->get_stmt_da()->get_sql_errno() != ER_BAD_FIELD_ERROR)
+      return true;
+    thd->clear_error();
   }
 
   m_thd= thd;
@@ -11353,7 +11358,7 @@ Item** Item_trigger_row::addr(uint i)
 
 bool Item_trigger_row::check_cols(uint n)
 {
-  if (n != cols())
+  if (n != (m_resolved_as_column ? 1 : cols()))
   {
     my_error(ER_OPERAND_COLUMNS, MYF(0), n);
     return true;

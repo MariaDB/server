@@ -8004,6 +8004,11 @@ private:
   Item **m_item_array;
   /* Number of elements in m_item_array */
   uint m_cols;
+  /*
+    fix_fields() found a column named NEW/OLD and replaced this item with it.
+    This item is then only a stand-in for a single column.
+  */
+  bool m_resolved_as_column;
 
 public:
   Item_trigger_row(THD *thd, Name_resolution_context *context_arg,
@@ -8023,6 +8028,7 @@ public:
     cxt(context_arg),
     m_item_array(nullptr),
     m_cols(0),
+    m_resolved_as_column(false),
     row_version(row_ver_arg)
   { }
   Type type() const override
@@ -8062,6 +8068,7 @@ public:
   {
     m_item_array= nullptr;
     m_cols= 0;
+    m_resolved_as_column= false;
     Item_splocal::cleanup();
   }
   bool val_native(THD *thd, Native *to) override;

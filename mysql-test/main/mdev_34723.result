@@ -1224,3 +1224,17 @@ INSERT INTO t VALUES (1,2);
 ERROR HY000: Illegal parameter data type row for operation 'FOR SYSTEM_TIME'
 DROP TABLE t;
 DROP TABLE v;
+#
+# MDEV-42700: A column named new/old of a table in a subquery
+# is not the NEW/OLD row
+#
+CREATE TABLE t (a INT);
+CREATE TABLE t2 (new INT);
+INSERT INTO t2 VALUES (2);
+CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET @s = (SELECT new FROM t2);
+INSERT INTO t VALUES (1);
+SELECT @s;
+@s
+2
+DROP TABLE t;
+DROP TABLE t2;
