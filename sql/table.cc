@@ -1853,6 +1853,10 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
 
   if (extra2.read(frm_image, frm_length))
     goto err;
+#ifndef DBUG_OFF
+  if (DBUG_IF("extra2_rewrite") && extra2.check_rewrite())
+    goto err;
+#endif
 
   if (!(pos= uint4korr(frm_image + FRM_HEADER_SIZE + extra2.read_size)))
     goto err;

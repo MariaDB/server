@@ -165,7 +165,8 @@ uchar *
 extra2_write_field_properties(uchar *pos, List<Create_field> &create_fields);
 
 
-struct Extra2_info
+/* Plain values of Extra2_info, cleared with bzero() by Extra2_info::reset() */
+struct Extra2_values
 {
   LEX_CUSTRING version;
   LEX_CUSTRING options;
@@ -182,14 +183,34 @@ struct Extra2_info
   size_t read_size;
   /* Segment size written by write() */
   size_t write_size;
+};
 
-  Extra2_info()
+
+struct Extra2_info: public Extra2_values
+{
+  /*
+    Optional values of types this server does not know (written by a newer
+    server). read() keeps them, so that write() puts them back unchanged.
+  */
+  struct Unknown_value
+  {
+    extra2_frm_value_type type;
+    LEX_CUSTRING value;
+  };
+  Dynamic_array<Unknown_value> unknown;
+
+  Extra2_info(): unknown(PSI_INSTRUMENT_MEM, 0)
   {
     reset();
   }
+  /* unknown owns its buffer, so a copy would free it twice */
+  Extra2_info(const Extra2_info &)= delete;
+  Extra2_info &operator=(const Extra2_info &)= delete;
   void reset()
   {
-    bzero((void*)this, sizeof(*this));
+    bzero(static_cast<void*>(static_cast<Extra2_values*>(this)),
+          sizeof(Extra2_values));
+    unknown.clear();
   }
 
   template <class S>
@@ -204,7 +225,7 @@ struct Extra2_info
   }
   size_t store_size() const
   {
-    return
+    size_t size=
       store_size(version) +
       store_size(options) +
       store_size(engine) +
@@ -215,6 +236,9 @@ struct Extra2_info
       store_size(field_data_type_info) +
       store_size(without_overlaps) +
       store_size(index_flags);
+    for (size_t i= 0; i < unknown.elements(); i++)
+      size+= store_size(unknown.at(i).value);
+    return size;
   }
 
   bool read_once(LEX_CUSTRING *section, const uchar *pos, size_t len)
@@ -228,6 +252,9 @@ struct Extra2_info
 
   bool read(const uchar *frm_image, size_t frm_size);
   uchar *write(uchar *frm_image);
+#ifndef DBUG_OFF
+  bool check_rewrite();
+#endif
 };
 
 
