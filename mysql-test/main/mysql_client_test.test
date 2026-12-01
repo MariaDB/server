@@ -31,7 +31,18 @@ call mtr.add_suppression("Host '192.0.2.22[234]' is not allowed to connect to th
 # var/log/mysql_client_test.trace
 
 --write_line "$MYSQL_CLIENT_TEST" $MYSQLTEST_VARDIR/log/mysql_client_test.out.log
---exec $MYSQL_CLIENT_TEST --getopt-ll-test=25600M >> $MYSQLTEST_VARDIR/log/mysql_client_test.out.log 2>&1
+
+# On failure, print the last 200 lines of the output to make it visible in CI
+--perl
+my $log= "$ENV{MYSQLTEST_VARDIR}/log/mysql_client_test.out.log";
+if (system("$ENV{MYSQL_CLIENT_TEST} --getopt-ll-test=25600M >> \"$log\" 2>&1"))
+{
+  open(my $f, '<', $log) or die "Cannot open $log: $!";
+  my @lines= <$f>;
+  splice(@lines, 0, @lines - 200) if @lines > 200;
+  print "mysql_client_test failed, last 200 lines of output:\n", @lines;
+}
+EOF
 
 # MDEV-40967: test_proxy_header_host_denied() must have caused this to be
 # logged (log_warnings defaults to 2).
