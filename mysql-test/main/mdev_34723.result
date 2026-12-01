@@ -393,7 +393,7 @@ BEGIN
 INSERT INTO t2 VALUES ('OLD', OLD), ('NEW', NEW);
 END|
 UPDATE t1 SET a = 100;
-ERROR HY000: Cannot cast 'row' as 'int' in assignment of `test`.`t2`.`val`
+ERROR 21000: Operand should contain 1 column(s)
 DROP TABLE t1, t2;
 CREATE TABLE t1 (a INT, b INT);
 CREATE TABLE t2 (a INT, b INT);
@@ -721,6 +721,7 @@ CREATE TABLE t1 (a INT);
 INSERT INTO t1 VALUES (1);
 CREATE TRIGGER tr BEFORE UPDATE ON t1 FOR EACH ROW SELECT NEW = OLD INTO @v;
 UPDATE t1 SET a = 3;
+ERROR 21000: Operand should contain 1 column(s)
 DROP TABLE t1;
 #
 # MDEV-41827: SIGSEGV in Item_trigger_row::cleanup on condition
@@ -1296,3 +1297,13 @@ SELECT @x;
 4
 DROP VIEW v;
 DROP TABLE t, t2;
+#
+# MDEV-42694: SIGABRT in Type_handler_composite::Item_sum_sum_fix_length_and_dec
+# on SUM(NEW) in trigger on single-column table
+#
+CREATE TABLE t (a INT);
+INSERT INTO t VALUES (1);
+CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW SET @x = (SELECT SUM(NEW));
+UPDATE t SET a = 2;
+ERROR 21000: Operand should contain 1 column(s)
+DROP TABLE t;

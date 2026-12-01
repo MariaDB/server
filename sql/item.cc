@@ -11379,7 +11379,8 @@ Item** Item_trigger_row::addr(uint i)
 
 bool Item_trigger_row::check_cols(uint n)
 {
-  if (n != (m_resolved_as_column ? 1 : cols()))
+  if (n != (m_resolved_as_column ? 1 : cols()) ||
+      (n == 1 && !m_resolved_as_column))
   {
     my_error(ER_OPERAND_COLUMNS, MYF(0), n);
     return true;
