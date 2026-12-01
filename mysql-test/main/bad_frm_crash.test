@@ -74,7 +74,8 @@ drop table t1;
 use strict;
 my ($f, $mode)= @ARGV;
 die "unknown mode $mode"
-  unless grep { $_ eq $mode } qw(segment version name constr name_to_end);
+  unless grep { $_ eq $mode }
+    qw(segment segment_past version version_long name constr name_to_end);
 open(my $fh, '+<:raw', $f) or die "open $f: $!";
 sysread($fh, my $img, -s $f) == -s $f or die "read $f: $!";
 sub patch
@@ -91,11 +92,22 @@ if ($mode eq 'segment')
   # forminfo offset after it does not fit
   patch(4, pack('v', (-s $f) - 64 - 2));
 }
+if ($mode eq 'segment_past')
+{
+  # The extra2 segment size in the frm header runs past the end of the file
+  patch(4, pack('v', (-s $f) - 64 + 1));
+}
 if ($mode eq 'version')
 {
   # Byte 65 is the 1-byte length of EXTRA2_TABLEDEF_VERSION (normally 16)
   die "unexpected extra2 start" unless substr($img, 64, 2) eq "\x00\x10";
   patch(65, "\xff");
+}
+if ($mode eq 'version_long')
+{
+  # The same length in long form with a value below 256, which is malformed
+  die "unexpected extra2 start" unless substr($img, 64, 2) eq "\x00\x10";
+  patch(65, "\x00\x10\x00");
 }
 my $pos= 64;
 my $end= $pos + unpack('v', substr($img, 4, 2));
@@ -204,6 +216,55 @@ copy_file $MARIADB_DATADIR/test/t1.frm $MARIADB_DATADIR/test/t1.frm.orig;
 show create table t1;
 move_file $MARIADB_DATADIR/test/t1.frm.orig $MARIADB_DATADIR/test/t1.frm;
 drop table t1;
+
+--echo #
+--echo # MDEV-20865 DROP TABLE of a partitioned table with corrupt extra2
+--echo #            falls back to the engine in the .par file
+--echo #
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm version
+--replace_result $MARIADB_DATADIR . \\ /
+drop table t1;
+--list_files $MARIADB_DATADIR/test t1*
+
+--echo #
+--echo # MDEV-20865 RENAME TABLE of a partitioned table with corrupt extra2
+--echo #
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm version
+--replace_result $MARIADB_DATADIR . \\ /
+--error ER_NOT_FORM_FILE
+rename table t1 to t2;
+--replace_result $MARIADB_DATADIR . \\ /
+show warnings;
+--list_files $MARIADB_DATADIR/test t*
+--replace_result $MARIADB_DATADIR . \\ /
+drop table t1;
+--list_files $MARIADB_DATADIR/test t*
+
+--echo #
+--echo # MDEV-20865 DROP TABLE of a partitioned table with a malformed
+--echo #            long-form extra2 length
+--echo #
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm version_long
+--replace_result $MARIADB_DATADIR . \\ /
+drop table t1;
+--list_files $MARIADB_DATADIR/test t1*
+
+--echo #
+--echo # MDEV-20865 DROP TABLE of a partitioned table with the extra2 segment
+--echo #            past the end of the frm
+--echo #
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+--exec perl $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl $MARIADB_DATADIR/test/t1.frm segment_past
+--replace_result $MARIADB_DATADIR . \\ /
+drop table t1;
+--list_files $MARIADB_DATADIR/test t1*
 
 remove_file $MYSQLTEST_VARDIR/tmp/mdev20865_frm.pl;
 
