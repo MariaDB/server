@@ -137,13 +137,13 @@ so it employs technique that can help re-construct the rows that
 transaction is suppose to see.
 It also has optimization such as pre-caching the rows, using AHI, etc.
 
-@param[out]	buf		buffer for the fetched row in MySQL format
-@param[in]	mode		search mode PAGE_CUR_L
 @param[in,out]	prebuilt	prebuilt struct for the table handler;
 				this contains the info to search_tuple,
 				index; if search tuple contains 0 field then
 				we position the cursor at start or the end of
 				index, depending on 'mode'
+@param[out]	buf		buffer for the fetched row in MySQL format
+@param[in]	mode		search mode PAGE_CUR_L
 @param[in]	match_mode	0 or ROW_SEL_EXACT or ROW_SEL_EXACT_PREFIX
 @param[in]	direction	0 or ROW_SEL_NEXT or ROW_SEL_PREV;
 				Note: if this is != 0, then prebuilt must has a
@@ -154,11 +154,12 @@ DB_LOCK_TABLE_FULL, DB_CORRUPTION, or DB_TOO_BIG_RECORD */
 template<typename Callback = MySQLRowCallback>
 dberr_t
 row_search_mvcc(
+	row_prebuilt_t*	prebuilt,
 	byte*		buf,
 	page_cur_mode_t	mode,
-	row_prebuilt_t*	prebuilt,
 	ulint		match_mode,
-	ulint		direction)
+	ulint		direction,
+	btr_ra_batch* read_ahead = nullptr)
 	MY_ATTRIBUTE((warn_unused_result));
 
 /** Convenience wrapper for InnoDB callback (read-only, manages own mtr).
@@ -182,7 +183,7 @@ inline dberr_t row_search_mvcc_callback(
 	ut_ad(callback);
 	ut_ad(callback->compare_record);
 	return row_search_mvcc<InnoDBReadPolicy>(
-		reinterpret_cast<byte*>(callback), mode, prebuilt,
+		prebuilt, reinterpret_cast<byte*>(callback), mode,
 		match_mode, direction);
 }
 
@@ -208,7 +209,7 @@ inline dberr_t row_search_mvcc_callback_dml(
 	ut_ad(callback);
 	ut_ad(callback->compare_record);
 	return row_search_mvcc<InnoDBDMLPolicy>(
-		reinterpret_cast<byte*>(callback), mode, prebuilt,
+		prebuilt, reinterpret_cast<byte*>(callback), mode,
 		match_mode, direction);
 }
 

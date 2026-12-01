@@ -339,12 +339,6 @@ inline void btr_set_min_rec_mark(rec_t *rec, const buf_block_t &block,
     mtr->write<1>(block, rec, *rec | REC_INFO_MIN_REC_FLAG);
 }
 
-/** Seek to the parent page of a B-tree page.
-@param mtr      mini-transaction
-@param cursor   cursor pointing to the x-latched parent page
-@return whether the cursor was successfully positioned */
-bool btr_page_get_father(mtr_t *mtr, btr_cur_t *cursor) noexcept
-  MY_ATTRIBUTE((nonnull,warn_unused_result));
 #ifdef UNIV_DEBUG
 /************************************************************//**
 Checks that the node pointer to a page is appropriate.

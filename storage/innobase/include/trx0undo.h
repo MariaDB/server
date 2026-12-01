@@ -104,18 +104,6 @@ inline roll_ptr_t trx_read_roll_ptr(const byte* ptr)
 inline trx_undo_rec_t*
 trx_undo_page_get_next_rec(const buf_block_t *undo_page, uint16_t rec,
                            uint32_t page_no, uint16_t offset);
-/** Get the previous record in an undo log.
-@param[in,out]  block   undo log page
-@param[in]      rec     undo record offset in the page
-@param[in]      page_no undo log header page number
-@param[in]      offset  undo log header offset on page
-@param[in]      shared  latching mode: true=RW_S_LATCH, false=RW_X_LATCH
-@param[in,out]  mtr     mini-transaction
-@return undo log record, the page latched, NULL if none */
-trx_undo_rec_t*
-trx_undo_get_prev_rec(buf_block_t *&block, uint16_t rec, uint32_t page_no,
-                      uint16_t offset, bool shared, mtr_t *mtr);
-
 /** Get the first undo log record on a page.
 @param[in]	block	undo log page
 @param[in]	page_no	undo log header page number
@@ -274,6 +262,23 @@ struct trx_undo_t {
 
 	/** @return whether the undo log is empty */
 	bool empty() const { return top_undo_no == IB_ID_MAX; }
+
+	/** Get the previous record in an undo log.
+	@param[in,out]  block   undo log page
+	@param[in]      rec     undo record offset in the page
+	@param[in,out]  mtr     mini-transaction
+	@return undo log record, the page latched, NULL if none */
+	trx_undo_rec_t *get_prev_rec(buf_block_t *&block, uint16_t rec,
+				     mtr_t *mtr) const noexcept;
+
+private:
+	/** Get the previous record in an undo log from the previous page.
+	@param[in,out]  block   undo log page
+	@param[in,out]  mtr     mini-transaction
+	@return undo log record, the page latched, NULL if none */
+	trx_undo_rec_t *get_prev_rec_from_prev_page(buf_block_t *&block,
+						    mtr_t *mtr) const noexcept;
+public:
 
 	/*-----------------------------*/
 	UT_LIST_NODE_T(trx_undo_t) undo_list;

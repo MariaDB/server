@@ -160,16 +160,11 @@ trx_undo_page_get_last_rec(const buf_block_t *block, uint32_t page_no,
 
 /** Get the previous record in an undo log from the previous page.
 @param[in,out]  block   undo log page
-@param[in]      rec     undo record offset in the page
-@param[in]      page_no undo log header page number
-@param[in]      offset  undo log header offset on page
-@param[in]      shared  latching mode: true=RW_S_LATCH, false=RW_X_LATCH
 @param[in,out]  mtr     mini-transaction
 @return undo log record, the page latched, NULL if none */
-static trx_undo_rec_t*
-trx_undo_get_prev_rec_from_prev_page(buf_block_t *&block, uint16_t rec,
-                                     uint32_t page_no, uint16_t offset,
-                                     bool shared, mtr_t *mtr)
+trx_undo_rec_t *
+trx_undo_t::get_prev_rec_from_prev_page(buf_block_t *&block,
+                                        mtr_t *mtr) const noexcept
 {
   uint32_t prev_page_no= mach_read_from_4(TRX_UNDO_PAGE_HDR +
                                           TRX_UNDO_PAGE_NODE +
@@ -180,13 +175,12 @@ trx_undo_get_prev_rec_from_prev_page(buf_block_t *&block, uint16_t rec,
     return nullptr;
 
   block= buf_page_get(page_id_t(block->page.id().space(), prev_page_no),
-                      0, shared ? RW_S_LATCH : RW_X_LATCH, mtr);
+                      0, RW_S_LATCH, mtr);
   if (UNIV_UNLIKELY(!block))
     return nullptr;
 
-  if (!block->page.touch())
-    buf_read_ahead_linear(block->page.id());
-  return trx_undo_page_get_last_rec(block, page_no, offset);
+  block->page.touch();
+  return trx_undo_page_get_last_rec(block, hdr_page_no, hdr_offset);
 }
 
 /** Get the previous undo log record.
@@ -211,25 +205,21 @@ trx_undo_page_get_prev_rec(const buf_block_t *block, trx_undo_rec_t *rec,
 /** Get the previous record in an undo log.
 @param[in,out]  block   undo log page
 @param[in]      rec     undo record offset in the page
-@param[in]      page_no undo log header page number
-@param[in]      offset  undo log header offset on page
-@param[in]      shared  latching mode: true=RW_S_LATCH, false=RW_X_LATCH
 @param[in,out]  mtr     mini-transaction
 @return undo log record, the page latched, NULL if none */
-trx_undo_rec_t*
-trx_undo_get_prev_rec(buf_block_t *&block, uint16_t rec, uint32_t page_no,
-                      uint16_t offset, bool shared, mtr_t *mtr)
+trx_undo_rec_t *
+trx_undo_t::get_prev_rec(buf_block_t *&block, uint16_t rec,
+                         mtr_t *mtr) const noexcept
 {
-  if (trx_undo_rec_t *prev= trx_undo_page_get_prev_rec(block,
-                                                       block->page.frame + rec,
-                                                       page_no, offset))
+  if (trx_undo_rec_t *prev= trx_undo_page_get_prev_rec(
+        block, block->page.frame + rec,
+        hdr_page_no, hdr_offset))
     return prev;
 
   /* We have to go to the previous undo log page to look for the
   previous record */
 
-  return trx_undo_get_prev_rec_from_prev_page(block, rec, page_no, offset,
-                                              shared, mtr);
+  return get_prev_rec_from_prev_page(block, mtr);
 }
 
 /** Get the next record in an undo log from the next page.
@@ -271,19 +261,18 @@ trx_undo_get_next_rec_from_next_page(const buf_block_t *&block,
 @return undo log record, the page latched
 @retval nullptr if none */
 static trx_undo_rec_t*
-trx_undo_get_first_rec(const fil_space_t &space, uint32_t page_no,
+trx_undo_get_first_rec(fil_space_t *space, uint32_t page_no,
                        uint16_t offset, rw_lock_type_t mode,
                        const buf_block_t *&block,
                        mtr_t *mtr, dberr_t *err)
 {
-  buf_block_t *b= buf_page_get_gen(page_id_t{space.id, page_no}, 0, mode,
+  buf_block_t *b= buf_page_get_gen(page_id_t{space->id, page_no}, 0, mode,
                                    nullptr, BUF_GET, mtr, err);
   block= b;
   if (!block)
     return nullptr;
 
-  if (!b->page.touch())
-    buf_read_ahead_linear(b->page.id());
+  b->page.touch();
 
   if (trx_undo_rec_t *rec= trx_undo_page_get_first_rec(b, page_no, offset))
     return rec;
@@ -911,7 +900,7 @@ loop:
 
 	dberr_t err;
 	const buf_block_t* undo_page;
-	rec = trx_undo_get_first_rec(*rseg->space, hdr_page_no, hdr_offset,
+	rec = trx_undo_get_first_rec(rseg->space, hdr_page_no, hdr_offset,
 				     RW_X_LATCH, undo_page, &mtr, &err);
 	if (rec == NULL) {
 		/* Already empty */

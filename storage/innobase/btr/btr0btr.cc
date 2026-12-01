@@ -652,26 +652,41 @@ dberr_t btr_page_free(dict_index_t* index, buf_block_t* block, mtr_t* mtr,
 /** Set the child page number in a node pointer record.
 @param[in,out]  block   non-leaf index page
 @param[in,out]  rec     node pointer record in the page
-@param[in]      offsets rec_get_offsets(rec)
+@param[in]      index   the index
 @param[in]      page_no child page number
 @param[in,out]  mtr     mini-transaction
 Sets the child node file address in a node pointer. */
 inline void btr_node_ptr_set_child_page_no(buf_block_t *block,
-                                           rec_t *rec, const rec_offs *offsets,
-                                           ulint page_no, mtr_t *mtr)
+                                           rec_t *rec,
+                                           const dict_index_t &index,
+                                           uint32_t page_no, mtr_t *mtr)
 {
-  ut_ad(rec_offs_validate(rec, NULL, offsets));
   ut_ad(!page_rec_is_leaf(rec));
-  ut_ad(!rec_offs_comp(offsets) || rec_get_node_ptr_flag(rec));
+  ut_ad(!index.table->not_redundant() || rec_get_node_ptr_flag(rec));
 
-  const ulint offs= rec_offs_data_size(offsets);
-  ut_ad(rec_offs_nth_size(offsets, rec_offs_n_fields(offsets) - 1) ==
-        REC_NODE_PTR_SIZE);
+  /* The child page number is the last field, after the key fields */
+  const size_t offs= index.get_child_offset
+    (rec, dict_index_get_n_unique_in_tree_nonleaf(&index));
+#ifdef UNIV_DEBUG
+  {
+    mem_heap_t *heap= nullptr;
+    rec_offs offsets_[REC_OFFS_NORMAL_SIZE];
+    rec_offs_init(offsets_);
+    const rec_offs *offsets= rec_get_offsets(rec, &index, offsets_, 0,
+                                             ULINT_UNDEFINED, &heap);
+    ut_ad(offs + REC_NODE_PTR_SIZE == rec_offs_data_size(offsets));
+    ut_ad(rec_offs_nth_size(offsets, rec_offs_n_fields(offsets) - 1) ==
+          REC_NODE_PTR_SIZE);
+    if (heap)
+      mem_heap_free(heap);
+  }
+#endif
 
   if (UNIV_LIKELY_NULL(block->page.zip.data))
-    page_zip_write_node_ptr(block, rec, offs, page_no, mtr);
+    page_zip_write_node_ptr(block, rec, offs + REC_NODE_PTR_SIZE, page_no,
+                            mtr);
   else
-    mtr->write<4>(*block, rec + offs - REC_NODE_PTR_SIZE, page_no);
+    mtr->write<4>(*block, rec + offs, page_no);
 }
 
 MY_ATTRIBUTE((nonnull(1,2,3,4),warn_unused_result))
@@ -744,109 +759,69 @@ btr_page_get_father_node_ptr_for_validate(
 	return(offsets);
 }
 
-MY_ATTRIBUTE((nonnull(2,3,4), warn_unused_result))
-/** Return the node pointer to a page.
-@param offsets   work area for the return value
-@param heap      memory heap
-@param cursor    in: child page; out: node pointer to it
+/** Seek to the parent page of a B-tree page.
+The cursor must point to a page whose first user record is used to
+locate the node pointer. The parent page is assumed to be latched in mtr.
 @param mtr       mini-transaction
-@return rec_get_offsets() of the node pointer record
-@retval nullptr  if the parent page had not been latched in mtr */
-static rec_offs *btr_page_get_parent(rec_offs *offsets, mem_heap_t *heap,
-                                     btr_cur_t *cursor, mtr_t *mtr)
+@return whether the cursor was successfully positioned on the node pointer */
+bool btr_cur_t::get_parent(mtr_t *mtr) noexcept
 {
-  const uint32_t page_no= cursor->block()->page.id().page_no();
-  const dict_index_t *index= cursor->index();
-  ut_ad(!index->is_spatial());
-  ut_ad(index->page != page_no);
+  const page_t *page= block()->page.frame;
+  const rec_t *first= page_is_comp(page)
+    ? page_rec_next_get<true>(page, page + PAGE_NEW_INFIMUM)
+    : page_rec_next_get<false>(page, page + PAGE_OLD_INFIMUM);
+  if (UNIV_UNLIKELY(!first))
+    return false;
+  page_cur.rec= const_cast<rec_t*>(first);
 
-  uint32_t p= index->page;
-  auto level= btr_page_get_level(cursor->block()->page.frame);
-  const dtuple_t *tuple=
-    dict_index_build_node_ptr(index, btr_cur_get_rec(cursor), 0, heap, level);
-  level++;
+  const uint32_t page_no= block()->page.id().page_no();
+  const dict_index_t *const idx= index();
+  ut_ad(!idx->is_spatial());
+  ut_ad(idx->page != page_no);
+  const uint16_t n_fields= dict_index_get_n_unique_in_tree(idx);
 
-  ulint i;
-  for (i= 0; i < mtr->get_savepoint(); i++)
-    if (buf_block_t *block= mtr->block_at_savepoint(i))
-      if (block->page.id().page_no() == p)
+  uint32_t p= idx->page;
+  const auto level= btr_page_get_level(page);
+  mem_heap_t *heap= mem_heap_create(256);
+  const dtuple_t *tuple= dict_index_build_node_ptr(idx, first, 0, heap, level);
+  const auto parent_level= level + 1;
+  bool found= false;
+
+  for (ulint i= 0; i < mtr->get_savepoint(); i++)
+    if (buf_block_t *b= mtr->block_at_savepoint(i))
+      if (b->page.id().page_no() == p)
       {
-        ut_ad(block->page.lock.have_u_or_x() ||
-              (!block->page.lock.have_s() && index->lock.have_x()));
+        ut_ad(b->page.lock.have_u_or_x() ||
+              (!b->page.lock.have_s() && idx->lock.have_x()));
         uint16_t up_match= 0, low_match= 0;
-        cursor->page_cur.block= block;
+        page_cur.block= b;
         if (page_cur_search_with_match(tuple, PAGE_CUR_LE, &up_match,
-                                       &low_match, &cursor->page_cur,
-                                       nullptr))
-          return nullptr;
-        offsets= rec_get_offsets(cursor->page_cur.rec, index, offsets, 0,
-                                 ULINT_UNDEFINED, &heap);
-        p= btr_node_ptr_get_child_page_no(cursor->page_cur.rec, offsets);
+                                       &low_match, &page_cur, nullptr))
+          break;
+        p= mach_read_from_4(page_cur.rec +
+                            idx->get_child_offset(page_cur.rec, n_fields));
         if (p != page_no)
         {
-          if (btr_page_get_level(block->page.frame) == level)
-            return nullptr;
+          if (btr_page_get_level(b->page.frame) == parent_level)
+            break;
           i= 0; // MDEV-29835 FIXME: require all pages to be latched in order!
           continue;
         }
-        ut_ad(block->page.lock.have_u_or_x());
-        if (block->page.lock.have_u_not_x())
+        ut_ad(b->page.lock.have_u_or_x());
+        if (b->page.lock.have_u_not_x())
         {
           /* btr_cur_t::search_leaf(BTR_MODIFY_TREE) only U-latches the
           root page initially. */
-          ut_ad(block->page.id().page_no() == index->page);
-          block->page.lock.u_x_upgrade();
-          mtr->page_lock_upgrade(*block);
+          ut_ad(b->page.id().page_no() == idx->page);
+          b->page.lock.u_x_upgrade();
+          mtr->page_lock_upgrade(*b);
         }
-        return offsets;
+        found= true;
+        break;
       }
 
-  return nullptr;
-}
-
-/************************************************************//**
-Returns the upper level node pointer to a page. It is assumed that mtr holds
-an x-latch on the tree.
-@return rec_get_offsets() of the node pointer record
-@retval nullptr on corruption */
-static
-rec_offs*
-btr_page_get_father_block(
-/*======================*/
-	rec_offs*	offsets,/*!< in: work area for the return value */
-	mem_heap_t*	heap,	/*!< in: memory heap to use */
-	mtr_t*		mtr,	/*!< in: mtr */
-	btr_cur_t*	cursor)	/*!< out: cursor on node pointer record,
-				its page x-latched */
-  noexcept
-{
-  const page_t *page= btr_cur_get_page(cursor);
-  const rec_t *rec= page_is_comp(page)
-    ? page_rec_next_get<true>(page, page + PAGE_NEW_INFIMUM)
-    : page_rec_next_get<false>(page, page + PAGE_OLD_INFIMUM);
-  if (UNIV_UNLIKELY(!rec))
-    return nullptr;
-  cursor->page_cur.rec= const_cast<rec_t*>(rec);
-  return btr_page_get_parent(offsets, heap, cursor, mtr);
-}
-
-/** Seek to the parent page of a B-tree page.
-@param mtr      mini-transaction
-@param cursor   cursor pointing to the x-latched parent page
-@return whether the cursor was successfully positioned */
-bool btr_page_get_father(mtr_t *mtr, btr_cur_t *cursor) noexcept
-{
-  page_t *page= btr_cur_get_page(cursor);
-  const rec_t *rec= page_is_comp(page)
-    ? page_rec_next_get<true>(page, page + PAGE_NEW_INFIMUM)
-    : page_rec_next_get<false>(page, page + PAGE_OLD_INFIMUM);
-  if (UNIV_UNLIKELY(!rec))
-    return false;
-  cursor->page_cur.rec= const_cast<rec_t*>(rec);
-  mem_heap_t *heap= mem_heap_create(100);
-  const bool got= btr_page_get_parent(nullptr, heap, cursor, mtr);
   mem_heap_free(heap);
-  return got;
+  return found;
 }
 
 #ifdef UNIV_DEBUG
@@ -2455,7 +2430,6 @@ btr_attach_half_pages(
 	if (direction == FSP_DOWN) {
 
 		btr_cur_t	cursor;
-		rec_offs*	offsets;
 
 		lower_block = new_block;
 		upper_block = block;
@@ -2464,10 +2438,7 @@ btr_attach_half_pages(
 		cursor.page_cur.index = index;
 
 		/* Look up the index for the node pointer to page */
-		offsets = btr_page_get_father_block(nullptr, heap, mtr,
-						    &cursor);
-
-		if (UNIV_UNLIKELY(!offsets)) {
+		if (UNIV_UNLIKELY(!cursor.get_parent(mtr))) {
 			mem_heap_free(heap);
 			return DB_CORRUPTION;
 		}
@@ -2478,7 +2449,7 @@ btr_attach_half_pages(
 		btr_node_ptr_set_child_page_no(
 			btr_cur_get_block(&cursor),
 			btr_cur_get_rec(&cursor),
-			offsets, lower_block->page.id().page_no(), mtr);
+			*index, lower_block->page.id().page_no(), mtr);
 		mem_heap_empty(heap);
 	} else {
 		lower_block = block;
@@ -2676,7 +2647,7 @@ btr_insert_into_right_sibling(
 	next_page_cursor.block = next_block;
 	next_father_cursor.page_cur = next_page_cursor;
 
-	if (!btr_page_get_father(mtr, &next_father_cursor)) {
+	if (!next_father_cursor.get_parent(mtr)) {
 		return nullptr;
 	}
 
@@ -3328,6 +3299,7 @@ btr_lift_page_up(
 			* (REC_OFFS_HEADER_SIZE + 1 + 1
 			   + unsigned(index->n_fields)));
 		buf_block_t*	b;
+		bool		got_parent;
 		cursor.page_cur.index = index;
 		cursor.page_cur.block = block;
 
@@ -3335,12 +3307,12 @@ btr_lift_page_up(
 			offsets = rtr_page_get_father_block(
 				nullptr, heap, nullptr, &cursor,
 				thr, mtr);
+			got_parent = offsets != nullptr;
 		} else {
-			offsets = btr_page_get_father_block(offsets, heap,
-							    mtr, &cursor);
+			got_parent = cursor.get_parent(mtr);
 		}
 
-		if (UNIV_UNLIKELY(!offsets)) {
+		if (UNIV_UNLIKELY(!got_parent)) {
 parent_corrupted:
 			mem_heap_free(heap);
 			*err = DB_CORRUPTION;
@@ -3365,14 +3337,12 @@ parent_corrupted:
 				offsets = rtr_page_get_father_block(
 					nullptr, heap, nullptr, &cursor, thr,
 					mtr);
+				got_parent = offsets != nullptr;
 			} else {
-				offsets = btr_page_get_father_block(offsets,
-								    heap,
-								    mtr,
-								    &cursor);
+				got_parent = cursor.get_parent(mtr);
 			}
 
-			if (UNIV_UNLIKELY(!offsets)) {
+			if (UNIV_UNLIKELY(!got_parent)) {
 				goto parent_corrupted;
 			}
 
@@ -3535,6 +3505,7 @@ btr_compress(
 	page_t*		page;
 	btr_cur_t	father_cursor;
 	mem_heap_t*	heap;
+	bool		got_parent = false;
 	rec_offs*	offsets;
 	ulint		nth_rec = 0; /* remove bogus warning */
 	bool		mbr_changed = false;
@@ -3575,6 +3546,7 @@ btr_compress(
 		rec_t*  my_rec = father_cursor.page_cur.rec;
 
 		ulint page_no = btr_node_ptr_get_child_page_no(my_rec, offsets);
+		got_parent = offsets != nullptr;
 
 		if (page_no != block->page.id().page_no()) {
 			ib::info() << "father positioned on page "
@@ -3584,11 +3556,10 @@ btr_compress(
 		}
 	} else {
 get_offsets:
-		offsets = btr_page_get_father_block(
-			NULL, heap, mtr, &father_cursor);
+		got_parent = father_cursor.get_parent(mtr);
 	}
 
-	if (UNIV_UNLIKELY(!offsets)) {
+	if (UNIV_UNLIKELY(!got_parent)) {
 		goto corrupted;
 	}
 
@@ -3794,7 +3765,7 @@ cannot_merge:
 			necessary in recursive page merge. */
 			cursor2.rtr_info = cursor->rtr_info;
 			cursor2.tree_height = cursor->tree_height;
-		} else if (!btr_page_get_father(mtr, &cursor2)) {
+		} else if (!cursor2.get_parent(mtr)) {
 			goto cannot_merge;
 		}
 
@@ -3845,8 +3816,12 @@ cannot_merge:
 			goto err_exit;
 		}
 
-		ut_ad(btr_node_ptr_get_child_page_no(
-			      btr_cur_get_rec(&father_cursor), offsets)
+		ut_ad(index->is_spatial() || mach_read_from_4(
+			      btr_cur_get_rec(&father_cursor)
+			      + index->get_child_offset(
+				      btr_cur_get_rec(&father_cursor),
+				      dict_index_get_n_unique_in_tree(
+					      index)))
 		      == block->page.id().page_no());
 
 		/* Replace the address of the old child node (= page) with the
@@ -3854,7 +3829,7 @@ cannot_merge:
 		btr_node_ptr_set_child_page_no(
 			btr_cur_get_block(&father_cursor),
 			btr_cur_get_rec(&father_cursor),
-			offsets, right_page_no, mtr);
+			*index, right_page_no, mtr);
 
 #ifdef UNIV_DEBUG
 		if (!page_is_leaf(page) && left_page_no == FIL_NULL) {
@@ -3999,7 +3974,7 @@ btr_discard_only_page_on_level(
 				return;
 			}
 		} else {
-			if (!btr_page_get_father(mtr, &cursor)) {
+			if (!cursor.get_parent(mtr)) {
 				return;
 			}
 		}
@@ -4099,7 +4074,7 @@ btr_discard_page(
 	if (index->is_spatial()
 	    ? !rtr_page_get_father(mtr, cursor, &parent_cursor,
 				   cursor->rtr_info->thr)
-	    : !btr_page_get_father(mtr, &parent_cursor)) {
+	    : !parent_cursor.get_parent(mtr)) {
 		return DB_CORRUPTION;
 	}
 
@@ -4405,7 +4380,10 @@ btr_check_node_ptr(
 		offsets = rtr_page_get_father_block(NULL, heap,
 						    NULL, &cursor, thr, mtr);
 	} else {
-		offsets = btr_page_get_father_block(NULL, heap, mtr, &cursor);
+		offsets = cursor.get_parent(mtr)
+			? rec_get_offsets(btr_cur_get_rec(&cursor), index,
+					  nullptr, 0, ULINT_UNDEFINED, &heap)
+			: nullptr;
 	}
 
 	ut_ad(offsets);
