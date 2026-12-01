@@ -11281,10 +11281,13 @@ bool Item_trigger_row::populate_with_trigger_fields(THD *thd)
     field= field_iterator.field();
     /*
       Take every column, like ROW TYPE OF <table> does, so that NEW/OLD and
-      such a variable have the same number of columns. Only the internal
-      columns (e.g. the hash of a long unique) can't be named.
+      such a variable have the same number of columns. Only the columns that
+      can't be named are skipped: the internal ones (e.g. the hash of a long
+      unique) and the system versioning ones (row_start/row_end), which can't
+      be assigned.
     */
-    if (field->invisible == INVISIBLE_FULL)
+    if (field->invisible == INVISIBLE_FULL ||
+        field->invisible == INVISIBLE_SYSTEM)
       continue;
 
     Item_trigger_field *val= new (thd->mem_root)
