@@ -6961,6 +6961,39 @@ String *Item::check_well_formed_result(String *str, bool send_error)
 
 
 /**
+  Verifies that the input string value is well-formed according to
+  Item's character set.
+
+  Returns the length of the well-formed prefix in characters and
+  sets byte_length to the length of the well-formed prefix in bytes.
+
+  Optionally warns if the string is not well-formed
+
+  @param[in]  s            argument value, in collation.collation
+  @param[out] byte_length  byte length of the well-formed prefix
+  @param[in]  warn         whether to warn about ill-formed bytes
+*/
+size_t Item::well_formed_char_length(const String *s, size_t *byte_length,
+                                     bool warn) const
+{
+  CHARSET_INFO *cs= collation.collation;
+  Well_formed_prefix prefix(cs, s->ptr(), s->length());
+  *byte_length= prefix.length();
+  const char *pos= prefix.well_formed_error_pos();
+  if (pos && warn)
+  {
+    THD *thd= current_thd;
+    ErrConvString err(pos, (size_t) (s->end() - pos), &my_charset_bin);
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                        ER_INVALID_CHARACTER_STRING,
+                        ER_THD(thd, ER_INVALID_CHARACTER_STRING),
+                        cs->cs_name.str, err.ptr());
+  }
+  return prefix.char_length();
+}
+
+
+/**
   Copy a string with optional character set conversion.
 */
 bool

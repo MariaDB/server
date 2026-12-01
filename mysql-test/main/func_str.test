@@ -2665,4 +2665,40 @@ select hex(max(c)) as h, max(c) as m from t1
   having insert(m, 1, 0, cast('x' as binary)) <> '' and char_length(m) = 1;
 drop table t1;
 
+--echo #
+--echo # MDEV-42464 ASAN stack-buffer-overflow in Item_func_rpad::val_str with a user variable relabelled by an unexecuted assignment
+--echo #
+
+# 'a', lone high surrogate, 'BB...'
+SET @p= CONCAT(_latin1 0x0061D800, REPEAT(_latin1 'B', 200));
+DO IF(0, @p:=_utf16'x', 0);
+SELECT HEX(RPAD('a', 10, @p)), HEX(LPAD('a', 10, @p));
+SELECT HEX(RPAD(@p, 4, 'c')), HEX(LPAD(@p, 4, 'c'));
+SELECT HEX(RPAD(@p, 2, 'c')), HEX(LPAD(@p, 2, 'c'));
+
+# no well-formed prefix at all
+SET @p= _latin1 0xD800;
+DO IF(0, @p:=_utf16'x', 0);
+SELECT RPAD('a', 10, @p), LPAD('a', 10, @p);
+
+# 'a' and an incomplete character
+SET @p= _latin1 0x0000006100;
+DO IF(0, @p:=_utf32'x', 0);
+SELECT LENGTH(RPAD('a', 1000, @p)), LENGTH(LPAD('a', 1000, @p));
+SELECT HEX(RPAD(@p, 3, 'c')), HEX(LPAD(@p, 3, 'c'));
+
+# a constant argument is reported once, a non-constant one for every row
+SET @p= CONCAT(_latin1 0x0061D800, REPEAT(_latin1 'B', 200));
+DO IF(0, @p:=_utf16'x', 0);
+SELECT HEX(RPAD(@p, seq, 'c')), HEX(LPAD('a', seq, @p)) FROM seq_1_to_3;
+SELECT HEX(RPAD('a', 3, IF(seq, @p, 'c'))) FROM seq_1_to_3;
+
+# arguments are not converted to the character set of the result in CREATE VIEW and PREPARE
+CREATE VIEW v1 AS SELECT HEX(RPAD(CONVERT('a' USING utf16), 3, 'c')), HEX(LPAD('a', 3, CONVERT('c' USING utf16)));
+SELECT * FROM v1;
+DROP VIEW v1;
+PREPARE s FROM "SELECT HEX(RPAD(CONVERT('a' USING utf16), 3, 'c')), HEX(LPAD('a', 3, CONVERT('c' USING utf16)))";
+EXECUTE s;
+DEALLOCATE PREPARE s;
+
 --echo # End of 10.11 tests
