@@ -1,7 +1,7 @@
 #ifndef ITEM_CMPFUNC_INCLUDED
 #define ITEM_CMPFUNC_INCLUDED
 /* Copyright (c) 2000, 2015, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2022, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -114,6 +114,17 @@ public:
                         a1, a2, set_null_arg);
   }
 
+  /*
+    Prepare a copy of an Arg_comparator for use in a cloned item:
+    the clone must not share buffers with the original.
+  */
+  void reset_for_clone()
+  {
+    comparators= 0;
+    value1.release();
+    value2.release();
+  }
+
   inline int compare() { return (this->*func)(); }
 
   int compare_string();		 // compare args[0] & args[1]
@@ -165,7 +176,6 @@ public:
     comparators= 0;
   }
   friend class Item_func;
-  friend class Item_bool_rowready_func2;
 };
 
 
@@ -639,9 +649,7 @@ public:
     Item_bool_rowready_func2 *clone=
       (Item_bool_rowready_func2 *) Item_func::deep_copy(thd);
     if (clone)
-    {
-      clone->cmp.comparators= 0;
-    }
+      clone->cmp.reset_for_clone();
     return clone;
   }
 };

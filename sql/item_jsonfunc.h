@@ -1,7 +1,7 @@
 #ifndef ITEM_JSONFUNC_INCLUDED
 #define ITEM_JSONFUNC_INCLUDED
 
-/* Copyright (c) 2016, 2021, MariaDB
+/* Copyright (c) 2016, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -339,6 +339,15 @@ public:
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_json_extract>(thd, this); }
+  Item *deep_copy(THD *thd) const override
+  {
+    Item_func_json_extract *clone=
+      (Item_func_json_extract *) Item_func::deep_copy(thd);
+    // don't share the String buffer with the original item
+    if (clone)
+      clone->tmp_js.release();
+    return clone;
+  }
 };
 
 

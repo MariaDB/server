@@ -338,20 +338,13 @@ public:
     extra_alloc= 0;
     alloced= thread_specific= 0;
   }
-  /* A buffer owned by str is copied: str may reallocate or free it */
   explicit Binary_string(const Binary_string &str)
   {
-    init_private_data();
-    if (!str.alloced)
-    {
-      Ptr= str.Ptr;
-      str_length= str.str_length;
-      Alloced_length= str.Alloced_length;
-    }
-    else if (!str.str_length)
-      set("", 0);
-    else if (!copy(str) && !str.Alloced_length)
-      mark_as_const();
+    Ptr= str.Ptr;
+    str_length= str.str_length;
+    Alloced_length= str.Alloced_length;
+    extra_alloc= 0;
+    alloced= thread_specific= 0;
   }
 
   ~Binary_string()
