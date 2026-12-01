@@ -10778,6 +10778,18 @@ bool Item_default_value::tie_field(THD *thd)
   thd->column_usage= save_column_usage;
 
   real_arg= arg->real_item();
+  if (real_arg->type() == TRIGGER_ROW_ITEM)
+  {
+    /*
+      NEW/OLD is the whole row of the trigger, not a column (unless a column
+      of that name was found, then arg is that column), the same as for a
+      local SP variable (see the DEFAULT '(' simple_ident ')' rule).
+    */
+    StringBuffer<NAME_LEN> row_name;
+    real_arg->print(&row_name, QT_ORDINARY);
+    my_error(ER_WRONG_COLUMN_NAME, MYF(0), row_name.c_ptr_safe());
+    goto error;
+  }
   if (real_arg->type() != FIELD_ITEM)
   {
     my_error(ER_NO_DEFAULT_FOR_FIELD, MYF(0), arg->name.str);
