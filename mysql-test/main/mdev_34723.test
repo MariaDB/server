@@ -1465,3 +1465,18 @@ CREATE OR REPLACE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW SET @c = (NEW = (10
 UPDATE t SET a = 10;
 SELECT @c;
 DROP TABLE t;
+
+--echo #
+--echo # MDEV-42652: ASAN stack-use-after-return in
+--echo # Item_change_list::rollback_item_tree_changes on trigger
+--echo # reading view column named NEW
+--echo #
+CREATE TABLE t (a INT);
+CREATE TABLE t2 (x INT);
+INSERT INTO t2 VALUES (4);
+CREATE VIEW v AS SELECT x AS new FROM t2;
+CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET @x = (SELECT new FROM v);
+INSERT INTO t VALUES (1);
+SELECT @x;
+DROP VIEW v;
+DROP TABLE t, t2;

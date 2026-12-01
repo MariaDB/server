@@ -11207,13 +11207,19 @@ bool Item_trigger_row::fix_fields(THD *thd, Item **it)
   */
   if (it && cxt && cxt->first_name_resolution_table)
   {
-    Item *col= new (thd->mem_root) Item_field(thd, cxt, m_name);
-    if (!col)
+    /*
+      fix_fields() can replace the item (e.g. for a column of a view) and
+      remember the address of the pointer in the list of item tree changes
+      to roll them back at the end of the statement, so the pointer must
+      outlive this function, it can't be a local variable.
+    */
+    Item **col= thd->alloc<Item*>(1);
+    if (!col || !(*col= new (thd->mem_root) Item_field(thd, cxt, m_name)))
       return true;
-    if (!col->fix_fields(thd, &col))
+    if (!(*col)->fix_fields(thd, col))
     {
       m_resolved_as_column= true;
-      thd->change_item_tree(it, col);
+      thd->change_item_tree(it, *col);
       return false;
     }
     /*

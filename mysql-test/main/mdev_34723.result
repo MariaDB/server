@@ -1280,3 +1280,19 @@ SELECT @c;
 @c
 0
 DROP TABLE t;
+#
+# MDEV-42652: ASAN stack-use-after-return in
+# Item_change_list::rollback_item_tree_changes on trigger
+# reading view column named NEW
+#
+CREATE TABLE t (a INT);
+CREATE TABLE t2 (x INT);
+INSERT INTO t2 VALUES (4);
+CREATE VIEW v AS SELECT x AS new FROM t2;
+CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW SET @x = (SELECT new FROM v);
+INSERT INTO t VALUES (1);
+SELECT @x;
+@x
+4
+DROP VIEW v;
+DROP TABLE t, t2;
