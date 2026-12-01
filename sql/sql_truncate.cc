@@ -614,6 +614,32 @@ bool Sql_cmd_truncate_table::execute(THD *thd)
   TABLE_LIST *table= thd->lex->first_select_lex()->table_list.first;
   DBUG_ENTER("Sql_cmd_truncate_table::execute");
 
+  /*
+    A pre-opened GTT instance is truncated like a local temporary
+    table and needs no privileges, see check_grant().
+  */
+  if (!is_temporary_table(table) &&
+      ha_table_exists(thd, &table->db, &table->table_name) ==
+      TABLE_TYPE_GLOBAL_TEMPORARY)
+  {
+    /*
+      A GTT definition. TRUNCATE needs the DELETE or the DROP
+      privilege, so that a user can truncate a GTT without being able
+      to drop the definition. DROP is accepted, as it is enough for
+      TRUNCATE of other tables.
+      There is no instance in this connection, so there is no data to
+      truncate. Do nothing and do not lock the GTT definition, also
+      under LOCK TABLES, where the definition is never locked.
+      An ON COMMIT DELETE ROWS instance is dropped by the implicit
+      commit of TRUNCATE, so this is also the case for it.
+    */
+    if (check_single_table_access(thd, DELETE_ACL, table, true) &&
+        check_single_table_access(thd, DROP_ACL, table, false))
+      DBUG_RETURN(res);
+    my_ok(thd);
+    DBUG_RETURN(FALSE);
+  }
+
   if (check_one_table_access(thd, DROP_ACL, table))
     DBUG_RETURN(res);
 

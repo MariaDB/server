@@ -919,3 +919,178 @@ drop function f1;
 drop temporary table t1;
 drop table t1;
 # End of 13.3 tests
+#
+# TRUNCATE of a GTT without an instance does nothing
+#
+create global temporary table d (a int) engine=innodb on commit delete rows;
+create global temporary table p (a int) on commit preserve rows;
+create global temporary table m (a int);
+create table b (x int);
+create view v as select * from b;
+# Without LOCK TABLES
+truncate d;
+truncate p;
+truncate m;
+insert p values (1);
+truncate p;
+select * from p;
+a
+truncate p;
+# Not listed in LOCK TABLES
+lock tables b read;
+truncate d;
+truncate p;
+truncate m;
+insert d values (1);
+truncate d;
+select * from d;
+a
+insert p values (1);
+truncate p;
+truncate p;
+select * from p;
+a
+insert m values (1);
+truncate m;
+select * from m;
+a
+unlock tables;
+# Listed in LOCK TABLES
+lock tables d write, p write, m read;
+truncate d;
+truncate p;
+truncate m;
+insert d values (1);
+truncate d;
+select * from d;
+a
+insert p values (1);
+truncate p;
+truncate p;
+select * from p;
+a
+unlock tables;
+# Listed with an alias
+lock tables d as d1 write, p as p1 read;
+truncate d;
+truncate p;
+unlock tables;
+# In a transaction and with autocommit=0
+begin;
+insert d values (1);
+insert p values (1);
+truncate d;
+select * from d;
+a
+select * from p;
+a
+1
+commit;
+set autocommit=0;
+insert d values (2);
+truncate d;
+select * from d;
+a
+truncate p;
+select * from p;
+a
+set autocommit=1;
+# The instance of another connection keeps its data
+connect  con1,localhost,root,,;
+insert p values (2);
+connection default;
+truncate p;
+connection con1;
+select * from p;
+a
+2
+disconnect con1;
+connection default;
+# Errors are unchanged for other objects
+truncate no_such_table;
+ERROR 42S02: Table 'test.no_such_table' doesn't exist
+truncate v;
+ERROR 42S02: Table 'test.v' doesn't exist
+lock tables b read;
+truncate no_such_table;
+ERROR HY000: Table 'no_such_table' was not locked with LOCK TABLES
+unlock tables;
+drop view v;
+drop table d, p, m, b;
+#
+# TRUNCATE of a GTT needs the DELETE or the DROP privilege
+#
+create global temporary table p (a int) on commit preserve rows;
+create global temporary table d (a int) on commit delete rows;
+create table b (a int);
+create user u@localhost;
+grant select, insert on test.p to u@localhost;
+grant select, insert on test.d to u@localhost;
+grant select, insert, delete on test.b to u@localhost;
+grant lock tables on test.* to u@localhost;
+connect  con1,localhost,u,,test;
+# No instance and no DELETE privilege
+truncate p;
+ERROR 42000: DROP command denied to user 'u'@'localhost' for table `test`.`p`
+truncate d;
+ERROR 42000: DROP command denied to user 'u'@'localhost' for table `test`.`d`
+# An instance needs no privileges, like a local temporary table
+insert p values (1);
+truncate p;
+select * from p;
+a
+# The commit of TRUNCATE drops an ON COMMIT DELETE ROWS instance
+insert d values (1);
+truncate d;
+ERROR 42000: DROP command denied to user 'u'@'localhost' for table `test`.`d`
+# A base table still needs DROP
+truncate b;
+ERROR 42000: DROP command denied to user 'u'@'localhost' for table `test`.`b`
+connection default;
+grant delete on test.p to u@localhost;
+grant delete on test.d to u@localhost;
+connection con1;
+truncate p;
+truncate d;
+insert d values (1);
+truncate d;
+select * from d;
+a
+lock tables b read;
+truncate p;
+truncate d;
+unlock tables;
+# DELETE does not allow dropping the GTT definition
+drop table p;
+ERROR 42000: DROP command denied to user 'u'@'localhost' for table `test`.`p`
+drop table d;
+ERROR 42000: DROP command denied to user 'u'@'localhost' for table `test`.`d`
+disconnect con1;
+connection default;
+# DELETE on the database level
+revoke delete on test.p from u@localhost;
+revoke delete on test.d from u@localhost;
+grant delete on test.* to u@localhost;
+connect  con1,localhost,u,,test;
+truncate p;
+truncate d;
+truncate b;
+ERROR 42000: DROP command denied to user 'u'@'localhost' for table `test`.`b`
+drop table p;
+ERROR 42000: DROP command denied to user 'u'@'localhost' for table `test`.`p`
+disconnect con1;
+connection default;
+# DROP without DELETE is also enough
+revoke delete on test.* from u@localhost;
+grant drop on test.p to u@localhost;
+connect  con1,localhost,u,,test;
+truncate p;
+insert p values (1);
+truncate p;
+# The error for no privilege names DROP, as for other tables
+truncate d;
+ERROR 42000: DROP command denied to user 'u'@'localhost' for table `test`.`d`
+disconnect con1;
+connection default;
+drop user u@localhost;
+drop table p, d, b;
