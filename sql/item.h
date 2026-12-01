@@ -8043,6 +8043,8 @@ public:
   void check_new_old_qualifiers_comform_with_trg_event(THD *thd);
   bool fix_fields(THD *, Item **) override;
   bool populate_with_trigger_fields(THD *thd);
+  Item *this_item() override { return this; }
+  const Item *this_item() const override { return this; }
   Item** this_item_addr(THD *thd, Item **it) override { return it; }
   Item** addr(uint i) override;
   const Type_handler *type_handler() const override
