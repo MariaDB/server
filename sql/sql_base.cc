@@ -8387,21 +8387,29 @@ bool setup_fields(THD *thd, Ref_ptr_array ref_pointer_array,
 
 int setup_returning_fields(THD* thd, TABLE_LIST* table_list)
 {
-  GRANT_INFO *saved_grant;
+  GRANT_INFO *grant;
+  privilege_t saved_want_privilege;
   int res= 0;
 
   if (!thd->lex->has_returning())
     return 0;
 
-  saved_grant= &table_list->table->grant;
-  table_list->table->grant.want_privilege|= SELECT_ACL;
+  /*
+    RETURNING only reads columns, so they need SELECT privilege and not
+    the INSERT/UPDATE privilege of the statement itself. The original
+    want_privilege must be restored afterwards, as the checks that follow
+    (e.g. check_insert_fields()) depend on it.
+  */
+  grant= &table_list->table->grant;
+  saved_want_privilege= grant->want_privilege;
+  grant->want_privilege= SELECT_ACL;
 
   res= setup_wild(thd, table_list, thd->lex->returning()->item_list, NULL,
                      thd->lex->returning(), true)
        || setup_fields(thd, Ref_ptr_array(), thd->lex->returning()->item_list,
                        MARK_COLUMNS_READ, NULL, NULL, 0, THD_WHERE::RETURNING);
 
-  table_list->table->grant= *saved_grant;
+  grant->want_privilege= saved_want_privilege;
 
   return res;
 }
