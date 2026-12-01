@@ -825,3 +825,184 @@ drop table t1;
 # Cleanup
 #
 --source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # TRUNCATE of a GTT without an instance does nothing
+--echo #
+
+--source include/count_sessions.inc
+create global temporary table d (a int) engine=innodb on commit delete rows;
+create global temporary table p (a int) on commit preserve rows;
+create global temporary table m (a int);
+create table b (x int);
+create view v as select * from b;
+
+--echo # Without LOCK TABLES
+truncate d;
+truncate p;
+truncate m;
+insert p values (1);
+truncate p;
+select * from p;
+truncate p;
+
+--echo # Not listed in LOCK TABLES
+lock tables b read;
+truncate d;
+truncate p;
+truncate m;
+insert d values (1);
+truncate d;
+select * from d;
+insert p values (1);
+truncate p;
+truncate p;
+select * from p;
+insert m values (1);
+truncate m;
+select * from m;
+unlock tables;
+
+--echo # Listed in LOCK TABLES
+lock tables d write, p write, m read;
+truncate d;
+truncate p;
+truncate m;
+insert d values (1);
+truncate d;
+select * from d;
+insert p values (1);
+truncate p;
+truncate p;
+select * from p;
+unlock tables;
+
+--echo # Listed with an alias
+lock tables d as d1 write, p as p1 read;
+truncate d;
+truncate p;
+unlock tables;
+
+--echo # In a transaction and with autocommit=0
+begin;
+insert d values (1);
+insert p values (1);
+truncate d;
+select * from d;
+select * from p;
+commit;
+set autocommit=0;
+insert d values (2);
+truncate d;
+select * from d;
+truncate p;
+select * from p;
+set autocommit=1;
+
+--echo # The instance of another connection keeps its data
+connect (con1,localhost,root,,);
+insert p values (2);
+connection default;
+truncate p;
+connection con1;
+select * from p;
+disconnect con1;
+connection default;
+
+--echo # Errors are unchanged for other objects
+--error ER_NO_SUCH_TABLE
+truncate no_such_table;
+--error ER_NO_SUCH_TABLE
+truncate v;
+lock tables b read;
+--error ER_TABLE_NOT_LOCKED
+truncate no_such_table;
+unlock tables;
+
+drop view v;
+drop table d, p, m, b;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # TRUNCATE of a GTT needs the DELETE or the DROP privilege
+--echo #
+
+--source include/count_sessions.inc
+create global temporary table p (a int) on commit preserve rows;
+create global temporary table d (a int) on commit delete rows;
+create table b (a int);
+create user u@localhost;
+grant select, insert on test.p to u@localhost;
+grant select, insert on test.d to u@localhost;
+grant select, insert, delete on test.b to u@localhost;
+grant lock tables on test.* to u@localhost;
+
+connect (con1,localhost,u,,test);
+--echo # No instance and no DELETE privilege
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate p;
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate d;
+--echo # An instance needs no privileges, like a local temporary table
+insert p values (1);
+truncate p;
+select * from p;
+--echo # The commit of TRUNCATE drops an ON COMMIT DELETE ROWS instance
+insert d values (1);
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate d;
+--echo # A base table still needs DROP
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate b;
+
+connection default;
+grant delete on test.p to u@localhost;
+grant delete on test.d to u@localhost;
+connection con1;
+truncate p;
+truncate d;
+insert d values (1);
+truncate d;
+select * from d;
+lock tables b read;
+truncate p;
+truncate d;
+unlock tables;
+--echo # DELETE does not allow dropping the GTT definition
+--error ER_TABLEACCESS_DENIED_ERROR
+drop table p;
+--error ER_TABLEACCESS_DENIED_ERROR
+drop table d;
+disconnect con1;
+
+connection default;
+--echo # DELETE on the database level
+revoke delete on test.p from u@localhost;
+revoke delete on test.d from u@localhost;
+grant delete on test.* to u@localhost;
+connect (con1,localhost,u,,test);
+truncate p;
+truncate d;
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate b;
+--error ER_TABLEACCESS_DENIED_ERROR
+drop table p;
+disconnect con1;
+
+connection default;
+--echo # DROP without DELETE is also enough
+revoke delete on test.* from u@localhost;
+grant drop on test.p to u@localhost;
+connect (con1,localhost,u,,test);
+truncate p;
+insert p values (1);
+truncate p;
+--echo # The error for no privilege names DROP, as for other tables
+--error ER_TABLEACCESS_DENIED_ERROR
+truncate d;
+disconnect con1;
+
+connection default;
+drop user u@localhost;
+drop table p, d, b;
+--source include/wait_until_count_sessions.inc

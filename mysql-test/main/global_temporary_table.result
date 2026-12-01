@@ -1217,8 +1217,8 @@ lock tables t write;
 select * from t;
 c
 set max_session_mem_used=8192;
+# The commit of TRUNCATE dropped the instance: nothing to do
 truncate t;
-ERROR HY000: Table 't' was not locked with LOCK TABLES
 set max_session_mem_used= @save_max_session_mem_used;
 unlock tables;
 select * from t;

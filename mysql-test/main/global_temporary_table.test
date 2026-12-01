@@ -1096,7 +1096,7 @@ create global temporary table t (c int) engine=aria;
 lock tables t write;
 select * from t;
 set max_session_mem_used=8192;
---error ER_TABLE_NOT_LOCKED
+--echo # The commit of TRUNCATE dropped the instance: nothing to do
 truncate t;
 set max_session_mem_used= @save_max_session_mem_used;
 unlock tables;
