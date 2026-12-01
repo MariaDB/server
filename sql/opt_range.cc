@@ -8713,7 +8713,11 @@ SEL_TREE *Item_func_in::get_func_row_mm_tree(RANGE_OPT_PARAM *param,
       First check whether the disjunct constructed for *arg
       is really needed
     */  
-    Item_row *arg_tuple= (Item_row *) (*arg);
+    /*
+      Not necessarily an Item_row: can also be e.g. Item_trigger_row (NEW/OLD).
+      Only the virtual Item::element_index()/addr() are used on it.
+    */
+    Item *arg_tuple= *arg;
     if (col_comparators)
     {
       MEM_ROOT *tmp_root= param->mem_root;

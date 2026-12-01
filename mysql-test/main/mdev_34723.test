@@ -1379,3 +1379,22 @@ SELECT * FROM log;
 DROP TRIGGER tr;
 DROP FUNCTION f;
 DROP TABLE t1, t2, log;
+
+
+--echo #
+--echo # MDEV-42711: UBSAN: downcast of Item_trigger_row to Item_row in
+--echo # Item_func_in::get_func_row_mm_tree on (x,y) IN (NEW, ...) in trigger
+--echo #
+
+--source include/have_innodb.inc
+
+CREATE TABLE t1 (a INT, b VARCHAR(10));
+CREATE TABLE t2 (x INT, y VARCHAR(10), KEY(y)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,'a');
+INSERT INTO t2 VALUES (1,'a'),(2,'b'),(1,'a');
+CREATE TRIGGER tr BEFORE UPDATE ON t1 FOR EACH ROW SET @v = (SELECT 1 FROM t2 WHERE (x,y) IN (NEW,(1,2)));
+--error ER_SUBQUERY_NO_1_ROW
+UPDATE t1 SET a = a;
+
+DROP TABLE t1;
+DROP TABLE t2;
