@@ -71,6 +71,7 @@
 #include "semisync_slave.h"
 #include <utility>     // pair
 #endif
+#include <algorithm>
 
 /* max size of the log message */
 #define MAX_LOG_BUFFER_SIZE 1024
@@ -586,6 +587,7 @@ public:
   //Will be reset when gtid is written into binlog
   uchar  gtid_flags3;
   decltype (rpl_gtid::seq_no) sa_seq_no;
+
 private:
 
   binlog_cache_mngr& operator=(const binlog_cache_mngr& info);
@@ -6371,6 +6373,12 @@ bool THD::binlog_write_annotated_row(bool use_trans_cache)
    This includes all tables used by this statement, including tables
    used in triggers.
 
+   A table is mapped once per call of the function, and the call is one
+   for the top-level "root" statement when all tables for the entire
+   top-level statement get known.
+   The ids of the tables mapped by the call are kept sorted in an array local
+   to the call, so that a table is looked up by a binary search.
+
    Also write annotate events and start transactions.
    This is using the "tables_with_row_logging" list prepared by
    THD::binlog_prepare_for_row_logging
@@ -6380,6 +6388,8 @@ bool THD::binlog_write_table_maps()
 {
   bool binlog_using_only_trans_tables= 1;
   MYSQL_LOCK *locks[2], **locks_end= locks;
+  /* Ids of the tables mapped below, sorted. The first 16 are on the mem_root. */
+  Dynamic_array<ulonglong> mapped_ids(mem_root, 16);
   DBUG_ENTER("THD::binlog_write_table_maps");
 
   DBUG_ASSERT(!binlog_table_maps);
@@ -6416,6 +6426,13 @@ bool THD::binlog_write_table_maps()
         /*
           We have to also write table maps for tables that have not yet been
           used, like for tables in after triggers.
+
+          A table map event is thus written for every table of the statement
+          that is locked for write and row logged. Which tables get
+          rows is not known here. The unused ones, e.g. an FK child
+          that a cascade does not touch, or a table of a routine whose scope
+          a SAVEPOINT ended, stay as redundant table map events. They are not
+          the duplicates removed below though, see MDEV-37990.
         */
         if (table->query_id != query_id && file->prepare_for_row_logging())
         {
@@ -6448,8 +6465,24 @@ bool THD::binlog_write_table_maps()
       TABLE *table= *table_ptr;
       if (table->current_lock != F_WRLCK || ! table->file->row_logging)
         continue;
-      if (binlog_write_table_map(table))
-        DBUG_RETURN(1);
+
+      /*
+        Skip an instance of a table mapped already. mapped_ids is sorted, the
+        search is binary and a new id is inserted at its place. The index is
+        kept over the append as that can move the buffer.
+      */
+      const ulonglong id= table->s->table_map_id;
+      const size_t n= mapped_ids.elements();
+      ulonglong *const ids= mapped_ids.front();
+      const size_t pos= std::lower_bound(ids, ids + n, id) - ids;
+      if (pos == n || ids[pos] != id)
+      {
+        if (binlog_write_table_map(table) || mapped_ids.append_val(id))
+          DBUG_RETURN(1);
+        ulonglong *const moved= mapped_ids.front();
+        std::rotate(moved + pos, moved + n, moved + n + 1);
+      }
+      /* Not skipped for an instance of a table mapped above */
       if (table->restore_row_logging)
       {
         /*
