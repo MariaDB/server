@@ -21204,6 +21204,7 @@ static void skip_dns(my_bool on)
 #endif
 }
 
+#ifndef DBUG_OFF
 /*
   Open a raw TCP connection and let the handshake fail (server reads EOF) to
   add one max_connect_errors error. With a header it counts against 'client_ip';
@@ -21231,6 +21232,7 @@ static void proxy_send_handshake_error(const char *client_ip)
   }
   closesocket(s);
 }
+#endif /* !DBUG_OFF */
 
 /*
   Connect through PROXY protocol, advertising 'client_ip' as the client,
