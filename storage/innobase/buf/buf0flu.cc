@@ -207,6 +207,30 @@ void buf_pool_t::page_cleaner_wakeup(bool for_LRU) noexcept
   }
 }
 
+void buf_pool_t::page_cleaner_wake_if_lwm() noexcept
+{
+  /* With innodb_max_dirty_pages_pct_lwm>0 and dirty pages, the idle
+  page cleaner already uses a timed wait and checks the redo log age. */
+  if (srv_max_dirty_pages_pct_lwm != 0.0 || !page_cleaner_idle())
+    return;
+  const lsn_t lsn= log_sys.get_lsn_approx();
+  const lsn_t af_lwm= lsn_t(srv_adaptive_flushing_lwm *
+                            double(log_sys.log_capacity) / 100);
+  /* No dirty page is older than the latest checkpoint. Within the
+  limit, skip the flush_list_mutex acquisition. */
+  if (lsn <= log_sys.last_checkpoint_lsn + af_lwm)
+    return;
+  mysql_mutex_lock(&flush_list_mutex);
+  if (page_cleaner_idle())
+    if (const lsn_t oldest_lsn= get_oldest_modification(0))
+      if (lsn > oldest_lsn + af_lwm)
+      {
+        page_cleaner_idle_flag= false;
+        pthread_cond_signal(&do_flush_list);
+      }
+  mysql_mutex_unlock(&flush_list_mutex);
+}
+
 /** Remove a block from flush_list.
 @param bpage   buffer pool page */
 void buf_pool_t::delete_from_flush_list(buf_page_t *bpage) noexcept
@@ -2490,7 +2514,10 @@ func_exit:
 
 	double total_ratio;
 	if (pct_lwm == 0.0 || max_pct == 0.0) {
-		total_ratio = 1;
+		/* Below innodb_max_dirty_pages_pct, only the redo log
+		age scales the innodb_io_capacity term. */
+		total_ratio = std::max(dirty_pct >= max_pct ? 1.0 : 0.0,
+				       double(pct_for_lsn) / 100);
 	} else {
 		total_ratio = std::max(double(pct_for_lsn) / 100,
 				       (dirty_pct / max_pct));

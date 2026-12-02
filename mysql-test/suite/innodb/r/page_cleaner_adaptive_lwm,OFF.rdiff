@@ -1,0 +1,13 @@
+--- page_cleaner_adaptive_lwm.result
++++ page_cleaner_adaptive_lwm,OFF.reject
+@@ -31,10 +31,6 @@
+ above_lwm
+ 1
+ # Without the fix, the page cleaner writes no pages, and this times out.
+-# Below innodb_max_dirty_pages_pct, the redo log age alone
+-# selects the innodb_io_capacity term of the adaptive rate:
+-# the maximum of pct_for_dirty is that of pct_for_lsn (rounded down),
+-# not 100.
+ DROP TABLE t;
+ SET GLOBAL innodb_max_dirty_pages_pct=@save_pct;
+ SET GLOBAL innodb_monitor_disable='buffer_flush_pct_for_%';
