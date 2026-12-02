@@ -10756,46 +10756,84 @@ Item *Item_cache_int::convert_to_basic_const_item(THD *thd)
 
 
 Item_cache_temporal::Item_cache_temporal(THD *thd, const Type_handler *handler)
- :Item_cache_int(thd, handler)
+ :Item_cache_int(thd, handler), m_null_outside_comparison(false)
 {
   if (mysql_timestamp_type() == MYSQL_TIMESTAMP_ERROR)
     set_handler(&type_handler_datetime2);
 }
 
 
-bool Item_cache_temporal::cache_value()
+/*
+  Count the conditions raised while the value is being cached,
+  without handling them.
+*/
+class Count_conditions_handler: public Internal_error_handler
+{
+public:
+  uint count= 0;
+  bool handle_condition(THD *thd, uint sql_errno, const char *sqlstate,
+                        Sql_condition::enum_warning_level *level,
+                        const char *msg, Sql_condition **cond_hdl) override
+  {
+    count++;
+    return false;
+  }
+};
+
+
+/*
+  A value that was converted without any warnings is the same in all
+  contexts. Otherwise, check if it is NULL outside of comparison, with
+  warnings suppressed: they were already reported in comparison mode.
+*/
+void Item_cache_temporal::set_null_outside_comparison(THD *thd,
+                                                      bool had_conditions)
+{
+  m_null_outside_comparison= false;
+  if (null_value || !had_conditions)
+    return;
+  Dummy_error_handler handler;
+  thd->push_internal_handler(&handler);
+  m_null_outside_comparison= example->is_null();
+  thd->pop_internal_handler();
+}
+
+
+bool Item_cache_temporal::cache_packed_value(THD *thd, bool time)
 {
   if (!example)
     return false;
   value_cached= true;
-  THD *thd= current_thd;
   const bool err= thd->is_error();
-  value= example->val_datetime_packed_result(thd);
+  Count_conditions_handler counter;
+  thd->push_internal_handler(&counter);
+  value= time ? example->val_time_packed_result(thd) :
+                example->val_datetime_packed_result(thd);
+  thd->pop_internal_handler();
   if (!err && thd->is_error())
     value_cached= false;
   null_value_inside= null_value= example->null_value;
+  set_null_outside_comparison(thd, counter.count > 0);
   return true;
+}
+
+
+bool Item_cache_temporal::cache_value()
+{
+  return cache_packed_value(current_thd, false);
 }
 
 
 bool Item_cache_time::cache_value()
 {
-  if (!example)
-    return false;
-  value_cached= true;
-  THD *thd= current_thd;
-  const bool err= thd->is_error();
-  value= example->val_time_packed_result(thd);
-  if (!err && thd->is_error())
-    value_cached= false;
-  null_value_inside= null_value= example->null_value;
-  return true;
+  return cache_packed_value(current_thd, true);
 }
 
 
 bool Item_cache_temporal::get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate)
 {
-  if (!has_value())
+  if (!has_value() ||
+      (m_null_outside_comparison && !(fuzzydate & TIME_FUZZY_DATES)))
   {
     bzero((char*) ltime,sizeof(*ltime));
     return (null_value= true);
@@ -10825,6 +10863,7 @@ void Item_cache_temporal::store_packed(longlong val_arg, Item *example_arg)
   value_cached= true;
   value= val_arg;
   null_value= false;
+  m_null_outside_comparison= false;
 }
 
 
@@ -10844,6 +10883,12 @@ Item *Item_cache_temporal::convert_to_basic_const_item(THD *thd)
     cache_value();
   if (null_value)
     return new (thd->mem_root) Item_null(thd);
+  /*
+    A literal cannot be NULL outside of comparison only,
+    push the original constant expression instead.
+  */
+  if (m_null_outside_comparison)
+    return example->deep_copy_with_checks(thd);
   return make_literal(thd);
 }
 
