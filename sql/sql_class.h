@@ -259,6 +259,8 @@ extern "C" LEX_CSTRING *thd_current_db(MYSQL_THD thd);
 extern "C" int thd_current_status(MYSQL_THD thd);
 extern "C" enum enum_server_command thd_current_command(MYSQL_THD thd);
 extern "C" int thd_double_innodb_cardinality(MYSQL_THD thd);
+extern "C" void thd_request_statement_restart(MYSQL_THD thd,
+                                              unsigned int max_restarts);
 
 extern void mariadb_error_read_only();
 
@@ -1757,6 +1759,8 @@ enum cf_flags_t : uint {
   Identifies statements that can be explained with EXPLAIN.
 */
   CF_CAN_BE_EXPLAINED = 1U << 12,
+
+  CF_FORBIDS_BACKOFF = 1U << 13,
 
 /** Identifies statements which may generate an optimizer trace */
   CF_OPTIMIZER_TRACE = 1U << 14,
@@ -4519,6 +4523,14 @@ public:
   */
   bool       transaction_rollback_request;
   /**
+    Set by thd_request_statement_restart() if the statement-level error is
+    potentially recoverable by a statement retry.
+  */
+  bool backoff_requested;
+  size_t retry_count;
+
+  bool backoff_dispatch_safe() const;
+  /**
     TRUE if we are in a sub-statement and the current error can
     not be safely recovered until we left the sub-statement mode.
     In particular, disables activation of CONTINUE and EXIT
@@ -5248,6 +5260,7 @@ public:
     if (get_stmt_da()->is_error() || clear_diagnostics)
       get_stmt_da()->reset_diagnostics_area();
     is_slave_error= 0;
+    backoff_requested= false;
     if (killed == KILL_BAD_DATA)
       reset_killed();
     my_errno= 0;
@@ -8149,6 +8162,7 @@ public:
 #define CF_SKIP_WSREP_CHECK     0
 #endif /* WITH_WSREP */
 
+#define CF_ALLOWS_BACKOFF       (1U << 3)
 
 /* Inline functions */
 
