@@ -1,5 +1,5 @@
 /*
-  Copyright (c) 2024, MariaDB plc
+  Copyright (c) 2024, 2026, MariaDB plc
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -17,16 +17,12 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/err.h>
-#ifdef HAVE_WOLFSSL
-#include <openssl/ed25519.h>
-#include <wolfcrypt/ed25519.h>
-#endif
+#include <wolfssl_ed25519.h>
 
 #include <mysql/plugin_auth.h>
 #include <mysql/plugin.h>
 #include <mysqld_error.h>
 #include <mysql/service_thd.h>
-#include "scope.h"
 #include "my_bit.h"
 #include <cstring>
 
@@ -146,12 +142,6 @@ static
 int verify_ed25519(const uchar *public_key, const uchar *signature,
                     const uchar *message, size_t message_len)
 {
-#ifdef HAVE_WOLFSSL
-  int res= wolfSSL_ED25519_verify(message, (unsigned)message_len,
-                                  public_key, ED25519_KEY_LENGTH,
-                                  signature, ED25519_SIG_LENGTH);
-  return res != WOLFSSL_SUCCESS;
-#else
   int ret= 1;
   EVP_MD_CTX *mdctx= EVP_MD_CTX_new();
   EVP_PKEY *pkey= EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL,
@@ -163,32 +153,11 @@ int verify_ed25519(const uchar *public_key, const uchar *signature,
   EVP_MD_CTX_free(mdctx);
   EVP_PKEY_free(pkey);
   return ret;
-#endif
 }
 
 static
 int ed25519_derive_public_key(const uchar *raw_private_key, uchar *pub_key)
 {
-#ifdef HAVE_WOLFSSL
-  ed25519_key key;
-
-  int ret = wc_ed25519_init(&key);
-  if (ret != 0)
-    return print_ssl_error();
-
-  SCOPE_EXIT([&key](){ wc_ed25519_free(&key); });
-
-  ret = wc_ed25519_import_private_only(raw_private_key, ED25519_KEY_LENGTH,
-                                       &key);
-  if (ret != 0)
-    return print_ssl_error();
-
-  ret = wc_ed25519_make_public(&key, pub_key, ED25519_KEY_LENGTH);
-  if (ret != 0)
-    return print_ssl_error();
-
-  return false;
-#else
   EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL,
                                                 raw_private_key,
                                                 ED25519_KEY_LENGTH);
@@ -202,7 +171,6 @@ int ed25519_derive_public_key(const uchar *raw_private_key, uchar *pub_key)
 
   EVP_PKEY_free(pkey);
   return !res;
-#endif
 }
 
 static
