@@ -900,4 +900,45 @@ SELECT pk FROM t22 FORCE INDEX (i1) WHERE 8000 MEMBER OF (js);
 SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 8000 MEMBER OF (js);
 DROP TABLE t22;
 
+--echo #
+--echo # 23. DELETE/UPDATE ... LIMIT through the array index stops
+--echo # before EOF: the hlindex scan must still be ended.
+--echo #
+CREATE TABLE t23 (
+  id INT PRIMARY KEY,
+  other INT,
+  tags JSON NOT NULL,
+  INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
+);
+INSERT INTO t23 VALUES
+  (1, 0, '[5]'), (2, 0, '[5]'), (3, 0, '[5]'), (4, 0, '[5]'), (5, 0, '[1]');
+
+--replace_column 9 #
+EXPLAIN DELETE FROM t23 WHERE 5 MEMBER OF (tags) LIMIT 1;
+DELETE FROM t23 WHERE 5 MEMBER OF (tags) LIMIT 1;
+DELETE FROM t23 WHERE 5 MEMBER OF (tags) LIMIT 1;
+--sorted_result
+SELECT id FROM t23 FORCE INDEX (arr_idx) WHERE 5 MEMBER OF (tags);
+--sorted_result
+SELECT id FROM t23 IGNORE INDEX (arr_idx) WHERE 5 MEMBER OF (tags);
+FLUSH TABLES;
+DROP TABLE t23;
+
+--echo # UPDATE ... LIMIT
+CREATE TABLE t23 (
+  id INT PRIMARY KEY,
+  other INT,
+  tags JSON NOT NULL,
+  INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
+);
+INSERT INTO t23 VALUES
+  (1, 0, '[5]'), (2, 0, '[5]'), (3, 0, '[5]'), (4, 0, '[5]'), (5, 0, '[1]');
+--replace_column 9 #
+EXPLAIN UPDATE t23 SET other = 9 WHERE 5 MEMBER OF (tags) LIMIT 1;
+UPDATE t23 SET other = 9 WHERE 5 MEMBER OF (tags) LIMIT 1;
+UPDATE t23 SET other = 8 WHERE 5 MEMBER OF (tags) LIMIT 1;
+SELECT id, other FROM t23 ORDER BY id;
+FLUSH TABLES;
+DROP TABLE t23;
+
 --echo # End of 13.3 tests

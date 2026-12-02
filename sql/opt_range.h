@@ -1482,6 +1482,7 @@ public:
     :QUICK_RANGE_SELECT(thd, table, index_arg, no_alloc, parent_alloc,
     create_err)
     {};
+  ~QUICK_RANGE_SELECT_ARRAY();
   int reset() override;
   int get_next() override;
 };

@@ -14264,6 +14264,12 @@ int QUICK_RANGE_SELECT_ARRAY::get_next()
   DBUG_RETURN(result);
 }
 
+QUICK_RANGE_SELECT_ARRAY::~QUICK_RANGE_SELECT_ARRAY()
+{
+  if (head->hli && head->hli->reading())
+    head->hlindex_read_end();
+}
+
 
 /*
   Check if current row will be retrieved by this QUICK_RANGE_SELECT

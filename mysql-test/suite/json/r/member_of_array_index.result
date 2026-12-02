@@ -1051,4 +1051,54 @@ pk
 5015
 5017
 DROP TABLE t22;
+#
+# 23. DELETE/UPDATE ... LIMIT through the array index stops
+# before EOF: the hlindex scan must still be ended.
+#
+CREATE TABLE t23 (
+id INT PRIMARY KEY,
+other INT,
+tags JSON NOT NULL,
+INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
+);
+INSERT INTO t23 VALUES
+(1, 0, '[5]'), (2, 0, '[5]'), (3, 0, '[5]'), (4, 0, '[5]'), (5, 0, '[1]');
+EXPLAIN DELETE FROM t23 WHERE 5 MEMBER OF (tags) LIMIT 1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t23	range	arr_idx	arr_idx	19	NULL	#	Using where
+DELETE FROM t23 WHERE 5 MEMBER OF (tags) LIMIT 1;
+DELETE FROM t23 WHERE 5 MEMBER OF (tags) LIMIT 1;
+SELECT id FROM t23 FORCE INDEX (arr_idx) WHERE 5 MEMBER OF (tags);
+id
+3
+4
+SELECT id FROM t23 IGNORE INDEX (arr_idx) WHERE 5 MEMBER OF (tags);
+id
+3
+4
+FLUSH TABLES;
+DROP TABLE t23;
+# UPDATE ... LIMIT
+CREATE TABLE t23 (
+id INT PRIMARY KEY,
+other INT,
+tags JSON NOT NULL,
+INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
+);
+INSERT INTO t23 VALUES
+(1, 0, '[5]'), (2, 0, '[5]'), (3, 0, '[5]'), (4, 0, '[5]'), (5, 0, '[1]');
+EXPLAIN UPDATE t23 SET other = 9 WHERE 5 MEMBER OF (tags) LIMIT 1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t23	range	arr_idx	arr_idx	19	NULL	#	Using where
+UPDATE t23 SET other = 9 WHERE 5 MEMBER OF (tags) LIMIT 1;
+UPDATE t23 SET other = 8 WHERE 5 MEMBER OF (tags) LIMIT 1;
+SELECT id, other FROM t23 ORDER BY id;
+id	other
+1	8
+2	0
+3	0
+4	0
+5	0
+FLUSH TABLES;
+DROP TABLE t23;
 # End of 13.3 tests
