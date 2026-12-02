@@ -5502,7 +5502,13 @@ bool Prepared_statement::execute(String *expanded_query, bool open_cursor)
   }
 
 error:
-  error|= thd->lex->restore_set_statement_var();
+  /*
+    The reprepare and the next attempt run under the caller's SET STATEMENT.
+    With no further attempt, the end of the command restores it.
+  */
+  if (!thd->m_reprepare_observer ||
+      !thd->m_reprepare_observer->is_invalidated())
+    error|= thd->lex->restore_set_statement_var();
   flags&= ~ (uint) IS_IN_USE;
   return error;
 }
