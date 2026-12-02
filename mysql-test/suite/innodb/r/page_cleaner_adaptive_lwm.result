@@ -1,0 +1,41 @@
+#
+# MDEV-39824 Adaptive flushing does not start at its low-water mark
+#
+# With innodb_max_dirty_pages_pct_lwm=0, the idle page cleaner waits
+# without a timeout. It must wake up when the redo log age exceeds
+# innodb_adaptive_flushing_lwm, which is far below the limit where
+# buf_flush_ahead() starts to write pages.
+#
+SET @save_pct= @@GLOBAL.innodb_max_dirty_pages_pct;
+SET GLOBAL innodb_monitor_disable='buffer_flush_pct_for_%';
+SET GLOBAL innodb_monitor_reset_all='buffer_flush_pct_for_%';
+SET GLOBAL innodb_monitor_enable='buffer_flush_pct_for_%';
+CREATE TABLE t(a INT PRIMARY KEY, b VARCHAR(1000))
+ENGINE=InnoDB STATS_PERSISTENT=0;
+# Write all dirty pages, so that the page cleaner becomes idle.
+SET GLOBAL innodb_max_dirty_pages_pct=0.0;
+SET GLOBAL innodb_max_dirty_pages_pct=90.0;
+SELECT CAST(variable_value AS UNSIGNED) INTO @lsn
+FROM information_schema.global_status
+WHERE variable_name = 'INNODB_LSN_CURRENT';
+SELECT CAST(variable_value AS UNSIGNED) INTO @flushed
+FROM information_schema.global_status
+WHERE variable_name = 'INNODB_BUFFER_POOL_PAGES_FLUSHED';
+INSERT INTO t SELECT seq, REPEAT('a', 1000) FROM seq_1_to_2000;
+# The redo log age exceeds innodb_adaptive_flushing_lwm.
+SELECT CAST(variable_value AS UNSIGNED) - @lsn >
+@@GLOBAL.innodb_log_file_size * @@GLOBAL.innodb_adaptive_flushing_lwm / 100
+AS above_lwm
+FROM information_schema.global_status
+WHERE variable_name = 'INNODB_LSN_CURRENT';
+above_lwm
+1
+# Without the fix, the page cleaner writes no pages, and this times out.
+# Below innodb_max_dirty_pages_pct, the redo log age alone
+# selects the innodb_io_capacity term of the adaptive rate:
+# the maximum of pct_for_dirty is that of pct_for_lsn (rounded down),
+# not 100.
+DROP TABLE t;
+SET GLOBAL innodb_max_dirty_pages_pct=@save_pct;
+SET GLOBAL innodb_monitor_disable='buffer_flush_pct_for_%';
+SET GLOBAL innodb_monitor_reset_all='buffer_flush_pct_for_%';
