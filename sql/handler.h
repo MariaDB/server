@@ -1502,12 +1502,14 @@ struct handlerton
   /* Called for all storage handlers after ddl recovery is done */
   int (*signal_ddl_recovery_done)(handlerton *hton);
 
-#ifdef WITH_WSREP
   /* Block until the storage engine has completed background tasks
      started at recovery (e.g. rollback of recovered transactions),
-     which could conflict with applying replicated write sets */
+     which could conflict with applying replicated write sets.
+     Only used by WSREP, but must not be under #ifdef WITH_WSREP:
+     WITH_WSREP is not defined for the embedded server, while plugins
+     are shared with the non-embedded build, so a conditionally
+     present member would change the layout of handlerton between them. */
   void (*wait_until_initialized)(handlerton *hton);
-#endif /* WITH_WSREP */
 
    /*
      Optional clauses in the CREATE/ALTER TABLE
