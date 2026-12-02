@@ -4917,6 +4917,15 @@ reexecute:
   {
     DBUG_ASSERT(thd->get_stmt_da()->sql_errno() == ER_NEED_REPREPARE);
     thd->clear_error();
+    /*
+      Reprepare and execute again under the caller's SET STATEMENT clause:
+      execute() restored it, unless it returned early. COM_STMT_EXECUTE has
+      no such clause; its thd->lex is main_lex, as the last query left it.
+    */
+    if (is_sql_prepare() &&
+        (thd->lex->restore_set_statement_var() ||
+         run_set_statement_if_requested(thd, thd->lex)))
+      return true;
 
 start_with_reprepare:
     /*
