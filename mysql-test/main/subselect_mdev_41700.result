@@ -32,3 +32,4 @@ FROM t2 AS o;
 c
 1
 DROP TABLE t1,t2;
+# End of 11.4 tests

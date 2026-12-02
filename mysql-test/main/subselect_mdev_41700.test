@@ -1,3 +1,5 @@
+--source include/have_innodb.inc
+
 --echo #
 --echo # MDEV-41700: Multiple REF_OR_NULL candidates on a composite key
 --echo #
@@ -34,3 +36,5 @@ SELECT (
 FROM t2 AS o;
 
 DROP TABLE t1,t2;
+
+--echo # End of 11.4 tests
