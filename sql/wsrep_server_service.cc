@@ -334,6 +334,11 @@ wsrep::gtid Wsrep_server_service::get_position(wsrep::client_service&)
   return wsrep_get_SE_checkpoint<wsrep::gtid>();
 }
 
+void Wsrep_server_service::wait_for_recovery_completion()
+{
+  wsrep_wait_until_innodb_initialized();
+}
+
 void Wsrep_server_service::set_position(wsrep::client_service& c WSREP_UNUSED,
                                         const wsrep::gtid& gtid)
 {

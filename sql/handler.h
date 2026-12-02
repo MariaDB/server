@@ -1528,6 +1528,12 @@ struct handlerton
   /* Called at startup to update default engine costs */
   void (*update_optimizer_costs)(OPTIMIZER_COSTS *costs);
   void *optimizer_costs;                        /* Costs are stored here */
+#ifdef WITH_WSREP
+  /* Block until the storage engine has completed background tasks
+     started at recovery (e.g. rollback of recovered transactions),
+     which could conflict with applying replicated write sets */
+  void (*wait_until_initialized)(handlerton *hton);
+#endif /* WITH_WSREP */
 
    /*
      Optional clauses in the CREATE/ALTER TABLE
@@ -5690,6 +5696,7 @@ int ha_savepoint(THD *thd, SAVEPOINT *sv);
 int ha_release_savepoint(THD *thd, SAVEPOINT *sv);
 #ifdef WITH_WSREP
 int ha_abort_transaction(THD *bf_thd, THD *victim_thd, my_bool signal);
+void wsrep_wait_until_innodb_initialized();
 #endif
 
 /* these are called by storage engines */
