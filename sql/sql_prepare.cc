@@ -3660,6 +3660,9 @@ static void mysql_stmt_execute_common(THD *thd,
   else
     stmt->execute_bulk_loop(&expanded_query, open_cursor, packet, packet_end, send_unit_results);
 
+  /* A restart drops the reply, and with it the definitions recorded as sent */
+  if (thd->backoff_requested)
+    stmt->column_info_state.reset();
   thd->cur_stmt= save_cur_stmt;
   thd->protocol= save_protocol;
 
@@ -4950,7 +4953,15 @@ start_with_reprepare:
       goto reexecute;
     }
   }
-  reset_stmt_params(this);
+  /*
+    Long data arrived in its own command, so the packet the restart re-reads
+    parameters from does not carry it. Leave them all for that read, unless a
+    conversion has already replaced the bytes the client sent.
+  */
+  for (uint i= 0; thd->backoff_requested && i < param_count; i++)
+    thd->backoff_requested= !param_array[i]->has_converted_long_data();
+  if (likely(!thd->backoff_requested))
+    reset_stmt_params(this);
 #ifdef PROTECT_STATEMENT_MEMROOT
   if (!error)
   {
@@ -5039,6 +5050,7 @@ Prepared_statement::execute_bulk_loop(String *expanded_query,
   Reprepare_observer reprepare_observer;
   unsigned char *readbuff= NULL;
   bool error= 0;
+  bool executed= false;
   packet= packet_arg;
   packet_end= packet_end_arg;
   iterations= TRUE;
@@ -5170,6 +5182,7 @@ reexecute:
       set_params_changing_value(true);
     error= execute(expanded_query, open_cursor, &result, &cursor) ||
                    thd->is_error();
+    executed|= !error;
     if (!bulk_optimized)
       thd->get_stmt_da()->set_bulk_warn_count(warn_count);
 
@@ -5211,6 +5224,10 @@ reexecute:
 err:
   error= true;
 end:
+  if (executed)
+    thd->backoff_requested= false;
+  else if (thd->backoff_requested)
+    thd->stop_collecting_unit_results();
   reset_stmt_params(this);
   thd->set_bulk_execution(0);
   thd->set_last_insert_id_from_cur_stmt();

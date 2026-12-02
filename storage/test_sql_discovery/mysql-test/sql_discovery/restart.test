@@ -98,6 +98,44 @@ SET GLOBAL query_cache_type= @old_query_cache_type;
 SET GLOBAL query_cache_size= @old_query_cache_size;
 SET query_cache_type= DEFAULT;
 
+--echo # a prepare in the binary protocol: restarted
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--PS_prepare SELECT b FROM t1
+--PS_execute
+--PS_close
+DROP TABLE t1;
+
+--echo # an execute in the binary protocol: restarted with its parameter
+CREATE TABLE t2 (a int) ENGINE=MyISAM;
+INSERT INTO t2 VALUES (1);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--PS_prepare SELECT t2.a, ? AS p FROM t2 LEFT JOIN t1 ON 1
+--PS_bind 42
+--PS_execute
+--PS_close
+DROP TABLE t1;
+
+--echo # an execute with long data: restarted with it
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--PS_prepare SELECT t2.a, ? AS p FROM t2 LEFT JOIN t1 ON 1
+--PS_bind_long x
+--PS_execute
+--PS_close
+DROP TABLE t2, t1;
+
+--echo # array binding, the INSERT runs once for both parameter sets and fails
+--echo # on the second: restarted, one unit result per set
+CREATE TABLE t2 (id int PRIMARY KEY, c int) ENGINE=InnoDB;
+--exec $MYSQL_CLIENT_TEST -s -s -s test_mdev_40283_restarted 2>&1
+SELECT * FROM t2;
+DROP TABLE t2;
+
 --echo # the header overflows a 1024-byte buffer and is sent: refused
 SET @old_net_buffer_length= @@global.net_buffer_length;
 SET GLOBAL net_buffer_length= 1024;
@@ -170,6 +208,31 @@ SELECT command_type, RTRIM(argument) AS argument FROM mysql.general_log WHERE co
 SET GLOBAL test_sql_lazy_discovery_statement= DEFAULT;
 DROP VIEW v1;
 DROP TABLE t1;
+
+--echo # long data that is converted to the connection character set: refused
+CREATE TABLE t2 (a int) ENGINE=MyISAM;
+INSERT INTO t2 VALUES (1);
+connect (conversion,localhost,root,,test);
+SET character_set_client= latin1, character_set_connection= utf8mb4;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--PS_prepare SELECT t2.a, ? AS p FROM t2 LEFT JOIN t1 ON 1
+--PS_bind_long x
+--error ER_TABLE_DEF_CHANGED
+--PS_execute
+--PS_close
+DROP TABLE t2, t1;
+disconnect conversion;
+connection default;
+
+--echo # array binding, the UPDATE runs once per parameter set and fails in its
+--echo # second run: refused
+CREATE TABLE t2 (id int PRIMARY KEY, c int) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1, 0), (2, 0);
+--exec $MYSQL_CLIENT_TEST -s -s -s test_mdev_40283_refused 2>&1
+SELECT * FROM t2;
+DROP TABLE t2;
 
 SET GLOBAL general_log= @old_general_log;
 SET GLOBAL log_output= @old_log_output;

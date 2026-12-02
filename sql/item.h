@@ -4496,12 +4496,12 @@ class Item_param final :public Item_basic_value,
       check in convert_str_value()).
     */
     CHARSET_INFO *final_character_set_of_str_value;
-  private:
     bool needs_conversion() const
     {
       return final_character_set_of_str_value !=
              character_set_of_placeholder;
     }
+  private:
     bool convert(THD *thd, String *str);
   public:
     void set(THD *thd, CHARSET_INFO *cs);
@@ -4850,6 +4850,13 @@ public:
   bool has_long_data_value() const
   {
     return state == LONG_DATA_VALUE;
+  }
+  /* Long data stays binary until convert_str_value() replaces it */
+  bool has_converted_long_data() const
+  {
+    return has_long_data_value() &&
+           value.m_string.charset() != &my_charset_bin &&
+           value.cs_info.needs_conversion();
   }
   bool has_int_value() const
   {

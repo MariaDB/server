@@ -513,7 +513,11 @@ void init_update_queries(void)
   server_command_flags[COM_STMT_SEND_LONG_DATA]= CF_SKIP_WSREP_CHECK;
   server_command_flags[COM_REGISTER_SLAVE]= CF_SKIP_WSREP_CHECK;
 
+  /* The commands that run an SQL statement */
   server_command_flags[COM_QUERY]|=             CF_ALLOWS_BACKOFF;
+  server_command_flags[COM_STMT_PREPARE]|=      CF_ALLOWS_BACKOFF;
+  server_command_flags[COM_STMT_EXECUTE]|=      CF_ALLOWS_BACKOFF;
+  server_command_flags[COM_STMT_BULK_EXECUTE]|= CF_ALLOWS_BACKOFF;
 
   /* Initialize the sql command flags array. */
   memset(sql_command_flags, 0, sizeof(sql_command_flags));
@@ -1834,6 +1838,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
   }
   case COM_STMT_BULK_EXECUTE:
   {
+    if (unlikely(!(packet= thd->strmake(packet, packet_length))))
+      break;
     mysqld_stmt_bulk_execute(thd, packet, packet_length);
     log_slow_done= true;
 #ifdef WITH_WSREP
@@ -1846,6 +1852,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
   }
   case COM_STMT_EXECUTE:
   {
+    if (unlikely(!(packet= thd->strmake(packet, packet_length))))
+      break;
     mysqld_stmt_execute(thd, packet, packet_length);
     log_slow_done= true;
 #ifdef WITH_WSREP
@@ -1868,6 +1876,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
   }
   case COM_STMT_PREPARE:
   {
+    if (unlikely(!(packet= thd->strmake(packet, packet_length))))
+      break;
     mysqld_stmt_prepare(thd, packet, packet_length);
     break;
   }
