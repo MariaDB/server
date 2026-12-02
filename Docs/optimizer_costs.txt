@@ -197,6 +197,31 @@ Which gives:
 optimizer_where_cost= 0.032 ms / WHERE.
 
 
+Subqueries in table conditions
+==============================
+
+A correlated subquery in a condition attached to a table costs much more
+than WHERE_COST. It is evaluated for every row that passes the cheap parts
+of the condition, as expensive parts are evaluated last. The optimizer adds
+the cost of these evaluations to the cost of accessing the table.
+
+The subquery is not optimized yet when the outer join order is chosen, so
+one evaluation is costed as one index lookup into the first table of each
+SELECT of the subquery: KEY_LOOKUP_COST + ROW_LOOKUP_COST + ROW_COPY_COST
+of its engine.
+
+With a join buffer, a subquery that refers only to the table is evaluated in
+the scan filter, for every row read that passes the other conditions on the
+table and constants, once per buffer refill. Otherwise it is evaluated for
+every row combination of the join prefix that passes the other conditions.
+
+In an outer join, the ON condition is checked again on the first match for
+a row of the outer tables, or on every match with a join buffer on the last
+inner table. A part of it that refers only to the outer tables is checked
+like the rest of the ON condition, and also once per row of the outer tables
+before the inner tables are read.
+
+
 HEAP TABLE SCAN & ROW_COPY_COST
 ===============================
 
