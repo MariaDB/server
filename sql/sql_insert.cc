@@ -2206,13 +2206,19 @@ int Write_record::replace_row(ha_rows *inserted, ha_rows *deleted)
                                                 &trg_skip_row))
         return restore_on_error();
 
+      if (trg_skip_row)
+      {
+        table->file->restore_auto_increment(prev_insert_id);
+        return 0;
+      }
+
       error= table->delete_row<true>(versioned);
 
       if (unlikely(error))
         return on_ha_error(error);
       ++*deleted;
 
-      if (use_triggers && !trg_skip_row)
+      if (use_triggers)
       {
         error= trg->process_triggers(table->in_use, TRG_EVENT_DELETE,
                                      TRG_ACTION_AFTER, true, nullptr);
