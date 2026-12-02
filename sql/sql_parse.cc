@@ -1667,6 +1667,7 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
   thd->m_statement_psi= MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
                                                com_statement_info[command].
                                                m_key);
+  thd->reset_kill_query();
   retry:
   /*
     We should always call reset_for_next_command() before a query.
@@ -1680,7 +1681,6 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
   thd->enable_slow_log= true;
   thd->query_plan_flags= QPLAN_INIT;
   thd->lex->sql_command= SQLCOM_END; /* to avoid confusing VIEW detectors */
-  thd->reset_kill_query();
 
   DEBUG_SYNC(thd,"dispatch_command_before_set_time");
 
@@ -6047,6 +6047,7 @@ finish:
       !thd->lex->requires_prelocking())
     thd->locked_tables_list.reopen_tables(thd, true);
 
+  bool killed= false;
   if (!thd->in_sub_stmt_ps_unsafe())
   {
     if (thd->killed != NOT_KILLED)
@@ -6059,6 +6060,7 @@ finish:
           thd->send_kill_message();
       }
       thd->reset_kill_query();
+      killed= true;
     }
 
     /*
@@ -6103,7 +6105,7 @@ finish:
   /* Free tables. Set stage 'closing tables' */
   close_thread_tables_for_query(thd);
   if (unlikely(thd->backoff_requested))
-    thd->backoff_requested= thd->backoff_dispatch_safe();
+    thd->backoff_requested= !killed && thd->backoff_dispatch_safe();
 
 #ifndef DBUG_OFF
   if (lex->sql_command != SQLCOM_SET_OPTION && ! thd->in_sub_stmt)
