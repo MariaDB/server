@@ -14454,7 +14454,10 @@ flush_option:
             lex->reset_slave_info.all= false;
           }
         | MASTER_SYM
-          { Lex->type|= REFRESH_MASTER; }
+          {
+            Lex->type|= REFRESH_MASTER;
+            Lex->next_binlog_file_number= 0;
+          }
         | DES_KEY_FILE
           { Lex->type|= REFRESH_DES_KEY_FILE; }
         | RESOURCES

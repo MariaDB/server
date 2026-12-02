@@ -5788,6 +5788,11 @@ public:
      be able to delete applier service object in case of background
      rollback. */
   Wsrep_applier_service* wsrep_applier_service;
+  /* Set by Wsrep_applier_service::check_exit_status() once it has
+     decremented wsrep_running_applier_threads for this applier thread,
+     so that the thread's own exit (wsrep_mysqld.cc) does not decrement
+     it again. */
+  bool wsrep_applier_is_exiting= false;
   /* wait_for_commit struct for binlog group commit */
   wait_for_commit wsrep_wfc;
 #endif /* WITH_WSREP */

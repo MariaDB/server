@@ -1,0 +1,36 @@
+connection node_2;
+connection node_1;
+connection node_1;
+connection node_2;
+connection node_1;
+CREATE TABLE t1 (id INT PRIMARY KEY, f2 VARCHAR(10)) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=InnoDB;
+connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2;
+connection node_2a;
+BEGIN;
+INSERT INTO t1 VALUES (1,'node2'),(2,'node2'),(3,'node2'),(4,'node2'),
+(5,'node2'),(6,'node2'),(7,'node2');
+connection node_2;
+INSERT INTO t2 VALUES (1);
+SET SESSION wsrep_sync_wait = 0;
+Killing server ...
+disconnect node_2a;
+connection node_1;
+INSERT INTO t1 VALUES (1,'node1');
+INSERT INTO t1 VALUES (100,'node1');
+connection node_2;
+Performing --wsrep-recover ...
+Using --wsrep-start-position when starting mysqld ...
+connection node_2;
+include/assert_grep.inc [InnoDB held IST applying until recovered transactions were rolled back]
+include/assert_grep.inc [IST applying started after recovered transactions were rolled back]
+SELECT * FROM t1 ORDER BY id;
+id	f2
+1	node1
+100	node1
+connection node_1;
+SELECT * FROM t1 ORDER BY id;
+id	f2
+1	node1
+100	node1
+DROP TABLE t1, t2;

@@ -314,7 +314,7 @@ DROP TABLE ctrl;
 
 CALL mtr.add_suppression("WSREP: Failed to prepare for incremental state transfer");
 CALL mtr.add_suppression("WSREP: Member .* requested state transfer");
-CALL mtr.add_suppression("WSREP: .* returned an error: Not connected to Primary Component");
+CALL mtr.add_suppression("WSREP: .* returned an error: Not synced with a Primary Component");
 --enable_query_log
 
 --connection node_2

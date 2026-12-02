@@ -1628,6 +1628,22 @@ Query_compressed_log_event::Query_compressed_log_event(THD* thd_arg, const char*
 
 #if defined(HAVE_REPLICATION)
 
+/**
+  Return the query text to be written to the error log by the apply code.
+
+  When the query is applied by a wsrep applier, sensitive statements
+  (passwords etc.) must be masked in the log. This is only possible after the
+  query has been parsed.
+*/
+static inline const char *query_for_log(THD *thd, const char *query)
+{
+#ifdef WITH_WSREP
+  if (WSREP(thd))
+    return wsrep_thd_query(thd);
+#endif
+  return query;
+}
+
 int Query_log_event::do_apply_event(rpl_group_info *rgi)
 {
   return do_apply_event(rgi, query, q_len);
@@ -1985,8 +2001,13 @@ int Query_log_event::do_apply_event(rpl_group_info *rgi,
 #ifdef WITH_WSREP
     if (WSREP(thd))
     {
-      WSREP_DEBUG("Query_log_event thread=%llu for query=%s",
-		  thd_get_thread_id(thd), wsrep_thd_query(thd));
+      /*
+        The query can't be logged here: it has not been parsed yet, so it
+        is not known whether it contains sensitive details that must be
+        masked. It is logged (masked) by mysql_execute_command().
+      */
+      WSREP_DEBUG("Query_log_event thread=%llu",
+                  thd_get_thread_id(thd));
     }
 #endif
 
@@ -2251,7 +2272,8 @@ Query partially completed on the master (error on master: %d) \
 and was aborted. There is a chance that your master is inconsistent at this \
 point. If you are sure that your master is ok, run this query manually on the \
 slave and then restart the slave with SET GLOBAL SQL_SLAVE_SKIP_COUNTER=1; \
-START SLAVE; . Query: '%s'", expected_error, thd->query());
+START SLAVE; . Query: '%s'", expected_error,
+                    query_for_log(thd, thd->query()));
         thd->is_slave_error= 1;
       }
       goto end;
@@ -2313,7 +2335,7 @@ compare_errors:
                   expected_error,
                   actual_error ? thd->get_stmt_da()->message() : "no error",
                   actual_error,
-                  print_slave_db_safe(db), query_arg);
+                  print_slave_db_safe(db), query_for_log(thd, query_arg));
       thd->is_slave_error= 1;
     }
     /*
@@ -2350,7 +2372,7 @@ compare_errors:
                     "Error '%s' on query. Default database: '%s'. Query: '%s'",
                     (actual_error ? thd->get_stmt_da()->message() :
                      "unexpected success or fatal error"),
-                    thd->get_db(), query_arg);
+                    thd->get_db(), query_for_log(thd, query_arg));
       thd->is_slave_error= 1;
 #ifdef WITH_WSREP
       if (wsrep_thd_is_toi(thd) && wsrep_must_ignore_error(thd))

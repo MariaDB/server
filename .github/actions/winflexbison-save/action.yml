@@ -1,0 +1,24 @@
+name: Save winflexbison cache
+description: >
+  Save the winflexbison3 cache if the winflexbison action installed it fresh.
+  Run after a step that proves bison works, e.g. the build.
+
+inputs:
+  key:
+    description: Output 'key' of the winflexbison action.
+    required: true
+  fresh:
+    description: Output 'fresh' of the winflexbison action.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - if: inputs.fresh == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          C:\ProgramData\chocolatey\lib\winflexbison3
+          C:\ProgramData\chocolatey\bin\win_bison.exe
+          C:\ProgramData\chocolatey\bin\win_flex.exe
+        key: ${{ inputs.key }}
