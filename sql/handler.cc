@@ -5201,6 +5201,7 @@ void handler::print_error(int error, myf errflag)
                ErrConvString(res).ptr(), table->s->db.str, table->alias.c_ptr(),
                field->field_name.str,
                ha_thd()->get_stmt_da()->current_row_for_warning());
+      table->file->lookup_errkey= -1;
     }
     else // temporary backward compatibility fallback
       my_error(ER_CANT_CREATE_GEOMETRY_OBJECT, errflag);
@@ -5650,8 +5651,7 @@ uint handler::get_dup_key(int error)
   if (error == HA_ERR_FOUND_DUPP_KEY ||
       error == HA_ERR_FOREIGN_DUPLICATE_KEY ||
       error == HA_ERR_FOUND_DUPP_UNIQUE ||
-      error == HA_ERR_DROP_INDEX_FK ||
-      error == HA_ERR_BAD_FIELD_VALUE)
+      error == HA_ERR_DROP_INDEX_FK)
     info(HA_STATUS_ERRKEY | HA_STATUS_NO_LOCK);
   DBUG_RETURN(errkey);
 }
