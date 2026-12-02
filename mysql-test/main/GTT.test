@@ -1006,3 +1006,153 @@ connection default;
 drop user u@localhost;
 drop table p, d, b;
 --source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # ANALYZE, CHECK, REPAIR and OPTIMIZE use the GTT instance.
+--echo # A GTT without an instance is skipped.
+--echo #
+
+--source include/count_sessions.inc
+create table b (x int);
+
+let $i= 0;
+while ($i < 3)
+{
+  inc $i;
+  let $engine= `select elt($i, 'myisam', 'aria', 'innodb')`;
+  --echo # Engine $engine
+  eval create global temporary table p (a int, key(a)) engine=$engine
+    on commit preserve rows;
+  eval create global temporary table d (a int, key(a)) engine=$engine
+    on commit delete rows;
+  eval create global temporary table m (a int, key(a)) engine=$engine;
+  eval create temporary table l (a int, key(a)) engine=$engine;
+  --echo # No instance: nothing is done and no instance is created
+  analyze table p, d, m;
+  check table p, d, m;
+  repair table p, d, m;
+  optimize table p, d, m;
+  create temporary table p (b int);
+  drop temporary table p;
+  --echo # An empty instance, the same as for a local temporary table
+  insert p values (0);
+  delete from p;
+  analyze table p, l;
+  check table p, l;
+  repair table p, l;
+  optimize table p, l;
+  --echo # With data, and a base table in the list
+  insert p values (1),(2),(3);
+  insert l values (1),(2),(3);
+  analyze table b, p, l;
+  check table p, l;
+  repair table p, l;
+  optimize table p, l;
+  select * from p;
+  --echo # The instance is still a GTT instance
+  show create table p;
+  --error ER_TABLE_EXISTS_ERROR
+  create temporary table p (b int);
+  --echo # Under LOCK TABLES, not listed
+  lock tables b read;
+  analyze table p, d, l;
+  check table p, d, l;
+  repair table p, d, l;
+  optimize table p, d, l;
+  select * from p;
+  unlock tables;
+  --echo # Under LOCK TABLES, listed
+  lock tables p read, d write, b read;
+  analyze table p, d;
+  check table p, d;
+  repair table p, d;
+  optimize table p, d;
+  select * from p;
+  unlock tables;
+  drop temporary table l;
+  drop table p, d, m;
+}
+
+--echo # The implicit commit of the command drops an ON COMMIT DELETE ROWS
+--echo # instance, also in a transaction and with autocommit=0
+create global temporary table p (a int, key(a)) engine=innodb
+  on commit preserve rows;
+create global temporary table d (a int, key(a)) engine=innodb
+  on commit delete rows;
+begin;
+insert d values (1);
+insert p values (1);
+analyze table d, p;
+select * from d;
+select * from p;
+commit;
+set autocommit=0;
+insert d values (2);
+optimize table d;
+select * from d;
+insert d values (3);
+repair table d;
+select * from d;
+commit;
+set autocommit=1;
+drop table p, d;
+
+--echo # The instance is used even if the definition was changed
+create global temporary table p (a int, key(a)) on commit preserve rows;
+insert p values (1);
+connect (con1,localhost,root,,test);
+alter table p add column c int;
+disconnect con1;
+connection default;
+analyze table p;
+optimize table p;
+show create table p;
+select * from p;
+--echo # TRUNCATE uses the new definition
+truncate p;
+show create table p;
+
+--echo # No engine-independent statistics for a GTT instance
+insert p values (1, 1), (2, 2);
+analyze table p persistent for all;
+select count(*) from mysql.table_stats
+  where db_name = 'test' and table_name = 'p';
+select count(*) from mysql.column_stats
+  where db_name = 'test' and table_name = 'p';
+
+--echo # Prepared statements and stored procedures
+truncate p;
+prepare s from 'analyze table p';
+execute s;
+insert p values (3, 3);
+execute s;
+deallocate prepare s;
+delimiter $$;
+create procedure pr()
+begin
+  repair table p;
+  optimize table p;
+end;
+$$
+delimiter ;$$
+call pr();
+truncate p;
+call pr();
+select * from p;
+drop procedure pr;
+
+--echo # A GTT without an instance is skipped in pseudo_slave_mode too
+drop temporary table p;
+set pseudo_slave_mode=1;
+analyze table p;
+repair table p;
+set pseudo_slave_mode=0;
+--echo # pseudo_slave_mode can't be set while a GTT instance exists
+insert p values (4, 4);
+--error ER_WRONG_VALUE_FOR_VAR
+set pseudo_slave_mode=1;
+show warnings;
+select * from p;
+drop temporary table if exists p;
+drop table p, b;
+--source include/wait_until_count_sessions.inc

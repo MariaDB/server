@@ -9,3 +9,118 @@ source include/show_binlog_events.inc;
 
 set global binlog_annotate_row_events= @old_binlog_annotate_row_events;
 reset master;
+
+--echo #
+--echo # ANALYZE, CHECK, OPTIMIZE and REPAIR do not write temporary
+--echo # tables, local or GTT instances, to the binary log
+--echo #
+
+create database db2;
+create table base_1 (a int, key(a)) engine=myisam;
+create table base_2 (a int, key(a)) engine=innodb;
+create table db2.`base 3` (a int, key(a)) engine=aria;
+create table tmp_local_shadow (a int, key(a)) engine=myisam;
+create global temporary table tmp_gtt_1 (a int, key(a)) engine=myisam
+  on commit preserve rows;
+create global temporary table tmp_gtt_2 (a int, key(a)) engine=innodb
+  on commit delete rows;
+create global temporary table tmp_gtt_3 (a int, key(a)) engine=aria;
+create global temporary table tmp_gtt_4 (a int, key(a)) engine=myisam
+  on commit preserve rows;
+create temporary table tmp_local_1 (a int, key(a)) engine=myisam;
+--echo # A local temporary table that shadows a base table with the
+--echo # same name
+create temporary table tmp_local_shadow (a int, key(a)) engine=innodb;
+insert base_1 values (1),(2);
+insert base_2 values (1),(2);
+insert db2.`base 3` values (1),(2);
+insert tmp_gtt_1 values (1),(2);
+insert tmp_local_1 values (1),(2);
+insert tmp_local_shadow values (1),(2);
+delimiter $$;
+create procedure pr()
+begin
+  optimize table tmp_gtt_1, base_2;
+  analyze table tmp_gtt_2, tmp_local_1;
+end;
+$$
+delimiter ;$$
+reset master;
+
+--echo # Only temporary tables: nothing is logged
+analyze table tmp_gtt_1, tmp_gtt_2, tmp_gtt_3, tmp_local_1, tmp_local_shadow;
+check table tmp_gtt_1, tmp_gtt_2, tmp_gtt_3, tmp_local_1, tmp_local_shadow;
+optimize table tmp_gtt_1, tmp_gtt_2, tmp_gtt_3, tmp_local_1, tmp_local_shadow;
+repair table tmp_gtt_1, tmp_gtt_2, tmp_gtt_3, tmp_local_1, tmp_local_shadow;
+--echo # ON COMMIT DELETE ROWS: the implicit commit of ANALYZE drops
+--echo # the instance, so the GTT has no instance
+begin;
+insert tmp_gtt_2 values (1);
+analyze table tmp_gtt_2;
+commit;
+
+--echo # Base tables mixed with temporary tables: only the base tables
+--echo # are logged
+analyze table base_1, tmp_gtt_1, base_2, tmp_local_1;
+optimize table tmp_gtt_1, base_1, tmp_gtt_2;
+repair table tmp_local_1, base_1, tmp_gtt_1, tmp_local_shadow;
+repair table tmp_gtt_1, base_1 quick;
+repair table base_1, tmp_local_1 extended;
+repair table base_1, tmp_gtt_1 use_frm;
+repair table tmp_gtt_1, base_1 quick extended force;
+check table base_1, tmp_gtt_1;
+analyze table base_1, tmp_gtt_1 persistent for all;
+analyze table base_1, tmp_local_1 persistent for columns (a) indexes (a);
+analyze table tmp_gtt_1 persistent for columns () indexes (), base_1;
+analyze table base_1, tmp_local_1
+  persistent for columns all indexes (primary, a);
+analyze table db2.`base 3`, tmp_gtt_1;
+use db2;
+analyze table test.tmp_gtt_1, `base 3`, test.base_1;
+use test;
+--echo # A table that can't be opened is not logged
+analyze table base_1, no_such_table, tmp_gtt_1;
+analyze table no_such_table;
+
+--echo # No temporary tables: the original statement is logged
+analyze /* comment */ table base_1, base_2;
+optimize table base_1;
+
+--echo # NO_WRITE_TO_BINLOG and LOCAL are not logged at all
+analyze no_write_to_binlog table base_1, tmp_gtt_1;
+optimize local table base_1, tmp_gtt_1;
+
+--echo # LOCK TABLES
+lock tables base_1 write, tmp_gtt_1 write;
+analyze table base_1, tmp_gtt_1;
+repair table tmp_gtt_1, base_1;
+unlock tables;
+lock tables base_1 read;
+analyze table base_1, tmp_gtt_1;
+unlock tables;
+
+--echo # Prepared statements and stored procedures
+prepare st from "analyze table base_1, tmp_gtt_1";
+execute st;
+execute st;
+deallocate prepare st;
+call pr();
+
+--echo # pseudo_slave_mode: a GTT without an instance is skipped and
+--echo # not logged. pseudo_slave_mode can't be set in a
+--echo # connection that has GTT instances, so use a new connection.
+connect (con1,localhost,root,,test);
+set pseudo_slave_mode=1;
+analyze table tmp_gtt_4, base_1;
+set pseudo_slave_mode=0;
+disconnect con1;
+connection default;
+
+--source include/show_binlog_events.inc
+
+drop procedure pr;
+drop temporary table tmp_local_1, tmp_local_shadow;
+drop table base_1, base_2, tmp_local_shadow;
+drop table tmp_gtt_1, tmp_gtt_2, tmp_gtt_3, tmp_gtt_4;
+drop database db2;
+reset master;

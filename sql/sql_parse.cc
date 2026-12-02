@@ -918,9 +918,6 @@ void init_update_queries(void)
   sql_command_flags[SQLCOM_CREATE_VIEW] |= CF_USE_PARENT_GTT_SHARE;
   sql_command_flags[SQLCOM_TRUNCATE]    |= CF_USE_PARENT_GTT_SHARE;
   sql_command_flags[SQLCOM_DROP_TABLE]  |= CF_USE_PARENT_GTT_SHARE;
-  sql_command_flags[SQLCOM_REPAIR]      |= CF_USE_PARENT_GTT_SHARE;
-  sql_command_flags[SQLCOM_ANALYZE]     |= CF_USE_PARENT_GTT_SHARE;
-  sql_command_flags[SQLCOM_OPTIMIZE]    |= CF_USE_PARENT_GTT_SHARE;
   sql_command_flags[SQLCOM_GRANT]    |= CF_USE_PARENT_GTT_SHARE;
   sql_command_flags[SQLCOM_FLUSH]    |= CF_USE_PARENT_GTT_SHARE;
   for (int stmt = 0; stmt < SQLCOM_END; stmt++)
