@@ -148,8 +148,8 @@ int verify_ed25519(const uchar *public_key, const uchar *signature,
                                               public_key, 32);
 
   if (pkey && mdctx && EVP_DigestVerifyInit(mdctx, NULL, NULL, NULL, pkey))
-    ret= !EVP_DigestVerify(mdctx, signature, ED25519_SIG_LENGTH,
-                           message, message_len);
+    ret= EVP_DigestVerify(mdctx, signature, ED25519_SIG_LENGTH,
+                          message, message_len) != 1;
   EVP_MD_CTX_free(mdctx);
   EVP_PKEY_free(pkey);
   return ret;
