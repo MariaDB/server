@@ -3812,7 +3812,7 @@ void Duplicate_weedout_picker::get_inner_outer_fanouts(JOIN *join,
       .add("sj_inner_fanout", *sj_inner_fanout)
       .add("sj_outer_fanout", *sj_outer_fanout);
   }
-
+#if 0
   /*
     Also try Approach #2:
      - each outer table contributes its fanout.
@@ -3823,21 +3823,28 @@ void Duplicate_weedout_picker::get_inner_outer_fanouts(JOIN *join,
   */
   {
     double outer_fanout=1.0;
-    table_map outer_clean_tables=0;
+    table_map outer_clean_tables=0; // init this with bitmap of all 
+                                    // prefix tables.
     for (uint j= first_dupsweedout_table; j <= idx; j++)
     {
       POSITION *p= join->positions + j;
 
       if (!p->table->emb_sj_nest)
       {
+        // This is a table coming from outside of subquery.
+        //
         double rows;
         if (!p->key || !(p->ref_depend_map & ~outer_clean_tables))
         {
+          //out comments.
           outer_clean_tables |= p->table->table->map;
           rows= p->records_out;
         }
         else
+        {
+          // Have to do duplicate removal later...
           rows= p->table->table->matching_rows_in_table();
+        }
 
         outer_fanout= COST_MULT(outer_fanout, rows);
       }
@@ -3846,7 +3853,7 @@ void Duplicate_weedout_picker::get_inner_outer_fanouts(JOIN *join,
     if (unlikely(join->thd->trace_started()))
     {
       Json_writer_object(join->thd, "outer_fanout_approach")
-        .add("outer_fanout", *sj_inner_fanout);
+        .add("outer_fanout", outer_fanout);
     }
 
     if (outer_fanout < *sj_outer_fanout)
@@ -3855,6 +3862,7 @@ void Duplicate_weedout_picker::get_inner_outer_fanouts(JOIN *join,
       *sj_inner_fanout= total_fanout / *sj_outer_fanout;
     }
   }
+#endif
 }
 
 
@@ -3959,9 +3967,7 @@ bool Duplicate_weedout_picker::check_qep(JOIN *join,
 
     if (optimizer_new_mode(join->thd, NEW_MODE_FIX_SEMIJOIN_DUPS_WEEDOUT_CHECK))
     {
-      /*
-        Recompute sj_inner_fanout and sj_outer_fanout with fixed logic.
-      */
+      /* Recompute sj_inner_fanout and sj_outer_fanout with fixed logic */
       get_inner_outer_fanouts(join, idx, &sj_inner_fanout, &sj_outer_fanout);
     }
 

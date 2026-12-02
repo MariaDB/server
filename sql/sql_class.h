@@ -221,7 +221,7 @@ void old_mode_deprecated_warnings(ulonglong v);
 
 
 /*
-  Bits for @@new_mode -> thd->variables.new_behaviour system variable
+  Bits for @@new_mode -> thd->variables.new_behavior system variable
   See sys_vars.cc /new_mode_all_names
 */
 
