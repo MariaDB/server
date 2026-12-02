@@ -42,6 +42,9 @@ typedef Comp_creator* (*chooser_compare_func_creator)(bool invert);
 class Cached_item;
 class Subq_materialization_tracker;
 class Explain_subq_materialization;
+class Item_subselect;
+
+typedef Mem_root_array<Item_subselect *, true> Subquery_ptrs;
 
 /* base class for subselects */
 
@@ -265,6 +268,11 @@ public:
   bool expr_cache_is_needed(THD *) override;
   void get_cache_parameters(List<Item> &parameters) override;
   bool is_subquery_processor (void *opt_arg) override { return 1; }
+  /* arg: Subquery_ptrs to add the subquery to; true on out-of-memory */
+  bool collect_subquery_processor(void *arg) override
+  {
+    return ((Subquery_ptrs *) arg)->push_back(this);
+  }
   bool exists2in_processor(void *opt_arg) override { return 0; }
   bool limit_index_condition_pushdown_processor(void *opt_arg) override
   {
