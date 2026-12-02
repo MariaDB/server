@@ -1376,7 +1376,7 @@ dispatch_command_return do_command(THD *thd, bool blocking)
         command != COM_QUIT)
     {
       my_error(ER_LOCK_DEADLOCK, MYF(0));
-      WSREP_DEBUG("Deadlock error for: %s", thd->query());
+      WSREP_DEBUG("Deadlock error for: %s", wsrep_thd_query(thd));
       thd->reset_killed();
       thd->mysys_var->abort     = 0;
       thd->wsrep_retry_counter  = 0;
@@ -1459,7 +1459,7 @@ out:
   if (thd->wsrep_delayed_BF_abort)
   {
       my_error(ER_LOCK_DEADLOCK, MYF(0));
-      WSREP_DEBUG("Deadlock error for PS query: %s", thd->query());
+      WSREP_DEBUG("Deadlock error for PS query: %s", wsrep_thd_query(thd));
       thd->reset_killed();
       thd->mysys_var->abort     = 0;
       thd->wsrep_retry_counter  = 0;
@@ -1911,7 +1911,7 @@ dispatch_command_return dispatch_command(enum enum_server_command command, THD *
       if (wsrep_mysql_parse(thd, thd->query(), thd->query_length(),
                             &parser_state))
       {
-        WSREP_DEBUG("Deadlock error for: %s", thd->query());
+        WSREP_DEBUG("Deadlock error for: %s", wsrep_thd_query(thd));
         mysql_mutex_lock(&thd->LOCK_thd_data);
         thd->reset_kill_query();
         thd->wsrep_retry_counter  = 0;
@@ -2009,7 +2009,7 @@ dispatch_command_return dispatch_command(enum enum_server_command command, THD *
         if (wsrep_mysql_parse(thd, beginning_of_next_stmt,
                               length, &parser_state))
         {
-          WSREP_DEBUG("Deadlock error for: %s", thd->query());
+          WSREP_DEBUG("Deadlock error for: %s", wsrep_thd_query(thd));
           mysql_mutex_lock(&thd->LOCK_thd_data);
           thd->reset_kill_query();
           thd->wsrep_retry_counter  = 0;
@@ -2212,6 +2212,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command, THD *
       during execution of COM_REFRESH.
     */
     lex_start(thd);
+    /* REFRESH_MASTER has no TO clause here, like FLUSH MASTER */
+    thd->lex->next_binlog_file_number= 0;
     
     status_var_increment(thd->status_var.com_stat[SQLCOM_FLUSH]);
     ulonglong options= (ulonglong) (uchar) packet[0];
@@ -6424,8 +6426,9 @@ static bool execute_sqlcom_select(THD *thd, TABLE_LIST *all_tables)
               mysqld_show_warnings().
             */
             lex->unit.print(&str, QT_EXPLAIN_EXTENDED);
-            push_warning(thd, Sql_condition::WARN_LEVEL_NOTE,
-                         ER_YES, str.c_ptr_safe());
+            if (!thd->is_error())
+              push_warning(thd, Sql_condition::WARN_LEVEL_NOTE,
+                           ER_YES, str.c_ptr_safe());
           }
         }
       }

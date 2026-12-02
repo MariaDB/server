@@ -14454,7 +14454,10 @@ flush_option:
             lex->reset_slave_info.all= false;
           }
         | MASTER_SYM
-          { Lex->type|= REFRESH_MASTER; }
+          {
+            Lex->type|= REFRESH_MASTER;
+            Lex->next_binlog_file_number= 0;
+          }
         | DES_KEY_FILE
           { Lex->type|= REFRESH_DES_KEY_FILE; }
         | RESOURCES
@@ -15994,6 +15997,7 @@ keyword_func_sp_var_and_label:
         | MAX_ROWS
         | MASTER_SYM
         | MASTER_HEARTBEAT_PERIOD_SYM
+        | MASTER_DEMOTE_TO_SLAVE_SYM
         | MASTER_GTID_POS_SYM
         | MASTER_HOST_SYM
         | MASTER_PORT_SYM

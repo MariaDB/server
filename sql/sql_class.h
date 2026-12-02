@@ -2199,6 +2199,20 @@ struct Suppress_warnings_error_handler : public Internal_error_handler
 };
 
 
+class Suppress_warnings_and_notes_error_handler: public Internal_error_handler
+{
+public:
+  bool handle_condition(THD *,
+                        uint,
+                        const char *,
+                        Sql_condition::enum_warning_level *level,
+                        const char *,
+                        Sql_condition **) override
+  {
+    return *level != Sql_condition::WARN_LEVEL_ERROR;
+  }
+};
+
 
 /**
   Tables that were locked with LOCK TABLES statement.
@@ -5774,6 +5788,11 @@ public:
      be able to delete applier service object in case of background
      rollback. */
   Wsrep_applier_service* wsrep_applier_service;
+  /* Set by Wsrep_applier_service::check_exit_status() once it has
+     decremented wsrep_running_applier_threads for this applier thread,
+     so that the thread's own exit (wsrep_mysqld.cc) does not decrement
+     it again. */
+  bool wsrep_applier_is_exiting= false;
   /* wait_for_commit struct for binlog group commit */
   wait_for_commit wsrep_wfc;
 #endif /* WITH_WSREP */
