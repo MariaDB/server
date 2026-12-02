@@ -10,6 +10,10 @@
 
 --let $archive=`SELECT @@innodb_log_archive`
 SET GLOBAL innodb_max_purge_lag_wait=0, innodb_log_archive=OFF;
+# A previous test may have shrunk the log file.
+--disable_query_log
+SET GLOBAL innodb_log_file_size=16777216;
+--enable_query_log
 SELECT @@GLOBAL.innodb_encrypt_log `OFF`;
 
 # We want just a FILE_CHECKPOINT record with no FILE_MODIFY.
@@ -33,6 +37,27 @@ close($f);
 EOF
 --source $MYSQLTEST_VARDIR/tmp/first_lsn.inc
 --remove_file $MYSQLTEST_VARDIR/tmp/first_lsn.inc
+
+# A previous test may have recreated the file recently. Ensure that at
+# least 4 MiB of log has been written since the start of the current
+# lap, so that the log archive file will be large enough.
+--let $lsn= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lsn_current', Value, 1)
+--let $lap= `SELECT 0x$FIRST_LSN + ($lsn - 0x$FIRST_LSN) DIV $capacity * $capacity`
+--let $pad= 0
+--disable_query_log
+while (`SELECT $lsn - $lap < 4194304 + 65536`)
+{
+  inc $pad;
+  eval UPDATE t1 SET b=REPEAT(CHAR(64+$pad MOD 60),255) WHERE a<=1000;
+  --let $lsn= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lsn_current', Value, 1)
+  --let $lap= `SELECT 0x$FIRST_LSN + ($lsn - 0x$FIRST_LSN) DIV $capacity * $capacity`
+}
+if ($pad)
+{
+  SET GLOBAL innodb_max_purge_lag_wait=0, innodb_log_checkpoint_now=ON;
+}
+--enable_query_log
+
 SET GLOBAL innodb_log_archive=ON;
 SET GLOBAL debug_dbug='+d,ib_log_checkpoint_avoid';
 
