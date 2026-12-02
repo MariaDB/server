@@ -18,10 +18,8 @@ SET DEBUG_SYNC='now SIGNAL table_altered';
 connection default;
 Table	Op	Msg_type	Msg_text
 test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
-test.t1	optimize	error	Got error -1 "Internal error < 0 (Not system error)" from storage engine MEMORY
+test.t1	optimize	error	Storage engine MEMORY of the table `test`.`t1` doesn't have this option
 test.t1	optimize	status	Operation failed
-Warnings:
-Error	1030	Got error -1 "Internal error < 0 (Not system error)" from storage engine MEMORY
 disconnect con2;
 DROP TABLE t1;
 SET DEBUG_SYNC='RESET';
@@ -46,8 +44,6 @@ Table	Op	Msg_type	Msg_text
 test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
 test.t1	optimize	error	Table 'test.t1' doesn't exist
 test.t1	optimize	status	Operation failed
-Warnings:
-Error	1146	Table 'test.t1' doesn't exist
 connection default;
 disconnect con1;
 SET DEBUG_SYNC= "RESET";
@@ -92,8 +88,6 @@ Table	Op	Msg_type	Msg_text
 test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
 test.t1	optimize	error	Query execution was interrupted
 test.t1	optimize	status	Operation failed
-Warnings:
-Error	1317	Query execution was interrupted
 connection default;
 DROP TABLE t1;
 SET DEBUG_SYNC= 'RESET';

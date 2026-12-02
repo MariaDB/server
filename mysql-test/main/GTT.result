@@ -1094,3 +1094,564 @@ disconnect con1;
 connection default;
 drop user u@localhost;
 drop table p, d, b;
+#
+# ANALYZE, CHECK, REPAIR and OPTIMIZE use the GTT instance.
+# A GTT without an instance is skipped.
+#
+create table b (x int);
+# Engine myisam
+create global temporary table p (a int, key(a)) engine=myisam
+on commit preserve rows;
+create global temporary table d (a int, key(a)) engine=myisam
+on commit delete rows;
+create global temporary table m (a int, key(a)) engine=myisam;
+create temporary table l (a int, key(a)) engine=myisam;
+# No instance: nothing is done and no instance is created
+analyze table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	Global temporary table without an instance
+test.d	analyze	status	Global temporary table without an instance
+test.m	analyze	status	Global temporary table without an instance
+check table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	Global temporary table without an instance
+test.d	check	status	Global temporary table without an instance
+test.m	check	status	Global temporary table without an instance
+repair table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	Global temporary table without an instance
+test.d	repair	status	Global temporary table without an instance
+test.m	repair	status	Global temporary table without an instance
+optimize table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	Global temporary table without an instance
+test.d	optimize	status	Global temporary table without an instance
+test.m	optimize	status	Global temporary table without an instance
+create temporary table p (b int);
+drop temporary table p;
+# An empty instance, the same as for a local temporary table
+insert p values (0);
+delete from p;
+analyze table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	OK
+test.l	analyze	status	Table is already up to date
+check table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.l	check	status	OK
+repair table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.l	repair	status	OK
+optimize table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	OK
+test.l	optimize	status	OK
+# With data, and a base table in the list
+insert p values (1),(2),(3);
+insert l values (1),(2),(3);
+analyze table b, p, l;
+Table	Op	Msg_type	Msg_text
+test.b	analyze	status	Engine-independent statistics collected
+test.b	analyze	status	Table is already up to date
+test.p	analyze	status	OK
+test.l	analyze	status	OK
+check table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.l	check	status	OK
+repair table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.l	repair	status	OK
+optimize table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	OK
+test.l	optimize	status	OK
+select * from p;
+a
+1
+2
+3
+# The instance is still a GTT instance
+show create table p;
+Table	Create Table
+p	CREATE GLOBAL TEMPORARY TABLE `p` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT PRESERVE ROWS
+create temporary table p (b int);
+ERROR 42S01: Table 'p' already exists
+# Under LOCK TABLES, not listed
+lock tables b read;
+analyze table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	Table is already up to date
+test.d	analyze	status	Global temporary table without an instance
+test.l	analyze	status	Table is already up to date
+check table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.d	check	status	Global temporary table without an instance
+test.l	check	status	OK
+repair table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.d	repair	status	Global temporary table without an instance
+test.l	repair	status	OK
+optimize table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	OK
+test.d	optimize	status	Global temporary table without an instance
+test.l	optimize	status	OK
+select * from p;
+a
+1
+2
+3
+unlock tables;
+# Under LOCK TABLES, listed
+lock tables p read, d write, b read;
+analyze table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	Table is already up to date
+test.d	analyze	status	Global temporary table without an instance
+check table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.d	check	status	Global temporary table without an instance
+repair table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.d	repair	status	Global temporary table without an instance
+optimize table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	OK
+test.d	optimize	status	Global temporary table without an instance
+select * from p;
+a
+1
+2
+3
+unlock tables;
+drop temporary table l;
+drop table p, d, m;
+# Engine aria
+create global temporary table p (a int, key(a)) engine=aria
+on commit preserve rows;
+create global temporary table d (a int, key(a)) engine=aria
+on commit delete rows;
+create global temporary table m (a int, key(a)) engine=aria;
+create temporary table l (a int, key(a)) engine=aria;
+# No instance: nothing is done and no instance is created
+analyze table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	Global temporary table without an instance
+test.d	analyze	status	Global temporary table without an instance
+test.m	analyze	status	Global temporary table without an instance
+check table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	Global temporary table without an instance
+test.d	check	status	Global temporary table without an instance
+test.m	check	status	Global temporary table without an instance
+repair table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	Global temporary table without an instance
+test.d	repair	status	Global temporary table without an instance
+test.m	repair	status	Global temporary table without an instance
+optimize table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	Global temporary table without an instance
+test.d	optimize	status	Global temporary table without an instance
+test.m	optimize	status	Global temporary table without an instance
+create temporary table p (b int);
+drop temporary table p;
+# An empty instance, the same as for a local temporary table
+insert p values (0);
+delete from p;
+analyze table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	Table is already up to date
+test.l	analyze	status	Table is already up to date
+check table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.l	check	status	OK
+repair table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.l	repair	status	OK
+optimize table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	OK
+test.l	optimize	status	OK
+# With data, and a base table in the list
+insert p values (1),(2),(3);
+insert l values (1),(2),(3);
+analyze table b, p, l;
+Table	Op	Msg_type	Msg_text
+test.b	analyze	status	Engine-independent statistics collected
+test.b	analyze	status	Table is already up to date
+test.p	analyze	status	OK
+test.l	analyze	status	OK
+check table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.l	check	status	OK
+repair table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.l	repair	status	OK
+optimize table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	OK
+test.l	optimize	status	OK
+select * from p;
+a
+1
+2
+3
+# The instance is still a GTT instance
+show create table p;
+Table	Create Table
+p	CREATE GLOBAL TEMPORARY TABLE `p` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`)
+) ENGINE=Aria DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci PAGE_CHECKSUM=1 ON COMMIT PRESERVE ROWS
+create temporary table p (b int);
+ERROR 42S01: Table 'p' already exists
+# Under LOCK TABLES, not listed
+lock tables b read;
+analyze table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	Table is already up to date
+test.d	analyze	status	Global temporary table without an instance
+test.l	analyze	status	Table is already up to date
+check table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.d	check	status	Global temporary table without an instance
+test.l	check	status	OK
+repair table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.d	repair	status	Global temporary table without an instance
+test.l	repair	status	OK
+optimize table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	OK
+test.d	optimize	status	Global temporary table without an instance
+test.l	optimize	status	OK
+select * from p;
+a
+1
+2
+3
+unlock tables;
+# Under LOCK TABLES, listed
+lock tables p read, d write, b read;
+analyze table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	Table is already up to date
+test.d	analyze	status	Global temporary table without an instance
+check table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.d	check	status	Global temporary table without an instance
+repair table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.d	repair	status	Global temporary table without an instance
+optimize table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	OK
+test.d	optimize	status	Global temporary table without an instance
+select * from p;
+a
+1
+2
+3
+unlock tables;
+drop temporary table l;
+drop table p, d, m;
+# Engine innodb
+create global temporary table p (a int, key(a)) engine=innodb
+on commit preserve rows;
+create global temporary table d (a int, key(a)) engine=innodb
+on commit delete rows;
+create global temporary table m (a int, key(a)) engine=innodb;
+create temporary table l (a int, key(a)) engine=innodb;
+# No instance: nothing is done and no instance is created
+analyze table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	Global temporary table without an instance
+test.d	analyze	status	Global temporary table without an instance
+test.m	analyze	status	Global temporary table without an instance
+check table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	Global temporary table without an instance
+test.d	check	status	Global temporary table without an instance
+test.m	check	status	Global temporary table without an instance
+repair table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	Global temporary table without an instance
+test.d	repair	status	Global temporary table without an instance
+test.m	repair	status	Global temporary table without an instance
+optimize table p, d, m;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	Global temporary table without an instance
+test.d	optimize	status	Global temporary table without an instance
+test.m	optimize	status	Global temporary table without an instance
+create temporary table p (b int);
+drop temporary table p;
+# An empty instance, the same as for a local temporary table
+insert p values (0);
+delete from p;
+analyze table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	OK
+test.l	analyze	status	OK
+check table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.l	check	status	OK
+repair table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.l	repair	status	OK
+optimize table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.p	optimize	status	OK
+test.l	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.l	optimize	status	OK
+# With data, and a base table in the list
+insert p values (1),(2),(3);
+insert l values (1),(2),(3);
+analyze table b, p, l;
+Table	Op	Msg_type	Msg_text
+test.b	analyze	status	Engine-independent statistics collected
+test.b	analyze	status	Table is already up to date
+test.p	analyze	status	OK
+test.l	analyze	status	OK
+check table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.l	check	status	OK
+repair table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.l	repair	status	OK
+optimize table p, l;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.p	optimize	status	OK
+test.l	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.l	optimize	status	OK
+select * from p;
+a
+1
+2
+3
+# The instance is still a GTT instance
+show create table p;
+Table	Create Table
+p	CREATE GLOBAL TEMPORARY TABLE `p` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT PRESERVE ROWS
+create temporary table p (b int);
+ERROR 42S01: Table 'p' already exists
+# Under LOCK TABLES, not listed
+lock tables b read;
+analyze table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	OK
+test.d	analyze	status	Global temporary table without an instance
+test.l	analyze	status	OK
+check table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.d	check	status	Global temporary table without an instance
+test.l	check	status	OK
+repair table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.d	repair	status	Global temporary table without an instance
+test.l	repair	status	OK
+optimize table p, d, l;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.p	optimize	status	OK
+test.d	optimize	status	Global temporary table without an instance
+test.l	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.l	optimize	status	OK
+select * from p;
+a
+1
+2
+3
+unlock tables;
+# Under LOCK TABLES, listed
+lock tables p read, d write, b read;
+analyze table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	OK
+test.d	analyze	status	Global temporary table without an instance
+check table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	check	status	OK
+test.d	check	status	Global temporary table without an instance
+repair table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+test.d	repair	status	Global temporary table without an instance
+optimize table p, d;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.p	optimize	status	OK
+test.d	optimize	status	Global temporary table without an instance
+select * from p;
+a
+1
+2
+3
+unlock tables;
+drop temporary table l;
+drop table p, d, m;
+# The implicit commit of the command drops an ON COMMIT DELETE ROWS
+# instance, also in a transaction and with autocommit=0
+create global temporary table p (a int, key(a)) engine=innodb
+on commit preserve rows;
+create global temporary table d (a int, key(a)) engine=innodb
+on commit delete rows;
+begin;
+insert d values (1);
+insert p values (1);
+analyze table d, p;
+Table	Op	Msg_type	Msg_text
+test.d	analyze	status	Global temporary table without an instance
+test.p	analyze	status	OK
+select * from d;
+a
+select * from p;
+a
+1
+commit;
+set autocommit=0;
+insert d values (2);
+optimize table d;
+Table	Op	Msg_type	Msg_text
+test.d	optimize	status	Global temporary table without an instance
+select * from d;
+a
+insert d values (3);
+repair table d;
+Table	Op	Msg_type	Msg_text
+test.d	repair	status	Global temporary table without an instance
+select * from d;
+a
+commit;
+set autocommit=1;
+drop table p, d;
+# The instance is used even if the definition was changed
+create global temporary table p (a int, key(a)) on commit preserve rows;
+insert p values (1);
+connect  con1,localhost,root,,test;
+alter table p add column c int;
+disconnect con1;
+connection default;
+analyze table p;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	OK
+optimize table p;
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	OK
+show create table p;
+Table	Create Table
+p	CREATE GLOBAL TEMPORARY TABLE `p` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT PRESERVE ROWS
+select * from p;
+a
+1
+# TRUNCATE uses the new definition
+truncate p;
+show create table p;
+Table	Create Table
+p	CREATE GLOBAL TEMPORARY TABLE `p` (
+  `a` int(11) DEFAULT NULL,
+  `c` int(11) DEFAULT NULL,
+  KEY `a` (`a`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT PRESERVE ROWS
+# No engine-independent statistics for a GTT instance
+insert p values (1, 1), (2, 2);
+analyze table p persistent for all;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	error	Invalid argument
+select count(*) from mysql.table_stats
+where db_name = 'test' and table_name = 'p';
+count(*)
+0
+select count(*) from mysql.column_stats
+where db_name = 'test' and table_name = 'p';
+count(*)
+0
+# Prepared statements and stored procedures
+truncate p;
+prepare s from 'analyze table p';
+execute s;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	Global temporary table without an instance
+insert p values (3, 3);
+execute s;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	OK
+deallocate prepare s;
+create procedure pr()
+begin
+repair table p;
+optimize table p;
+end;
+$$
+call pr();
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	OK
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	OK
+truncate p;
+call pr();
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	Global temporary table without an instance
+Table	Op	Msg_type	Msg_text
+test.p	optimize	status	Global temporary table without an instance
+select * from p;
+a	c
+drop procedure pr;
+# A GTT without an instance is skipped in pseudo_slave_mode too
+drop temporary table p;
+set pseudo_slave_mode=1;
+analyze table p;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	Global temporary table without an instance
+repair table p;
+Table	Op	Msg_type	Msg_text
+test.p	repair	status	Global temporary table without an instance
+set pseudo_slave_mode=0;
+Warnings:
+Warning	1231	Slave applier execution mode not active, statement ineffective.
+# pseudo_slave_mode can't be set while a GTT instance exists
+insert p values (4, 4);
+set pseudo_slave_mode=1;
+ERROR 42000: Variable 'pseudo_slave_mode' can't be set to the value of '1'
+show warnings;
+Level	Code	Message
+Warning	1231	Slave applier execution mode can't be enabled when some global temporary tables are open.
+Error	1231	Variable 'pseudo_slave_mode' can't be set to the value of '1'
+select * from p;
+a	c
+4	4
+drop temporary table if exists p;
+drop table p, b;

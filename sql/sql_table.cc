@@ -6317,7 +6317,7 @@ my_bool open_global_temporary_table(THD *thd, TABLE_SHARE *source,
   {
     // If we're here, replica was fed with an incorrect log.
     my_error(ER_GTID_OPEN_TABLE_FAILED, MYF(0),
-             source->table_name.str, source->db.str);
+             source->db.str, source->table_name.str);
     return TRUE;
   }
 
@@ -6328,7 +6328,7 @@ my_bool open_global_temporary_table(THD *thd, TABLE_SHARE *source,
                  "Can't open global temporary table under "
                  "slave applier execution mode");
     my_error(ER_GTID_OPEN_TABLE_FAILED, MYF(0),
-             source->table_name.str, source->db.str);
+             source->db.str, source->table_name.str);
     return TRUE;
   }
 

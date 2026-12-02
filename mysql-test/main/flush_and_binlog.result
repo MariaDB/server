@@ -7,8 +7,12 @@ CREATE TABLE t1 (a INT);
 FLUSH TABLES WITH READ LOCK;
 connect  con1,localhost,root,,;
 SET lock_wait_timeout= 1;
+# t1 can't be opened for OPTIMIZE. This is reported in the result
+# set, and the table is not written to the binary log.
 OPTIMIZE TABLE t1;
-ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	Error	Lock wait timeout exceeded; try restarting transaction
+test.t1	optimize	status	Operation failed
 disconnect con1;
 connection default;
 UNLOCK TABLES;
@@ -30,6 +34,8 @@ CREATE TABLE t (a INT);
 FLUSH TABLES WITH READ LOCK;
 connect  con1,localhost,root,,;
 SET lock_wait_timeout= 1;
+# t1 can't be opened for OPTIMIZE. This is reported in the result
+# set, and the table is not written to the binary log.
 ANALYZE TABLE t;
 ERROR HY000: Lock wait timeout exceeded; try restarting transaction
 disconnect con1;

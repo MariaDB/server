@@ -11,7 +11,8 @@ CREATE TABLE t1 (a INT);
 FLUSH TABLES WITH READ LOCK;
 --connect (con1,localhost,root,,)
 SET lock_wait_timeout= 1;
---error ER_LOCK_WAIT_TIMEOUT
+--echo # t1 can't be opened for OPTIMIZE. This is reported in the result
+--echo # set, and the table is not written to the binary log.
 OPTIMIZE TABLE t1;
 # Cleanup
 --disconnect con1
@@ -37,6 +38,8 @@ CREATE TABLE t (a INT);
 FLUSH TABLES WITH READ LOCK;
 --connect (con1,localhost,root,,)
 SET lock_wait_timeout= 1;
+--echo # t1 can't be opened for OPTIMIZE. This is reported in the result
+--echo # set, and the table is not written to the binary log.
 --error ER_LOCK_WAIT_TIMEOUT
 ANALYZE TABLE t;
 # Cleanup
