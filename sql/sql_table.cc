@@ -7664,8 +7664,10 @@ bool mysql_compare_tables(TABLE *table, Alter_info *alter_info,
   /* Go through keys and check if they are compatible. */
   KEY *table_key= table->s->key_info;
   KEY *table_key_end= table_key + table->s->keys;
+  KEY *table_engine_key= table->key_info;
   KEY *new_key;
   KEY *new_key_end= key_info_buffer + key_count;
+  KEY *previous_new_unique= NULL;
 
   /* Step through all keys of the first table and search matching keys. */
   for (; table_key < table_key_end; table_key++)
@@ -7678,6 +7680,13 @@ bool mysql_compare_tables(TABLE *table, Alter_info *alter_info,
     }
     if (new_key >= new_key_end)
       DBUG_RETURN(false);
+
+    if (table_engine_key->flags & HA_NOSAME)
+    {
+      if (previous_new_unique && new_key < previous_new_unique)
+        DBUG_RETURN(false);
+      previous_new_unique= new_key;
+    }
 
     /* Check that the key types are compatible. */
     if ((table_key->algorithm != new_key->algorithm) ||
@@ -7705,6 +7714,7 @@ bool mysql_compare_tables(TABLE *table, Alter_info *alter_info,
           ((table_part->key_part_flag ^ new_part->key_part_flag) & HA_REVERSE_SORT))
         DBUG_RETURN(false);
     }
+    table_engine_key++;
   }
 
   /* Step through all keys of the second table and find matching keys. */
