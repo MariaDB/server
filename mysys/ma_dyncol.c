@@ -3915,7 +3915,7 @@ enum enum_dyncol_func_result
 mariadb_dyncol_val_str(DYNAMIC_STRING *str, DYNAMIC_COLUMN_VALUE *val,
                        CHARSET_INFO *cs, char quote)
 {
-  char buff[40];
+  char buff[DECIMAL_MAX_STR_LENGTH + 1];
   size_t len;
   switch (val->type) {
     case DYN_COL_INT:
