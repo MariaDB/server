@@ -1,0 +1,46 @@
+#
+# MDEV-41962 A client that goes away between two results, without
+# KILL: the failed write of the first result is the statement's error,
+# as later writes to the connection fail without one (simulated with
+# a debug flag)
+#
+INSTALL PLUGIN test_sql_extension SONAME 'test_sql_extension';
+# Saved, to be restored at the end
+CREATE TEMPORARY TABLE saved_consumers AS
+SELECT name, enabled FROM performance_schema.setup_consumers
+WHERE name = 'events_statements_history_long';
+UPDATE performance_schema.setup_consumers SET enabled= 'YES'
+  WHERE name = 'events_statements_history_long';
+TRUNCATE performance_schema.events_statements_history_long;
+# Rows, an OK, rows: the write of the OK fails, and the statement
+# fails with ER_NET_ERROR_ON_WRITE, not as a plugin that failed
+# without an error
+connect  con1, localhost, root,,;
+SET debug_dbug= '+d,sql_extension_held_write_fails';
+TEST SQLEXT MULTI;
+first
+1
+Got one of the listed errors
+disconnect con1;
+connection default;
+# The same before forwarded SQL, which would otherwise fail without
+# an error
+connect  con1, localhost, root,,;
+SET debug_dbug= '+d,sql_extension_held_write_fails';
+TEST SQLEXT SCRIPT 'SELECT 1 AS a; SELECT 2 AS b';
+a
+1
+Got one of the listed errors
+disconnect con1;
+connection default;
+SELECT sql_text, mysql_errno
+FROM performance_schema.events_statements_history_long
+WHERE sql_text LIKE 'TEST SQLEXT%'
+  ORDER BY sql_text;
+sql_text	mysql_errno
+TEST SQLEXT MULTI	1160
+TEST SQLEXT SCRIPT 'SELECT 1 AS a; SELECT 2 AS b'	1160
+UPDATE performance_schema.setup_consumers c JOIN saved_consumers s
+USING (name) SET c.enabled= s.enabled;
+DROP TEMPORARY TABLE saved_consumers;
+UNINSTALL PLUGIN test_sql_extension;

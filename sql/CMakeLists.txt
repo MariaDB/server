@@ -131,6 +131,9 @@ SET (SQL_SOURCE
                sql_list.cc sql_load.cc sql_manager.cc
                sql_oracle_outer_join.cc
                sql_parse.cc sql_bootstrap.cc
+               sql_extension.cc sql_extension_matcher.cc
+               sql_extension_result.cc sql_extension_client.cc
+               sql_extension_connection_data.cc
                sql_partition.cc sql_partition_auto_interval.cc
                sql_plugin.cc sql_prepare.cc sql_rename.cc
                debug_sync.cc debug.cc

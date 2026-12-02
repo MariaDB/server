@@ -1,0 +1,127 @@
+--echo #
+--echo # MDEV-41962 Streamed result sets: metadata declared up front, rows sent
+--echo # batch by batch (sql_extension_result_begin(), _rows(), _end())
+--echo #
+--source include/not_embedded.inc
+--source include/count_sessions.inc
+
+INSTALL PLUGIN test_sql_extension SONAME 'test_sql_extension';
+
+--echo # The metadata is the declared one: lengths, precision, scale,
+--echo # fractional digits and NULL flags, whatever the rows hold (text
+--echo # protocol: the client computes Max length differently in the other)
+--disable_ps_protocol
+--enable_metadata
+TEST SQLEXT STREAM 3;
+TEST SQLEXT STREAM EMPTY;
+--disable_metadata
+--enable_ps_protocol
+--echo # Rows in batches of two, an odd one last
+TEST SQLEXT STREAM;
+--echo # Many rows
+--disable_result_log
+TEST SQLEXT STREAM 20000;
+--enable_result_log
+
+--echo # A cell that does not fit its column definition, after rows: the
+--echo # error takes the place of the end of rows
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM LONG;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM DECIMAL;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM FRAC;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM NULL;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM INVALID;
+--echo # A DECIMAL cell fits by its value: leading zeros, and zeros after
+--echo # the scale, do not count
+TEST SQLEXT STREAM DIGITS 2 2 0.25;
+TEST SQLEXT STREAM DIGITS 2 2 -0.99;
+TEST SQLEXT STREAM DIGITS 4 1 007.5;
+TEST SQLEXT STREAM DIGITS 4 1 1.50;
+TEST SQLEXT STREAM DIGITS 4 1 -120.000;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM DIGITS 2 2 1.25;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM DIGITS 4 1 1.55;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM DIGITS 4 1 1000.5;
+--echo # A STRING or JSON cell fits by its characters, a BINARY one by its
+--echo # bytes ('é' is two bytes in utf8mb4)
+SET NAMES utf8mb4;
+TEST SQLEXT STREAM CELL STRING 3 ééé;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM CELL STRING 2 ééé;
+TEST SQLEXT STREAM CELL JSON 5 "ééé";
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM CELL JSON 4 "ééé";
+TEST SQLEXT STREAM CELL BINARY 6 ééé;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM CELL BINARY 3 ééé;
+SET NAMES DEFAULT;
+--echo # So does the plugin's own error
+--error ER_UNKNOWN_ERROR
+TEST SQLEXT STREAM ERROR;
+--echo # The connection is usable afterwards
+TEST SQLEXT STREAM 1;
+
+--echo # Invalid column definitions: refused before anything is sent
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM DEF NONAME;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM DEF BADTYPE;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM DEF PRECISION;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM DEF SCALE;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM DEF FRAC;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM DEF LENGTH;
+
+--echo # Misuse: a result set left open, another result started while one
+--echo # is open, rows or an end with none open, rows without cells
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM NOEND;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM OPEN;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM TWICE;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM ROWSONLY;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM ENDONLY;
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAM NOCELLS;
+
+--echo # Among other results, each but the last followed by more. The two
+--echo # result sets have the same metadata, sent in full for the second
+--echo # one too: a prepared statement's client that caches it has none
+--echo # left after the OK. The same with result sets sent at once.
+--enable_info
+TEST SQLEXT STREAM MULTI;
+TEST SQLEXT MULTI SAME;
+--disable_info
+
+--echo # Prepared, executed twice
+PREPARE s FROM 'TEST SQLEXT STREAM 2';
+EXECUTE s;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+
+--echo # SQL run as the client between the batches: each run sees the
+--echo # client's session, here the variable the run before it set
+SET @n= 0;
+TEST SQLEXT STREAMSQL SELECT @n:= @n + 1;
+SELECT @n;
+--echo # Its error ends the result set, whose metadata is sent already
+--error ER_NO_SUCH_TABLE
+TEST SQLEXT STREAMSQL SELECT * FROM test.no_such_table;
+--echo # Forwarded SQL would write to the client in the middle of the rows
+--error ER_SQL_EXTENSION_INVALID_RESULT
+TEST SQLEXT STREAMFORWARD SELECT 1;
+
+UNINSTALL PLUGIN test_sql_extension;
+--source include/wait_until_count_sessions.inc

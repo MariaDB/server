@@ -1,0 +1,44 @@
+#
+# MDEV-41962 The general log has the extension statement, then each
+# statement its handler runs, failed or not, as for the client's own
+# statements: as the client or through the plain SQL service
+#
+INSTALL PLUGIN test_sql_extension SONAME 'test_sql_extension';
+CREATE TABLE t1 (a INT);
+SET @save_log_output= @@global.log_output;
+SET @save_general_log= @@global.general_log;
+SET GLOBAL log_output= 'TABLE';
+TRUNCATE TABLE mysql.general_log;
+SET GLOBAL general_log= ON;
+TEST SQLEXT SQL INSERT INTO t1 VALUES (1);
+TEST SQLEXT SQL SELECT * FROM no_such_table;
+ERROR 42S02: Table 'test.no_such_table' doesn't exist
+TEST SQLEXT FORWARD INSERT INTO t1 VALUES (2);
+TEST SQLEXT FORWARD SELECT * FROM no_such_table;
+ERROR 42S02: Table 'test.no_such_table' doesn't exist
+TEST SQLEXT LOCAL SQL INSERT INTO t1 VALUES (3);
+TEST SQLEXT LOCAL SQL SELECT * FROM no_such_table;
+ERROR 42S02: Table 'test.no_such_table' doesn't exist
+SET GLOBAL general_log= OFF;
+# Each statement the handler runs follows its extension statement
+SELECT command_type, argument FROM mysql.general_log
+WHERE thread_id = CONNECTION_ID() AND command_type = 'Query'
+  AND argument NOT LIKE '%general_log%';
+command_type	argument
+Query	TEST SQLEXT SQL INSERT INTO t1 VALUES (1)
+Query	INSERT INTO t1 VALUES (1)
+Query	TEST SQLEXT SQL SELECT * FROM no_such_table
+Query	SELECT * FROM no_such_table
+Query	TEST SQLEXT FORWARD INSERT INTO t1 VALUES (2)
+Query	INSERT INTO t1 VALUES (2)
+Query	TEST SQLEXT FORWARD SELECT * FROM no_such_table
+Query	SELECT * FROM no_such_table
+Query	TEST SQLEXT LOCAL SQL INSERT INTO t1 VALUES (3)
+Query	INSERT INTO t1 VALUES (3)
+Query	TEST SQLEXT LOCAL SQL SELECT * FROM no_such_table
+Query	SELECT * FROM no_such_table
+SET GLOBAL log_output= @save_log_output;
+SET GLOBAL general_log= @save_general_log;
+TRUNCATE TABLE mysql.general_log;
+DROP TABLE t1;
+UNINSTALL PLUGIN test_sql_extension;

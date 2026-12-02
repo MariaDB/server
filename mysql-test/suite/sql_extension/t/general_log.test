@@ -1,0 +1,40 @@
+--echo #
+--echo # MDEV-41962 The general log has the extension statement, then each
+--echo # statement its handler runs, failed or not, as for the client's own
+--echo # statements: as the client or through the plain SQL service
+--echo #
+--source include/not_embedded.inc
+
+INSTALL PLUGIN test_sql_extension SONAME 'test_sql_extension';
+CREATE TABLE t1 (a INT);
+
+SET @save_log_output= @@global.log_output;
+SET @save_general_log= @@global.general_log;
+SET GLOBAL log_output= 'TABLE';
+TRUNCATE TABLE mysql.general_log;
+SET GLOBAL general_log= ON;
+
+# The binary protocol logs Prepare and Execute rows instead of Query ones
+--disable_ps_protocol
+TEST SQLEXT SQL INSERT INTO t1 VALUES (1);
+--error ER_NO_SUCH_TABLE
+TEST SQLEXT SQL SELECT * FROM no_such_table;
+TEST SQLEXT FORWARD INSERT INTO t1 VALUES (2);
+--error ER_NO_SUCH_TABLE
+TEST SQLEXT FORWARD SELECT * FROM no_such_table;
+TEST SQLEXT LOCAL SQL INSERT INTO t1 VALUES (3);
+--error ER_NO_SUCH_TABLE
+TEST SQLEXT LOCAL SQL SELECT * FROM no_such_table;
+--enable_ps_protocol
+
+SET GLOBAL general_log= OFF;
+--echo # Each statement the handler runs follows its extension statement
+SELECT command_type, argument FROM mysql.general_log
+WHERE thread_id = CONNECTION_ID() AND command_type = 'Query'
+  AND argument NOT LIKE '%general_log%';
+
+SET GLOBAL log_output= @save_log_output;
+SET GLOBAL general_log= @save_general_log;
+TRUNCATE TABLE mysql.general_log;
+DROP TABLE t1;
+UNINSTALL PLUGIN test_sql_extension;

@@ -1,0 +1,175 @@
+#
+# MDEV-41962 Streamed result sets: metadata declared up front, rows sent
+# batch by batch (sql_extension_result_begin(), _rows(), _end())
+#
+INSTALL PLUGIN test_sql_extension SONAME 'test_sql_extension';
+# The metadata is the declared one: lengths, precision, scale,
+# fractional digits and NULL flags, whatever the rows hold (text
+# protocol: the client computes Max length differently in the other)
+TEST SQLEXT STREAM 3;
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def					id	8	21	1	N	32897	0	63
+def					s	253	10	5	Y	0	39	8
+def					d	246	10	4	N	32897	2	63
+def					t	12	23	23	Y	128	3	63
+id	s	d	t
+1	row 1	1.25	2026-11-06 10:20:01.125
+2	row 2	2.25	NULL
+3	NULL	3.25	2026-11-06 10:20:03.125
+TEST SQLEXT STREAM EMPTY;
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def					id	8	21	0	N	32897	0	63
+def					s	253	10	0	Y	0	39	8
+def					d	246	10	0	N	32897	2	63
+def					t	12	23	0	Y	128	3	63
+id	s	d	t
+# Rows in batches of two, an odd one last
+TEST SQLEXT STREAM;
+id	s	d	t
+1	row 1	1.25	2026-11-06 10:20:01.125
+2	row 2	2.25	NULL
+3	NULL	3.25	2026-11-06 10:20:03.125
+4	row 4	4.25	NULL
+5	row 5	5.25	2026-11-06 10:20:05.125
+# Many rows
+TEST SQLEXT STREAM 20000;
+# A cell that does not fit its column definition, after rows: the
+# error takes the place of the end of rows
+TEST SQLEXT STREAM LONG;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: cell 3 of column `s` is longer than the 10 declared
+TEST SQLEXT STREAM DECIMAL;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: cell 3 of column `d` does not fit DECIMAL(8,2)
+TEST SQLEXT STREAM FRAC;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: cell 3 of column `t` has more than the 3 fractional digits declared
+TEST SQLEXT STREAM NULL;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: cell 3 of column `id` is NULL, which the column does not allow
+TEST SQLEXT STREAM INVALID;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: cell 3 of column `id` is not a valid integer
+# A DECIMAL cell fits by its value: leading zeros, and zeros after
+# the scale, do not count
+TEST SQLEXT STREAM DIGITS 2 2 0.25;
+d
+0.25
+TEST SQLEXT STREAM DIGITS 2 2 -0.99;
+d
+-0.99
+TEST SQLEXT STREAM DIGITS 4 1 007.5;
+d
+7.5
+TEST SQLEXT STREAM DIGITS 4 1 1.50;
+d
+1.5
+TEST SQLEXT STREAM DIGITS 4 1 -120.000;
+d
+-120.0
+TEST SQLEXT STREAM DIGITS 2 2 1.25;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: cell 1 of column `d` does not fit DECIMAL(2,2)
+TEST SQLEXT STREAM DIGITS 4 1 1.55;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: cell 1 of column `d` does not fit DECIMAL(4,1)
+TEST SQLEXT STREAM DIGITS 4 1 1000.5;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: cell 1 of column `d` does not fit DECIMAL(4,1)
+# A STRING or JSON cell fits by its characters, a BINARY one by its
+# bytes ('é' is two bytes in utf8mb4)
+SET NAMES utf8mb4;
+TEST SQLEXT STREAM CELL STRING 3 ééé;
+c
+ééé
+TEST SQLEXT STREAM CELL STRING 2 ééé;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: cell 1 of column `c` is longer than the 2 declared
+TEST SQLEXT STREAM CELL JSON 5 "ééé";
+c
+"ééé"
+TEST SQLEXT STREAM CELL JSON 4 "ééé";
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: cell 1 of column `c` is longer than the 4 declared
+TEST SQLEXT STREAM CELL BINARY 6 ééé;
+c
+ééé
+TEST SQLEXT STREAM CELL BINARY 3 ééé;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: cell 1 of column `c` is longer than the 3 declared
+SET NAMES DEFAULT;
+# So does the plugin's own error
+TEST SQLEXT STREAM ERROR;
+ERROR HY000: test_sql_extension: error after rows
+# The connection is usable afterwards
+TEST SQLEXT STREAM 1;
+id	s	d	t
+1	row 1	1.25	2026-11-06 10:20:01.125
+# Invalid column definitions: refused before anything is sent
+TEST SQLEXT STREAM DEF NONAME;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: column 1 has no name
+TEST SQLEXT STREAM DEF BADTYPE;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: column `c` has the unknown type 99
+TEST SQLEXT STREAM DEF PRECISION;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: decimal column `c` is declared with 66 digits, 2 after the point: at most 65, and 38 after the point
+TEST SQLEXT STREAM DEF SCALE;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: decimal column `c` is declared with 5 digits, 6 after the point: at most 65, and 38 after the point
+TEST SQLEXT STREAM DEF FRAC;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: column `c` is declared with 7 fractional digits: at most 6
+TEST SQLEXT STREAM DEF LENGTH;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: column `c` is declared longer than 1073741823
+# Misuse: a result set left open, another result started while one
+# is open, rows or an end with none open, rows without cells
+TEST SQLEXT STREAM NOEND;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: a streamed result set was not ended
+TEST SQLEXT STREAM OPEN;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: a result started while a streamed result set is open
+TEST SQLEXT STREAM TWICE;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: a result started while a streamed result set is open
+TEST SQLEXT STREAM ROWSONLY;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: rows were given while no result set is open
+TEST SQLEXT STREAM ENDONLY;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: a result set was ended while none is open
+TEST SQLEXT STREAM NOCELLS;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: rows were given without cells
+# Among other results, each but the last followed by more. The two
+# result sets have the same metadata, sent in full for the second
+# one too: a prepared statement's client that caches it has none
+# left after the OK. The same with result sets sent at once.
+TEST SQLEXT STREAM MULTI;
+id	s	d	t
+1	row 1	1.25	2026-11-06 10:20:01.125
+2	row 2	2.25	NULL
+affected rows: 2
+affected rows: 1
+info: test_sql_extension: between
+id	s	d	t
+3	NULL	3.25	2026-11-06 10:20:03.125
+affected rows: 1
+TEST SQLEXT MULTI SAME;
+first
+1
+affected rows: 1
+affected rows: 2
+info: test_sql_extension: second
+first
+3
+affected rows: 1
+# Prepared, executed twice
+PREPARE s FROM 'TEST SQLEXT STREAM 2';
+EXECUTE s;
+id	s	d	t
+1	row 1	1.25	2026-11-06 10:20:01.125
+2	row 2	2.25	NULL
+EXECUTE s;
+id	s	d	t
+1	row 1	1.25	2026-11-06 10:20:01.125
+2	row 2	2.25	NULL
+DEALLOCATE PREPARE s;
+# SQL run as the client between the batches: each run sees the
+# client's session, here the variable the run before it set
+SET @n= 0;
+TEST SQLEXT STREAMSQL SELECT @n:= @n + 1;
+v
+1
+2
+3
+SELECT @n;
+@n
+3
+# Its error ends the result set, whose metadata is sent already
+TEST SQLEXT STREAMSQL SELECT * FROM test.no_such_table;
+ERROR 42S02: Table 'test.no_such_table' doesn't exist
+# Forwarded SQL would write to the client in the middle of the rows
+TEST SQLEXT STREAMFORWARD SELECT 1;
+ERROR HY000: SQL extension plugin 'test_sql_extension' sent an invalid result: a result started while a streamed result set is open
+UNINSTALL PLUGIN test_sql_extension;
