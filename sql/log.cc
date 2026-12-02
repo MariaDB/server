@@ -71,7 +71,6 @@
 #include "semisync_slave.h"
 #include <utility>     // pair
 #endif
-#include <algorithm>
 
 /* max size of the log message */
 #define MAX_LOG_BUFFER_SIZE 1024
@@ -6369,6 +6368,58 @@ bool THD::binlog_write_annotated_row(bool use_trans_cache)
 
 
 /**
+  Find the position of an id in an ascending array of distinct ids.
+
+  @param a    the ids, sorted ascending
+  @param n    the number of the ids
+  @param key  the id to look for
+
+  @return the index of the first id that is >= key, or n if there is none.
+          The key is in the array if the index is below n and a[index] is
+          the key. Otherwise the index is where the key is to be inserted.
+*/
+
+static size_t lower_index(const ulonglong *a, size_t n, ulonglong key)
+{
+  size_t lo= 0, hi= n;                          /* a[0..lo) < key <= a[hi..n) */
+  while (lo < hi)
+  {
+    const size_t mid= lo + (hi - lo) / 2;
+    if (a[mid] < key)
+      lo= mid + 1;
+    else
+      hi= mid;
+  }
+  return lo;
+}
+
+
+/**
+  Insert an id into an ascending array of distinct ids.
+
+  @param ids  the array
+  @param pos  the position that lower_index() gave for the id
+  @param id   the id to insert
+
+  @retval false ok
+  @retval true  OOM, @c my_error() has been called.
+*/
+
+static bool insert_id_at(Dynamic_array<ulonglong> *ids, size_t pos,
+                         ulonglong id)
+{
+  const size_t n= ids->elements();
+  DBUG_ASSERT(pos <= n);
+  if (ids->append_val(id))
+    return true;
+  ulonglong *const a= ids->front();             /* append may move the buffer */
+  memmove(a + pos + 1, a + pos, (n - pos) * sizeof(*a));
+  a[pos]= id;
+  return false;
+}
+
+
+/**
    Write table map events for all tables that are using row logging.
    This includes all tables used by this statement, including tables
    used in triggers.
@@ -6468,19 +6519,15 @@ bool THD::binlog_write_table_maps()
 
       /*
         Skip an instance of a table mapped already. mapped_ids is sorted, the
-        search is binary and a new id is inserted at its place. The index is
-        kept over the append as that can move the buffer.
+        search is binary and a new id is inserted at its place.
       */
       const ulonglong id= table->s->table_map_id;
       const size_t n= mapped_ids.elements();
-      ulonglong *const ids= mapped_ids.front();
-      const size_t pos= std::lower_bound(ids, ids + n, id) - ids;
-      if (pos == n || ids[pos] != id)
+      const size_t pos= lower_index(mapped_ids.front(), n, id);
+      if (pos == n || mapped_ids.at(pos) != id)
       {
-        if (binlog_write_table_map(table) || mapped_ids.append_val(id))
+        if (binlog_write_table_map(table) || insert_id_at(&mapped_ids, pos, id))
           DBUG_RETURN(1);
-        ulonglong *const moved= mapped_ids.front();
-        std::rotate(moved + pos, moved + n, moved + n + 1);
       }
       /* Not skipped for an instance of a table mapped above */
       if (table->restore_row_logging)
