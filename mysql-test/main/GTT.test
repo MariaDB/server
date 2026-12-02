@@ -1156,3 +1156,86 @@ select * from p;
 drop temporary table if exists p;
 drop table p, b;
 --source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # SHOW COLUMNS, SHOW INDEX and DESCRIBE show the GTT instance of
+--echo # the connection if it has one, else the GTT definition.
+--echo # INFORMATION_SCHEMA always shows the definition.
+--echo #
+
+--source include/count_sessions.inc
+create table base_1 (x int);
+create global temporary table tmp_gtt_preserve (a int, key ka(a))
+  on commit preserve rows;
+create global temporary table tmp_gtt_delete (a int, key ka(a)) engine=innodb
+  on commit delete rows;
+
+--echo # No instance
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+describe tmp_gtt_preserve;
+show fields from tmp_gtt_preserve like 'a';
+show keys from tmp_gtt_preserve where key_name = 'ka';
+
+--echo # An instance, then the definition is changed by another connection
+insert tmp_gtt_preserve values (1);
+connect (con1,localhost,root,,test);
+alter table tmp_gtt_preserve add column ver2 int, add key key_ver2(ver2);
+show columns from tmp_gtt_preserve;
+connection default;
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+describe tmp_gtt_preserve;
+desc tmp_gtt_preserve ver2;
+show full columns from tmp_gtt_preserve;
+select column_name from information_schema.columns
+  where table_schema = 'test' and table_name = 'tmp_gtt_preserve'
+  order by column_name;
+select index_name from information_schema.statistics
+  where table_schema = 'test' and table_name = 'tmp_gtt_preserve'
+  order by index_name;
+
+--echo # Under LOCK TABLES, not listed
+lock tables base_1 read;
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+describe tmp_gtt_preserve;
+unlock tables;
+
+--echo # Under LOCK TABLES, listed
+lock tables tmp_gtt_preserve read;
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+unlock tables;
+
+--echo # After TRUNCATE there is no instance: the new definition is shown
+truncate tmp_gtt_preserve;
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+lock tables base_1 read;
+describe tmp_gtt_preserve;
+unlock tables;
+
+--echo # ON COMMIT DELETE ROWS: the instance exists until commit
+begin;
+insert tmp_gtt_delete values (1);
+connection con1;
+alter table tmp_gtt_delete add column ver2 int;
+connection default;
+show columns from tmp_gtt_delete;
+show index from tmp_gtt_delete;
+commit;
+show columns from tmp_gtt_delete;
+disconnect con1;
+connection default;
+
+--echo # A local temporary table that shadows a GTT definition with the
+--echo # same name
+create temporary table tmp_gtt_preserve (z int);
+show columns from tmp_gtt_preserve;
+show index from tmp_gtt_preserve;
+drop temporary table tmp_gtt_preserve;
+show columns from tmp_gtt_preserve;
+
+drop table tmp_gtt_preserve, tmp_gtt_delete, base_1;
+--source include/wait_until_count_sessions.inc
