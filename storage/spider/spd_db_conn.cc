@@ -2193,27 +2193,39 @@ int spider_db_fetch_for_item_sum_func(
       break;
     case Item_sum::SUM_BIT_FUNC:
       {
+        /*
+          In binary mode the data node must evaluate BIT_AND, BIT_OR and
+          BIT_XOR byte by byte too (MDEV-10526). A data node without it
+          returns the BIGINT result as decimal text, which is merged as
+          binary bytes if it is not longer than the declared length.
+          spider_direct_aggregate=0 and spider_disable_group_by_handler=1
+          disable the pushdown.
+        */
         Item_sum_bit *item_sum_bit= (Item_sum_bit *) item_sum;
         const bool binary_mode= item_sum_bit->is_binary_mode();
         char buf[MAX_FIELD_WIDTH];
         spider_string tmp_str(buf, MAX_FIELD_WIDTH, share->access_charset);
-        tmp_str.init_calc_mem(SPD_MID_DB_FETCH_FOR_ITEM_SUM_FUNC_3);
+        tmp_str.init_calc_mem(SPD_MID_DB_FETCH_FOR_ITEM_SUM_FUNC_4);
         tmp_str.length(0);
         /*
-          BIT_AND, BIT_OR and BIT_XOR never return NULL. A wrong partial
-          result can not be merged: any value, e.g. 0 for BIT_AND, would
-          silently corrupt the final result.
+          NULL values are skipped and an empty set returns the identity
+          (0 for BIT_OR and BIT_XOR, all bits set for BIT_AND), so these
+          functions never return NULL. A wrong partial result can not be
+          merged: any value, e.g. 0 for BIT_AND, would silently corrupt
+          the final result.
         */
-        bool wrong_value= row->is_null() ||
-                          DBUG_IF("spider_direct_bit_null") ||
-                          row->append_to_str(&tmp_str);
+        bool wrong_value= row->is_null() || DBUG_IF("spider_direct_bit_null");
+        if (!wrong_value && (error_num= row->append_to_str(&tmp_str)))
+          DBUG_RETURN(error_num);
         if (!wrong_value && binary_mode)
           wrong_value= item_sum_bit->direct_add(*tmp_str.get_str());
         else if (!wrong_value)
         {
           /*
             row->val_int() can not be used: it overflows for values
-            above LONGLONG_MAX.
+            above LONGLONG_MAX. A BIT_AND, BIT_OR or BIT_XOR result is
+            never negative nor above ULONGLONG_MAX, so MY_ERRNO_ERANGE
+            means a wrong value too.
           */
           int conv_error= 0;
           char *endptr;
@@ -2221,9 +2233,9 @@ int spider_db_fetch_for_item_sum_func(
           ulonglong bits= system_charset_info->strntoull10rnd(
                             tmp_str.ptr(), tmp_str.length(),
                             1, &endptr, &conv_error);
-          wrong_value= (conv_error && conv_error != MY_ERRNO_ERANGE) ||
-                       endptr != end;
-          item_sum_bit->direct_add(bits);
+          wrong_value= conv_error || endptr != end;
+          if (!wrong_value)
+            item_sum_bit->direct_add(bits);
         }
         if (wrong_value)
         {

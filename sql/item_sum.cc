@@ -3060,6 +3060,12 @@ void Item_sum_bit::reset_binary_accumulator()
   a real value, but combining it does not change the result, so it can
   be skipped. It must be skipped when the real values are shorter than
   the declared length.
+
+  As a consequence, a real partial result that equals the neutral value
+  of the declared length is not checked against the length of the other
+  values: with Spider, values of different lengths on different data
+  nodes give no ER_INVALID_BITWISE_OPERANDS_SIZE in this case, while
+  they do without the pushdown.
 */
 
 bool Item_sum_bit::is_binary_neutral(const uchar *ptr, size_t length) const

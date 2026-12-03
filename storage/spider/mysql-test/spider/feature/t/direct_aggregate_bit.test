@@ -75,7 +75,8 @@ INSERT INTO t2 VALUES
   (2, 1, x'0F0F0F0F', 0x0F0F0F0F00000000),
   (3, 2, x'00FF0000', 0x00FF000000000000),
   (4, 2, x'000000FF', 0x000000FF00000000);
---echo # The prepared statement protocol changes Spider_direct_aggregate
+--echo # The prepared statement protocol would change the values of
+--echo # Spider_direct_aggregate checked below
 --disable_ps_protocol
 SELECT grp,
   HEX(BIT_OR(val_bin)), HEX(BIT_AND(val_bin)), HEX(BIT_XOR(val_bin)),
@@ -136,8 +137,8 @@ SET spider_direct_aggregate= 0;
 eval $query;
 SET spider_direct_aggregate= DEFAULT;
 
---echo # A data node without rows returns the neutral value of the declared
---echo # length, which is longer than the values of the other data node
+--echo # Empty data nodes do not change the result, also when the values
+--echo # are shorter than the declared length
 let $query=
 SELECT HEX(BIT_OR(val_bin)) AS o, HEX(BIT_AND(val_bin)) AS a,
        HEX(BIT_XOR(val_bin)) AS x,
@@ -151,19 +152,67 @@ eval $query;
 INSERT INTO t4_1 SELECT id - 10, grp, val_bin, val_int FROM t4_2;
 DELETE FROM t4_2;
 eval $query;
---echo # Both data nodes are empty
+--echo # Both data nodes are empty: the neutral values of the declared length
 DELETE FROM t4_1;
 eval $query;
 --enable_ps2_protocol
 DROP TABLE t4_s, t4_1, t4_2;
 
---echo # A data node returns a partial result that is not an integer
+--echo # The values of a group come from several data nodes and have
+--echo # different lengths: ER_INVALID_BITWISE_OPERANDS_SIZE, as without
+--echo # the pushdown
+CREATE TABLE t6_1 (id INT PRIMARY KEY, grp INT, val_bin VARBINARY(4))
+  ENGINE=InnoDB;
+CREATE TABLE t6_2 LIKE t6_1;
+CREATE TABLE t6_s (id INT PRIMARY KEY, grp INT, val_bin VARBINARY(4))
+  ENGINE=SPIDER
+PARTITION BY RANGE (id) (
+  PARTITION p1 VALUES LESS THAN (10) REMOTE_SERVER="srv" REMOTE_TABLE="t6_1",
+  PARTITION p2 VALUES LESS THAN MAXVALUE REMOTE_SERVER="srv" REMOTE_TABLE="t6_2");
+INSERT INTO t6_s VALUES
+  (1, 1, x'FF00'), (2, 2, x'0F'), (3, 4, x'00000000'),
+  (11, 1, x'00FF00'), (12, 3, x'AB'), (13, 4, x'FF');
+let $query_scalar=
+SELECT HEX(BIT_OR(val_bin)), HEX(BIT_AND(val_bin)), HEX(BIT_XOR(val_bin))
+FROM t6_s WHERE grp = 1;
+let $query_group=
+SELECT grp, HEX(BIT_OR(val_bin)), HEX(BIT_AND(val_bin)),
+  HEX(BIT_XOR(val_bin))
+FROM t6_s WHERE grp < 4 GROUP BY grp;
+--error ER_INVALID_BITWISE_OPERANDS_SIZE
+eval $query_scalar;
+--error ER_INVALID_BITWISE_OPERANDS_SIZE
+eval $query_group;
+SET spider_direct_aggregate= 0;
+--error ER_INVALID_BITWISE_OPERANDS_SIZE
+eval $query_scalar;
+--error ER_INVALID_BITWISE_OPERANDS_SIZE
+eval $query_group;
+SET spider_direct_aggregate= DEFAULT;
+
+--echo # Known difference: a partial result that equals the neutral value of
+--echo # the declared length is skipped (see is_binary_neutral()), so its
+--echo # length is not checked against the length of the other values
+SELECT HEX(BIT_OR(val_bin)) FROM t6_s WHERE grp = 4;
+SET spider_direct_aggregate= 0;
+--error ER_INVALID_BITWISE_OPERANDS_SIZE
+SELECT HEX(BIT_OR(val_bin)) FROM t6_s WHERE grp = 4;
+SET spider_direct_aggregate= DEFAULT;
+DROP TABLE t6_s, t6_1, t6_2;
+
+--echo # Partial results that can not be merged. The definitions of the
+--echo # Spider table and of the data node table differ on purpose: this
+--echo # makes the data node return such a partial result.
+--echo # The group by handler would push the whole query down and return
+--echo # the result of the data node as is, without direct_add()
+SET spider_disable_group_by_handler= 1;
+
+--echo # The data node has a binary column where the Spider table has an
+--echo # integer column: its partial result is not an integer
 CREATE TABLE t5 (id INT PRIMARY KEY, val VARBINARY(4)) ENGINE=InnoDB;
 CREATE TABLE t5_s (id INT PRIMARY KEY, val BIGINT UNSIGNED) ENGINE=SPIDER
 REMOTE_SERVER='srv' REMOTE_TABLE='t5';
 INSERT INTO t5 VALUES (1, 'abcd'), (2, 'abcd');
---echo # The group by handler would push the whole query down
-SET spider_disable_group_by_handler= 1;
 --disable_ps2_protocol
 --error ER_GET_ERRMSG
 SELECT BIT_OR(val) FROM t5_s;
@@ -171,7 +220,9 @@ SHOW WARNINGS LIMIT 2;
 --enable_ps2_protocol
 DROP TABLE t5_s, t5;
 
---echo # A data node returns a partial result longer than the declared length
+--echo # The data node has a wider column than the Spider table: its partial
+--echo # result is longer than the declared length and must be rejected
+--echo # (it used to be written past the end of the accumulator)
 CREATE TABLE t5 (id INT PRIMARY KEY, val VARBINARY(8)) ENGINE=InnoDB;
 CREATE TABLE t5_s (id INT PRIMARY KEY, val VARBINARY(4)) ENGINE=SPIDER
 REMOTE_SERVER='srv' REMOTE_TABLE='t5';
