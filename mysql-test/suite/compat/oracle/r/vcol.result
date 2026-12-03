@@ -21,3 +21,17 @@ View	Create View	character_set_client	collation_connection
 v1	CREATE VIEW "v1" AS select "t1"."a" MOD 10 AS "a MOD 10" from "t1"	latin1	latin1_swedish_ci
 DROP VIEW v1;
 DROP TABLE t1;
+#
+# MDEV-38504 Server crashes when setting a column default value to oracle sql_mode
+#
+SET sql_mode=ORACLE;
+CREATE TABLE t1 (a CHAR DEFAULT @@sql_mode);
+DROP TABLE t1;
+CREATE TABLE t1 (a VARCHAR(200) DEFAULT @@sql_mode);
+INSERT INTO t1 VALUES (DEFAULT);
+SELECT a FROM t1;
+a
+PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ORACLE,NO_KEY_OPTIONS,NO_TABLE_OPTIONS,NO_FIELD_OPTIONS,NO_AUTO_CREATE_USER,SIMULTANEOUS_ASSIGNMENT
+DROP TABLE t1;
+SET sql_mode=DEFAULT;
+# End of 10.11 tests
