@@ -4180,20 +4180,21 @@ extern ST_SCHEMA_TABLE schema_tables[];
 
 /**
   Detect if an I_S query can bypass temp table materialization.
-  Qualifies if: no ORDER BY, no GROUP BY, no DISTINCT, no aggregates.
+
+  Rejects only shapes that are incompatible with streaming row-by-row to
+  the client. LIMIT, OFFSET, HAVING (without GROUP BY), SELECT *, and
+  non-column projections are handled on the fast path.
 */
 static bool is_simple_is_query(THD *thd)
 {
   SELECT_LEX *sel= thd->lex->current_select;
   if (!sel)
     return false;
-  /* Reject UNION queries */
   if (sel->master_unit()->first_select()->next_select())
   {
     DBUG_PRINT("info", ("has UNION, using fallback path"));
     return false;
   }
-  /* Reject subqueries (scalar subquery context) */
   if (sel->master_unit()->item)
   {
     DBUG_PRINT("info", ("is subquery, using fallback path"));
@@ -4209,9 +4210,9 @@ static bool is_simple_is_query(THD *thd)
     DBUG_PRINT("info", ("has GROUP BY, using fallback path"));
     return false;
   }
-  if (sel->having)
+  if (sel->having && sel->group_list.elements)
   {
-    DBUG_PRINT("info", ("has HAVING, using fallback path"));
+    DBUG_PRINT("info", ("has HAVING with GROUP BY, using fallback path"));
     return false;
   }
   if (sel->options & SELECT_DISTINCT)
@@ -4224,103 +4225,36 @@ static bool is_simple_is_query(THD *thd)
     DBUG_PRINT("info", ("has aggregates, using fallback path"));
     return false;
   }
-  /* Reject SELECT * (wildcard expansion not yet validated) */
-  if (sel->with_wild)
-  {
-    DBUG_PRINT("info", ("has SELECT *, using fallback path"));
-    return false;
-  }
-  /*
-    Only allow plain column references in the SELECT list (no
-    constants, expressions, or function calls), since those are the
-    only shapes validated against the fast path so far.
-  */
-  {
-    List_iterator_fast<Item> it(sel->item_list);
-    Item *item;
-    while ((item= it++))
-    {
-      if (item->real_item()->type() != Item::FIELD_ITEM)
-      {
-        DBUG_PRINT("info", ("non-field item in SELECT list, "
-                             "using fallback path"));
-        return false;
-      }
-    }
-  }
-  /*
-    ANALYZE SELECT also executes the query, then sends EXPLAIN via a
-    second result set. Streaming + my_eof() here races that.
-  */
   if (thd->lex->analyze_stmt)
   {
     DBUG_PRINT("info", ("ANALYZE statement, using fallback path"));
     return false;
   }
-  /*
-    INTO OUTFILE / DUMPFILE / @var need the interceptor result sink,
-    not the client protocol.
-  */
   if (thd->lex->exchange ||
       (thd->lex->result && thd->lex->result->result_interceptor()))
   {
     DBUG_PRINT("info", ("result interceptor, using fallback path"));
     return false;
   }
-  /* PROCEDURE ANALYSE() rewrites the result set. */
   if (thd->lex->proc_list.elements)
   {
     DBUG_PRINT("info", ("PROCEDURE ANALYSE, using fallback path"));
     return false;
   }
-  /* SQL_BUFFER_RESULT materializes into a tmp table first. */
   if (sel->options & OPTION_BUFFER_RESULT)
   {
     DBUG_PRINT("info", ("SQL_BUFFER_RESULT, using fallback path"));
     return false;
   }
-  /*
-    A subquery in WHERE is evaluated from schema_table_store_record()
-    while get_all_tables() may be using a temporary MEM_ROOT. Freeing
-    that root leaves the subquery JOIN dangling.
-  */
   if (sel->first_inner_unit() ||
       (sel->where && sel->where->with_subquery()))
   {
     DBUG_PRINT("info", ("subquery in I_S query, using fallback path"));
     return false;
   }
-  /*
-    A stored function can create tables or otherwise change THD open
-    table state. get_all_tables() then fails
-    restore_backup_open_tables_state().
-  */
   if (thd->lex->uses_stored_routines())
   {
     DBUG_PRINT("info", ("stored routine, using fallback path"));
-    return false;
-  }
-  /*
-    Only allow no LIMIT, or LIMIT 1 exactly. Any other explicit LIMIT n
-    is rejected until a general LIMIT implementation is validated.
-    Implicit @@sql_select_limit is applied later via plan->max_rows.
-  */
-  if (sel->limit_params.explicit_limit &&
-      sel->limit_params.select_limit &&
-      (!sel->limit_params.select_limit->const_item() ||
-       sel->limit_params.select_limit->val_int() != 1))
-  {
-    DBUG_PRINT("info", ("has LIMIT != 1, using fallback path"));
-    return false;
-  }
-  if (sel->limit_params.offset_limit)
-  {
-    DBUG_PRINT("info", ("has OFFSET, using fallback path"));
-    return false;
-  }
-  if (sel->options & OPTION_FOUND_ROWS)
-  {
-    DBUG_PRINT("info", ("has SQL_CALC_FOUND_ROWS, using fallback path"));
     return false;
   }
   /* ROWNUM() counts rows of the join, not of the streamed result. */
@@ -4421,10 +4355,22 @@ bool schema_table_store_record(THD *thd, TABLE *table)
       thd->inc_examined_row_count(1);
       if (plan->full_cond && !plan->full_cond->val_bool())
         return 0;
-      /* Honour LIMIT / @@sql_select_limit; do not count filtered rows. */
-      if (plan->sent_rows >= plan->max_rows)
+      if (plan->having_cond && !plan->having_cond->val_bool())
+        return 0;
+
+      if (plan->calc_found_rows)
+        plan->matching_rows++;
+
+      if (plan->offset_rows > plan->rows_skipped)
       {
-        plan->abort_scan= true;
+        plan->rows_skipped++;
+        return 0;
+      }
+
+      if (plan->max_rows != HA_POS_ERROR && plan->sent_rows >= plan->max_rows)
+      {
+        if (!plan->calc_found_rows)
+          plan->abort_scan= true;
         return 0;
       }
       if (proj)
@@ -4453,7 +4399,8 @@ bool schema_table_store_record(THD *thd, TABLE *table)
       }
       plan->sent_rows++;
       thd->inc_sent_row_count(1);
-      if (plan->sent_rows >= plan->max_rows)
+      if (plan->max_rows != HA_POS_ERROR && plan->sent_rows >= plan->max_rows &&
+          !plan->calc_found_rows)
         plan->abort_scan= true;
       return 0;
     }
@@ -9991,16 +9938,29 @@ static bool optimize_for_get_all_tables(THD *thd, TABLE_LIST *tables, COND *cond
     DBUG_PRINT("info", ("simple query qualifies for I_S fast path"));
     plan->is_optimized_query= true;
     SELECT_LEX *sel= thd->lex->current_select;
-    if (sel && sel->limit_params.select_limit &&
-        sel->limit_params.select_limit->const_item())
+    if (sel)
     {
-      longlong lim= sel->limit_params.select_limit->val_int();
-      if (lim < 0)
-        plan->max_rows= HA_POS_ERROR;
-      else
-        plan->max_rows= (ha_rows) lim;
+      if (sel->limit_params.select_limit &&
+          sel->limit_params.select_limit->const_item())
+      {
+        longlong lim= sel->limit_params.select_limit->val_int();
+        if (lim < 0)
+          plan->max_rows= HA_POS_ERROR;
+        else
+          plan->max_rows= (ha_rows) lim;
+      }
+      if (sel->limit_params.offset_limit &&
+          sel->limit_params.offset_limit->const_item())
+      {
+        longlong off= sel->limit_params.offset_limit->val_int();
+        if (off > 0)
+          plan->offset_rows= (ha_rows) off;
+      }
+      plan->calc_found_rows= MY_TEST(sel->options & OPTION_FOUND_ROWS);
+      if (sel->having && !sel->group_list.elements)
+        plan->having_cond= sel->having;
     }
-    plan->is_single_row= (plan->max_rows == 1);
+    plan->is_single_row= (plan->max_rows == 1 && plan->offset_rows == 0);
   }
 
   plan->full_cond= cond;
@@ -10273,6 +10233,8 @@ bool get_schema_tables_result(JOIN *join,
         {
           p->fp_state= IS_table_read_plan::FP_INACTIVE;
           p->sent_rows= 0;
+          p->rows_skipped= 0;
+          p->matching_rows= 0;
           p->abort_scan= false;
         }
       }
@@ -10283,6 +10245,8 @@ bool get_schema_tables_result(JOIN *join,
         {
           p->fp_state= IS_table_read_plan::FP_INACTIVE;
           p->sent_rows= 0;
+          p->rows_skipped= 0;
+          p->matching_rows= 0;
           p->abort_scan= false;
         }
       }
@@ -10336,6 +10300,42 @@ bool get_schema_tables_result(JOIN *join,
       {
         plan->fp_state= IS_table_read_plan::FP_ACTIVE;
         plan->projection_fields= join->fields;
+        plan->sent_rows= 0;
+        plan->rows_skipped= 0;
+        plan->matching_rows= 0;
+        plan->abort_scan= false;
+        {
+          SELECT_LEX *sel= join->select_lex;
+          if (sel->limit_params.select_limit &&
+              !sel->limit_params.select_limit->const_item())
+          {
+            longlong lim= sel->limit_params.select_limit->val_int();
+            if (lim >= 0)
+              plan->max_rows= (ha_rows) lim;
+          }
+          if (plan->max_rows == HA_POS_ERROR &&
+              join->select_limit != HA_POS_ERROR)
+            plan->max_rows= join->select_limit;
+          else if (join->select_limit != HA_POS_ERROR &&
+                   plan->max_rows > join->select_limit)
+            plan->max_rows= join->select_limit;
+          if (!plan->offset_rows)
+          {
+            if (sel->limit_params.offset_limit &&
+                !sel->limit_params.offset_limit->const_item())
+            {
+              longlong off= sel->limit_params.offset_limit->val_int();
+              if (off > 0)
+                plan->offset_rows= (ha_rows) off;
+            }
+            else
+            {
+              ha_rows off= sel->get_offset();
+              if (off)
+                plan->offset_rows= off;
+            }
+          }
+        }
       }
 
       if (table_list->schema_table->fill_table(thd, table_list, cond))
@@ -10383,8 +10383,8 @@ bool get_schema_tables_result(JOIN *join,
           }
           plan->fp_state= IS_table_read_plan::FP_STREAMING;
         }
-        /* FOUND_ROWS() without SQL_CALC_FOUND_ROWS is rows sent. */
-        thd->limit_found_rows= plan->sent_rows;
+        thd->limit_found_rows= plan->calc_found_rows ?
+          plan->matching_rows : plan->sent_rows;
         DEBUG_SYNC(thd, "i_s_fast_path_before_eof");
         /* Evaluating the WHERE (KILL, timeout) can have set an error */
         if (thd->killed && !thd->is_error())
