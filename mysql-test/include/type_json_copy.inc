@@ -42,3 +42,12 @@ INSERT INTO dst SELECT * FROM src;
 SELECT id, a, JSON_VALID(a) FROM dst ORDER BY id;
 
 DROP TABLE src, dst;
+
+--echo # MDEV-41611 JSON collation mismatch in FULLTEXT should be rejected
+--error ER_BAD_FT_COLUMN
+--eval CREATE TABLE t1 (j JSON, c CHAR(1), FULLTEXT(j,c)) ENGINE=$json_copy_engine
+
+--echo # MDEV-41610 Assertion `prefix_len % field->charset()->mbmaxlen == 0' failed in create_index
+--eval CREATE TABLE t1 (j JSON, KEY (j(1))) ENGINE=$json_copy_engine CHARSET=latin1
+
+DROP TABLE t1;

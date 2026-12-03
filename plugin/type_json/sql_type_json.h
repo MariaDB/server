@@ -18,6 +18,12 @@ public:
   const Type_collection *type_collection() const override;
   uint get_column_attributes() const override { return ATTR_NONE; }
 
+  bool Column_definition_set_attributes(THD *thd,
+                                        Column_definition *def,
+                                        const Lex_field_type_st &attr,
+                                        column_definition_type_t type)
+                                        const override;
+
   Field *make_table_field(MEM_ROOT *root, const LEX_CSTRING *name,
                           const Record_addr &addr,
                           const Type_all_attributes &attr,

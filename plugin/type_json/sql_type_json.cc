@@ -13,6 +13,18 @@ const Type_collection *Type_handler_json::type_collection() const
 }
 
 
+bool Type_handler_json::Column_definition_set_attributes(
+    THD *thd,
+    Column_definition *def,
+    const Lex_field_type_st &attr,
+    column_definition_type_t type) const
+{
+  if (Type_handler_long_blob::Column_definition_set_attributes(thd, def, attr, type))
+    return true;
+  def->charset= &my_charset_utf8mb4_bin;
+  return false;
+}
+
 
 Field *Type_handler_json::make_table_field(MEM_ROOT *root,
                                            const LEX_CSTRING *name,
