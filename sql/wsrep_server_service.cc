@@ -118,10 +118,16 @@ wsrep_create_streaming_applier(THD *orig_thd, const char *ctx)
     wsrep_assign_from_threadvars(thd);
     WSREP_DEBUG("Created streaming applier service in %s context with "
                 "thread id %llu", ctx, thd->thread_id);
-    if (!(ret= new (std::nothrow) Wsrep_applier_service(thd)))
+    if (!(ret= new (std::nothrow) Wsrep_applier_service(thd, false)))
     {
+      WSREP_ERROR("Failed to allocate streaming applier service in %s "
+                  "context", ctx);
       delete thd;
     }
+  }
+  else
+  {
+    WSREP_ERROR("Failed to create streaming applier THD in %s context", ctx);
   }
   /* Restore original thread local storage state before returning. */
   wsrep_restore_threadvars(saved_threadvars);
