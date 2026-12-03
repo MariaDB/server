@@ -5508,6 +5508,11 @@ public:
   {
     return charset ? charset : derived_attr->charset();
   }
+
+  CHARSET_INFO *fk_charset() const
+  {
+    return charset;
+  }
 };
 
 
@@ -5824,6 +5829,7 @@ public:
       return Lex_column_charset_collation_attrs(Lex_context_collation(charset));
     return Lex_column_charset_collation_attrs(Lex_exact_collation(charset));
   }
+  uint32 fk_pack_length() const { return pack_length; }
 };
 
 

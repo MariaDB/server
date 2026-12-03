@@ -1363,3 +1363,79 @@ void TDC_element::flush_unused(bool mark_flushed)
   while (auto table= purge_tables.pop_front())
     intern_close_table(table);
 }
+
+
+Share_acquire::~Share_acquire()
+{
+  release();
+}
+
+
+void Share_acquire::acquire(THD *thd, TABLE_LIST &tl, uint flags,
+                            inexistent_t inexistent_check)
+{
+  Diagnostics_area *da= thd->get_stmt_da();
+  Warning_info tmp_wi(thd->query_id, false, true);
+  No_such_table_error_handler no_such_table;
+  /*
+    Outer handlers (Postponed_error_handler in RENAME TABLE, Dummy_error_handler
+    in DROP TABLE) may consume the error, and the statement may already have
+    an error from an earlier table (multi-table DROP TABLE), so
+    thd->is_error() does not tell whether the acquisition failed. Count the
+    errors that were not suppressed.
+  */
+  Counting_error_handler unsuppressed;
+  /*
+    Resolve the missing-table policy (see Share_acquire::inexistent_t). Only
+    INEXISTENT_RESPECT consults check_foreign() (the foreign_key_checks session
+    switch). When suppressing the error we install No_such_table_error_handler
+    below so the ER_NO_SUCH_TABLE family is swallowed and acquisition just yields
+    no share; otherwise the error is left in place for the caller to handle.
+  */
+  bool ignore_missing;
+  switch (inexistent_check)
+  {
+  case INEXISTENT_IGNORE:
+    ignore_missing= true;
+    break;
+  case INEXISTENT_RESPECT:
+    ignore_missing= !thd->variables.check_foreign();
+    break;
+  case INEXISTENT_ALWAYS:
+    ignore_missing= false;
+    break;
+  }
+
+  da->push_warning_info(&tmp_wi);
+  thd->push_internal_handler(&unsuppressed);
+  if (ignore_missing)
+    thd->push_internal_handler(&no_such_table);
+  share= tdc_acquire_share(thd, &tl, GTS_TABLE|flags);
+  if (ignore_missing)
+    thd->pop_internal_handler();
+  thd->pop_internal_handler();
+  da->pop_warning_info();
+
+  error= false;
+  if (!share)
+  {
+    /*
+      A fatal error (out of memory) is not passed to the internal handlers,
+      so it is not counted.
+    */
+    if (unsuppressed.errors || thd->is_fatal_error)
+      error= true;
+    else if (!ignore_missing || !no_such_table.safely_trapped_errors())
+    {
+      /*
+        The table is not missing, so the caller must not skip it. No error
+        was raised when tdc_acquire_share() could not allocate the cache
+        element, or when the statement already had an error and the frm
+        failed to load (see TABLE_SHARE::init_from_binary_frm_image()).
+      */
+      if (!thd->is_error())
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      error= true;
+    }
+  }
+}
