@@ -1374,7 +1374,8 @@ void THD::init()
 #ifndef DBUG_OFF
   wsrep_killed_state      = 0;
 #endif /* DBUG_OFF */
-  wsrep_desynced_backup_stage= false;
+  wsrep_backup_paused= false;
+  wsrep_backup_conflict= false;
 #endif /* WITH_WSREP */
 
   set_binlog_bit();
