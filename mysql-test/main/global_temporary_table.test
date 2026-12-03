@@ -24,6 +24,8 @@ show create table t1;
 insert into t1 values(1, 'one');
 
 select TABLE_TYPE from information_schema.tables where table_name = 't1';
+
+--replace_column 6 # 7 # 8 # 9 # 10 # 12 # 13 # 14 # 19 #
 show table status where temporary='Y';
 
 let $show = query_get_value('show create table t1', 'Create Table', 1);

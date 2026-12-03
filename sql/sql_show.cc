@@ -5633,8 +5633,15 @@ int get_all_tables(THD *thd, TABLE_LIST *tables, COND *cond)
           continue;
       }
 
-      // We should skip it to hide the local table, with Temporary='Y'
-      if (share_temp->is_gtt())
+      /*
+        A GTT instance is shown in I_S.TABLES and SHOW TABLE STATUS like
+        a local temporary table, with Temporary='Y', so that one can see
+        the rows and space it uses. Both the instance and the GTT
+        definition, which is shown with the tables of the database
+        below, have the table type GLOBAL TEMPORARY.
+        SHOW TABLES shows only the GTT definition.
+      */
+      if (share_temp->is_gtt() && schema_table_idx == SCH_TABLE_NAMES)
         continue;
 
       TABLE *tmp_tbl= share_temp->all_tmp_tables.front();
@@ -5985,7 +5992,7 @@ static int get_schema_tables_record(THD *thd, TABLE_LIST *tables,
       table->field[3]->store(STRING_WITH_LEN("TEMPORARY SEQUENCE"), cs);
     else if (share->table_type == TABLE_TYPE_SEQUENCE)
       table->field[3]->store(STRING_WITH_LEN("SEQUENCE"), cs);
-    else if (share->table_type == TABLE_TYPE_GLOBAL_TEMPORARY)
+    else if (share->is_gtt())                   // Definition or instance
       table->field[3]->store(STRING_WITH_LEN("GLOBAL TEMPORARY"), cs);
     else if (share->tmp_table)
       table->field[3]->store(STRING_WITH_LEN("TEMPORARY"), cs);

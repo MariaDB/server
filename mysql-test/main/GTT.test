@@ -1444,3 +1444,77 @@ drop table db_import.tmp_gtt_preserve_innodb;
 --list_files $MYSQLD_DATADIR/db_import tmp_gtt_preserve_innodb.*
 drop database db_import;
 --source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # SHOW TABLE STATUS and INFORMATION_SCHEMA.TABLES show the GTT
+--echo # instance of the connection like a local temporary table, with
+--echo # Temporary='Y', in addition to the GTT definition. Both have the
+--echo # table type GLOBAL TEMPORARY.
+--echo # SHOW TABLES only shows the GTT definition.
+--echo #
+
+--source include/have_sequence.inc
+--source include/count_sessions.inc
+create table base_1 (a int) engine=myisam;
+create global temporary table tmp_gtt_preserve_myisam (a int) engine=myisam on commit preserve rows;
+create global temporary table tmp_gtt_preserve_innodb (a int) engine=innodb on commit preserve rows;
+create global temporary table tmp_gtt_delete_myisam (a int) engine=myisam on commit delete rows;
+create temporary table tmp_local_1 (a int) engine=myisam;
+insert tmp_local_1 values (1),(2);
+
+let $is_tables= select table_name, table_type, engine, table_rows, temporary from information_schema.tables where table_schema = 'test' and (table_name like 'tmp_gtt%' or table_name like 'base%' or table_name like 'tmp_local%') order by table_name, temporary;
+
+--echo # No instances: only the GTT definitions
+eval $is_tables;
+
+--echo # With instances
+insert tmp_gtt_preserve_myisam select seq from seq_1_to_100000;
+insert tmp_gtt_preserve_innodb select seq from seq_1_to_100000;
+--echo # The GTT instance has the rows, the GTT definition is empty
+--replace_column 6 # 7 # 8 # 9 # 10 # 12 # 13 # 14 # 19 #
+show table status like 'tmp_gtt_preserve_myisam';
+--echo # Only MyISAM tables, as they have an exact row count
+select table_name, table_type, engine, table_rows, temporary
+  from information_schema.tables
+  where table_schema = 'test' and engine = 'MyISAM' and
+    (table_name like 'tmp_gtt%' or table_name like 'base%' or
+     table_name like 'tmp_local%')
+  order by table_name, temporary;
+--echo # The space used by the InnoDB instance is shown
+select table_name, temporary, data_length > 0
+  from information_schema.tables
+  where table_schema = 'test' and table_name = 'tmp_gtt_preserve_innodb'
+  order by temporary;
+
+--echo # SHOW FULL TABLES only shows the GTT definition
+show full tables like 'tmp_gtt%';
+
+--echo # Other connections only see the GTT definition
+connect (con1,localhost,root,,test);
+eval $is_tables;
+disconnect con1;
+connection default;
+
+--echo # ON COMMIT DELETE ROWS: the instance exists until commit
+begin;
+insert tmp_gtt_delete_myisam values (1),(2),(3);
+select table_name, table_type, table_rows, temporary
+  from information_schema.tables
+  where table_schema = 'test' and table_name = 'tmp_gtt_delete_myisam'
+  order by temporary;
+commit;
+select table_name, table_type, table_rows, temporary
+  from information_schema.tables
+  where table_schema = 'test' and table_name = 'tmp_gtt_delete_myisam'
+  order by temporary;
+
+--echo # After TRUNCATE there is no instance
+truncate tmp_gtt_preserve_myisam;
+select table_name, table_type, table_rows, temporary
+  from information_schema.tables
+  where table_schema = 'test' and table_name = 'tmp_gtt_preserve_myisam'
+  order by temporary;
+
+drop temporary table tmp_local_1;
+drop table base_1, tmp_gtt_preserve_myisam, tmp_gtt_preserve_innodb, tmp_gtt_delete_myisam;
+--source include/wait_until_count_sessions.inc
