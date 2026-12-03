@@ -1475,8 +1475,7 @@ void update_non_unique_table_error(TABLE_LIST *update,
 */
 
 bool wait_while_table_is_used(THD *thd, TABLE *table,
-                              enum ha_extra_function function,
-                              ulonglong lock_wait_timeout)
+                              enum ha_extra_function function)
 {
   DBUG_ENTER("wait_while_table_is_used");
   DBUG_ASSERT(!table->s->tmp_table);
@@ -1486,7 +1485,7 @@ bool wait_while_table_is_used(THD *thd, TABLE *table,
 
   if (thd->mdl_context.upgrade_shared_lock(
              table->mdl_ticket, MDL_EXCLUSIVE,
-             (double)lock_wait_timeout))
+             thd->variables.lock_wait_timeout))
     DBUG_RETURN(TRUE);
 
   table->s->tdc->flush(thd, true);
@@ -1934,153 +1933,6 @@ bool TABLE::vers_switch_partition(THD *thd, TABLE_LIST *table_list,
 #endif /* WITH_PARTITION_STORAGE_ENGINE */
 
 
-/*
-  True if the table is opened as a GTT instance. A GTT definition
-  opened from the table definition cache is not an instance.
-*/
-
-static inline bool is_gtt_instance(const TABLE_LIST *tl)
-{
-  return tl->table && tl->table->s->is_gtt_instance();
-}
-
-
-/**
-  Release the MDL locks on global temporary table (GTT) definitions
-
-  A GTT instance is local to the connection, like a local temporary
-  table, and needs no MDL lock after it has been created.
-
-  open_and_process_table() counts, in the GTT instance share, the
-  elements in the list that use the instance and hold an MDL ticket on
-  the GTT definition. If the count is 1, the ticket is only used by one
-  element and can be released directly. Otherwise the following
-  elements can hold the same ticket, which is shared by all elements
-  that requested the same or a weaker lock. Those are cleared before
-  the ticket is released, so that the ticket is released only once.
-  One GTT instance can also have several different tickets, for
-  example from LOCK TABLES of the same GTT with READ and WRITE. Each
-  of them is released once
-
-  This is not used for statements that commit at end, like CREATE TABLE
-  ... SELECT. These are the only statements where an element that is
-  not a GTT instance, the OPEN_STUB target table, can share a ticket
-  with a GTT instance. Their locks are released at end of statement.
-
-  @param tables   List of opened tables, linked with next_global
-  @param release  If false, only reset the counts. The locks are kept,
-                  or released by a rollback to an MDL savepoint.
-*/
-
-static void release_gtt_mdl_locks(THD *thd, TABLE_LIST *tables,
-                                  bool release)
-{
-  for (TABLE_LIST *tl= tables; tl; tl= tl->next_global)
-  {
-    MDL_ticket *ticket= tl->mdl_request.ticket;
-    TMP_TABLE_SHARE *share;
-
-    if (!ticket || !is_gtt_instance(tl))
-      continue;
-    share= tmp_table_share(tl->table);
-    DBUG_ASSERT(share->gtt_mdl_count > 0);
-    share->gtt_mdl_count--;
-    if (!release)
-      continue;
-    if (unlikely(share->gtt_mdl_count))
-    {
-      /* Forget the ticket in the following elements using it */
-      for (TABLE_LIST *next= tl->next_global; next; next= next->next_global)
-      {
-        if (next->mdl_request.ticket == ticket)
-        {
-          /* Only GTT instances can share a ticket with a GTT instance */
-          DBUG_ASSERT(is_gtt_instance(next));
-          next->mdl_request.ticket= NULL;
-          if (!--share->gtt_mdl_count)
-            break;
-        }
-      }
-    }
-    /*
-      share->gtt_mdl_count may not be 0 here if a following element
-      holds a different ticket for the same GTT instance.
-    */
-    thd->mdl_context.release_lock(tl->mdl_request.duration, ticket);
-    tl->mdl_request.ticket= NULL;
-  }
-#ifndef DBUG_OFF
-  /* Check that the all gtt_mdl_count are 0 (all locks are handled) */
-  for (TABLE_LIST *tl= tables; tl; tl= tl->next_global)
-  {
-    if (is_gtt_instance(tl))
-      DBUG_ASSERT(tmp_table_share(tl->table)->gtt_mdl_count == 0);
-  }
-#endif
-}
-
-
-/**
-  Open a global temporary table (GTT) under LOCK TABLES when the table
-  is not part of the LOCK TABLES list.
-
-  A GTT instance is local to the connection, like a local temporary
-  table, so it is never locked by LOCK TABLES. A short MDL lock is
-  taken on the GTT definition while the instance is created.
-
-  @param open_instance  If false, only check if the table is a GTT
-
-  @return -1  Error
-  @return  0  Not a GTT. The caller should give the normal error
-  @return  1  Table is a GTT. If open_instance is set, the GTT instance
-              is opened and table_list->table is set
-*/
-
-int open_gtt_in_locked_tables_mode(THD *thd, TABLE_LIST *table_list,
-                                   bool open_instance)
-{
-  MDL_request mdl_request;
-  TABLE_SHARE *share;
-  No_such_table_error_handler no_such_table_handler;
-  int res= -1;
-
-  MDL_REQUEST_INIT(&mdl_request, MDL_key::TABLE, table_list->db.str,
-                   table_list->table_name.str, MDL_SHARED, MDL_EXPLICIT);
-  if (thd->mdl_context.acquire_lock(&mdl_request,
-                                    thd->variables.lock_wait_timeout))
-    return -1;
-
-  thd->push_internal_handler(&no_such_table_handler);
-  share= tdc_acquire_share(thd, table_list, GTS_TABLE | GTS_VIEW);
-  thd->pop_internal_handler();
-
-  if (!share)
-  {
-    if (no_such_table_handler.safely_trapped_errors())
-      res= 0;                                   // Table does not exists
-  }
-  else if (share->table_type != TABLE_TYPE_GLOBAL_TEMPORARY)
-  {
-    tdc_release_share(share);
-    res= 0;                                     // Not a GTT table
-  }
-  else if (!open_instance)
-  {
-    tdc_release_share(share);
-    res= 1;                                     // GTT table found
-  }
-  else if (open_global_temporary_table(thd, share, table_list))
-  {
-    tdc_release_share(share);                   // Error (OOM?)
-  }
-  else
-    res= 1;                                     // GTT table found
-
-  thd->mdl_context.release_lock(mdl_request.ticket);
-  return res;
-}
-
-
 /**
   Open a base table.
 
@@ -2492,7 +2344,7 @@ retry_share:
     {
       if (!thd->use_real_global_temporary_share(table_list))
       {
-        if (unlikely(open_global_temporary_table(thd, share, table_list)))
+        if (unlikely(thd->open_global_temporary_table(share, table_list)))
           goto err_lock;
         /* The MDL lock is released by open_tables() */
         table= table_list->table;
@@ -4477,6 +4329,7 @@ open_and_process_table(THD *thd, TABLE_LIST *tables, uint *counter, uint flags,
   if (tables->mdl_request.ticket && is_gtt_instance(tables) &&
       !(flags & MYSQL_OPEN_HAS_MDL_LOCK))
   {
+    DBUG_ASSERT(tmp_table_share(tables->table)->gtt_mdl_count == 0);
     tmp_table_share(tables->table)->gtt_mdl_count++;
     ot_ctx->set_has_gtt_mdl_locks();
   }
@@ -5187,6 +5040,13 @@ error:
                           !error &&
                           !(thd->sql_command_flags() &
                             CF_IMPLICIT_COMMIT_END));
+
+  /*
+    Register the GTT transaction participant only after all tables are
+    opened. On error the caller rolls back the statement transaction,
+    which drops new ON COMMIT DELETE ROWS instances in autocommit mode.
+  */
+  thd->register_gtt_participant_if_needed();
 
   THD_STAGE_INFO(thd, stage_after_opening_tables);
   thd_proc_info(thd, 0);
@@ -6095,15 +5955,22 @@ bool open_tables_for_query(THD *thd, TABLE_LIST *tables,
   DBUG_ASSERT(tables == thd->lex->query_tables);
 
   if (open_tables(thd, &tables, table_count,
-                  thd->stmt_arena->is_stmt_prepare() ? MYSQL_OPEN_FORCE_SHARED_MDL : 0,
+                  (thd->stmt_arena->is_stmt_prepare() ?
+                   MYSQL_OPEN_FORCE_SHARED_MDL : 0),
                   prelocking_strategy))
   {
-    if (thd->in_sub_stmt)
-    {
-      close_thread_tables(thd);
-      /* Don't keep locks for a failed statement. */
-      thd->mdl_context.rollback_to_savepoint(mdl_savepoint);
-    }
+    /*
+      open_tables() may have registered the GTT transaction participant,
+      see THD::register_gtt_participant_if_needed(). Roll back the
+      statement transaction before the tables are closed, as in
+      open_and_lock_tables().
+    */
+    if (unlikely(!thd->in_sub_stmt &&
+                 thd->has_on_commit_delete_instances()))
+      trans_rollback_stmt(thd);
+    close_thread_tables(thd);
+    /* Don't keep locks for a failed statement. */
+    thd->mdl_context.rollback_to_savepoint(mdl_savepoint);
     return true;
   }
 

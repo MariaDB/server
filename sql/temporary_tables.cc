@@ -27,6 +27,7 @@
 #include "sql_show.h"                           /* append_identifier */
 #include "sql_handler.h"                        /* mysql_ha_rm_temporary_tables */
 #include "sql_table.h"                          // generated_by_server
+#include "sql_alter.h"                          // Alter_table_ctx
 #include "rpl_rli.h"                            /* rpl_group_info */
 
 
@@ -232,7 +233,8 @@ TABLE *THD::find_temporary_table(const TABLE_LIST *tl,
 /**
   Lookup the TMP_TABLE_SHARE using the given db/table_name.The server_id and
   pseudo_thread_id used to generate table definition key is taken from THD
-  (see create_tmp_table_def_key()). Return NULL is none found.
+  (see create_tmp_table_def_key()). They are not used for GTT instances,
+  see tmp_share_has_key(). Return NULL is none found.
 
   @return Success                     A pointer to table share object
           Failure                     NULL
@@ -273,6 +275,37 @@ TMP_TABLE_SHARE *THD::find_tmp_table_share(const TABLE_LIST *tl,
 }
 
 
+/*
+  Check if a temporary table share has the given key.
+
+  @param share          Temporary table share
+  @param key            Key created by create_tmp_table_def_key()
+  @param key_length     Length of key
+  @param use_base_name  The key has only db and table name
+
+  A connection has only one instance of a GTT, so a GTT instance is
+  found by db and table name only. The server_id and pseudo_thread_id
+  in its key are ignored, as these are only used to separate local
+  temporary tables of different master connections on the replica.
+  GTT instances are never created on the replica.
+*/
+
+static bool tmp_share_has_key(TMP_TABLE_SHARE *share,
+                              const char *key, size_t key_length,
+                              bool use_base_name)
+{
+  size_t share_key_length= share->table_cache_key.length;
+  if (use_base_name || share->is_gtt())
+  {
+    share_key_length-= TMP_TABLE_KEY_EXTRA;
+    if (!use_base_name)
+      key_length-= TMP_TABLE_KEY_EXTRA;
+  }
+  return (share_key_length == key_length &&
+          !memcmp(share->table_cache_key.str, key, key_length));
+}
+
+
 /**
   Lookup TMP_TABLE_SHARE using the specified table definition key.
   Return NULL is none found.
@@ -298,7 +331,6 @@ TMP_TABLE_SHARE *THD::find_tmp_table_share(const char *key, size_t key_length,
   TMP_TABLE_SHARE *share;
   TMP_TABLE_SHARE *result= NULL;
   bool locked;
-  size_t tmp_table_suffix= use_base_name ? TMP_TABLE_KEY_EXTRA : 0;
   DBUG_ENTER("THD::find_tmp_table_share");
 
   if (!has_temporary_tables())
@@ -311,8 +343,7 @@ TMP_TABLE_SHARE *THD::find_tmp_table_share(const char *key, size_t key_length,
   All_tmp_tables_list::Iterator it(*temporary_tables);
   while ((share= it++))
   {
-    if (share->table_cache_key.length - tmp_table_suffix == key_length &&
-        !memcmp(share->table_cache_key.str, key, key_length) &&
+    if (tmp_share_has_key(share, key, key_length, use_base_name) &&
         (find_kind == TMP_TABLE_LOCAL_OR_GLOBAL ||
          share->is_gtt() == (find_kind == TMP_TABLE_GLOBAL)))
     {
@@ -330,12 +361,6 @@ TMP_TABLE_SHARE *THD::find_tmp_table_share(const char *key, size_t key_length,
   DBUG_RETURN(result);
 }
 
-bool THD::use_real_global_temporary_share(const TABLE_LIST *table) const
-{
-  return (table->open_strategy == TABLE_LIST::OPEN_STUB ||
-          sql_command_flags() & CF_USE_PARENT_GTT_SHARE ||
-          stmt_arena->is_stmt_prepare());
-}
 
 /**
   Find a temporary table specified by TABLE_LIST instance in the open table
@@ -707,63 +732,6 @@ bool THD::drop_temporary_table(TABLE *table, bool *is_trans, bool delete_table)
   DBUG_RETURN(drop_tmp_table_share(table, share, delete_table));
 }
 
-/**
-  Drop a global temporary table (GTT) instance of this connection
-
-  A DDL statement drops all GTT instances of the connection that have
-  the same name as a table in the statement, before the operation and
-  after the table names are locked. DDL statements commit first, so
-  only instances of ON COMMIT PRESERVE ROWS tables can exist here.
-  GTT instances are never logged in the binary log.
-
-  @param share  The GTT instance. A pre-opened TABLE of it must have
-                been marked as free for reuse.
-
-  @return  1  The GTT instance was dropped
-  @return -1  Error. The instance is used by the current statement, for
-              example as the source of CREATE TABLE ... SELECT.
-*/
-
-int THD::drop_gtt_instance(TMP_TABLE_SHARE *share)
-{
-  TABLE *tab;
-  DBUG_ENTER("THD::drop_gtt_instance");
-  DBUG_ASSERT(share->is_gtt_instance());
-
-  All_share_tables_list::Iterator it(share->all_tmp_tables);
-  while ((tab= it++))
-  {
-    if (tab->query_id == query_id)
-    {
-      my_error(ER_TABLE_IN_USE, MYF(0), share->db.str,
-               share->table_name.str);
-      DBUG_RETURN(-1);
-    }
-  }
-  reset_sp_cache= true;
-  DBUG_RETURN(drop_tmp_table_share(NULL, share, true) ? -1 : 1);
-}
-
-
-/**
-  Drop the GTT instance of this connection that has the given name
-
-  @return  0  There was no GTT instance with this name
-  @return  1  The GTT instance was dropped
-  @return -1  Error, see drop_gtt_instance(TMP_TABLE_SHARE *)
-*/
-
-int THD::drop_gtt_instance(const Lex_ident_db &db,
-                           const Lex_ident_table &table_name)
-{
-  TMP_TABLE_SHARE *share;
-
-  if (!has_open_global_temporary_tables() ||
-      !(share= find_tmp_table_share(db, table_name, TMP_TABLE_GLOBAL)))
-    return 0;
-  return drop_gtt_instance(share);
-}
-
 
 bool THD::drop_tmp_table_share(TABLE *table, TMP_TABLE_SHARE *share,
                                bool delete_table)
@@ -902,8 +870,7 @@ void THD::mark_tmp_tables_as_free_for_reuse()
     }
   }
 
-  if (temporary_tables->committed)
-    drop_on_commit_delete_tables();
+  drop_on_commit_delete_tables_if_committed();
 
   if (locked)
   {
@@ -1075,6 +1042,9 @@ bool THD::has_temporary_tables()
 
     4 bytes of master thread id
     4 bytes of pseudo thread id
+
+    These 8 bytes are ignored when searching for a GTT instance, see
+    tmp_share_has_key().
 */
 uint THD::create_tmp_table_def_key(char *key,
                                    const Lex_ident_db &db,
@@ -1201,6 +1171,8 @@ TMP_TABLE_SHARE *THD::create_temporary_table(LEX_CUSTRING *frm,
   {
     temporary_tables->push_back(share);
     temporary_tables->global_temporary_tables_count++;
+    if (share->on_commit_delete())
+      temporary_tables->on_commit_delete_count++;
   }
   else
     temporary_tables->push_front(share);
@@ -1241,8 +1213,7 @@ TABLE *THD::find_temporary_table(const char *key, uint key_length,
   All_tmp_tables_list::Iterator it(*temporary_tables);
   while ((share= it++))
   {
-    if (share->table_cache_key.length == key_length &&
-        !memcmp(share->table_cache_key.str, key, key_length) &&
+    if (tmp_share_has_key(share, key, key_length, false) &&
         (find_kind == TMP_TABLE_LOCAL_OR_GLOBAL ||
          share->is_gtt() == (find_kind == TMP_TABLE_GLOBAL)))
     {
@@ -1453,83 +1424,6 @@ void THD::close_temporary_table(TABLE *table)
 
 static const char drop_table_stub[]= "DROP TEMPORARY TABLE IF EXISTS ";
 static const char rename_table_stub[]= "RENAME TABLE ";
-
-int THD::commit_global_tmp_tables()
-{
-  DBUG_ASSERT(!rgi_slave);
-  if (has_open_global_temporary_tables())
-    temporary_tables->committed= true;
-  return 0;
-}
-
-void THD::global_tmp_drop_database(const Lex_ident_db &db)
-{
-  if (rgi_slave)
-  {
-    DBUG_ASSERT(!temporary_tables ||
-                temporary_tables->global_temporary_tables_count == 0);
-    return;
-  }
-
-  if (!temporary_tables)
-    return;
-
-  All_tmp_tables_list::Iterator it(*temporary_tables);
-  while (TMP_TABLE_SHARE *share= it++)
-  {
-    if (share->is_gtt() && share->db.streq(db))
-      drop_tmp_table_share(NULL, share, true);
-  }
-}
-
-
-int THD::drop_on_commit_delete_tables_with_lock()
-{
-  bool locked= lock_temporary_tables();
-
-  int error= 0;
-  if (temporary_tables && temporary_tables->global_temporary_tables_count &&
-      temporary_tables->committed)
-    error= drop_on_commit_delete_tables();
-
-  if (locked)
-    unlock_temporary_tables();
-  return error;
-}
-
-int THD::drop_on_commit_delete_tables()
-{
-  temporary_tables->committed= false;
-
-  int error= 0;
-  All_tmp_tables_list::Iterator it(*temporary_tables);
-  while (TMP_TABLE_SHARE *share= it++)
-  {
-    if (!share->on_commit_delete())
-      continue;
-
-    All_share_tables_list::Iterator tab_it(share->all_tmp_tables);
-    while (TABLE *table= tab_it++)
-    {
-      if (table->open_by_handler)
-      {
-        TABLE_LIST tl(table, TL_WRITE);
-        mysql_ha_rm_tables(this, &tl);
-
-        push_warning_printf(this, Sql_condition::WARN_LEVEL_NOTE,
-                            ER_ILLEGAL_HA,
-                            "Global temporary table %s.%s HANDLER is closed.",
-                            table->s->db.str, table->s->table_name.str);
-        mark_tmp_table_as_free_for_reuse(table);
-      }
-    }
-
-    if (int local_error= drop_tmp_table_share(NULL, share, true))
-      error= local_error;
-  }
-  return error;
-}
-
 
 
 /**
@@ -1806,6 +1700,11 @@ bool THD::free_tmp_table_share(TMP_TABLE_SHARE *share, bool delete_table)
     /* Counted in create_temporary_table() */
     DBUG_ASSERT(temporary_tables->global_temporary_tables_count > 0);
     temporary_tables->global_temporary_tables_count--;
+    if (share->on_commit_delete())
+    {
+      DBUG_ASSERT(temporary_tables->on_commit_delete_count > 0);
+      temporary_tables->on_commit_delete_count--;
+    }
   }
   free_table_share(share);
   my_free(share);
@@ -1931,6 +1830,290 @@ void THD::close_unused_temporary_table_instances(const TABLE_LIST *tl)
   }
 }
 
+
+/*
+  Functions for global temporary tables (GTT)
+
+  All functions that are only used for GTTs are after this comment, in
+  the order they are used: open, commit, drop. Add new GTT functions
+  here, before the plugin declaration.
+*/
+
+/*
+  Check if a statement should use the GTT definition instead of the GTT
+  instance of the connection
+
+  The GTT definition is used:
+  - For a table that is opened without a share (OPEN_STUB).
+  - By statements with CF_USE_PARENT_GTT_SHARE: DDL like ALTER TABLE,
+    DROP TABLE, TRUNCATE and CREATE VIEW, and GRANT, FLUSH and SHOW
+    commands. See init_update_queries().
+  - When a statement is prepared, as no instance is needed for that.
+
+  @param table  The table to open
+
+  @return true   Use the GTT definition
+  @return false  Use or create the GTT instance
+*/
+
+bool THD::use_real_global_temporary_share(const TABLE_LIST *table) const
+{
+  return (table->open_strategy == TABLE_LIST::OPEN_STUB ||
+          sql_command_flags() & CF_USE_PARENT_GTT_SHARE ||
+          stmt_arena->is_stmt_prepare());
+}
+
+
+/*
+  Open the GTT instance of the connection for a GTT definition.
+  The instance is created from the definition if the connection has
+  no instance.
+
+  @param source     Share of the GTT definition, released on success
+  @param out_table  Table to open. out_table->table is set to the
+                    instance.
+
+  @return false  ok
+  @return true   error
+*/
+
+bool THD::open_global_temporary_table(TABLE_SHARE *source,
+                                      TABLE_LIST *out_table)
+{
+  // Replica shouldn't use global temporary tables.
+  if (rgi_slave)
+  {
+    // If we're here, replica was fed with an incorrect log.
+    my_error(ER_GTID_OPEN_TABLE_FAILED, MYF(0),
+             source->db.str, source->table_name.str);
+    return true;
+  }
+
+  /*
+    First, lookup in tmp tables list for cases like "t join t"
+    This also could happen if tl->open_type is OT_BASE_ONLY
+  */
+  TABLE *table= NULL;
+  if (has_open_global_temporary_tables())
+  {
+    if (open_temporary_table_impl(out_table, &table, TMP_TABLE_GLOBAL))
+      return true;
+
+    if (table)
+      table->query_id= query_id;
+  }
+
+  if (!table)
+  {
+    /* User had not an open copy of the global temporary table */
+    TABLE global_table;
+    if (open_table_from_share(this, source, &empty_clex_str,
+                              HA_OPEN_KEYFILE, READ_ALL, 0,
+                              &global_table, true))
+      return true;
+
+    DBUG_ASSERT(!global_table.versioned());
+
+    if (global_table.file->discover_check_version())
+    {
+      closefrm(&global_table);
+      return true;
+    }
+
+    Alter_info alter_info;
+    Alter_table_ctx alter_ctx;
+    Table_specification_st create_info;
+    create_info.init();
+    create_info.db_type= source->db_type();
+    create_info.row_type= source->row_type;
+    create_info.gtt_options= source->gtt_options;
+    create_info.alter_info= &alter_info;
+
+    if (mysql_prepare_alter_table(this, &global_table, &create_info,
+                                  &alter_info, &alter_ctx))
+    {
+      closefrm(&global_table);
+      return true;
+    }
+
+    create_info.tabledef_version= source->tabledef_version;
+#ifdef WITH_PARTITION_STORAGE_ENGINE
+    work_part_info= 0;
+#endif
+    create_info.options|= HA_LEX_CREATE_TMP_TABLE;
+    plugin_ref enf_plugin= variables.enforced_table_plugin;
+    variables.enforced_table_plugin= NULL;
+
+    int res= mysql_create_table_no_lock(this,
+                                        NULL, NULL,
+                                        &create_info, &alter_info,
+                                        NULL, C_ORDINARY_CREATE|C_ALTER_TABLE,
+                                        out_table);
+
+    variables.enforced_table_plugin= enf_plugin;
+    if (res > 0)
+    {
+      closefrm(&global_table);
+      return true;
+    }
+
+    table= create_info.table;
+
+    TMP_TABLE_SHARE *share= (TMP_TABLE_SHARE*)table->s;
+
+    share->table_type= TABLE_TYPE_NORMAL;
+    /* GTT instances are never logged in the binary log */
+    share->table_creation_was_logged= 0;
+    closefrm(&global_table);
+  }
+
+  used|= Sql_used::THREAD_SPECIFIC_USED;
+
+  out_table->updatable= true;
+  out_table->table= table;
+  table->init(this, out_table);
+
+  /* The GTT instance does not use the share of the GTT definition */
+  tdc_release_share(source);
+  return false;
+}
+
+
+/**
+  Release the MDL locks on global temporary table (GTT) definitions
+
+  A GTT instance is local to the connection, like a local temporary
+  table, and needs no MDL lock after it has been created.
+
+  open_and_process_table() counts, in the GTT instance share, the
+  elements in the list that use the instance and hold an MDL ticket on
+  the GTT definition. If the count is 1, the ticket is only used by one
+  element and can be released directly. Otherwise the following
+  elements can hold the same ticket, which is shared by all elements
+  that requested the same or a weaker lock. Those are cleared before
+  the ticket is released, so that the ticket is released only once.
+  One GTT instance can also have several different tickets, for
+  example from LOCK TABLES of the same GTT with READ and WRITE. Each
+  of them is released once
+
+  This is not used for statements that commit at end, like CREATE TABLE
+  ... SELECT. These are the only statements where an element that is
+  not a GTT instance, the OPEN_STUB target table, can share a ticket
+  with a GTT instance. Their locks are released at end of statement.
+
+  @param tables   List of opened tables, linked with next_global
+  @param release  If false, only reset the counts. The locks are kept,
+                  or released by a rollback to an MDL savepoint.
+*/
+
+void release_gtt_mdl_locks(THD *thd, TABLE_LIST *tables, bool release)
+{
+  for (TABLE_LIST *tl= tables; tl; tl= tl->next_global)
+  {
+    MDL_ticket *ticket= tl->mdl_request.ticket;
+    TMP_TABLE_SHARE *share;
+
+    if (!ticket || !is_gtt_instance(tl))
+      continue;
+    share= tmp_table_share(tl->table);
+    DBUG_ASSERT(share->gtt_mdl_count > 0);
+    share->gtt_mdl_count--;
+    if (!release)
+      continue;
+    if (unlikely(share->gtt_mdl_count))
+    {
+      /* Forget the ticket in the following elements using it */
+      for (TABLE_LIST *next= tl->next_global; next; next= next->next_global)
+      {
+        if (next->mdl_request.ticket == ticket)
+        {
+          /* Only GTT instances can share a ticket with a GTT instance */
+          DBUG_ASSERT(is_gtt_instance(next));
+          next->mdl_request.ticket= NULL;
+          if (!--share->gtt_mdl_count)
+            break;
+        }
+      }
+    }
+    /*
+      share->gtt_mdl_count may not be 0 here if a following element
+      holds a different ticket for the same GTT instance.
+    */
+    thd->mdl_context.release_lock(tl->mdl_request.duration, ticket);
+    tl->mdl_request.ticket= NULL;
+  }
+#ifndef DBUG_OFF
+  /* Check that the all gtt_mdl_count are 0 (all locks are handled) */
+  for (TABLE_LIST *tl= tables; tl; tl= tl->next_global)
+  {
+    if (is_gtt_instance(tl))
+      DBUG_ASSERT(tmp_table_share(tl->table)->gtt_mdl_count == 0);
+  }
+#endif
+}
+
+
+/**
+  Open a global temporary table (GTT) under LOCK TABLES when the table
+  is not part of the LOCK TABLES list.
+
+  A GTT instance is local to the connection, like a local temporary
+  table, so it is never locked by LOCK TABLES. A short MDL lock is
+  taken on the GTT definition while the instance is created.
+
+  @param open_instance  If false, only check if the table is a GTT
+
+  @return -1  Error
+  @return  0  Not a GTT. The caller should give the normal error
+  @return  1  Table is a GTT. If open_instance is set, the GTT instance
+              is opened and table_list->table is set
+*/
+
+int open_gtt_in_locked_tables_mode(THD *thd, TABLE_LIST *table_list,
+                                   bool open_instance)
+{
+  MDL_request mdl_request;
+  TABLE_SHARE *share;
+  No_such_table_error_handler no_such_table_handler;
+  int res= -1;
+
+  MDL_REQUEST_INIT(&mdl_request, MDL_key::TABLE, table_list->db.str,
+                   table_list->table_name.str, MDL_SHARED, MDL_EXPLICIT);
+  if (thd->mdl_context.acquire_lock(&mdl_request,
+                                    thd->variables.lock_wait_timeout))
+    return -1;
+
+  thd->push_internal_handler(&no_such_table_handler);
+  share= tdc_acquire_share(thd, table_list, GTS_TABLE | GTS_VIEW);
+  thd->pop_internal_handler();
+
+  if (!share)
+  {
+    if (no_such_table_handler.safely_trapped_errors())
+      res= 0;                                   // Table does not exists
+  }
+  else if (share->table_type != TABLE_TYPE_GLOBAL_TEMPORARY)
+  {
+    tdc_release_share(share);
+    res= 0;                                     // Not a GTT table
+  }
+  else if (!open_instance)
+  {
+    tdc_release_share(share);
+    res= 1;                                     // GTT table found
+  }
+  else if (thd->open_global_temporary_table(share, table_list))
+  {
+    tdc_release_share(share);                   // Error (OOM?)
+  }
+  else
+    res= 1;                                     // GTT table found
+
+  thd->mdl_context.release_lock(mdl_request.ticket);
+  return res;
+}
+
+
 static int commit_global_tmp_table(THD *thd, bool all)
 {
   if (ending_trans(thd, all))
@@ -1964,16 +2147,148 @@ static transaction_participant global_temporary_tp=
   NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 
-void THD::use_global_tmp_table_tp()
+
+/*
+  Register the GTT transaction participant if the connection has an
+  ON COMMIT DELETE ROWS instance
+
+  Called at the end of open_tables(), on success and on error, and by
+  select_create::create_table_from_items(), which creates the instance
+  outside open_tables(). It is not done while an instance is created,
+  as a back-off in open_tables() calls close_tables_for_reopen(),
+  which requires an empty statement transaction. Registering an
+  already registered participant does nothing.
+*/
+
+void THD::register_gtt_participant_if_needed()
 {
-  if (!(sql_command_flags() & CF_STATUS_COMMAND))
+  if (has_on_commit_delete_instances() &&
+      !(sql_command_flags() & CF_STATUS_COMMAND))
+    trans_register_ha(this, in_multi_stmt_transaction_mode(),
+                      &global_temporary_tp, 0);
+}
+
+
+int THD::commit_global_tmp_tables()
+{
+  DBUG_ASSERT(!rgi_slave);
+  if (has_open_global_temporary_tables())
+    temporary_tables->committed= true;
+  return 0;
+}
+
+
+int THD::drop_on_commit_delete_tables()
+{
+  temporary_tables->committed= false;
+
+  int error= 0;
+  All_tmp_tables_list::Iterator it(*temporary_tables);
+  while (TMP_TABLE_SHARE *share= it++)
   {
-    if (in_multi_stmt_transaction_mode())
-      trans_register_ha(this, true, &global_temporary_tp, 0);
-    else
-      trans_register_ha(this, false, &global_temporary_tp, 0);
+    if (!share->on_commit_delete())
+      continue;
+
+    All_share_tables_list::Iterator tab_it(share->all_tmp_tables);
+    while (TABLE *table= tab_it++)
+    {
+      if (table->open_by_handler)
+      {
+        TABLE_LIST tl(table, TL_WRITE);
+        mysql_ha_rm_tables(this, &tl);
+
+        push_warning_printf(this, Sql_condition::WARN_LEVEL_NOTE,
+                            ER_ILLEGAL_HA,
+                            "Global temporary table %s.%s HANDLER is closed.",
+                            table->s->db.str, table->s->table_name.str);
+        mark_tmp_table_as_free_for_reuse(table);
+      }
+    }
+
+    if (int local_error= drop_tmp_table_share(NULL, share, true))
+      error= local_error;
+  }
+  return error;
+}
+
+
+/**
+  Drop a global temporary table (GTT) instance of this connection
+
+  A DDL statement drops all GTT instances of the connection that have
+  the same name as a table in the statement, before the operation and
+  after the table names are locked. DDL statements commit first, so
+  only instances of ON COMMIT PRESERVE ROWS tables can exist here.
+  GTT instances are never logged in the binary log.
+
+  @param share  The GTT instance. A pre-opened TABLE of it must have
+                been marked as free for reuse.
+
+  @return  1  The GTT instance was dropped
+  @return -1  Error. The instance is used by the current statement, for
+              example as the source of CREATE TABLE ... SELECT.
+*/
+
+int THD::drop_gtt_instance(TMP_TABLE_SHARE *share)
+{
+  TABLE *tab;
+  DBUG_ENTER("THD::drop_gtt_instance");
+  DBUG_ASSERT(share->is_gtt_instance());
+
+  All_share_tables_list::Iterator it(share->all_tmp_tables);
+  while ((tab= it++))
+  {
+    if (tab->query_id == query_id)
+    {
+      my_error(ER_TABLE_IN_USE, MYF(0), share->db.str,
+               share->table_name.str);
+      DBUG_RETURN(-1);
+    }
+  }
+  reset_sp_cache= true;
+  DBUG_RETURN(drop_tmp_table_share(NULL, share, true) ? -1 : 1);
+}
+
+
+/**
+  Drop the GTT instance of this connection that has the given name
+
+  @return  0  There was no GTT instance with this name
+  @return  1  The GTT instance was dropped
+  @return -1  Error, see drop_gtt_instance(TMP_TABLE_SHARE *)
+*/
+
+int THD::drop_gtt_instance(const Lex_ident_db &db,
+                           const Lex_ident_table &table_name)
+{
+  TMP_TABLE_SHARE *share;
+
+  if (!has_open_global_temporary_tables() ||
+      !(share= find_tmp_table_share(db, table_name, TMP_TABLE_GLOBAL)))
+    return 0;
+  return drop_gtt_instance(share);
+}
+
+
+void THD::global_tmp_drop_database(const Lex_ident_db &db)
+{
+  if (!temporary_tables)
+    return;
+
+  if (rgi_slave)
+  {
+    DBUG_ASSERT(temporary_tables->global_temporary_tables_count == 0);
+    return;
+  }
+
+  All_tmp_tables_list::Iterator it(*temporary_tables);
+  while (TMP_TABLE_SHARE *share= it++)
+  {
+    if (share->is_gtt() && share->db.streq(db))
+      drop_tmp_table_share(NULL, share, true);
   }
 }
+
 
 static int init_global_tmp_table(void *p)
 {

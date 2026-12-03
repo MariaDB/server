@@ -6304,126 +6304,6 @@ err:
   DBUG_RETURN(res != 0);
 }
 
-static void open_gtt_on_error(TABLE *table)
-{
-  closefrm(table);
-}
-
-my_bool open_global_temporary_table(THD *thd, TABLE_SHARE *source,
-                                    TABLE_LIST *out_table)
-{
-  // Replica shouldn't use global temporary tables.
-  if (thd->rgi_slave)
-  {
-    // If we're here, replica was fed with an incorrect log.
-    my_error(ER_GTID_OPEN_TABLE_FAILED, MYF(0),
-             source->db.str, source->table_name.str);
-    return TRUE;
-  }
-
-  if (thd->variables.pseudo_slave_mode)
-  {
-    push_warning(thd, Sql_condition::WARN_LEVEL_WARN,
-                 ER_GTID_OPEN_TABLE_FAILED,
-                 "Can't open global temporary table under "
-                 "slave applier execution mode");
-    my_error(ER_GTID_OPEN_TABLE_FAILED, MYF(0),
-             source->db.str, source->table_name.str);
-    return TRUE;
-  }
-
-  /*
-    First, lookup in tmp tables list for cases like "t join t"
-    This also could happen if tl->open_type is OT_BASE_ONLY
-  */
-  TABLE *table= NULL;
-  if (thd->has_open_global_temporary_tables())
-  {
-    if (thd->open_temporary_table_impl(out_table, &table,
-                                       TMP_TABLE_GLOBAL))
-      return TRUE;
-
-    if (table)
-      table->query_id= thd->query_id;
-  }
-
-  if (!table)
-  {
-    /* User had not an open copy of the global temporary table */
-    TABLE global_table;
-    if (open_table_from_share(thd, source, &empty_clex_str,
-                              HA_OPEN_KEYFILE, READ_ALL, 0,
-                              &global_table, true))
-      return TRUE;
-
-    DBUG_ASSERT(!global_table.versioned());
-
-    if (global_table.file->discover_check_version())
-    {
-      open_gtt_on_error(&global_table);
-      return TRUE;
-    }
-
-    Alter_info alter_info;
-    Alter_table_ctx alter_ctx;
-    Table_specification_st create_info;
-    create_info.init();
-    create_info.db_type= source->db_type();
-    create_info.row_type= source->row_type;
-    create_info.gtt_options= source->gtt_options;
-    create_info.alter_info= &alter_info;
-
-    if (mysql_prepare_alter_table(thd, &global_table, &create_info,
-                                  &alter_info, &alter_ctx))
-    {
-      open_gtt_on_error(&global_table);
-      return TRUE;
-    }
-
-    create_info.tabledef_version= source->tabledef_version;
-#ifdef WITH_PARTITION_STORAGE_ENGINE
-    thd->work_part_info= 0;
-#endif
-    create_info.options|= HA_LEX_CREATE_TMP_TABLE;
-    plugin_ref enf_plugin= thd->variables.enforced_table_plugin;
-    thd->variables.enforced_table_plugin= NULL;
-
-    int res= mysql_create_table_no_lock(thd,
-                                        NULL, NULL,
-                                        &create_info, &alter_info,
-                                        NULL, C_ORDINARY_CREATE|C_ALTER_TABLE,
-                                        out_table);
-
-    thd->variables.enforced_table_plugin= enf_plugin;
-    if (res > 0)
-    {
-      open_gtt_on_error(&global_table);
-      return TRUE;
-    }
-
-    table= create_info.table;
-
-    TMP_TABLE_SHARE *share= (TMP_TABLE_SHARE*)table->s;
-
-    share->table_type= TABLE_TYPE_NORMAL;
-    /* GTT instances are never logged in the binary log */
-    share->table_creation_was_logged= 0;
-    closefrm(&global_table);
-  }
-
-  thd->used|= Sql_used::THREAD_SPECIFIC_USED;
-
-  out_table->updatable= true;
-  out_table->table= table;
-  table->init(thd, out_table);
-
-  if (table->s->on_commit_delete())
-    thd->use_global_tmp_table_tp();
-  /* The GTT instance does not use the share of the GTT definition */
-  tdc_release_share(source);
-  return FALSE;
-}
-
 
 /* table_list should contain just one table */
 int mysql_discard_or_import_tablespace(THD *thd,
@@ -10497,8 +10377,7 @@ static bool
 simple_rename_or_index_change(THD *thd, TABLE_LIST *table_list,
                               Alter_info::enum_enable_or_disable keys_onoff,
                               TRIGGER_RENAME_PARAM *trigger_param,
-                              Alter_table_ctx *alter_ctx,
-                              ulonglong wait_timeout)
+                              Alter_table_ctx *alter_ctx)
 {
   TABLE *table= table_list->table;
   MDL_ticket *mdl_ticket= table->mdl_ticket;
@@ -10529,7 +10408,7 @@ simple_rename_or_index_change(THD *thd, TABLE_LIST *table_list,
 
   if (keys_onoff != Alter_info::LEAVE_AS_IS)
   {
-    if (wait_while_table_is_used(thd, table, extra_func, wait_timeout))
+    if (wait_while_table_is_used(thd, table, extra_func))
       DBUG_RETURN(true);
 
     // It's now safe to take the table level lock.
@@ -11091,7 +10970,6 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
   bool online= false;
 #endif
   TRIGGER_RENAME_PARAM trigger_param;
-  uint lock_wait_timeout= thd->variables.lock_wait_timeout;
 
   /*
     Callback function that an engine can request to be called after executing
@@ -11297,8 +11175,6 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
     */
     if (gtt_instance && thd->drop_gtt_instance(gtt_instance) < 0)
       DBUG_RETURN(true);
-
-    lock_wait_timeout= 0; // Oracle compatibility
   }
 
   DEBUG_SYNC(thd, "alter_opened_table");
@@ -11657,8 +11533,7 @@ do_continue:;
       res= simple_rename_or_index_change(thd, table_list,
                                          alter_info->keys_onoff,
                                          &trigger_param,
-                                         &alter_ctx,
-                                         lock_wait_timeout);
+                                         &alter_ctx);
     }
     else
     {
@@ -12148,16 +12023,12 @@ alter_copy:
   {
     // If EXCLUSIVE lock is requested, upgrade already.
     if (alter_info->requested_lock == Alter_info::ALTER_TABLE_LOCK_EXCLUSIVE &&
-        wait_while_table_is_used(thd, table, HA_EXTRA_FORCE_REOPEN,
-                                 lock_wait_timeout))
+        wait_while_table_is_used(thd, table, HA_EXTRA_FORCE_REOPEN))
       goto err_new_table_cleanup;
 
     /*
       Otherwise upgrade to SHARED_NO_WRITE.
       Note that under LOCK TABLES, we will already have SHARED_NO_READ_WRITE.
-
-      No need to use local lock_wait_timeout variable here: it's only important
-      for GLOBAL TEMPORARY tables, which should take exclusive lock
     */
     if (alter_info->requested_lock != Alter_info::ALTER_TABLE_LOCK_EXCLUSIVE &&
         thd->mdl_context.upgrade_shared_lock(mdl_ticket, MDL_SHARED_NO_WRITE,

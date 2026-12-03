@@ -1159,6 +1159,16 @@ static bool slave_applier_reset_xa_trans(THD *thd)
   thd->transaction->xid_state.xid_cache_element->acquired_to_recovered();
   thd->transaction->xid_state.xid_cache_element= 0;
 
+  /*
+    The transaction is no longer part of the connection, so it has
+    ended for the GTT instances of the connection. Mark them as
+    committed, so that ON COMMIT DELETE ROWS instances are dropped at
+    the end of the statement. The participants are removed below
+    without being committed.
+  */
+  if (!thd->rgi_slave)
+    thd->commit_global_tmp_tables();
+
   for (Ha_trx_info *ha_info= thd->transaction->all.ha_list, *ha_info_next;
        ha_info; ha_info= ha_info_next)
   {

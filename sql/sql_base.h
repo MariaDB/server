@@ -241,14 +241,7 @@ bool setup_tables_and_check_access(THD *thd,
                                    privilege_t want_access,
                                    bool full_table_list);
 bool wait_while_table_is_used(THD *thd, TABLE *table,
-                              enum ha_extra_function function,
-                              ulonglong lock_wait_timeout);
-inline bool wait_while_table_is_used(THD *thd, TABLE *table,
-                                     enum ha_extra_function function)
-{
-  return wait_while_table_is_used(thd, table, function,
-                                  thd->variables.lock_wait_timeout);
-}
+                              enum ha_extra_function function);
 
 void drop_open_table(THD *thd, TABLE *table, const LEX_CSTRING *db_name,
                      const LEX_CSTRING *table_name);
@@ -712,5 +705,7 @@ bool setup_oracle_join(THD *thd, Item **conds,
                        SQL_I_List<TABLE_LIST> &select_table_list,
                        List<TABLE_LIST> *select_join_list,
                        List<Item> *all_fields);
+
+void release_gtt_mdl_locks(THD *thd, TABLE_LIST *tables, bool release);
 
 #endif /* SQL_BASE_INCLUDED */

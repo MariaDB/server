@@ -1,4 +1,5 @@
 --source include/have_debug_sync.inc
+--source include/have_innodb.inc
 --source include/not_embedded.inc
 
 --echo # MDEV-37693 use-after-free in mysql_ha_flush after 2nd HANDLER OPEN execution
@@ -124,4 +125,288 @@ reap;
 
 set debug_sync= "reset";
 drop table base_1, base_then_gtt_1, gtt_then_base_1, gtt_then_base_2;
+--disconnect con1
+
+
+--echo #
+--echo # A back-off in open_tables() after a GTT instance was opened.
+--echo # The default connection stops after it has opened the GTT. con1
+--echo # takes base_a and waits for base_b, which the default connection
+--echo # holds. The default connection then waits for base_a and is the
+--echo # deadlock victim: it closes its tables and opens them again. The
+--echo # GTT transaction participant is registered only after all tables
+--echo # are opened.
+--echo #
+
+create table base_a (a int);
+create table base_b (a int);
+insert into base_a values (1);
+insert into base_b values (2);
+create global temporary table tmp_gtt_delete_1 (a int)
+  on commit delete rows;
+create global temporary table tmp_gtt_preserve_1 (a int)
+  on commit preserve rows;
+--connect (con1,localhost,root,,)
+--connection default
+
+--echo # ON COMMIT DELETE ROWS, autocommit, new instance
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+send select * from base_b, tmp_gtt_delete_1, base_a;
+--connection con1
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_b write;
+unlock tables;
+--connection default
+reap;
+select table_name from information_schema.tables
+  where table_schema= 'test' and temporary= 'Y';
+
+--echo # ON COMMIT DELETE ROWS, inside BEGIN, existing instance with a row
+begin;
+insert into tmp_gtt_delete_1 values (10);
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+send select * from base_b, tmp_gtt_delete_1, base_a;
+--connection con1
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_b write;
+unlock tables;
+--connection default
+reap;
+select * from tmp_gtt_delete_1;
+commit;
+select * from tmp_gtt_delete_1;
+
+--echo # ON COMMIT DELETE ROWS, inside BEGIN, new instance
+begin;
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+send insert into tmp_gtt_delete_1 select base_b.a from base_b, base_a;
+--connection con1
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_b write;
+unlock tables;
+--connection default
+reap;
+select * from tmp_gtt_delete_1;
+rollback;
+select * from tmp_gtt_delete_1;
+
+--echo # ON COMMIT PRESERVE ROWS, autocommit, existing instance with a row
+insert into tmp_gtt_preserve_1 values (20);
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+send select * from base_b, tmp_gtt_preserve_1, base_a;
+--connection con1
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_b write;
+unlock tables;
+--connection default
+reap;
+select * from tmp_gtt_preserve_1;
+truncate table tmp_gtt_preserve_1;
+
+--echo # The GTT is used twice in the statement
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+send select * from base_b, tmp_gtt_delete_1,
+  tmp_gtt_delete_1 as tmp_gtt_delete_1_alias, base_a;
+--connection con1
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_b write;
+unlock tables;
+--connection default
+reap;
+select table_name from information_schema.tables
+  where table_schema= 'test' and temporary= 'Y';
+
+--echo # The GTT is used in a trigger (opened from the prelocking list)
+create table base_c (a int);
+--delimiter |
+create trigger base_c_ai after insert on base_c for each row
+begin
+  insert into tmp_gtt_delete_1 values (new.a);
+  insert into base_a values (new.a);
+end|
+--delimiter ;
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+send insert into base_c values (30);
+--connection con1
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_c write;
+unlock tables;
+--connection default
+reap;
+select * from base_a;
+select table_name from information_schema.tables
+  where table_schema= 'test' and temporary= 'Y';
+set debug_sync= "reset";
+drop table base_a, base_b, base_c, tmp_gtt_delete_1, tmp_gtt_preserve_1;
+
+--echo #
+--echo # A back-off in open_tables() while it opens a stored function,
+--echo # after a GTT instance was opened. This is the second restart
+--echo # path of open_tables(), which also removes the tables of the
+--echo # prelocking list. The deadlock:
+--echo #   con_victim  holds base_x, waits for f1 (behind con_replace)
+--echo #   con_replace waits for f1 (held by con_hold)
+--echo #   con_hold    holds f1, waits for base_x (behind con_lock)
+--echo #   con_lock    waits for base_x (held by con_victim)
+--echo # All other connections wait for strong locks, so con_victim,
+--echo # which waits for a shared lock, is the deadlock victim.
+--echo #
+
+create table base_x (a int);
+insert into base_x values (1);
+create function f1() returns int return (select count(*) from base_x);
+create global temporary table tmp_gtt_delete_1 (a int)
+  on commit delete rows;
+
+--connect (con_victim,localhost,root,,)
+--connect (con_lock,localhost,root,,)
+--connect (con_hold,localhost,root,,)
+--connect (con_replace,localhost,root,,)
+
+--connection con_victim
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+send select f1() from base_x, tmp_gtt_delete_1;
+
+--connection default
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+
+--connection con_lock
+send lock tables base_x write;
+
+--connection default
+let $wait_condition= select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "lock tables base_x write";
+--source include/wait_condition.inc
+
+--connection con_hold
+send select f1();
+
+--connection default
+let $wait_condition= select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for table metadata lock" and
+        info = "select f1()";
+--source include/wait_condition.inc
+
+--connection con_replace
+send create or replace function f1() returns int
+  return (select count(*) from base_x);
+
+--connection default
+let $wait_condition= select count(*) = 1 from information_schema.processlist
+  where state = "Waiting for stored function metadata lock";
+--source include/wait_condition.inc
+set debug_sync= "now signal go";
+
+--connection con_lock
+reap;
+unlock tables;
+--connection con_hold
+reap;
+--connection con_replace
+reap;
+--connection con_victim
+reap;
+select table_name from information_schema.tables
+  where table_schema= 'test' and temporary= 'Y';
+
+--connection default
+--disconnect con_victim
+--disconnect con_lock
+--disconnect con_hold
+--disconnect con_replace
+set debug_sync= "reset";
+drop function f1;
+drop table base_x, tmp_gtt_delete_1;
+
+--echo #
+--echo # mysql_lock_tables() fails after the GTT instance was opened.
+--echo # con1 holds a table level read lock on the MyISAM table base_1
+--echo # (LOCK TABLES ... READ LOCAL takes only MDL_SHARED_READ), so a
+--echo # statement that writes base_1 waits in thr_lock and fails with
+--echo # ER_LOCK_WAIT_TIMEOUT. thr_lock has no deadlock detection: a
+--echo # thr_lock deadlock also ends with this error.
+--echo #
+
+create table base_1 (a int) engine= MyISAM;
+insert into base_1 values (1);
+
+let $engine_count= 2;
+while ($engine_count)
+{
+  if ($engine_count == 2)
+  {
+    let $engine= MyISAM;
+  }
+  if ($engine_count == 1)
+  {
+    let $engine= InnoDB;
+  }
+  dec $engine_count;
+  --echo # GTT engine $engine
+  eval create global temporary table tmp_gtt_delete_1 (a int)
+    engine= $engine on commit delete rows;
+  eval create global temporary table tmp_gtt_delete_2 (a int)
+    engine= $engine on commit delete rows;
+
+  --connection con1
+  lock tables base_1 read local;
+  --connection default
+  set lock_wait_timeout= 1;
+
+  --echo # autocommit: the new instance is dropped after the error
+  --error ER_LOCK_WAIT_TIMEOUT
+  update base_1 set a= a + (select count(*) from tmp_gtt_delete_1);
+  select table_name from information_schema.tables
+    where table_schema= 'test' and temporary= 'Y';
+
+  --echo # BEGIN; the second INSERT fails in mysql_lock_tables()
+  begin;
+  insert into tmp_gtt_delete_1 values (1);
+  --error ER_LOCK_WAIT_TIMEOUT
+  insert into tmp_gtt_delete_2 select a from base_1 for update;
+  select * from tmp_gtt_delete_1;
+  select * from tmp_gtt_delete_2;
+  select table_name from information_schema.tables
+    where table_schema= 'test' and temporary= 'Y' order by table_name;
+  commit;
+  select table_name from information_schema.tables
+    where table_schema= 'test' and temporary= 'Y';
+
+  --echo # BEGIN; the failed INSERT keeps the rows of the instance
+  begin;
+  insert into tmp_gtt_delete_1 values (2);
+  --error ER_LOCK_WAIT_TIMEOUT
+  insert into tmp_gtt_delete_1 select a from base_1 for update;
+  select * from tmp_gtt_delete_1;
+  rollback;
+  select * from tmp_gtt_delete_1;
+
+  set lock_wait_timeout= default;
+  --connection con1
+  unlock tables;
+  --connection default
+  drop table tmp_gtt_delete_1, tmp_gtt_delete_2;
+}
+drop table base_1;
 --disconnect con1

@@ -2074,12 +2074,15 @@ struct All_tmp_tables_list: I_P_List <TMP_TABLE_SHARE, All_tmp_table_shares,
                                       I_P_List_fast_push_back<TMP_TABLE_SHARE>>
 {
   bool committed;
-  ulonglong global_temporary_tables_count= 0;
+  uint global_temporary_tables_count= 0;
+  /* Number of GTT instances with ON COMMIT DELETE ROWS */
+  uint on_commit_delete_count= 0;
   inline void empty()
   {
     I_P_List::empty();
     committed= false;
     global_temporary_tables_count= 0;
+    on_commit_delete_count= 0;
   }
 };
 
@@ -5998,6 +6001,13 @@ public:
   bool check_and_open_tmp_table(TABLE_LIST *tl);
   bool open_temporary_tables(TABLE_LIST *tl,
                              enum_tmp_table_type find_kind= TMP_TABLE_LOCAL_OR_GLOBAL);
+  /*
+    Open or create the GTT instance of the connection. The GTT
+    transaction participant is registered later by open_tables() or
+    the caller, see register_gtt_participant_if_needed().
+  */
+  bool open_global_temporary_table(TABLE_SHARE *source,
+                                   TABLE_LIST *out_table);
 
   bool close_temporary_tables();
   bool rename_temporary_table(TABLE *table, const LEX_CSTRING *db,
@@ -6021,14 +6031,39 @@ public:
   void restore_tmp_table_share(TMP_TABLE_SHARE *share);
   void close_unused_temporary_table_instances(const TABLE_LIST *tl);
   int commit_global_tmp_tables();
-  int drop_on_commit_delete_tables_with_lock();
-  void use_global_tmp_table_tp();
+
+  /*
+    Drop the ON COMMIT DELETE ROWS GTT instances if the transaction was
+    committed. A replica has no GTT instances.
+  */
+  inline int drop_on_commit_delete_tables_if_committed()
+  {
+    if (temporary_tables && temporary_tables->committed)
+      return drop_on_commit_delete_tables();
+    return 0;
+  }
+
   void global_tmp_drop_database(const Lex_ident_db &db);
+  /*
+    The replica applier never has GTT instances. Its temporary_tables
+    is only set while the relay log's list of temporary tables is
+    locked, and that list has no GTT instances.
+  */
   inline bool has_open_global_temporary_tables() const
   {
-    return !rgi_slave && temporary_tables &&
+    DBUG_ASSERT(!(rgi_slave && temporary_tables &&
+                  temporary_tables->global_temporary_tables_count));
+    return temporary_tables &&
            temporary_tables->global_temporary_tables_count;
   }
+
+  /* True if the connection has an ON COMMIT DELETE ROWS GTT instance */
+  inline bool has_on_commit_delete_instances() const
+  {
+    return temporary_tables && temporary_tables->on_commit_delete_count;
+  }
+
+  void register_gtt_participant_if_needed();
 
 private:
   /* Whether a lock has been acquired? */

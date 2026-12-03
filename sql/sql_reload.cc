@@ -683,6 +683,10 @@ retry:
         (table_list->mdl_request.type == MDL_SHARED_READ) !=
         table_list->table->s->is_gtt())
     {
+      /*
+        The tables are locked, so engines like InnoDB may also be
+        registered in the statement transaction
+      */
       trans_rollback_stmt(thd);
       close_tables_for_reopen(thd, &all_tables, mdl_savepoint, false);
       goto retry;

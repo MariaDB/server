@@ -1051,16 +1051,44 @@ drop table gtt;
 # MDEV-37720 use-after-free on CREATE OR REPLACE GTT under LOCK TABLES and pseudo_slave_mode
 create global temporary table t (c int) engine=innodb on commit preserve rows;
 set pseudo_slave_mode=1;
+insert into t values (1);
 select * from t;
-ERROR HY000: Failed to open test.t
+c
+1
 set pseudo_slave_mode=0;
 Warnings:
 Warning	1231	Slave applier execution mode not active, statement ineffective.
 select * from t;
 c
+1
 set pseudo_slave_mode=1;
-ERROR 42000: Variable 'pseudo_slave_mode' can't be set to the value of '1'
 truncate t;
+set pseudo_slave_mode=0;
+Warnings:
+Warning	1231	Slave applier execution mode not active, statement ineffective.
+drop table t;
+create global temporary table t (c int) engine=innodb;
+xa start 'a';
+select * from t;
+c
+set pseudo_slave_mode=1;
+xa end 'a';
+xa prepare 'a';
+select @@pseudo_thread_id;
+@@pseudo_thread_id
+0
+lock table t write;
+create or replace global temporary table t (c text) engine=innodb;
+ERROR HY000: Table 't' was not locked with LOCK TABLES
+unlock tables;
+set pseudo_slave_mode=0;
+Warnings:
+Warning	1231	Slave applier execution mode not active, statement ineffective.
+xa recover;
+formatID	gtrid_length	bqual_length	data
+1	1	0	a
+xa rollback 'a';
+ERROR XA100: XA_RBROLLBACK: Transaction branch was rolled back
 drop table t;
 # MDEV-37850 Wrong error on DROP TABLE GTT after DROP DATABASE
 create database test2;
@@ -1157,18 +1185,26 @@ drop view c;
 # MDEV-37872 SIGSEGV on some GTT operations under pseudo_thread_id changed
 create global temporary table t (x int) on commit preserve rows;
 insert t values(1);
+set @save_pseudo_thread_id= @@pseudo_thread_id;
 set pseudo_thread_id=1;
-ERROR 42000: Variable 'pseudo_thread_id' can't be set to the value of '1'
+insert t values(2);
+select * from t;
+x
+1
+2
+set pseudo_thread_id= @save_pseudo_thread_id;
+select * from t;
+x
+1
+2
 truncate t;
 drop table t;
 # MDEV-38448 assertion ...tdc->ref_count > 0 failed on LOCK gtt+open error
 set pseudo_slave_mode=1;
 create global temporary table t1 (c int) on commit delete rows;
-# LOCK TABLES creates the GTT instance, which fails here
 lock tables t1 write;
-ERROR HY000: Failed to open test.t1
 insert into t1 values (1);
-ERROR HY000: Failed to open test.t1
+unlock tables;
 create global temporary table t1 (c int);
 ERROR 42S01: Table 't1' already exists
 set pseudo_slave_mode=0;
@@ -1179,10 +1215,9 @@ drop table t1;
 create global temporary table t (c int) on commit delete rows;
 set pseudo_slave_mode=1;
 lock tables t write;
-ERROR HY000: Failed to open test.t
 insert into t values (1);
-ERROR HY000: Failed to open test.t
 truncate t;
+unlock tables;
 create or replace global temporary table t (t text);
 set pseudo_slave_mode=0;
 Warnings:
@@ -1192,10 +1227,9 @@ drop table t;
 set pseudo_slave_mode=1;
 create global temporary table t (c int);
 lock table t write;
-ERROR HY000: Failed to open test.t
 insert into t values (1);
-ERROR HY000: Failed to open test.t
 flush tables;
+unlock tables;
 set pseudo_slave_mode=0;
 Warnings:
 Warning	1231	Slave applier execution mode not active, statement ineffective.
@@ -1204,11 +1238,10 @@ drop table t;
 set pseudo_slave_mode=1;
 create global temporary table t (c int);
 lock tables t read;
-ERROR HY000: Failed to open test.t
 create temporary table t1 like t;
-ERROR HY000: Failed to open test.t
 begin;
 commit;
+drop temporary table t1;
 drop table t;
 set pseudo_slave_mode=0;
 Warnings:
@@ -1236,7 +1269,9 @@ binlog 'a';
 ERROR HY000: Decoding of base64 string failed
 insert t values (1);
 set pseudo_slave_mode=1;
-ERROR 42000: Variable 'pseudo_slave_mode' can't be set to the value of '1'
+Warnings:
+Warning	1231	'pseudo_slave_mode' is already ON.
+set pseudo_slave_mode=0;
 # Cleanup
 xa end 'a';
 xa prepare 'a';
@@ -1267,16 +1302,6 @@ lock tables t1 write;
 create or replace global temporary table t1 (c int) select 1/0 as c;
 ERROR 22012: Division by 0
 unlock tables;
-create table t1 (c int);
-lock tables t1 write;
-set statement pseudo_slave_mode=1 for
-create or replace global temporary table t1 (c int) select 0 as c;
-ERROR HY000: Failed to open test.t1
-unlock tables;
-select * from t1;
-ERROR 42S02: Table 'test.t1' doesn't exist
-drop table t1;
-ERROR 42S02: Unknown table 'test.t1'
 # MDEV-38567 GTT Context corruption on repeated SQL when autocommit=0
 set autocommit=0;
 create global temporary table t (c int) on commit delete rows;

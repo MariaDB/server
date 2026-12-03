@@ -4979,6 +4979,14 @@ TABLE *select_create::create_table_from_items(THD *thd, List<Item> *items,
                            table_list->table_name.str);
         recover_rm_table();                     // Needed by Galera
       }
+      else if (create_info->is_gtt())
+      {
+        /*
+          The GTT instance is created here and not in open_tables(), so
+          the transaction participant has to be registered here
+        */
+        thd->register_gtt_participant_if_needed();
+      }
       /* Restore */
       table_list->open_strategy= save_open_strategy;
     }

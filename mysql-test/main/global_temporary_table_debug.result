@@ -112,3 +112,310 @@ ERROR 42S02: Table 'test.tmp_gtt_dropped' doesn't exist
 set debug_sync= "reset";
 drop table base_1, base_then_gtt_1, gtt_then_base_1, gtt_then_base_2;
 disconnect con1;
+#
+# A back-off in open_tables() after a GTT instance was opened.
+# The default connection stops after it has opened the GTT. con1
+# takes base_a and waits for base_b, which the default connection
+# holds. The default connection then waits for base_a and is the
+# deadlock victim: it closes its tables and opens them again. The
+# GTT transaction participant is registered only after all tables
+# are opened.
+#
+create table base_a (a int);
+create table base_b (a int);
+insert into base_a values (1);
+insert into base_b values (2);
+create global temporary table tmp_gtt_delete_1 (a int)
+on commit delete rows;
+create global temporary table tmp_gtt_preserve_1 (a int)
+on commit preserve rows;
+connect  con1,localhost,root,,;
+connection default;
+# ON COMMIT DELETE ROWS, autocommit, new instance
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+select * from base_b, tmp_gtt_delete_1, base_a;
+connection con1;
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_b write;
+unlock tables;
+connection default;
+a	a	a
+select table_name from information_schema.tables
+where table_schema= 'test' and temporary= 'Y';
+table_name
+# ON COMMIT DELETE ROWS, inside BEGIN, existing instance with a row
+begin;
+insert into tmp_gtt_delete_1 values (10);
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+select * from base_b, tmp_gtt_delete_1, base_a;
+connection con1;
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_b write;
+unlock tables;
+connection default;
+a	a	a
+2	10	1
+select * from tmp_gtt_delete_1;
+a
+10
+commit;
+select * from tmp_gtt_delete_1;
+a
+# ON COMMIT DELETE ROWS, inside BEGIN, new instance
+begin;
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+insert into tmp_gtt_delete_1 select base_b.a from base_b, base_a;
+connection con1;
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_b write;
+unlock tables;
+connection default;
+select * from tmp_gtt_delete_1;
+a
+2
+rollback;
+Warnings:
+Warning	1196	Some non-transactional changed tables couldn't be rolled back
+select * from tmp_gtt_delete_1;
+a
+# ON COMMIT PRESERVE ROWS, autocommit, existing instance with a row
+insert into tmp_gtt_preserve_1 values (20);
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+select * from base_b, tmp_gtt_preserve_1, base_a;
+connection con1;
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_b write;
+unlock tables;
+connection default;
+a	a	a
+2	20	1
+select * from tmp_gtt_preserve_1;
+a
+20
+truncate table tmp_gtt_preserve_1;
+# The GTT is used twice in the statement
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+select * from base_b, tmp_gtt_delete_1,
+tmp_gtt_delete_1 as tmp_gtt_delete_1_alias, base_a;
+connection con1;
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_b write;
+unlock tables;
+connection default;
+a	a	a	a
+select table_name from information_schema.tables
+where table_schema= 'test' and temporary= 'Y';
+table_name
+# The GTT is used in a trigger (opened from the prelocking list)
+create table base_c (a int);
+create trigger base_c_ai after insert on base_c for each row
+begin
+insert into tmp_gtt_delete_1 values (new.a);
+insert into base_a values (new.a);
+end|
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+insert into base_c values (30);
+connection con1;
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+set debug_sync= "mdl_acquire_lock_wait signal go";
+lock tables base_a write, base_c write;
+unlock tables;
+connection default;
+select * from base_a;
+a
+1
+30
+select table_name from information_schema.tables
+where table_schema= 'test' and temporary= 'Y';
+table_name
+set debug_sync= "reset";
+drop table base_a, base_b, base_c, tmp_gtt_delete_1, tmp_gtt_preserve_1;
+#
+# A back-off in open_tables() while it opens a stored function,
+# after a GTT instance was opened. This is the second restart
+# path of open_tables(), which also removes the tables of the
+# prelocking list. The deadlock:
+#   con_victim  holds base_x, waits for f1 (behind con_replace)
+#   con_replace waits for f1 (held by con_hold)
+#   con_hold    holds f1, waits for base_x (behind con_lock)
+#   con_lock    waits for base_x (held by con_victim)
+# All other connections wait for strong locks, so con_victim,
+# which waits for a shared lock, is the deadlock victim.
+#
+create table base_x (a int);
+insert into base_x values (1);
+create function f1() returns int return (select count(*) from base_x);
+create global temporary table tmp_gtt_delete_1 (a int)
+on commit delete rows;
+connect  con_victim,localhost,root,,;
+connect  con_lock,localhost,root,,;
+connect  con_hold,localhost,root,,;
+connect  con_replace,localhost,root,,;
+connection con_victim;
+set debug_sync= "open_tables_after_open_and_process_table signal parked wait_for go execute 2";
+select f1() from base_x, tmp_gtt_delete_1;
+connection default;
+set debug_sync= "now wait_for parked";
+set debug_sync= "now signal go";
+set debug_sync= "now wait_for parked";
+connection con_lock;
+lock tables base_x write;
+connection default;
+connection con_hold;
+select f1();
+connection default;
+connection con_replace;
+create or replace function f1() returns int
+return (select count(*) from base_x);
+connection default;
+set debug_sync= "now signal go";
+connection con_lock;
+unlock tables;
+connection con_hold;
+f1()
+1
+connection con_replace;
+connection con_victim;
+f1()
+select table_name from information_schema.tables
+where table_schema= 'test' and temporary= 'Y';
+table_name
+connection default;
+disconnect con_victim;
+disconnect con_lock;
+disconnect con_hold;
+disconnect con_replace;
+set debug_sync= "reset";
+drop function f1;
+drop table base_x, tmp_gtt_delete_1;
+#
+# mysql_lock_tables() fails after the GTT instance was opened.
+# con1 holds a table level read lock on the MyISAM table base_1
+# (LOCK TABLES ... READ LOCAL takes only MDL_SHARED_READ), so a
+# statement that writes base_1 waits in thr_lock and fails with
+# ER_LOCK_WAIT_TIMEOUT. thr_lock has no deadlock detection: a
+# thr_lock deadlock also ends with this error.
+#
+create table base_1 (a int) engine= MyISAM;
+insert into base_1 values (1);
+# GTT engine MyISAM
+create global temporary table tmp_gtt_delete_1 (a int)
+engine= MyISAM on commit delete rows;
+create global temporary table tmp_gtt_delete_2 (a int)
+engine= MyISAM on commit delete rows;
+connection con1;
+lock tables base_1 read local;
+connection default;
+set lock_wait_timeout= 1;
+# autocommit: the new instance is dropped after the error
+update base_1 set a= a + (select count(*) from tmp_gtt_delete_1);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+select table_name from information_schema.tables
+where table_schema= 'test' and temporary= 'Y';
+table_name
+# BEGIN; the second INSERT fails in mysql_lock_tables()
+begin;
+insert into tmp_gtt_delete_1 values (1);
+insert into tmp_gtt_delete_2 select a from base_1 for update;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+select * from tmp_gtt_delete_1;
+a
+1
+select * from tmp_gtt_delete_2;
+a
+select table_name from information_schema.tables
+where table_schema= 'test' and temporary= 'Y' order by table_name;
+table_name
+tmp_gtt_delete_1
+tmp_gtt_delete_2
+commit;
+select table_name from information_schema.tables
+where table_schema= 'test' and temporary= 'Y';
+table_name
+# BEGIN; the failed INSERT keeps the rows of the instance
+begin;
+insert into tmp_gtt_delete_1 values (2);
+insert into tmp_gtt_delete_1 select a from base_1 for update;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+select * from tmp_gtt_delete_1;
+a
+2
+rollback;
+Warnings:
+Warning	1196	Some non-transactional changed tables couldn't be rolled back
+select * from tmp_gtt_delete_1;
+a
+set lock_wait_timeout= default;
+connection con1;
+unlock tables;
+connection default;
+drop table tmp_gtt_delete_1, tmp_gtt_delete_2;
+# GTT engine InnoDB
+create global temporary table tmp_gtt_delete_1 (a int)
+engine= InnoDB on commit delete rows;
+create global temporary table tmp_gtt_delete_2 (a int)
+engine= InnoDB on commit delete rows;
+connection con1;
+lock tables base_1 read local;
+connection default;
+set lock_wait_timeout= 1;
+# autocommit: the new instance is dropped after the error
+update base_1 set a= a + (select count(*) from tmp_gtt_delete_1);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+select table_name from information_schema.tables
+where table_schema= 'test' and temporary= 'Y';
+table_name
+# BEGIN; the second INSERT fails in mysql_lock_tables()
+begin;
+insert into tmp_gtt_delete_1 values (1);
+insert into tmp_gtt_delete_2 select a from base_1 for update;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+select * from tmp_gtt_delete_1;
+a
+1
+select * from tmp_gtt_delete_2;
+a
+select table_name from information_schema.tables
+where table_schema= 'test' and temporary= 'Y' order by table_name;
+table_name
+tmp_gtt_delete_1
+tmp_gtt_delete_2
+commit;
+select table_name from information_schema.tables
+where table_schema= 'test' and temporary= 'Y';
+table_name
+# BEGIN; the failed INSERT keeps the rows of the instance
+begin;
+insert into tmp_gtt_delete_1 values (2);
+insert into tmp_gtt_delete_1 select a from base_1 for update;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+select * from tmp_gtt_delete_1;
+a
+2
+rollback;
+select * from tmp_gtt_delete_1;
+a
+set lock_wait_timeout= default;
+connection con1;
+unlock tables;
+connection default;
+drop table tmp_gtt_delete_1, tmp_gtt_delete_2;
+drop table base_1;
+disconnect con1;
