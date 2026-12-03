@@ -475,20 +475,17 @@ bool mysql_ha_open(THD *thd, TABLE_LIST *tables, SQL_HANDLER *reopen)
 
 err:
   /*
-    No need to rollback statement transaction (unless global temporary table
-    has been opened) -- it's not started.
-    If called with reopen flag, no need to rollback either,
-    it will be done at statement end.
-    Also, no need to close the tables. All this is done at the statement end.
-    However, we may consider closing them early in sub-statement for a better
-    granularity of a complex statement's mdl locks.
+    Opening a GTT instance with ON COMMIT DELETE ROWS registers it in
+    the statement transaction, see THD::use_global_tmp_table_tp().
+    Roll it back before the tables are closed. The HANDLER statement
+    is not allowed in stored programs, so this is never a
+    sub-statement.
   */
-  if (thd->in_sub_stmt)
-  {
-    close_thread_tables(thd);
-    thd->mdl_context.rollback_to_savepoint(mdl_savepoint);
-    thd->set_open_tables(backup_open_tables);
-  }
+  DBUG_ASSERT(!thd->in_sub_stmt);
+  trans_rollback_stmt(thd);
+  close_thread_tables(thd);
+  thd->mdl_context.rollback_to_savepoint(mdl_savepoint);
+  thd->set_open_tables(backup_open_tables);
   if (sql_handler)
   {
     if (!reopen)

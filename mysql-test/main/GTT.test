@@ -1147,12 +1147,12 @@ set pseudo_slave_mode=1;
 analyze table p;
 repair table p;
 set pseudo_slave_mode=0;
---echo # pseudo_slave_mode can't be set while a GTT instance exists
+--echo # pseudo_slave_mode doesn't affect a GTT instance
 insert p values (4, 4);
---error ER_WRONG_VALUE_FOR_VAR
 set pseudo_slave_mode=1;
-show warnings;
 select * from p;
+analyze table p;
+set pseudo_slave_mode=0;
 drop temporary table if exists p;
 drop table p, b;
 --source include/wait_until_count_sessions.inc
@@ -1558,3 +1558,157 @@ drop temporary table tmp_gtt_delete_myisam;
 
 drop table base_1, tmp_gtt_delete_myisam, tmp_gtt_preserve_innodb;
 set global keycache1.key_buffer_size= 0;
+
+--echo #
+--echo # A statement that fails to open its tables releases the metadata
+--echo # locks it took, also inside a transaction and when a GTT instance
+--echo # with ON COMMIT DELETE ROWS was opened
+--echo #
+
+--source include/count_sessions.inc
+create table base_1 (a int) engine=myisam;
+create table base_merge (a int) engine=merge union=(base_1, no_such_table);
+create global temporary table tmp_gtt_delete (a int) on commit delete rows;
+connect (con1,localhost,root,,test);
+set lock_wait_timeout= 1;
+connection default;
+
+--echo # Autocommit, with a GTT instance
+--error ER_NO_SUCH_TABLE
+update tmp_gtt_delete, no_such_table set tmp_gtt_delete.a= 1;
+--error ER_NO_SUCH_TABLE
+delete tmp_gtt_delete from tmp_gtt_delete, no_such_table;
+
+--echo # In a transaction
+begin;
+--error ER_NO_SUCH_TABLE
+update base_1, tmp_gtt_delete, no_such_table set base_1.a= 1;
+--error ER_NO_SUCH_TABLE
+delete base_1 from base_1, tmp_gtt_delete, no_such_table;
+connection con1;
+alter table base_1 add column ver2 int;
+connection default;
+commit;
+
+--echo # HANDLER OPEN in a transaction
+begin;
+--error ER_WRONG_MRG_TABLE
+handler base_merge open;
+connection con1;
+rename table base_merge to base_merge_ver2;
+rename table base_merge_ver2 to base_merge;
+connection default;
+commit;
+
+disconnect con1;
+drop table base_merge, base_1, tmp_gtt_delete;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # ALTER TABLE of a GTT waits for metadata locks on the GTT
+--echo # definition up to lock_wait_timeout, like other DDL
+--echo #
+
+--source include/count_sessions.inc
+create global temporary table tmp_gtt_preserve (a int)
+  on commit preserve rows;
+connect (con1,localhost,root,,test);
+flush tables tmp_gtt_preserve with read lock;
+connection default;
+set @save_lock_wait_timeout= @@lock_wait_timeout;
+set lock_wait_timeout= 60;
+send alter table tmp_gtt_preserve add column ver2 int;
+connection con1;
+let $wait_condition=
+  select count(*) = 1 from information_schema.processlist
+  where state = 'Waiting for table metadata lock' and
+        info like 'alter table tmp_gtt_preserve%';
+--source include/wait_condition.inc
+unlock tables;
+connection default;
+reap;
+set lock_wait_timeout= @save_lock_wait_timeout;
+show create table tmp_gtt_preserve;
+disconnect con1;
+drop table tmp_gtt_preserve;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # pseudo_slave_mode and pseudo_thread_id don't affect GTTs. A
+--echo # connection has one instance of a GTT, also when pseudo_thread_id
+--echo # changes. XA PREPARE in pseudo_slave_mode sets pseudo_thread_id
+--echo # to 0 and detaches the XA transaction from the connection.
+--echo #
+
+--source include/count_sessions.inc
+create table base_1 (a int) engine=innodb;
+create global temporary table tmp_gtt_preserve_innodb (a int)
+  engine=innodb on commit preserve rows;
+create global temporary table tmp_gtt_delete_innodb (a int)
+  engine=innodb on commit delete rows;
+
+set pseudo_slave_mode=1;
+insert tmp_gtt_preserve_innodb values (1);
+set pseudo_slave_mode=0;
+set pseudo_slave_mode=1;
+insert tmp_gtt_preserve_innodb values (2);
+set pseudo_slave_mode=0;
+set @save_pseudo_thread_id= @@pseudo_thread_id;
+set pseudo_thread_id= 4711;
+insert tmp_gtt_preserve_innodb values (3);
+select * from tmp_gtt_preserve_innodb;
+set pseudo_thread_id= @save_pseudo_thread_id;
+select * from tmp_gtt_preserve_innodb;
+truncate tmp_gtt_preserve_innodb;
+
+--echo # XA transaction with a local temporary table, for comparison
+connect (con1,localhost,root,,test);
+create temporary table tmp_local_1 (a int) engine=innodb;
+insert tmp_local_1 values (1);
+set pseudo_slave_mode=1;
+xa start 'xa_local';
+insert base_1 values (1);
+insert tmp_local_1 values (2);
+xa end 'xa_local';
+xa prepare 'xa_local';
+select @@pseudo_thread_id;
+--echo # tmp_local_1 is hidden, as pseudo_thread_id changed
+--error ER_NO_SUCH_TABLE
+select * from tmp_local_1;
+disconnect con1;
+connection default;
+
+--echo # XA transaction with GTT instances
+connect (con1,localhost,root,,test);
+insert tmp_gtt_preserve_innodb values (1);
+set pseudo_slave_mode=1;
+xa start 'xa_gtt';
+insert base_1 values (2);
+insert tmp_gtt_preserve_innodb values (2);
+insert tmp_gtt_delete_innodb values (1);
+xa end 'xa_gtt';
+xa prepare 'xa_gtt';
+select @@pseudo_thread_id;
+--echo # XA PREPARE in pseudo_slave_mode emptied the ON COMMIT DELETE
+--echo # ROWS GTT. The ON COMMIT PRESERVE ROWS GTT is still used.
+select * from tmp_gtt_delete_innodb;
+select * from tmp_gtt_preserve_innodb;
+insert tmp_gtt_preserve_innodb values (3);
+lock tables tmp_gtt_preserve_innodb write;
+insert tmp_gtt_preserve_innodb values (4);
+unlock tables;
+select * from tmp_gtt_preserve_innodb;
+truncate tmp_gtt_preserve_innodb;
+insert tmp_gtt_preserve_innodb values (5);
+--echo # Disconnect with GTT instances and the XA transaction prepared
+disconnect con1;
+connection default;
+--source include/wait_until_count_sessions.inc
+
+--sorted_result
+xa recover;
+xa rollback 'xa_local';
+xa rollback 'xa_gtt';
+select * from base_1;
+select * from tmp_gtt_preserve_innodb;
+drop table base_1, tmp_gtt_preserve_innodb, tmp_gtt_delete_innodb;

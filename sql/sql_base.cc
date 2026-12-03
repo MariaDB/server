@@ -1475,8 +1475,7 @@ void update_non_unique_table_error(TABLE_LIST *update,
 */
 
 bool wait_while_table_is_used(THD *thd, TABLE *table,
-                              enum ha_extra_function function,
-                              ulonglong lock_wait_timeout)
+                              enum ha_extra_function function)
 {
   DBUG_ENTER("wait_while_table_is_used");
   DBUG_ASSERT(!table->s->tmp_table);
@@ -1486,7 +1485,7 @@ bool wait_while_table_is_used(THD *thd, TABLE *table,
 
   if (thd->mdl_context.upgrade_shared_lock(
              table->mdl_ticket, MDL_EXCLUSIVE,
-             (double)lock_wait_timeout))
+             thd->variables.lock_wait_timeout))
     DBUG_RETURN(TRUE);
 
   table->s->tdc->flush(thd, true);
@@ -2069,7 +2068,7 @@ int open_gtt_in_locked_tables_mode(THD *thd, TABLE_LIST *table_list,
     tdc_release_share(share);
     res= 1;                                     // GTT table found
   }
-  else if (open_global_temporary_table(thd, share, table_list))
+  else if (thd->open_global_temporary_table(share, table_list))
   {
     tdc_release_share(share);                   // Error (OOM?)
   }
@@ -2492,7 +2491,7 @@ retry_share:
     {
       if (!thd->use_real_global_temporary_share(table_list))
       {
-        if (unlikely(open_global_temporary_table(thd, share, table_list)))
+        if (unlikely(thd->open_global_temporary_table(share, table_list)))
           goto err_lock;
         /* The MDL lock is released by open_tables() */
         table= table_list->table;
@@ -6098,12 +6097,17 @@ bool open_tables_for_query(THD *thd, TABLE_LIST *tables,
                   thd->stmt_arena->is_stmt_prepare() ? MYSQL_OPEN_FORCE_SHARED_MDL : 0,
                   prelocking_strategy))
   {
-    if (thd->in_sub_stmt)
-    {
-      close_thread_tables(thd);
-      /* Don't keep locks for a failed statement. */
-      thd->mdl_context.rollback_to_savepoint(mdl_savepoint);
-    }
+    /*
+      Opening a GTT instance with ON COMMIT DELETE ROWS registers it in
+      the statement transaction, see THD::use_global_tmp_table_tp().
+      Roll it back before the tables are closed, as in
+      open_and_lock_tables().
+    */
+    if (!thd->in_sub_stmt)
+      trans_rollback_stmt(thd);
+    close_thread_tables(thd);
+    /* Don't keep locks for a failed statement. */
+    thd->mdl_context.rollback_to_savepoint(mdl_savepoint);
     return true;
   }
 

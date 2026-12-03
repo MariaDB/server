@@ -752,8 +752,8 @@ static bool mysql_admin_table(THD* thd, TABLE_LIST* tables,
     /*
       A GTT without an instance in this connection has no data. Don't
       create an instance just to run the command on an empty table.
-      This also avoids opening the GTT on a replica or in
-      pseudo_slave_mode, where an instance can't be created.
+      This also avoids opening the GTT on a replica, where an instance
+      can't be created.
       A local temporary table or a GTT instance with the same name is
       opened as usual below.
       The table is not written to the binary log, see not_to_be_logged.
@@ -802,8 +802,7 @@ static bool mysql_admin_table(THD* thd, TABLE_LIST* tables,
       /*
         Tables that could not be opened and temporary tables, local or
         GTT instances, are not written to the binary log. A table that
-        could not be opened was not changed. This also covers a GTT in
-        pseudo_slave_mode, which can't create an instance.
+        could not be opened was not changed.
         Views are logged (REPAIR VIEW), see is_temporary_table.
       */
       not_to_be_logged= !table->table || is_temporary_table(table);

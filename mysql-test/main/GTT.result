@@ -1642,17 +1642,18 @@ test.p	repair	status	Global temporary table without an instance
 set pseudo_slave_mode=0;
 Warnings:
 Warning	1231	Slave applier execution mode not active, statement ineffective.
-# pseudo_slave_mode can't be set while a GTT instance exists
+# pseudo_slave_mode doesn't affect a GTT instance
 insert p values (4, 4);
 set pseudo_slave_mode=1;
-ERROR 42000: Variable 'pseudo_slave_mode' can't be set to the value of '1'
-show warnings;
-Level	Code	Message
-Warning	1231	Slave applier execution mode can't be enabled when some global temporary tables are open.
-Error	1231	Variable 'pseudo_slave_mode' can't be set to the value of '1'
 select * from p;
 a	c
 4	4
+analyze table p;
+Table	Op	Msg_type	Msg_text
+test.p	analyze	status	OK
+set pseudo_slave_mode=0;
+Warnings:
+Warning	1231	Slave applier execution mode not active, statement ineffective.
 drop temporary table if exists p;
 drop table p, b;
 #
@@ -2168,3 +2169,165 @@ test.tmp_gtt_delete_myisam	assign_to_keycache	status	OK
 drop temporary table tmp_gtt_delete_myisam;
 drop table base_1, tmp_gtt_delete_myisam, tmp_gtt_preserve_innodb;
 set global keycache1.key_buffer_size= 0;
+#
+# A statement that fails to open its tables releases the metadata
+# locks it took, also inside a transaction and when a GTT instance
+# with ON COMMIT DELETE ROWS was opened
+#
+create table base_1 (a int) engine=myisam;
+create table base_merge (a int) engine=merge union=(base_1, no_such_table);
+create global temporary table tmp_gtt_delete (a int) on commit delete rows;
+connect  con1,localhost,root,,test;
+set lock_wait_timeout= 1;
+connection default;
+# Autocommit, with a GTT instance
+update tmp_gtt_delete, no_such_table set tmp_gtt_delete.a= 1;
+ERROR 42S02: Table 'test.no_such_table' doesn't exist
+delete tmp_gtt_delete from tmp_gtt_delete, no_such_table;
+ERROR 42S02: Table 'test.no_such_table' doesn't exist
+# In a transaction
+begin;
+update base_1, tmp_gtt_delete, no_such_table set base_1.a= 1;
+ERROR 42S02: Table 'test.no_such_table' doesn't exist
+delete base_1 from base_1, tmp_gtt_delete, no_such_table;
+ERROR 42S02: Table 'test.no_such_table' doesn't exist
+connection con1;
+alter table base_1 add column ver2 int;
+connection default;
+commit;
+# HANDLER OPEN in a transaction
+begin;
+handler base_merge open;
+ERROR HY000: Unable to open underlying table which is differently defined or of non-MyISAM type or doesn't exist
+connection con1;
+rename table base_merge to base_merge_ver2;
+rename table base_merge_ver2 to base_merge;
+connection default;
+commit;
+disconnect con1;
+drop table base_merge, base_1, tmp_gtt_delete;
+#
+# ALTER TABLE of a GTT waits for metadata locks on the GTT
+# definition up to lock_wait_timeout, like other DDL
+#
+create global temporary table tmp_gtt_preserve (a int)
+on commit preserve rows;
+connect  con1,localhost,root,,test;
+flush tables tmp_gtt_preserve with read lock;
+connection default;
+set @save_lock_wait_timeout= @@lock_wait_timeout;
+set lock_wait_timeout= 60;
+alter table tmp_gtt_preserve add column ver2 int;
+connection con1;
+unlock tables;
+connection default;
+set lock_wait_timeout= @save_lock_wait_timeout;
+show create table tmp_gtt_preserve;
+Table	Create Table
+tmp_gtt_preserve	CREATE GLOBAL TEMPORARY TABLE `tmp_gtt_preserve` (
+  `a` int(11) DEFAULT NULL,
+  `ver2` int(11) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT PRESERVE ROWS
+disconnect con1;
+drop table tmp_gtt_preserve;
+#
+# pseudo_slave_mode and pseudo_thread_id don't affect GTTs. A
+# connection has one instance of a GTT, also when pseudo_thread_id
+# changes. XA PREPARE in pseudo_slave_mode sets pseudo_thread_id
+# to 0 and detaches the XA transaction from the connection.
+#
+create table base_1 (a int) engine=innodb;
+create global temporary table tmp_gtt_preserve_innodb (a int)
+engine=innodb on commit preserve rows;
+create global temporary table tmp_gtt_delete_innodb (a int)
+engine=innodb on commit delete rows;
+set pseudo_slave_mode=1;
+insert tmp_gtt_preserve_innodb values (1);
+set pseudo_slave_mode=0;
+Warnings:
+Warning	1231	Slave applier execution mode not active, statement ineffective.
+set pseudo_slave_mode=1;
+insert tmp_gtt_preserve_innodb values (2);
+set pseudo_slave_mode=0;
+Warnings:
+Warning	1231	Slave applier execution mode not active, statement ineffective.
+set @save_pseudo_thread_id= @@pseudo_thread_id;
+set pseudo_thread_id= 4711;
+insert tmp_gtt_preserve_innodb values (3);
+select * from tmp_gtt_preserve_innodb;
+a
+1
+2
+3
+set pseudo_thread_id= @save_pseudo_thread_id;
+select * from tmp_gtt_preserve_innodb;
+a
+1
+2
+3
+truncate tmp_gtt_preserve_innodb;
+# XA transaction with a local temporary table, for comparison
+connect  con1,localhost,root,,test;
+create temporary table tmp_local_1 (a int) engine=innodb;
+insert tmp_local_1 values (1);
+set pseudo_slave_mode=1;
+xa start 'xa_local';
+insert base_1 values (1);
+insert tmp_local_1 values (2);
+xa end 'xa_local';
+xa prepare 'xa_local';
+select @@pseudo_thread_id;
+@@pseudo_thread_id
+0
+# tmp_local_1 is hidden, as pseudo_thread_id changed
+select * from tmp_local_1;
+ERROR 42S02: Table 'test.tmp_local_1' doesn't exist
+disconnect con1;
+connection default;
+# XA transaction with GTT instances
+connect  con1,localhost,root,,test;
+insert tmp_gtt_preserve_innodb values (1);
+set pseudo_slave_mode=1;
+xa start 'xa_gtt';
+insert base_1 values (2);
+insert tmp_gtt_preserve_innodb values (2);
+insert tmp_gtt_delete_innodb values (1);
+xa end 'xa_gtt';
+xa prepare 'xa_gtt';
+select @@pseudo_thread_id;
+@@pseudo_thread_id
+0
+# XA PREPARE in pseudo_slave_mode emptied the ON COMMIT DELETE
+# ROWS GTT. The ON COMMIT PRESERVE ROWS GTT is still used.
+select * from tmp_gtt_delete_innodb;
+a
+select * from tmp_gtt_preserve_innodb;
+a
+1
+2
+insert tmp_gtt_preserve_innodb values (3);
+lock tables tmp_gtt_preserve_innodb write;
+insert tmp_gtt_preserve_innodb values (4);
+unlock tables;
+select * from tmp_gtt_preserve_innodb;
+a
+1
+2
+3
+4
+truncate tmp_gtt_preserve_innodb;
+insert tmp_gtt_preserve_innodb values (5);
+# Disconnect with GTT instances and the XA transaction prepared
+disconnect con1;
+connection default;
+xa recover;
+formatID	gtrid_length	bqual_length	data
+1	6	0	xa_gtt
+1	8	0	xa_local
+xa rollback 'xa_local';
+xa rollback 'xa_gtt';
+select * from base_1;
+a
+select * from tmp_gtt_preserve_innodb;
+a
+drop table base_1, tmp_gtt_preserve_innodb, tmp_gtt_delete_innodb;

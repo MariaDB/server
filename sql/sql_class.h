@@ -5998,6 +5998,8 @@ public:
   bool check_and_open_tmp_table(TABLE_LIST *tl);
   bool open_temporary_tables(TABLE_LIST *tl,
                              enum_tmp_table_type find_kind= TMP_TABLE_LOCAL_OR_GLOBAL);
+  bool open_global_temporary_table(TABLE_SHARE *source,
+                                   TABLE_LIST *out_table);
 
   bool close_temporary_tables();
   bool rename_temporary_table(TABLE *table, const LEX_CSTRING *db,
@@ -6021,8 +6023,18 @@ public:
   void restore_tmp_table_share(TMP_TABLE_SHARE *share);
   void close_unused_temporary_table_instances(const TABLE_LIST *tl);
   int commit_global_tmp_tables();
-  int drop_on_commit_delete_tables_with_lock();
-  void use_global_tmp_table_tp();
+
+  /*
+    Drop the ON COMMIT DELETE ROWS GTT instances if the transaction was
+    committed. A replica has no GTT instances.
+  */
+  inline int drop_on_commit_delete_tables_if_committed()
+  {
+    if (temporary_tables && temporary_tables->committed)
+      return drop_on_commit_delete_tables();
+    return 0;
+  }
+
   void global_tmp_drop_database(const Lex_ident_db &db);
   inline bool has_open_global_temporary_tables() const
   {
@@ -6055,6 +6067,7 @@ private:
   bool lock_temporary_tables();
   void unlock_temporary_tables();
   int drop_on_commit_delete_tables();
+  void use_global_tmp_table_tp();
 
   inline uint tmpkeyval(TMP_TABLE_SHARE *share)
   {

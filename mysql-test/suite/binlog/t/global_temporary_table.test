@@ -107,8 +107,7 @@ deallocate prepare st;
 call pr();
 
 --echo # pseudo_slave_mode: a GTT without an instance is skipped and
---echo # not logged. pseudo_slave_mode can't be set in a
---echo # connection that has GTT instances, so use a new connection.
+--echo # not logged. Use a new connection, which has no GTT instances.
 connect (con1,localhost,root,,test);
 set pseudo_slave_mode=1;
 analyze table tmp_gtt_4, base_1;
