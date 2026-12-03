@@ -8,8 +8,10 @@ select * from t;
 handler t open;
 --let $con_id = `select connection_id()`
 
+--echo # LOAD INDEX INTO CACHE is not supported for GTTs. Use CHECK TABLE,
+--echo # which also opens and locks the GTT instance in mysql_admin_table()
 set debug_sync= "before_lock_tables_takes_lock signal kill wait_for lock";
-send load index into cache t key(primary);
+send check table t;
 --connect (con1,localhost,root,,)
 set debug_sync= "now wait_for kill";
 --replace_result $con_id con_id

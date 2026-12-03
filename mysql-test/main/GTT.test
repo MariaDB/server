@@ -1518,3 +1518,43 @@ select table_name, table_type, table_rows, temporary
 drop temporary table tmp_local_1;
 drop table base_1, tmp_gtt_preserve_myisam, tmp_gtt_preserve_innodb, tmp_gtt_delete_myisam;
 --source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # CACHE INDEX and LOAD INDEX INTO CACHE are not supported for GTTs,
+--echo # with or without a GTT instance. They give a note for each GTT.
+--echo # The GTT is not opened, so no instance is created.
+--echo #
+
+set global keycache1.key_buffer_size= 128*1024;
+create table base_1 (a int, key(a)) engine=myisam;
+create global temporary table tmp_gtt_delete_myisam (a int, key(a))
+  engine=myisam on commit delete rows;
+create global temporary table tmp_gtt_preserve_innodb (a int, key(a))
+  engine=innodb on commit preserve rows;
+
+--echo # No GTT instances
+cache index base_1, tmp_gtt_delete_myisam, tmp_gtt_preserve_innodb
+  in keycache1;
+load index into cache base_1, tmp_gtt_delete_myisam,
+  tmp_gtt_preserve_innodb;
+select table_name, temporary from information_schema.tables
+  where table_schema = 'test' and table_name like 'tmp_gtt%'
+  order by table_name, temporary;
+
+--echo # With GTT instances
+begin;
+insert tmp_gtt_delete_myisam values (1);
+insert tmp_gtt_preserve_innodb values (1);
+cache index base_1, tmp_gtt_delete_myisam, tmp_gtt_preserve_innodb
+  in keycache1;
+load index into cache base_1, tmp_gtt_delete_myisam,
+  tmp_gtt_preserve_innodb;
+commit;
+
+--echo # A local temporary table that shadows a GTT definition works
+create temporary table tmp_gtt_delete_myisam (a int, key(a)) engine=myisam;
+cache index tmp_gtt_delete_myisam in keycache1;
+drop temporary table tmp_gtt_delete_myisam;
+
+drop table base_1, tmp_gtt_delete_myisam, tmp_gtt_preserve_innodb;
+set global keycache1.key_buffer_size= 0;
