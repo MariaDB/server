@@ -6433,6 +6433,7 @@ int mysql_discard_or_import_tablespace(THD *thd,
   Alter_table_prelocking_strategy alter_prelocking_strategy;
   int error;
   TABLE *table;
+  TMP_TABLE_SHARE *gtt_instance= NULL;
   enum_mdl_type mdl_downgrade= MDL_NOT_INITIALIZED;
   DBUG_ENTER("mysql_discard_or_import_tablespace");
 
@@ -6459,16 +6460,23 @@ int mysql_discard_or_import_tablespace(THD *thd,
   /* Do not open views. */
   table_list->required_type= TABLE_TYPE_NORMAL;
 
-  if (open_and_lock_tables(thd, table_list, FALSE, 0,
-                           &alter_prelocking_strategy))
+  /*
+    DISCARD/IMPORT TABLESPACE of a GTT acts on the GTT definition, which
+    is a normal table for the engine. As for ALTER TABLE, a pre-opened
+    GTT instance of this connection is detached so that the definition
+    is opened, and the instance is dropped after the definition is
+    locked.
+  */
+  if (table_list->table && table_list->table->s->is_gtt_instance())
   {
-    thd->tablespace_op=FALSE;
-    DBUG_RETURN(-1);
+    gtt_instance= (TMP_TABLE_SHARE*) table_list->table->s;
+    thd->mark_tmp_table_as_free_for_reuse(table_list);
   }
 
-  if (table_list->table->s->is_gtt())
+  if (open_and_lock_tables(thd, table_list, FALSE, 0,
+                           &alter_prelocking_strategy) ||
+      (gtt_instance && thd->drop_gtt_instance(gtt_instance) < 0))
   {
-    my_error(ER_CANNOT_DISCARD_TEMPORARY_TABLE, MYF(0));
     thd->tablespace_op=FALSE;
     DBUG_RETURN(-1);
   }

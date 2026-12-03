@@ -39,11 +39,20 @@
 
 static void disable_checkpoints(THD *thd);
 
+/*
+  Check if FLUSH TABLES should ignore the table under LOCK TABLES.
+  This is true for local temporary tables and GTT instances, and also
+  for a GTT definition without an instance in this connection, as
+  there is nothing to flush for the GTT definition.
+*/
+
 static bool is_temporary_table_for_flush(THD *thd, TABLE_LIST *table)
 {
   if (table->table)                             // Pre-opened
     return table->table->s->tmp_table != NO_TMP_TABLE;
-  return thd->find_temporary_table(table, THD::TMP_TABLE_ANY);
+  return (thd->find_temporary_table(table, THD::TMP_TABLE_ANY) ||
+          ha_table_exists(thd, &table->db, &table->table_name) ==
+          TABLE_TYPE_GLOBAL_TEMPORARY);
 }
 
 
@@ -566,6 +575,7 @@ bool reload_acl_and_cache(THD *thd, unsigned long long options,
 bool flush_tables_with_read_lock(THD *thd, TABLE_LIST *all_tables)
 {
   Lock_tables_prelocking_strategy lock_tables_prelocking_strategy;
+  MDL_savepoint mdl_savepoint;
 
   /*
     This is called from SQLCOM_FLUSH, the transaction has
@@ -591,6 +601,35 @@ bool flush_tables_with_read_lock(THD *thd, TABLE_LIST *all_tables)
     goto error;
   }
 
+  mdl_savepoint= thd->mdl_context.mdl_savepoint();
+
+retry:
+  /*
+    Set the metadata lock for each table. The parser (opt_flush_lock in
+    sql_yacc.yy) has set MDL_SHARED_NO_WRITE for all tables. Set it
+    here again for each table, as it depends on the table type:
+    - Other tables get MDL_SHARED_NO_WRITE, which blocks all changes
+      to the table while the read lock is held.
+    - The data of a global temporary table (GTT) is in the GTT
+      instances of the connections, which are never locked, like
+      local temporary tables. Only protect the GTT definition against
+      DDL, with MDL_SHARED_READ. This does not stop other connections
+      from creating and changing their GTT instances.
+    The lock type is set for all tables on each execution, as in a
+    prepared statement the table may have been replaced by a table of
+    another type since the last execution.
+  */
+  for (TABLE_LIST *table_list= all_tables; table_list;
+       table_list= table_list->next_global)
+  {
+    enum_mdl_type mdl_type= MDL_SHARED_NO_WRITE;
+    if (ha_table_exists(thd, &table_list->db, &table_list->table_name) ==
+        TABLE_TYPE_GLOBAL_TEMPORARY)
+      mdl_type= MDL_SHARED_READ;
+    table_list->mdl_request.set_type(mdl_type);
+  }
+  DEBUG_SYNC(thd, "flush_tables_with_read_lock_after_table_type");
+
   if (thd->lex->type & REFRESH_READ_LOCK)
   {
     /*
@@ -606,7 +645,7 @@ bool flush_tables_with_read_lock(THD *thd, TABLE_LIST *all_tables)
     DEBUG_SYNC(thd,"flush_tables_with_read_lock_after_acquire_locks");
 
     /* Reset ticket to satisfy asserts in open_tables(). */
-    for (auto table_list= all_tables; table_list;
+    for (TABLE_LIST *table_list= all_tables; table_list;
          table_list= table_list->next_global)
       table_list->mdl_request.ticket= NULL;
   }
@@ -627,6 +666,28 @@ bool flush_tables_with_read_lock(THD *thd, TABLE_LIST *all_tables)
                            MYSQL_OPEN_SKIP_SCOPED_MDL_LOCK,
                            &lock_tables_prelocking_strategy))
     goto error_reset_bits;
+
+  /*
+    The table type was checked above before the metadata lock was
+    taken. If another connection replaced a GTT with another table in
+    between, that table has only MDL_SHARED_READ, which does not block
+    changes to it. If it replaced a table with a GTT, the GTT
+    definition has MDL_SHARED_NO_WRITE, which stops other connections
+    from using their GTT instances. In both cases close the tables,
+    release the metadata locks and try again with the new table types.
+  */
+  for (TABLE_LIST *table_list= all_tables; table_list;
+       table_list= table_list->next_global)
+  {
+    if (table_list->table && !table_list->parent_l &&
+        (table_list->mdl_request.type == MDL_SHARED_READ) !=
+        table_list->table->s->is_gtt())
+    {
+      trans_rollback_stmt(thd);
+      close_tables_for_reopen(thd, &all_tables, mdl_savepoint, false);
+      goto retry;
+    }
+  }
 
   if (thd->lex->type & (REFRESH_FOR_EXPORT|REFRESH_READ_LOCK))
   {

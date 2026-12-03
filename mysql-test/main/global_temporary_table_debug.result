@@ -21,4 +21,92 @@ select 1;
 rollback;
 truncate t;
 drop table t;
+#
+# FLUSH TABLES ... WITH READ LOCK / FOR EXPORT when another
+# connection replaces a GTT with a base table, or a base table
+# with a GTT, after the table type was checked. The FLUSH
+# opens the tables again with the new table types.
+#
+create table base_1 (a int);
+create table base_then_gtt_1 (a int);
+create global temporary table gtt_then_base_1 (a int)
+on commit preserve rows;
+create global temporary table gtt_then_base_2 (a int)
+on commit preserve rows;
+connection con1;
+set lock_wait_timeout= 1;
+connection default;
+# GTT replaced by a base table: the base table is locked
+set debug_sync= "flush_tables_with_read_lock_after_table_type signal checked wait_for replaced";
+flush tables base_1, gtt_then_base_1 with read lock;
+connection con1;
+set debug_sync= "now wait_for checked";
+create or replace table gtt_then_base_1 (a int, ver2 int);
+set debug_sync= "now signal replaced";
+connection default;
+connection con1;
+insert gtt_then_base_1 values (1, 1);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+insert base_1 values (1);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection default;
+unlock tables;
+# Base table replaced by a GTT: other connections can use their
+# GTT instances, but not change the GTT definition
+set debug_sync= "flush_tables_with_read_lock_after_table_type signal checked wait_for replaced";
+flush tables base_then_gtt_1 with read lock;
+connection con1;
+set debug_sync= "now wait_for checked";
+create or replace global temporary table base_then_gtt_1 (a int, ver2 int)
+on commit preserve rows;
+set debug_sync= "now signal replaced";
+connection default;
+connection con1;
+insert base_then_gtt_1 values (1, 1);
+select * from base_then_gtt_1;
+a	ver2
+1	1
+truncate base_then_gtt_1;
+alter table base_then_gtt_1 add column ver3 int;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection default;
+unlock tables;
+# FOR EXPORT, GTT replaced by a base table
+set debug_sync= "flush_tables_with_read_lock_after_table_type signal checked wait_for replaced";
+flush tables gtt_then_base_2 for export;
+connection con1;
+set debug_sync= "now wait_for checked";
+create or replace table gtt_then_base_2 (a int, ver2 int);
+set debug_sync= "now signal replaced";
+connection default;
+connection con1;
+insert gtt_then_base_2 values (1, 1);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection default;
+unlock tables;
+# GTT definition dropped after the table type was checked
+create global temporary table tmp_gtt_dropped (a int) on commit preserve rows;
+set debug_sync= "flush_tables_with_read_lock_after_table_type signal checked wait_for dropped";
+flush tables base_1, tmp_gtt_dropped with read lock;
+connection con1;
+set debug_sync= "now wait_for checked";
+drop table tmp_gtt_dropped;
+set debug_sync= "now signal dropped";
+connection default;
+ERROR 42S02: Table 'test.tmp_gtt_dropped' doesn't exist
+# No tables are locked after the error
+connection con1;
+insert base_1 values (2);
+connection default;
+create global temporary table tmp_gtt_dropped (a int) on commit preserve rows;
+set debug_sync= "flush_tables_with_read_lock_after_table_type signal checked wait_for dropped";
+flush tables tmp_gtt_dropped for export;
+connection con1;
+set debug_sync= "now wait_for checked";
+drop table tmp_gtt_dropped;
+set debug_sync= "now signal dropped";
+connection default;
+ERROR 42S02: Table 'test.tmp_gtt_dropped' doesn't exist
+set debug_sync= "reset";
+drop table base_1, base_then_gtt_1, gtt_then_base_1, gtt_then_base_2;
 disconnect con1;

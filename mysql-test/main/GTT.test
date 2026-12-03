@@ -1239,3 +1239,208 @@ show columns from tmp_gtt_preserve;
 
 drop table tmp_gtt_preserve, tmp_gtt_delete, base_1;
 --source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # FLUSH TABLE ignores the data of GTTs. WITH READ LOCK and
+--echo # FOR EXPORT only protect the GTT definition against DDL.
+--echo #
+
+--source include/count_sessions.inc
+create table base_1 (x int);
+create global temporary table tmp_gtt_preserve_innodb (a int) engine=innodb
+  on commit preserve rows;
+create global temporary table tmp_gtt_preserve_myisam (a int) engine=myisam
+  on commit preserve rows;
+create global temporary table tmp_gtt_delete (a int) engine=innodb
+  on commit delete rows;
+
+--echo # FLUSH TABLE keeps the data of the instances
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+insert tmp_gtt_preserve_innodb values (1);
+insert tmp_gtt_preserve_myisam values (1);
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+flush tables;
+select * from tmp_gtt_preserve_innodb;
+select * from tmp_gtt_preserve_myisam;
+
+--echo # Under LOCK TABLES, not listed and listed
+lock tables base_1 read;
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+unlock tables;
+lock tables tmp_gtt_preserve_innodb write, tmp_gtt_preserve_myisam read;
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam;
+select * from tmp_gtt_preserve_innodb;
+select * from tmp_gtt_preserve_myisam;
+unlock tables;
+
+--echo # FLUSH commits, which empties ON COMMIT DELETE ROWS
+begin;
+insert tmp_gtt_delete values (1);
+flush table tmp_gtt_delete;
+select * from tmp_gtt_delete;
+commit;
+
+--echo # FLUSH TABLES ... WITH READ LOCK
+flush tables tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam,
+  tmp_gtt_delete with read lock;
+--echo # The instances of this connection can be changed
+insert tmp_gtt_preserve_innodb values (2);
+insert tmp_gtt_preserve_myisam values (2);
+insert tmp_gtt_delete values (2);
+select * from tmp_gtt_preserve_innodb;
+select * from tmp_gtt_preserve_myisam;
+select * from tmp_gtt_delete;
+connect (con1,localhost,root,,test);
+set lock_wait_timeout= 1;
+--echo # Other connections can create and change their own instances
+insert tmp_gtt_preserve_innodb values (10);
+insert tmp_gtt_preserve_myisam values (10);
+select * from tmp_gtt_preserve_innodb;
+select * from tmp_gtt_preserve_myisam;
+truncate tmp_gtt_preserve_innodb;
+--echo # but not change the GTT definitions
+--error ER_LOCK_WAIT_TIMEOUT
+alter table tmp_gtt_preserve_innodb add column ver2 int;
+--error ER_LOCK_WAIT_TIMEOUT
+drop table tmp_gtt_preserve_myisam;
+connection default;
+unlock tables;
+select * from tmp_gtt_preserve_innodb;
+select * from tmp_gtt_preserve_myisam;
+
+--echo # Together with a base table, which is locked as before
+flush tables tmp_gtt_preserve_innodb, base_1 with read lock;
+connection con1;
+insert tmp_gtt_preserve_innodb values (11);
+--error ER_LOCK_WAIT_TIMEOUT
+insert base_1 values (1);
+connection default;
+unlock tables;
+
+--echo # FOR EXPORT
+flush tables tmp_gtt_preserve_innodb for export;
+connection con1;
+insert tmp_gtt_preserve_innodb values (12);
+select * from tmp_gtt_preserve_innodb;
+--error ER_LOCK_WAIT_TIMEOUT
+alter table tmp_gtt_preserve_innodb add column ver2 int;
+connection default;
+unlock tables;
+
+--echo # The global FLUSH TABLES WITH READ LOCK does not stop instances
+flush tables with read lock;
+connection con1;
+insert tmp_gtt_preserve_innodb values (13);
+select * from tmp_gtt_preserve_innodb;
+truncate tmp_gtt_preserve_innodb;
+connection default;
+unlock tables;
+disconnect con1;
+connection default;
+
+--echo # Prepared statement, also after the GTT is replaced by a base
+--echo # table with the same name
+create global temporary table gtt_then_base_1 (a int)
+  on commit preserve rows;
+prepare s from 'flush tables gtt_then_base_1 with read lock';
+execute s;
+unlock tables;
+drop table gtt_then_base_1;
+create table gtt_then_base_1 (a int);
+execute s;
+connect (con1,localhost,root,,test);
+set lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+insert gtt_then_base_1 values (1);
+disconnect con1;
+connection default;
+unlock tables;
+deallocate prepare s;
+
+--echo # A local temporary table can't be created while the connection
+--echo # has a GTT instance with the same name
+--error ER_TABLE_EXISTS_ERROR
+create temporary table tmp_gtt_preserve_myisam (z int);
+--echo # Drop the GTT instance
+drop temporary table tmp_gtt_preserve_myisam;
+--echo # A local temporary table that shadows a GTT definition with the
+--echo # same name
+create temporary table tmp_gtt_preserve_myisam (z int);
+flush tables tmp_gtt_preserve_myisam with read lock;
+unlock tables;
+drop temporary table tmp_gtt_preserve_myisam;
+select * from tmp_gtt_preserve_myisam;
+
+drop table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+drop table base_1, gtt_then_base_1;
+--source include/wait_until_count_sessions.inc
+
+--echo #
+--echo # FLUSH TABLES ... FOR EXPORT of an InnoDB GTT exports the empty
+--echo # GTT definition. The files can be imported with IMPORT TABLESPACE:
+--echo # - as a new GTT, by copying the .frm, .ibd and .cfg files
+--echo # - into an existing GTT or base table after DISCARD TABLESPACE,
+--echo #   by copying the .ibd and .cfg files
+--echo #
+
+--source include/count_sessions.inc
+let $MYSQLD_DATADIR= `select @@datadir`;
+create database db_import;
+create global temporary table tmp_gtt_preserve_innodb (a int, key(a))
+  engine=innodb on commit preserve rows;
+insert tmp_gtt_preserve_innodb values (1),(2);
+create global temporary table db_import.tmp_gtt_discard
+  (a int, key(a)) engine=innodb on commit preserve rows;
+insert db_import.tmp_gtt_discard values (20);
+create table db_import.base_import (a int, key(a)) engine=innodb;
+--echo # DISCARD TABLESPACE drops the GTT instance of this connection
+alter table db_import.tmp_gtt_discard discard tablespace;
+alter table db_import.base_import discard tablespace;
+
+flush tables tmp_gtt_preserve_innodb for export;
+--list_files $MYSQLD_DATADIR/test tmp_gtt_preserve_innodb.*
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.frm $MYSQLD_DATADIR/db_import/tmp_gtt_preserve_innodb.frm
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.ibd $MYSQLD_DATADIR/db_import/tmp_gtt_preserve_innodb.ibd
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.cfg $MYSQLD_DATADIR/db_import/tmp_gtt_preserve_innodb.cfg
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.ibd $MYSQLD_DATADIR/db_import/tmp_gtt_discard.ibd
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.cfg $MYSQLD_DATADIR/db_import/tmp_gtt_discard.cfg
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.ibd $MYSQLD_DATADIR/db_import/base_import.ibd
+--copy_file $MYSQLD_DATADIR/test/tmp_gtt_preserve_innodb.cfg $MYSQLD_DATADIR/db_import/base_import.cfg
+unlock tables;
+insert tmp_gtt_preserve_innodb values (3);
+
+alter table db_import.tmp_gtt_preserve_innodb import tablespace;
+alter table db_import.tmp_gtt_discard import tablespace;
+alter table db_import.base_import import tablespace;
+--list_files $MYSQLD_DATADIR/db_import tmp_gtt_preserve_innodb.*
+
+--echo # The imported GTT definitions can be used
+show create table db_import.tmp_gtt_preserve_innodb;
+select * from db_import.tmp_gtt_preserve_innodb;
+insert db_import.tmp_gtt_preserve_innodb values (30);
+select * from db_import.tmp_gtt_preserve_innodb;
+select * from db_import.tmp_gtt_discard;
+insert db_import.tmp_gtt_discard values (40);
+select * from db_import.tmp_gtt_discard;
+connect (con1,localhost,root,,db_import);
+insert tmp_gtt_preserve_innodb values (31);
+select * from tmp_gtt_preserve_innodb;
+insert tmp_gtt_discard values (41);
+select * from tmp_gtt_discard;
+disconnect con1;
+connection default;
+
+--echo # The data of the GTT instance is not exported
+select * from db_import.base_import;
+insert db_import.base_import values (10);
+select * from db_import.base_import;
+check table db_import.base_import;
+
+select * from tmp_gtt_preserve_innodb;
+drop table tmp_gtt_preserve_innodb;
+
+--list_files $MYSQLD_DATADIR/db_import tmp_gtt_preserve_innodb.*
+drop table db_import.tmp_gtt_preserve_innodb;
+--list_files $MYSQLD_DATADIR/db_import tmp_gtt_preserve_innodb.*
+drop database db_import;
+--source include/wait_until_count_sessions.inc

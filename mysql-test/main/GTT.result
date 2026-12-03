@@ -1786,3 +1786,237 @@ Field	Type	Null	Key	Default	Extra
 a	int(11)	YES	MUL	NULL	
 ver2	int(11)	YES	MUL	NULL	
 drop table tmp_gtt_preserve, tmp_gtt_delete, base_1;
+#
+# FLUSH TABLE ignores the data of GTTs. WITH READ LOCK and
+# FOR EXPORT only protect the GTT definition against DDL.
+#
+create table base_1 (x int);
+create global temporary table tmp_gtt_preserve_innodb (a int) engine=innodb
+on commit preserve rows;
+create global temporary table tmp_gtt_preserve_myisam (a int) engine=myisam
+on commit preserve rows;
+create global temporary table tmp_gtt_delete (a int) engine=innodb
+on commit delete rows;
+# FLUSH TABLE keeps the data of the instances
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+insert tmp_gtt_preserve_innodb values (1);
+insert tmp_gtt_preserve_myisam values (1);
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+flush tables;
+select * from tmp_gtt_preserve_innodb;
+a
+1
+select * from tmp_gtt_preserve_myisam;
+a
+1
+# Under LOCK TABLES, not listed and listed
+lock tables base_1 read;
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+unlock tables;
+lock tables tmp_gtt_preserve_innodb write, tmp_gtt_preserve_myisam read;
+flush table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam;
+select * from tmp_gtt_preserve_innodb;
+a
+1
+select * from tmp_gtt_preserve_myisam;
+a
+1
+unlock tables;
+# FLUSH commits, which empties ON COMMIT DELETE ROWS
+begin;
+insert tmp_gtt_delete values (1);
+flush table tmp_gtt_delete;
+select * from tmp_gtt_delete;
+a
+commit;
+# FLUSH TABLES ... WITH READ LOCK
+flush tables tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam,
+tmp_gtt_delete with read lock;
+# The instances of this connection can be changed
+insert tmp_gtt_preserve_innodb values (2);
+insert tmp_gtt_preserve_myisam values (2);
+insert tmp_gtt_delete values (2);
+select * from tmp_gtt_preserve_innodb;
+a
+1
+2
+select * from tmp_gtt_preserve_myisam;
+a
+1
+2
+select * from tmp_gtt_delete;
+a
+connect  con1,localhost,root,,test;
+set lock_wait_timeout= 1;
+# Other connections can create and change their own instances
+insert tmp_gtt_preserve_innodb values (10);
+insert tmp_gtt_preserve_myisam values (10);
+select * from tmp_gtt_preserve_innodb;
+a
+10
+select * from tmp_gtt_preserve_myisam;
+a
+10
+truncate tmp_gtt_preserve_innodb;
+# but not change the GTT definitions
+alter table tmp_gtt_preserve_innodb add column ver2 int;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+drop table tmp_gtt_preserve_myisam;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection default;
+unlock tables;
+select * from tmp_gtt_preserve_innodb;
+a
+1
+2
+select * from tmp_gtt_preserve_myisam;
+a
+1
+2
+# Together with a base table, which is locked as before
+flush tables tmp_gtt_preserve_innodb, base_1 with read lock;
+connection con1;
+insert tmp_gtt_preserve_innodb values (11);
+insert base_1 values (1);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection default;
+unlock tables;
+# FOR EXPORT
+flush tables tmp_gtt_preserve_innodb for export;
+connection con1;
+insert tmp_gtt_preserve_innodb values (12);
+select * from tmp_gtt_preserve_innodb;
+a
+11
+12
+alter table tmp_gtt_preserve_innodb add column ver2 int;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+connection default;
+unlock tables;
+# The global FLUSH TABLES WITH READ LOCK does not stop instances
+flush tables with read lock;
+connection con1;
+insert tmp_gtt_preserve_innodb values (13);
+select * from tmp_gtt_preserve_innodb;
+a
+13
+truncate tmp_gtt_preserve_innodb;
+connection default;
+unlock tables;
+disconnect con1;
+connection default;
+# Prepared statement, also after the GTT is replaced by a base
+# table with the same name
+create global temporary table gtt_then_base_1 (a int)
+on commit preserve rows;
+prepare s from 'flush tables gtt_then_base_1 with read lock';
+execute s;
+unlock tables;
+drop table gtt_then_base_1;
+create table gtt_then_base_1 (a int);
+execute s;
+connect  con1,localhost,root,,test;
+set lock_wait_timeout= 1;
+insert gtt_then_base_1 values (1);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+disconnect con1;
+connection default;
+unlock tables;
+deallocate prepare s;
+# A local temporary table can't be created while the connection
+# has a GTT instance with the same name
+create temporary table tmp_gtt_preserve_myisam (z int);
+ERROR 42S01: Table 'tmp_gtt_preserve_myisam' already exists
+# Drop the GTT instance
+drop temporary table tmp_gtt_preserve_myisam;
+# A local temporary table that shadows a GTT definition with the
+# same name
+create temporary table tmp_gtt_preserve_myisam (z int);
+flush tables tmp_gtt_preserve_myisam with read lock;
+unlock tables;
+drop temporary table tmp_gtt_preserve_myisam;
+select * from tmp_gtt_preserve_myisam;
+a
+drop table tmp_gtt_preserve_innodb, tmp_gtt_preserve_myisam, tmp_gtt_delete;
+drop table base_1, gtt_then_base_1;
+#
+# FLUSH TABLES ... FOR EXPORT of an InnoDB GTT exports the empty
+# GTT definition. The files can be imported with IMPORT TABLESPACE:
+# - as a new GTT, by copying the .frm, .ibd and .cfg files
+# - into an existing GTT or base table after DISCARD TABLESPACE,
+#   by copying the .ibd and .cfg files
+#
+create database db_import;
+create global temporary table tmp_gtt_preserve_innodb (a int, key(a))
+engine=innodb on commit preserve rows;
+insert tmp_gtt_preserve_innodb values (1),(2);
+create global temporary table db_import.tmp_gtt_discard
+(a int, key(a)) engine=innodb on commit preserve rows;
+insert db_import.tmp_gtt_discard values (20);
+create table db_import.base_import (a int, key(a)) engine=innodb;
+# DISCARD TABLESPACE drops the GTT instance of this connection
+alter table db_import.tmp_gtt_discard discard tablespace;
+alter table db_import.base_import discard tablespace;
+flush tables tmp_gtt_preserve_innodb for export;
+tmp_gtt_preserve_innodb.cfg
+tmp_gtt_preserve_innodb.frm
+tmp_gtt_preserve_innodb.ibd
+unlock tables;
+insert tmp_gtt_preserve_innodb values (3);
+alter table db_import.tmp_gtt_preserve_innodb import tablespace;
+alter table db_import.tmp_gtt_discard import tablespace;
+alter table db_import.base_import import tablespace;
+tmp_gtt_preserve_innodb.cfg
+tmp_gtt_preserve_innodb.frm
+tmp_gtt_preserve_innodb.ibd
+# The imported GTT definitions can be used
+show create table db_import.tmp_gtt_preserve_innodb;
+Table	Create Table
+tmp_gtt_preserve_innodb	CREATE GLOBAL TEMPORARY TABLE `tmp_gtt_preserve_innodb` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT PRESERVE ROWS
+select * from db_import.tmp_gtt_preserve_innodb;
+a
+insert db_import.tmp_gtt_preserve_innodb values (30);
+select * from db_import.tmp_gtt_preserve_innodb;
+a
+30
+select * from db_import.tmp_gtt_discard;
+a
+insert db_import.tmp_gtt_discard values (40);
+select * from db_import.tmp_gtt_discard;
+a
+40
+connect  con1,localhost,root,,db_import;
+insert tmp_gtt_preserve_innodb values (31);
+select * from tmp_gtt_preserve_innodb;
+a
+31
+insert tmp_gtt_discard values (41);
+select * from tmp_gtt_discard;
+a
+41
+disconnect con1;
+connection default;
+# The data of the GTT instance is not exported
+select * from db_import.base_import;
+a
+insert db_import.base_import values (10);
+select * from db_import.base_import;
+a
+10
+check table db_import.base_import;
+Table	Op	Msg_type	Msg_text
+db_import.base_import	check	status	OK
+select * from tmp_gtt_preserve_innodb;
+a
+1
+2
+3
+drop table tmp_gtt_preserve_innodb;
+tmp_gtt_preserve_innodb.cfg
+tmp_gtt_preserve_innodb.frm
+tmp_gtt_preserve_innodb.ibd
+drop table db_import.tmp_gtt_preserve_innodb;
+drop database db_import;
