@@ -564,6 +564,8 @@ void mtr_t::commit_shrink(fil_space_t &space, uint32_t size)
   m_latch_ex= true;
   log_sys.latch.wr_lock();
 
+  log_write_buf_prepared();
+
   const lsn_t start_lsn= do_write().first;
   ut_d(m_log.erase());
 
@@ -674,6 +676,7 @@ bool mtr_t::commit_file(fil_space_t &space, const char *name)
 
   log_write_and_flush_prepare();
   log_sys.latch.wr_lock();
+  log_write_buf_prepared();
   finish_write(size);
 
   if (!name && space.max_lsn)
