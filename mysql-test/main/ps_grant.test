@@ -2,6 +2,7 @@
 -- source include/not_embedded.inc
 
 let $type= 'MYISAM' ;
+set default_authentication=mysql_native_password;
 
 ################ GRANT/REVOKE/DROP affecting a parallel session ################
 --disable_query_log

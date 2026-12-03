@@ -1,5 +1,5 @@
 /*
-  Copyright (c) 2024, MariaDB plc
+  Copyright (c) 2024, 2026, MariaDB plc
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -17,16 +17,12 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/err.h>
-#ifdef HAVE_WOLFSSL
-#include <openssl/ed25519.h>
-#include <wolfcrypt/ed25519.h>
-#endif
+#include <wolfssl_ed25519.h>
 
 #include <mysql/plugin_auth.h>
 #include <mysql/plugin.h>
 #include <mysqld_error.h>
 #include <mysql/service_thd.h>
-#include "scope.h"
 #include "my_bit.h"
 #include <cstring>
 
@@ -68,7 +64,7 @@ static void update_parsec_iterations(MYSQL_THD thd,
 static MYSQL_THDVAR_UINT(iterations, PLUGIN_VAR_RQCMDARG,
        "Number of iterations to be used when generating the key corresponding to the password. "
        "Will be rounded up to a power of two",
-       NULL, update_parsec_iterations, ITER_BASE_VAL, ITER_BASE_VAL,
+       NULL, update_parsec_iterations, 1 << 18, ITER_BASE_VAL,
        PARSEC_ITERATIONS_MAX, 1);
 
 static struct st_mysql_sys_var* system_vars[] = {
@@ -146,49 +142,22 @@ static
 int verify_ed25519(const uchar *public_key, const uchar *signature,
                     const uchar *message, size_t message_len)
 {
-#ifdef HAVE_WOLFSSL
-  int res= wolfSSL_ED25519_verify(message, (unsigned)message_len,
-                                  public_key, ED25519_KEY_LENGTH,
-                                  signature, ED25519_SIG_LENGTH);
-  return res != WOLFSSL_SUCCESS;
-#else
   int ret= 1;
   EVP_MD_CTX *mdctx= EVP_MD_CTX_new();
   EVP_PKEY *pkey= EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL,
                                               public_key, 32);
 
   if (pkey && mdctx && EVP_DigestVerifyInit(mdctx, NULL, NULL, NULL, pkey))
-    ret= !EVP_DigestVerify(mdctx, signature, ED25519_SIG_LENGTH,
-                           message, message_len);
+    ret= EVP_DigestVerify(mdctx, signature, ED25519_SIG_LENGTH,
+                          message, message_len) != 1;
   EVP_MD_CTX_free(mdctx);
   EVP_PKEY_free(pkey);
   return ret;
-#endif
 }
 
 static
 int ed25519_derive_public_key(const uchar *raw_private_key, uchar *pub_key)
 {
-#ifdef HAVE_WOLFSSL
-  ed25519_key key;
-
-  int ret = wc_ed25519_init(&key);
-  if (ret != 0)
-    return print_ssl_error();
-
-  SCOPE_EXIT([&key](){ wc_ed25519_free(&key); });
-
-  ret = wc_ed25519_import_private_only(raw_private_key, ED25519_KEY_LENGTH,
-                                       &key);
-  if (ret != 0)
-    return print_ssl_error();
-
-  ret = wc_ed25519_make_public(&key, pub_key, ED25519_KEY_LENGTH);
-  if (ret != 0)
-    return print_ssl_error();
-
-  return false;
-#else
   EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL,
                                                 raw_private_key,
                                                 ED25519_KEY_LENGTH);
@@ -202,12 +171,10 @@ int ed25519_derive_public_key(const uchar *raw_private_key, uchar *pub_key)
 
   EVP_PKEY_free(pkey);
   return !res;
-#endif
 }
 
-static
-int hash_password(const char *password, size_t password_length,
-                  char *hash, size_t *hash_length)
+static int do_hash_password(const char *password, size_t password_length,
+                            char *hash, size_t *hash_length)
 {
   auto stored= (Passwd_as_stored*)hash;
   assert(*hash_length >= sizeof(*stored) + 2); // it should fit the buffer
@@ -238,10 +205,28 @@ int hash_password(const char *password, size_t password_length,
 }
 
 
-static
-int digest_to_binary(const char *hash, size_t hash_length,
-                    unsigned char *out, size_t *out_length)
+static int hash_password(const char *password, size_t password_length,
+                         char *hash, size_t *hash_length)
 {
+  if (password_length)
+    return do_hash_password(password, password_length, hash, hash_length);
+  *hash_length= 0;
+  return 0;
+}
+
+
+static int digest_to_binary(const char *hash, size_t hash_length,
+                            unsigned char *out, size_t *out_length)
+{
+  char hash_buf[sizeof(Passwd_as_stored)+2];
+  if (!hash_length)
+  {
+    hash_length= sizeof(hash_buf);
+    if (do_hash_password("", 0, hash_buf, &hash_length))
+      return 1;
+    hash= hash_buf;
+  }
+
   auto stored= (Passwd_as_stored*)hash;
   auto memory= (Passwd_in_memory*)out;
 
@@ -285,50 +270,63 @@ int digest_to_binary(const char *hash, size_t hash_length,
   return 0;
 }
 
-static
-int auth(MYSQL_PLUGIN_VIO *vio, MYSQL_SERVER_AUTH_INFO *info)
+union scramble_pair_u
 {
-  union
+  struct
   {
-    struct
-    {
-      uchar server[CHALLENGE_SCRAMBLE_LENGTH];
-      uchar client[CHALLENGE_SCRAMBLE_LENGTH];
-    };
-    uchar start[1];
-  } scramble_pair;
+    uchar server[CHALLENGE_SCRAMBLE_LENGTH];
+    uchar client[CHALLENGE_SCRAMBLE_LENGTH];
+  };
+  uchar start[1];
+};
+
+static bool bad_signature(scramble_pair_u &scramble_pair,
+                          Client_signed_response *client_response,
+                          uchar *pub_key)
+{
+  memcpy(scramble_pair.client, client_response->client_scramble,
+         CHALLENGE_SCRAMBLE_LENGTH);
+
+  return verify_ed25519(pub_key, client_response->signature,
+                        scramble_pair.start, sizeof(scramble_pair));
+}
+
+static int auth(MYSQL_PLUGIN_VIO *vio, MYSQL_SERVER_AUTH_INFO *info)
+{
+  scramble_pair_u scramble_pair;
 
   my_random_bytes(scramble_pair.server, CHALLENGE_SCRAMBLE_LENGTH);
 
   if (vio->write_packet(vio, scramble_pair.server, sizeof(scramble_pair.server)))
     return CR_ERROR;
 
-  // Begin with reading the handshake packet. It should be empty (for now).
-  uchar *dummy;
-  int bytes_read= vio->read_packet(vio, &dummy);
-  if (bytes_read != 0)
+  Client_signed_response *client_response;
+  int bytes_read= vio->read_packet(vio, (uchar**)&client_response);
+  if (bytes_read < 0)
     return CR_ERROR;
 
   auto passwd= (Passwd_in_memory*)info->auth_string;
+  info->password_used= PASSWORD_USED_YES;
 
+  /* A client, that already knows the salt, can send a signature now */
+  if (bytes_read == sizeof *client_response &&
+      !bad_signature(scramble_pair, client_response, passwd->pub_key))
+    return CR_OK;
+
+  /* otherwise send the salt */
   if (vio->write_packet(vio, (uchar*)info->auth_string, 2 + CHALLENGE_SALT_LENGTH))
     return CR_ERROR;
 
-  Client_signed_response *client_response;
   bytes_read= vio->read_packet(vio, (uchar**)&client_response);
   if (bytes_read < 0)
     return CR_ERROR;
   if (bytes_read != sizeof *client_response)
     return CR_AUTH_HANDSHAKE;
 
-  memcpy(scramble_pair.client, client_response->client_scramble,
-         CHALLENGE_SCRAMBLE_LENGTH);
+  if (!bad_signature(scramble_pair, client_response, passwd->pub_key))
+    return CR_OK;
 
-  if (verify_ed25519(passwd->pub_key, client_response->signature,
-                     scramble_pair.start, sizeof(scramble_pair)))
-    return CR_AUTH_HANDSHAKE;
-
-  return CR_OK;
+  return CR_AUTH_USER_CREDENTIALS;
 }
 
 static struct st_mysql_auth info =

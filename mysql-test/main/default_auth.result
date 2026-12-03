@@ -1,0 +1,52 @@
+#
+# MDEV-40444 configurable default authentication plugin
+#
+install soname 'auth_ed25519';
+select @@default_authentication;
+@@default_authentication
+parsec
+create user u1@localhost identified by 'pw';
+show create user u1@localhost;
+CREATE USER for u1@localhost
+CREATE USER `u1`@`localhost` IDENTIFIED VIA parsec USING 'P8:salt:password'
+set session default_authentication= ed25519;
+create user u2@localhost identified via mysql_native_password using password('pw');
+show create user u2@localhost;
+CREATE USER for u2@localhost
+CREATE USER `u2`@`localhost` IDENTIFIED BY PASSWORD '*D821809F681A40A6E379B50D0463EFAE20BDD122'
+create user u3@localhost identified by 'pw';
+show create user u3@localhost;
+CREATE USER for u3@localhost
+CREATE USER `u3`@`localhost` IDENTIFIED VIA ed25519 USING 'vRq+ROSzhW4MwhdoPvlkL1fHkT0w6ZDDbTpVQwSNQ90'
+create user u4@localhost identified by password 'Y5fV74JAVRMOK2cdnUsYS+WW9sXaaL/o+6WGKOgqnzc';
+show create user u4@localhost;
+CREATE USER for u4@localhost
+CREATE USER `u4`@`localhost` IDENTIFIED VIA ed25519 USING 'Y5fV74JAVRMOK2cdnUsYS+WW9sXaaL/o+6WGKOgqnzc'
+create user u5@localhost identified by password '*A4B6157319038724E3560894F7F932C8886EBFCF';
+show create user u5@localhost;
+CREATE USER for u5@localhost
+CREATE USER `u5`@`localhost` IDENTIFIED BY PASSWORD '*A4B6157319038724E3560894F7F932C8886EBFCF'
+alter user u1@localhost identified by 'pw';
+show create user u1@localhost;
+CREATE USER for u1@localhost
+CREATE USER `u1`@`localhost` IDENTIFIED VIA ed25519 USING 'vRq+ROSzhW4MwhdoPvlkL1fHkT0w6ZDDbTpVQwSNQ90'
+alter user u3@localhost identified via mysql_native_password using password('pw');
+show create user u3@localhost;
+CREATE USER for u3@localhost
+CREATE USER `u3`@`localhost` IDENTIFIED BY PASSWORD '*D821809F681A40A6E379B50D0463EFAE20BDD122'
+alter user u4@localhost identified by password '*A4B6157319038724E3560894F7F932C8886EBFCF';
+show create user u4@localhost;
+CREATE USER for u4@localhost
+CREATE USER `u4`@`localhost` IDENTIFIED BY PASSWORD '*A4B6157319038724E3560894F7F932C8886EBFCF'
+alter user u5@localhost identified by password 'Y5fV74JAVRMOK2cdnUsYS+WW9sXaaL/o+6WGKOgqnzc';
+show create user u5@localhost;
+CREATE USER for u5@localhost
+CREATE USER `u5`@`localhost` IDENTIFIED VIA ed25519 USING 'Y5fV74JAVRMOK2cdnUsYS+WW9sXaaL/o+6WGKOgqnzc'
+set session default_authentication= no_such_plugin;
+ERROR 42000: Variable 'default_authentication' can't be set to the value of 'no_such_plugin'
+set session default_authentication= innodb;
+ERROR 42000: Variable 'default_authentication' can't be set to the value of 'innodb'
+set default_authentication= default;
+drop user u1@localhost, u2@localhost, u3@localhost, u4@localhost, u5@localhost;
+uninstall soname 'auth_ed25519';
+# End of 13.2 tests

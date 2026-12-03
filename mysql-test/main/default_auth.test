@@ -1,0 +1,55 @@
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-40444 configurable default authentication plugin
+--echo #
+
+if (!$AUTH_ED25519_SO) {
+  --skip Needs auth_ed25519 plugin
+}
+install soname 'auth_ed25519';
+
+select @@default_authentication;
+
+create user u1@localhost identified by 'pw';
+--replace_regex /:[A-Za-z0-9+\/]{43}'/:password'/ /:[A-Za-z0-9+\/]{24}:/:salt:/
+show create user u1@localhost;
+
+# an explicitly named plugin always wins
+set session default_authentication= ed25519;
+create user u2@localhost identified via mysql_native_password using password('pw');
+show create user u2@localhost;
+
+# a plain text password is hashed by default_authentication
+create user u3@localhost identified by 'pw';
+show create user u3@localhost;
+
+# by password
+create user u4@localhost identified by password 'Y5fV74JAVRMOK2cdnUsYS+WW9sXaaL/o+6WGKOgqnzc';
+show create user u4@localhost;
+
+# native hash is still auto-detected
+create user u5@localhost identified by password '*A4B6157319038724E3560894F7F932C8886EBFCF';
+show create user u5@localhost;
+
+# also, alter user:
+alter user u1@localhost identified by 'pw';
+show create user u1@localhost;
+alter user u3@localhost identified via mysql_native_password using password('pw');
+show create user u3@localhost;
+alter user u4@localhost identified by password '*A4B6157319038724E3560894F7F932C8886EBFCF';
+show create user u4@localhost;
+alter user u5@localhost identified by password 'Y5fV74JAVRMOK2cdnUsYS+WW9sXaaL/o+6WGKOgqnzc';
+show create user u5@localhost;
+
+--error ER_WRONG_VALUE_FOR_VAR
+set session default_authentication= no_such_plugin;
+--error ER_WRONG_VALUE_FOR_VAR
+set session default_authentication= innodb;
+
+set default_authentication= default;
+
+drop user u1@localhost, u2@localhost, u3@localhost, u4@localhost, u5@localhost;
+uninstall soname 'auth_ed25519';
+
+--echo # End of 13.2 tests

@@ -447,6 +447,8 @@ create user u1@localhost;
 create user u2@localhost identified by 'pwd';
 grant all privileges on *.* to u2@localhost with grant option;
 
+let pwd=`select authentication_string from mysql.user where user='u2'`;
+--replace_result $pwd '...password...'
 show create user u2@localhost;
 connect u,localhost,u1;
 show grants;
@@ -455,6 +457,7 @@ grant proxy on u1@localhost to u2@localhost identified via 'foo';
 --error ER_DBACCESS_DENIED_ERROR
 grant proxy on u1@localhost to u2@localhost identified via '';
 connection default;
+--replace_result $pwd '...password...'
 show create user u2@localhost;
 drop user u1@localhost;
 drop user u2@localhost;
@@ -467,17 +470,17 @@ create table db.t1(a varchar(40));
 insert into db.t1 values ('role-cache-collision-row');
 
 create role r1;
-create user r1@localhost identified by 'r1pass';
-create user u1@'127.0.0.1' identified by 'u1pass';
+create user r1@localhost;
+create user u1@'127.0.0.1';
 
 grant select on db.* to r1@localhost;
 grant r1 to u1@'127.0.0.1';
 #flush privileges;
 
-connect r1,localhost,r1,r1pass;
+connect r1,localhost,r1;
 select a as precache from db.t1;
 
-connect u1,127.0.0.1,u1,u1pass;
+connect u1,127.0.0.1,u1;
 set role r1;
 show grants;
 --error ER_TABLEACCESS_DENIED_ERROR

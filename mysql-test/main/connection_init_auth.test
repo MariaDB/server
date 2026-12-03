@@ -1,0 +1,49 @@
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-12320 change initial authentication plugin in the server
+--echo #
+
+if (`select count(*) = 0 from information_schema.plugins where plugin_name = 'parsec'`)
+{
+  --skip Needs parsec plugin
+}
+
+create user u_native@localhost identified with mysql_native_password using password('pwd');
+create user u_parsec@localhost identified with parsec using password('pwd');
+
+flush privileges;
+show global status like 'connection_init_auth';
+
+--echo # parsec is used 2048 times, then all counters are halved
+--disable_query_log
+--let $i= 2048
+while ($i)
+{
+  --change_user u_parsec,pwd
+  --dec $i
+}
+--enable_query_log
+show global status like 'connection_init_auth';
+
+--echo # native is used 1023 times, one less than the halved parsec counter
+--disable_query_log
+--let $i= 1023
+while ($i)
+{
+  --change_user u_native,pwd
+  --dec $i
+}
+--enable_query_log
+show global status like 'connection_init_auth';
+
+--echo # native is used once more, its counter catches up with parsec
+--change_user u_native,pwd
+show global status like 'connection_init_auth';
+
+--change_user root
+drop user u_native@localhost;
+drop user u_parsec@localhost;
+flush privileges;
+
+--echo # End of 13.2 tests

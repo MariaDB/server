@@ -20,6 +20,7 @@
 
 #define HAVE_ECC
 #define ECC_TIMING_RESISTANT
+#define HAVE_CURVE25519
 #define HAVE_HASHDRBG
 #define WOLFSSL_AES_DIRECT
 #define WOLFSSL_SHA384
@@ -37,9 +38,7 @@
 #define HAVE_POLY1305
 #define HAVE_THREAD_LS
 #define WOLFSSL_AES_COUNTER
-#define NO_WOLFSSL_STUB
-// #define OPENSSL_ALL
-#define OPENSSL_EXTRA
+#define OPENSSL_ALL
 #define WOLFSSL_ALLOW_TLSV10
 #define NO_OLD_TIMEVAL_NAME
 #define HAVE_SECURE_RENEGOTIATION
@@ -59,6 +58,9 @@
 #define HAVE_SUPPORTED_CURVES
 #define HAVE_FFDHE_2048
 #define WC_RSA_PSS
+#define HAVE_SESSION_TICKET
+#define KEEP_PEER_CERT
+#define WOLFSSL_EARLY_DATA
 /* End of TLSv1.3 defines */
 
 /* Features we exclude */

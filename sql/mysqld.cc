@@ -350,6 +350,7 @@ static char *lc_time_names_name;
 READ_ONLY_SYSVAR char *my_bind_addr_str;
 static char *default_collation_name;
 const char *default_storage_engine, *default_tmp_storage_engine;
+const char *default_authentication;
 const char *enforced_storage_engine=NULL;
 char *gtid_pos_auto_engines;
 plugin_ref *opt_gtid_pos_auto_plugins;
@@ -4269,6 +4270,7 @@ static int init_common_variables()
   SYSVAR_AUTOSIZE(pidfile_name_ptr, pidfile_name);
   set_sys_var_value_origin(&opt_tc_log_size, sys_var::AUTO);
 
+  default_authentication= const_cast<char *>("parsec");
   /*
     The default-storage-engine entry in my_long_options should have a
     non-null default value. It was earlier intialized as
@@ -4896,11 +4898,15 @@ struct SSL_ACCEPTOR_STATS
   long verify_mode;
   long verify_depth;
   long zero;
+  long early_data_accepted;
+  long early_data_rejected;
+  long early_data_replies;
   const char *session_cache_mode;
   uchar fprint[256/8];
 
   SSL_ACCEPTOR_STATS():
     accept(),accept_good(),cache_size(),verify_mode(),verify_depth(),zero(),
+    early_data_accepted(),early_data_rejected(),early_data_replies(),
     session_cache_mode("NONE")
   {
   }
@@ -4912,6 +4918,7 @@ struct SSL_ACCEPTOR_STATS
     SSL_CTX *ctx= ssl_acceptor_fd->ssl_context;
     accept= 0;
     accept_good= 0;
+    early_data_accepted= early_data_rejected= early_data_replies= 0;
     verify_mode= SSL_CTX_get_verify_mode(ctx);
     verify_depth= SSL_CTX_get_verify_depth(ctx);
     cache_size= SSL_CTX_sess_get_cache_size(ctx);
@@ -4939,12 +4946,68 @@ struct SSL_ACCEPTOR_STATS
 };
 
 static SSL_ACCEPTOR_STATS ssl_acceptor_stats;
-void ssl_acceptor_stats_update(int sslaccept_ret)
+void ssl_acceptor_stats_update(Vio *vio)
 {
   statistic_increment(ssl_acceptor_stats.accept, &LOCK_status);
-  if (!sslaccept_ret)
+  if (SSL *ssl= (SSL*)vio->ssl_arg)
+  {
     statistic_increment(ssl_acceptor_stats.accept_good,&LOCK_status);
+    switch (SSL_get_early_data_status(ssl)) {
+    case SSL_EARLY_DATA_ACCEPTED:
+      statistic_increment(ssl_acceptor_stats.early_data_accepted, &LOCK_status);
+      break;
+    case SSL_EARLY_DATA_REJECTED:
+      statistic_increment(ssl_acceptor_stats.early_data_rejected, &LOCK_status);
+      break;
+    default:
+      break;
+    }
+    if (!SSL_is_init_finished(ssl))
+      statistic_increment(ssl_acceptor_stats.early_data_replies, &LOCK_status);
+  }
 }
+
+#ifndef EMBEDDED_LIBRARY
+static int show_ssl_ctx_stats(THD *, SHOW_VAR *var, void *buff,
+                              system_status_var *, enum_var_type)
+{
+  static const char *names[]=
+  { "session_cache_hits", "session_cache_misses", "session_cache_overflows",
+    "session_cache_timeouts", "used_session_cache_entries" };
+  static constexpr size_t count= array_elements(names);
+  SHOW_VAR *vars= (SHOW_VAR *) buff;
+  long *value= (long *) (vars + count + 1);
+  DBUG_ASSERT((char*)(value + count) <= (char*)buff + SHOW_VAR_FUNC_BUFF_SIZE);
+
+  mysql_rwlock_rdlock(&LOCK_ssl_refresh);
+  if (ssl_acceptor_fd)
+  {
+    SSL_CTX *ctx= ssl_acceptor_fd->ssl_context;
+    value[0]= SSL_CTX_sess_hits(ctx);
+    value[1]= SSL_CTX_sess_misses(ctx);
+    value[2]= SSL_CTX_sess_cache_full(ctx);
+    value[3]= SSL_CTX_sess_timeouts(ctx);
+    value[4]= SSL_CTX_sess_number(ctx);
+  }
+  else
+    bzero(value, count * sizeof(*value));
+  mysql_rwlock_unlock(&LOCK_ssl_refresh);
+
+  for (uint i= 0; i < count; i++)
+  {
+    vars[i].name= names[i];
+    vars[i].value= (char*) &value[i];
+    vars[i].type= SHOW_LONG; // long, as that's what SSL functions return above
+  }
+  vars[count].name= NULL;
+  vars[count].value= NULL;
+  vars[count].type= SHOW_UNDEF;
+
+  var->type= SHOW_ARRAY;
+  var->value= (char*) vars;
+  return 0;
+}
+#endif
 
 LEX_CUSTRING ssl_acceptor_fingerprint()
 {
@@ -5070,6 +5133,22 @@ static void add_file_to_crash_report(char *file)
   }
 }
 #endif
+
+
+static int init_default_authentication(const char *name_str)
+{
+  LEX_CSTRING name= { name_str, strlen(name_str) };
+  plugin_ref plugin= plugin_lock_by_name(0, &name, MYSQL_AUTHENTICATION_PLUGIN);
+  if (!plugin)
+  {
+    sql_print_error("Unknown/unsupported authentication plugin: %s", name_str);
+    return 1;
+  }
+
+  global_system_variables.auth_plugin= plugin;
+  return 0;
+}
+
 
 #define init_default_storage_engine(X,Y) \
   init_default_storage_engine_impl(#X, X, &global_system_variables.Y)
@@ -5882,6 +5961,9 @@ static int init_server_components()
                         log_output_options:LOG_NONE,
                         opt_log ? log_output_options:LOG_NONE);
   }
+
+  if (init_default_authentication(default_authentication))
+    unireg_abort(1);
 
   if (init_default_storage_engine(default_storage_engine, table_plugin))
     unireg_abort(1);
@@ -7156,6 +7238,10 @@ struct my_option my_long_options[]=
     "The default storage engine for user-created temporary tables",
    &default_tmp_storage_engine, 0, 0, GET_STR, REQUIRED_ARG,
    0, 0, 0, 0, 0, 0 },
+  {"default-authentication", 0,
+   "The authentication plugin to use for CREATE|ALTER USER ... IDENTIFIED BY",
+   &default_authentication, 0, 0, GET_STR, REQUIRED_ARG,
+   0, 0, 0, 0, 0, 0 },
   {"default-time-zone", 0, "Set the default time zone",
    &default_tz_name, &default_tz_name,
    0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0 },
@@ -7640,6 +7726,18 @@ static int show_ssl_get_default_timeout(THD *thd, SHOW_VAR *var, void *buff,
   return 0;
 }
 
+static int show_ssl_get_session_reused(THD *thd, SHOW_VAR *var, void *buff,
+                                       system_status_var *, enum_var_type)
+{
+  var->type= SHOW_INT;
+  var->value= buff;
+  if( thd->vio_ok() && thd->net.vio->ssl_arg )
+    *((int *)buff)= SSL_session_reused((SSL*) thd->net.vio->ssl_arg);
+  else
+    *((int *)buff)= 0;
+  return 0;
+}
+
 static int show_ssl_get_verify_mode(THD *thd, SHOW_VAR *var, void *buff,
                                     system_status_var *, enum_var_type)
 {
@@ -8030,6 +8128,7 @@ SHOW_VAR status_vars[]= {
   {"Connection_errors_peer_address", (char*) &connection_errors_peer_addr, SHOW_LONG},
   {"Connection_errors_select", (char*) &connection_errors_select, SHOW_LONG},
   {"Connection_errors_tcpwrap", (char*) &connection_errors_tcpwrap, SHOW_LONG},
+  {"Connection_init_auth",     (char*) &show_init_auth, SHOW_SIMPLE_FUNC},
   {"Cpu_time",                 (char*) offsetof(STATUS_VAR, cpu_time), SHOW_MICROSECOND_STATUS},
   {"Created_tmp_disk_tables",  (char*) offsetof(STATUS_VAR, created_tmp_disk_tables_), SHOW_LONG_STATUS},
   {"Created_tmp_files",	       (char*) &my_tmp_file_created,	SHOW_LONG},
@@ -8141,6 +8240,7 @@ SHOW_VAR status_vars[]= {
   {"Rpl_semi_sync_master_get_ack", (char*)&rpl_semi_sync_master_get_ack, SHOW_LONGLONG},
   SHOW_FUNC_ENTRY("Rpl_semi_sync_slave_status",  &rpl_semi_sync_enabled),
   {"Rpl_semi_sync_slave_send_ack", (char*) &rpl_semi_sync_slave_send_ack, SHOW_LONGLONG},
+  {"Rpl_transactions_multi_engine", (char*) &rpl_transactions_multi_engine, SHOW_LONG},
 #endif /* HAVE_REPLICATION */
   {"Qcache_free_blocks",       (char*) &query_cache.free_memory_blocks, SHOW_LONG_NOFLUSH},
   {"Qcache_free_memory",       (char*) &query_cache.free_memory, SHOW_LONG_NOFLUSH},
@@ -8181,6 +8281,7 @@ SHOW_VAR status_vars[]= {
   {"Sort_scan",		       (char*) offsetof(STATUS_VAR, filesort_scan_count_), SHOW_LONG_STATUS},
 #ifdef HAVE_OPENSSL
 #ifndef EMBEDDED_LIBRARY
+  SHOW_FUNC_ENTRY("Ssl", &show_ssl_ctx_stats),
   {"Ssl_accept_renegotiates",  (char*) &ssl_acceptor_stats.zero, SHOW_LONG},
   {"Ssl_accepts",              (char*) &ssl_acceptor_stats.accept, SHOW_LONG},
   {"Ssl_callback_cache_hits",  (char*) &ssl_acceptor_stats.zero, SHOW_LONG},
@@ -8191,18 +8292,16 @@ SHOW_VAR status_vars[]= {
   {"Ssl_ctx_verify_depth",     (char*) &ssl_acceptor_stats.verify_depth, SHOW_LONG},
   {"Ssl_ctx_verify_mode",      (char*) &ssl_acceptor_stats.verify_mode, SHOW_LONG},
   {"Ssl_default_timeout",      (char*) &show_ssl_get_default_timeout, SHOW_SIMPLE_FUNC},
+  {"Ssl_early_data_accepted",  (char*) &ssl_acceptor_stats.early_data_accepted, SHOW_LONG},
+  {"Ssl_early_data_rejected",  (char*) &ssl_acceptor_stats.early_data_rejected, SHOW_LONG},
+  {"Ssl_early_data_replies",   (char*) &ssl_acceptor_stats.early_data_replies, SHOW_LONG},
   {"Ssl_finished_accepts",     (char*) &ssl_acceptor_stats.accept_good, SHOW_LONG},
   {"Ssl_finished_connects",    (char*) &ssl_acceptor_stats.zero, SHOW_LONG},
   {"Ssl_server_not_after",     (char*) &show_ssl_get_server_not_after, SHOW_SIMPLE_FUNC},
   {"Ssl_server_not_before",    (char*) &show_ssl_get_server_not_before, SHOW_SIMPLE_FUNC},
-  {"Ssl_session_cache_hits",   (char*) &ssl_acceptor_stats.zero, SHOW_LONG},
-  {"Ssl_session_cache_misses", (char*) &ssl_acceptor_stats.zero, SHOW_LONG},
   {"Ssl_session_cache_mode",   (char*) &ssl_acceptor_stats.session_cache_mode, SHOW_CHAR_PTR},
-  {"Ssl_session_cache_overflows", (char*) &ssl_acceptor_stats.zero, SHOW_LONG},
   {"Ssl_session_cache_size",   (char*) &ssl_acceptor_stats.cache_size, SHOW_LONG},
-  {"Ssl_session_cache_timeouts", (char*) &ssl_acceptor_stats.zero, SHOW_LONG},
-  {"Ssl_sessions_reused",      (char*) &ssl_acceptor_stats.zero, SHOW_LONG},
-  {"Ssl_used_session_cache_entries",(char*) &ssl_acceptor_stats.zero, SHOW_LONG},
+  {"Ssl_session_reused",       (char*) &show_ssl_get_session_reused, SHOW_SIMPLE_FUNC},
   {"Ssl_verify_depth",         (char*) &show_ssl_get_verify_depth, SHOW_SIMPLE_FUNC},
   {"Ssl_verify_mode",          (char*) &show_ssl_get_verify_mode, SHOW_SIMPLE_FUNC},
   {"Ssl_version",              (char*) &show_ssl_get_version, SHOW_SIMPLE_FUNC},
@@ -8237,7 +8336,6 @@ SHOW_VAR status_vars[]= {
   {"Threads_created",	       (char*) &thread_created,		SHOW_LONG_NOFLUSH},
   {"Threads_running",          (char*) offsetof(STATUS_VAR, threads_running), SHOW_UINT32_STATUS},
   {"Transactions_multi_engine", (char*) &transactions_multi_engine, SHOW_LONG},
-  {"Rpl_transactions_multi_engine", (char*) &rpl_transactions_multi_engine, SHOW_LONG},
   {"Transactions_gtid_foreign_engine", (char*) &transactions_gtid_foreign_engine, SHOW_LONG},
   {"Update_scan",	       (char*) offsetof(STATUS_VAR, update_scan_count), SHOW_LONG_STATUS},
   {"Uptime",                   (char*) &show_starttime,         SHOW_SIMPLE_FUNC},
