@@ -1379,8 +1379,10 @@ void Share_acquire::acquire(THD *thd, TABLE_LIST &tl, uint flags,
   No_such_table_error_handler no_such_table;
   /*
     Outer handlers (Postponed_error_handler in RENAME TABLE, Dummy_error_handler
-    in DROP TABLE) may consume the error, so thd->is_error() does not tell
-    whether the acquisition failed. Count the errors that were not suppressed.
+    in DROP TABLE) may consume the error, and the statement may already have
+    an error from an earlier table (multi-table DROP TABLE), so
+    thd->is_error() does not tell whether the acquisition failed. Count the
+    errors that were not suppressed.
   */
   Counting_error_handler unsuppressed;
   /*
@@ -1414,5 +1416,26 @@ void Share_acquire::acquire(THD *thd, TABLE_LIST &tl, uint flags,
   thd->pop_internal_handler();
   da->pop_warning_info();
 
-  error= !share && (unsuppressed.errors || thd->is_error());
+  error= false;
+  if (!share)
+  {
+    /*
+      A fatal error (out of memory) is not passed to the internal handlers,
+      so it is not counted.
+    */
+    if (unsuppressed.errors || thd->is_fatal_error)
+      error= true;
+    else if (!ignore_missing || !no_such_table.safely_trapped_errors())
+    {
+      /*
+        The table is not missing, so the caller must not skip it. No error
+        was raised when tdc_acquire_share() could not allocate the cache
+        element, or when the statement already had an error and the frm
+        failed to load (see TABLE_SHARE::init_from_binary_frm_image()).
+      */
+      if (!thd->is_error())
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      error= true;
+    }
+  }
 }

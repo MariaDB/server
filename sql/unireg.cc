@@ -1581,21 +1581,21 @@ bool Foreign_key_io::parse(THD *thd, LEX_CUSTRING& image)
         my_error(ER_OUT_OF_RESOURCES, MYF(0));
         return true;
       }
-      sa.acquire(thd, tl);
+      /*
+        A hint to a missing table is skipped whatever foreign_key_checks is:
+        this table must stay usable.
+      */
+      sa.acquire(thd, tl, 0, Share_acquire::INEXISTENT_IGNORE);
       thd->fk_circular_check.pop();
+      if (sa.error)
+        return true;
       if (!sa.share)
       {
-        DBUG_ASSERT(thd->is_error());
-        if (thd->get_stmt_da()->sql_errno() == ER_NO_SUCH_TABLE)
-        {
-          thd->clear_error();
-          push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
-                              "Reference hint to non-existent table `%s.%s` skipped",
-                              hint_db.str, hint_table.str);
-          rk_count--;
-          continue;
-        }
-        return true;
+        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
+                            "Reference hint to non-existent table `%s.%s` skipped",
+                            hint_db.str, hint_table.str);
+        rk_count--;
+        continue;
       }
       fs= sa.share;
     }

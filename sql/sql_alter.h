@@ -531,6 +531,12 @@ public:
   const char *fk_error_id= nullptr;
   /** Name of table for the above error. */
   const char *fk_error_table= nullptr;
+  /**
+    Other tables reference the old table, so InnoDB does not let drop it
+    under its own name: ALTER TABLE ... RENAME has to rename it to a backup
+    name first.
+  */
+  bool fk_backup_if_renamed= false;
   bool modified_primary_key= false;
   bool fast_alter_partition= false;
   /** Indicates that we are altering temporary table */

@@ -1244,6 +1244,9 @@ create table t1 (id int, pid int, key (id), foreign key (pid) references t1 (id)
 insert into t1 values (1, null), (1, null), (2, 1);
 alter ignore table t1 add unique (id), algorithm=copy;
 ERROR HY000: Cannot delete rows from table which is parent in a foreign key constraint '1' of table 't1'
+# ... also when the table is renamed
+alter ignore table t1 add unique (id), rename to t2, algorithm=copy;
+ERROR HY000: Cannot delete rows from table which is parent in a foreign key constraint '1' of table 't1'
 select * from t1 order by id, pid;
 id	pid
 1	NULL
@@ -1257,7 +1260,27 @@ select * from t1 order by id, pid;
 id	pid
 1	NULL
 2	1
-drop table t1;
+# No rows are deleted: the table is renamed
+alter ignore table t1 add unique (pid), rename to t2, algorithm=copy;
+show create table t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `id` int(11) DEFAULT NULL,
+  `pid` int(11) DEFAULT NULL,
+  UNIQUE KEY `id_2` (`id`),
+  UNIQUE KEY `pid` (`pid`),
+  KEY `id` (`id`),
+  CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `t2` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check table t2;
+Table	Op	Msg_type	Msg_text
+test.t2	check	Note	Found 1 self-references
+test.t2	check	status	OK
+select * from t2 order by id, pid;
+id	pid
+1	NULL
+2	1
+drop table t2;
 # A failed ALTER TABLE restores the referenced table
 create table p (id int primary key) engine innodb;
 create table pp (x int primary key) engine innodb partition by hash (x) partitions 2;
@@ -1465,6 +1488,36 @@ show tables like 'c3';
 Tables_in_test (c3)
 drop table c2;
 drop table p;
+drop table t2, t1;
+# A hint to a missing table is skipped whatever foreign_key_checks is
+create table p (id int primary key) engine innodb;
+create table c1 (id int, foreign key (id) references p (id)) engine innodb;
+create table c2 (id int, foreign key (id) references p (id)) engine innodb;
+create table t1 (id int primary key) engine innodb;
+create table t2 (id int, foreign key (id) references t1 (id)) engine innodb;
+flush tables;
+set foreign_key_checks= 0;
+select * from p;
+id
+Warnings:
+Warning	1215	Reference hint to non-existent table `test.c2` skipped
+set foreign_key_checks= 1;
+flush tables;
+select * from p;
+id
+Warnings:
+Warning	1215	Reference hint to non-existent table `test.c2` skipped
+flush tables;
+# ... also after the error of another table
+drop table t1, c1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+show tables like 'c1';
+Tables_in_test (c1)
+flush tables;
+set foreign_key_checks= 0;
+drop table p;
+set foreign_key_checks= 1;
+drop table c2;
 drop table t2, t1;
 # RENAME TABLE of a foreign table when the referenced table is missing
 set foreign_key_checks= 0;

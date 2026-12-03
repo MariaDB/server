@@ -11117,7 +11117,10 @@ static bool fk_prepare_copy_alter_table(THD *thd, TABLE *table,
     */
     if (!table->s->referenced_keys.is_empty() &&
         !(thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS))
+    {
       alter_ctx->set_fk_error_if_delete_row(table->s->referenced_keys.head());
+      alter_ctx->fk_backup_if_renamed= true;
+    }
 
     fk_parent_key_it.rewind();
     while ((f_key= fk_parent_key_it++))
@@ -11195,12 +11198,11 @@ static bool fk_prepare_copy_alter_table(THD *thd, TABLE *table,
         referenced_keys: the checks done above for the referenced keys are
         done here.
 
-        A renamed table is left out: fk_error_if_delete_row makes
-        mysql_alter_table() rename the old table to a backup name, and
-        InnoDB would then keep its foreign key under the old table name.
+        fk_backup_if_renamed is not set: InnoDB lets drop a table that only
+        references itself, and it would keep the foreign key of a table
+        renamed to a backup name under the old table name.
       */
       if (!alter_ctx->fk_error_if_delete_row &&
-          !alter_ctx->is_table_renamed() &&
           !(thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS))
         alter_ctx->set_fk_error_if_delete_row(f_key);
       changes= fk_check_column_changes(thd, table, alter_info,
@@ -13324,7 +13326,7 @@ alter_copy:
     constraint is involved because InnoDB fails to drop the
     parent table due to foreign key constraint
   */
-  if (!alter_ctx.is_table_renamed() || alter_ctx.fk_error_if_delete_row)
+  if (!alter_ctx.is_table_renamed() || alter_ctx.fk_backup_if_renamed)
   {
     /*
       Rename the old table to temporary name to have a backup in case
@@ -13377,7 +13379,7 @@ alter_copy:
     (void) quick_rm_table(thd, new_db_type, &alter_ctx.new_db,
                           &alter_ctx.tmp_name, QRMT_DEFAULT | FN_IS_TMP);
 
-    if (!alter_ctx.is_table_renamed() || alter_ctx.fk_error_if_delete_row)
+    if (!alter_ctx.is_table_renamed() || alter_ctx.fk_backup_if_renamed)
     {
       // Restore the backup of the original table to the old name.
       (void) mysql_rename_table(old_db_type, &alter_ctx.db, &backup_name,

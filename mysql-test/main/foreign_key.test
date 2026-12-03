@@ -846,13 +846,21 @@ create table t1 (id int, pid int, key (id), foreign key (pid) references t1 (id)
 insert into t1 values (1, null), (1, null), (2, 1);
 --error ER_FK_CANNOT_DELETE_PARENT
 alter ignore table t1 add unique (id), algorithm=copy;
+--echo # ... also when the table is renamed
+--error ER_FK_CANNOT_DELETE_PARENT
+alter ignore table t1 add unique (id), rename to t2, algorithm=copy;
 select * from t1 order by id, pid;
 --echo # ... but not without foreign_key_checks
 set foreign_key_checks= 0;
 alter ignore table t1 add unique (id), algorithm=copy;
 set foreign_key_checks= 1;
 select * from t1 order by id, pid;
-drop table t1;
+--echo # No rows are deleted: the table is renamed
+alter ignore table t1 add unique (pid), rename to t2, algorithm=copy;
+show create table t2;
+check table t2;
+select * from t2 order by id, pid;
+drop table t2;
 
 --echo # A failed ALTER TABLE restores the referenced table
 create table p (id int primary key) engine innodb;
@@ -987,6 +995,31 @@ drop table t1, c3;
 show tables like 'c3';
 drop table c2;
 drop table p;
+drop table t2, t1;
+
+--echo # A hint to a missing table is skipped whatever foreign_key_checks is
+create table p (id int primary key) engine innodb;
+create table c1 (id int, foreign key (id) references p (id)) engine innodb;
+create table c2 (id int, foreign key (id) references p (id)) engine innodb;
+create table t1 (id int primary key) engine innodb;
+create table t2 (id int, foreign key (id) references t1 (id)) engine innodb;
+flush tables;
+--remove_file $datadir/test/c2.frm
+set foreign_key_checks= 0;
+select * from p;
+set foreign_key_checks= 1;
+flush tables;
+select * from p;
+flush tables;
+--echo # ... also after the error of another table
+--error ER_ROW_IS_REFERENCED_2
+drop table t1, c1;
+show tables like 'c1';
+flush tables;
+set foreign_key_checks= 0;
+drop table p;
+set foreign_key_checks= 1;
+drop table c2;
 drop table t2, t1;
 
 --echo # RENAME TABLE of a foreign table when the referenced table is missing
