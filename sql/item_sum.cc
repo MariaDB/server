@@ -1746,7 +1746,7 @@ double Item_sum_sum::val_real()
     aggr->endup();
   if (result_type() == DECIMAL_RESULT)
     sum= dec_buffs[curr_dec_buff].to_double();
-  return sum;
+  return check_float_overflow(sum);
 }
 
 
@@ -2888,6 +2888,7 @@ void Item_sum_sum::reset_field()
   {
     DBUG_ASSERT(result_type() == REAL_RESULT);
     double nr= likely(!direct_added) ? args[0]->val_real() : direct_sum_real;
+    nr= check_float_overflow(nr);
     float8store(result_field->ptr, nr);
   }
 
@@ -3038,6 +3039,7 @@ void Item_sum_sum::update_field()
       old_nr+=nr;
       result_field->set_notnull();
     }
+    old_nr= check_float_overflow(old_nr);
     float8store(res,old_nr);
   }
 }
@@ -3314,7 +3316,7 @@ double Item_avg_field_double::val_real()
 
   if ((null_value= !count))
     return 0.0;
-  return nr/(double) count;
+  return check_float_overflow(nr/(double) count);
 }
 
 
