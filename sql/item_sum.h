@@ -117,6 +117,13 @@ public:
 class st_select_lex;
 class Window_spec;
 
+/* Only a numeric comparison is monotonic in an aggregate's value */
+static inline bool is_numeric_cmp_type(Item_result type)
+{
+  return type == INT_RESULT || type == REAL_RESULT || type == DECIMAL_RESULT;
+}
+
+
 /**
   Class Item_sum is the base class used for special expressions that SQL calls
   'set functions'. These expressions are formed with the help of aggregate
@@ -1328,6 +1335,28 @@ public:
                           const Tmp_field_param *param) override;
   void setup_caches(THD *thd) override
   { setup_hybrid(thd, arguments()[0], NULL); }
+  /*
+    MAX never decreases, so MAX(..) < c and MAX(..) <= c can't turn true
+    once false; MIN never increases, so the same holds for > and >=.
+    A non-numeric argument (e.g. a string, compared as a string by MIN/MAX
+    but as a number with a numeric constant) is excluded. While no value
+    is seen the result is NULL, so the condition is NULL, not FALSE.
+    ANY_VALUE shares this class but is not handled.
+  */
+  bool is_having_shortcut_cmp(scalar_comparison_op cmp_op, Item *)
+    const override
+  {
+    if (!is_numeric_cmp_type(args[0]->cmp_type()))
+      return false;
+    switch (sum_func()) {
+    case MAX_FUNC:
+      return cmp_op == SCALAR_CMP_LT || cmp_op == SCALAR_CMP_LE;
+    case MIN_FUNC:
+      return cmp_op == SCALAR_CMP_GT || cmp_op == SCALAR_CMP_GE;
+    default:
+      return false;
+    }
+  }
 };
 
 

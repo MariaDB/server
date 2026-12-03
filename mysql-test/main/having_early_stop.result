@@ -135,8 +135,8 @@ cnt
 SELECT SUM(a) AS sum_a, COUNT(*) AS cnt FROM t1 HAVING COUNT(*) < 10;
 sum_a	cnt
 # Other aggregates are not used
-SELECT MAX(b) AS max_b FROM t1 WHERE a > 0 HAVING MAX(b) < 10;
-max_b
+SELECT SUM(b) AS sum_b FROM t1 WHERE a > 0 HAVING SUM(b) < 10;
+sum_b
 # Non-deterministic constants are not used: @v (also inside an
 # expression, which becomes a <cache>) is changed by a stored function
 # while the rows are read, so the HAVING result depends on its final
@@ -582,5 +582,179 @@ cnt
 SELECT COUNT(*) AS cnt FROM t1 WHERE f_err(a) HAVING COUNT(*) < 2000;
 ERROR 45000: row too far
 DROP FUNCTION f_err;
-DROP TABLE t1, t2, t4;
+#
+# Section 11: MIN/MAX
+#
+# MAX(..) < c, MAX(..) <= c: MAX never decreases
+SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < 10;
+mx
+SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) <= 10;
+mx
+SELECT MAX(d) AS mx FROM t1 HAVING 10.5 > MAX(d);
+mx
+# MIN(..) > c, MIN(..) >= c: MIN never increases
+SELECT MIN(a) AS mn FROM t1 HAVING MIN(a) > 5;
+mn
+SELECT MIN(a) AS mn FROM t1 HAVING MIN(a) >= 5;
+mn
+# The condition is true at the end, so the scan runs to the end
+SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < 2000;
+mx
+1000
+SELECT MIN(a) AS mn FROM t1 HAVING MIN(a) >= 1;
+mn
+1
+# Wrong direction, can't be shortcut
+SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) > 10;
+mx
+1000
+SELECT MIN(a) AS mn FROM t1 HAVING MIN(a) < 10;
+mn
+1
+SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) = 10;
+mx
+# c is NULL in 1..900: the condition turns FALSE only at row 950, so
+# the scan is long
+SELECT MAX(c) AS mx FROM t1 HAVING MAX(c) < 950;
+mx
+# Only NULL values, so the result is NULL and the scan doesn't stop
+SELECT MAX(c) AS mx FROM t1 WHERE a <= 900 HAVING MAX(c) < 950;
+mx
+# String argument is compared as a string, can't be shortcut
+CREATE TABLE t5 (s VARCHAR(10)) ENGINE=MyISAM;
+INSERT INTO t5 SELECT seq FROM seq_1_to_1000;
+SELECT MAX(s) AS mx FROM t5 HAVING MAX(s) < 5;
+mx
+SELECT MIN(s) AS mn FROM t5 HAVING MIN(s) > 5;
+mn
+DROP TABLE t5;
+# DISTINCT does not change MIN/MAX
+SELECT MAX(DISTINCT a) AS mx FROM t1 HAVING MAX(DISTINCT a) < 10;
+mx
+# Mixed with COUNT
+SELECT MAX(a) AS mx, COUNT(*) AS cnt FROM t1 HAVING MAX(a) < 10 AND COUNT(*) < 500;
+mx	cnt
+# MIN/MAX returning NULL: all-NULL column, NULL-only prefix, no rows
+CREATE TABLE t6 (n INT, v INT) ENGINE=MyISAM;
+INSERT INTO t6 SELECT NULL, IF(seq <= 100, NULL, seq) FROM seq_1_to_1000;
+# All values are NULL, the condition is NULL for every row
+SELECT MAX(n) AS mx FROM t6 HAVING MAX(n) < 5;
+mx
+SELECT MIN(n) AS mn FROM t6 HAVING MIN(n) > 5;
+mn
+# The NULL result itself is returned when HAVING asks for it
+SELECT MAX(n) AS mx FROM t6 HAVING MAX(n) IS NULL;
+mx
+NULL
+# First 100 rows are NULL: no stop while the result is NULL, then stop
+SELECT MIN(v) AS mn FROM t6 HAVING MIN(v) > 200;
+mn
+SELECT MAX(v) AS mx FROM t6 HAVING MAX(v) < 150;
+mx
+# NULL prefix, the condition stays true, so the scan runs to the end
+SELECT MIN(v) AS mn FROM t6 HAVING MIN(v) > 50;
+mn
+101
+# WHERE leaves only NULL values or no rows at all
+SELECT MAX(v) AS mx FROM t6 WHERE v IS NULL HAVING MAX(v) < 5;
+mx
+SELECT MIN(v) AS mn FROM t6 WHERE n > 5 HAVING MIN(v) > 5;
+mn
+# A NULL conjunct does not hide a FALSE one
+SELECT MAX(n) AS mx, COUNT(v) AS cnt FROM t6 HAVING MAX(n) < 5 AND COUNT(v) <= 50;
+mx	cnt
+SELECT MAX(n) AS mx, MIN(v) AS mn FROM t6 HAVING MAX(n) < 5 AND MIN(v) > 200;
+mx	mn
+DROP TABLE t6;
+#
+# Section 12: more MIN/MAX cases
+#
+# Temporal arguments are not used
+CREATE TABLE t7 (dt DATETIME, dd DATE, tm TIME, dbl DOUBLE, u BIGINT UNSIGNED) ENGINE=MyISAM;
+INSERT INTO t7 SELECT '2000-01-01' + INTERVAL seq DAY, '2000-01-01' + INTERVAL seq DAY, SEC_TO_TIME(seq), seq, seq FROM seq_1_to_1000;
+SELECT MAX(dt) AS mx FROM t7 HAVING MAX(dt) < '2000-01-10';
+mx
+SELECT MAX(tm) AS mx FROM t7 HAVING MAX(tm) < '00:01:00';
+mx
+# DOUBLE and BIGINT UNSIGNED arguments
+SELECT MAX(dbl) AS mx FROM t7 HAVING MAX(dbl) < 10;
+mx
+SELECT MIN(dbl) AS mn FROM t7 HAVING MIN(dbl) > 5.5;
+mn
+SELECT MAX(u) AS mx FROM t7 HAVING MAX(u) < 10;
+mx
+SELECT MAX(u) AS mx FROM t7 HAVING MAX(u) < -1;
+mx
+SELECT MIN(u) AS mn FROM t7 HAVING MIN(u) > -1;
+mn
+1
+# Constant of another type
+SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < '10';
+mx
+SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < -1;
+mx
+# Expression arguments
+SELECT MAX(a+1) AS mx FROM t1 HAVING MAX(a+1) < 10;
+mx
+# Negated condition
+SELECT MAX(a) AS mx FROM t1 HAVING NOT (MAX(a) >= 10);
+mx
+# ANY_VALUE is not used
+SELECT ANY_VALUE(a) AS av FROM t1 HAVING ANY_VALUE(a) > 5;
+av
+# Non-deterministic constant
+SET @v= 10;
+SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < @v;
+mx
+# OR with a non-shortcut branch
+SELECT MAX(a) AS mx, COUNT(*) AS cnt FROM t1 HAVING MAX(a) < 10 OR COUNT(*) > 5;
+mx	cnt
+1000	1000
+# WHERE filters rows
+SELECT MAX(a) AS mx FROM t1 WHERE a % 2 = 0 HAVING MAX(a) < 10;
+mx
+# GROUP BY: a stop on one group must not hide the others
+CREATE TABLE t8 (g INT, v INT) ENGINE=MyISAM;
+INSERT INTO t8 SELECT IF(seq <= 600, 3, 5), IF(seq <= 600, seq, NULL) FROM seq_1_to_1000;
+SELECT g AS grp, MAX(v) AS mx FROM t8 GROUP BY g HAVING MAX(v) < 10;
+grp	mx
+SELECT g AS grp, MIN(v) AS mn FROM t8 GROUP BY g HAVING MIN(v) > 100;
+grp	mn
+SELECT g AS grp, MAX(v) AS mx FROM t8 GROUP BY g HAVING g = 5 AND MAX(v) < 10;
+grp	mx
+DROP TABLE t8;
+# Join: t1 is fully read into the join buffer before the stop applies
+SELECT MAX(t1.a) AS mx FROM t1, t2 WHERE t1.a = t2.a HAVING MAX(t1.a) < 10;
+mx
+# Subqueries
+SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < (SELECT 10);
+mx
+SELECT a, (SELECT MAX(t2.a) FROM t2 WHERE t2.a <= t1.a HAVING MAX(t2.a) < 3) AS m
+FROM t1 WHERE a <= 5;
+a	m
+1	1
+2	2
+3	NULL
+4	NULL
+5	NULL
+# Prepared statement, constant changes between executions
+PREPARE stmt FROM 'SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < ?';
+SET @lim= 10;
+EXECUTE stmt USING @lim;
+mx
+SET @lim= 2000;
+EXECUTE stmt USING @lim;
+mx
+1000
+SET @lim= 5;
+EXECUTE stmt USING @lim;
+mx
+DEALLOCATE PREPARE stmt;
+# Another storage engine
+CREATE TABLE t9 (a INT) ENGINE=InnoDB;
+INSERT INTO t9 SELECT seq FROM seq_1_to_1000;
+SELECT MAX(a) AS mx FROM t9 HAVING MAX(a) < 10;
+mx
+DROP TABLE t9;
+DROP TABLE t1, t2, t4, t7;
 # End of 13.3 tests
