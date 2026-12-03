@@ -233,11 +233,9 @@ public:
     uint err= thd->is_error() ? thd->get_stmt_da()->sql_errno() : 0;
 
     if ((err == ER_BAD_FIELD_ERROR || err == ER_TABLE_DEF_CHANGED ||
-         err == ER_VIEW_INVALID) && statement_changed())
-    {
-      lazy_share->stale= true;
+         err == ER_VIEW_INVALID) && statement_changed() &&
+        !lazy_share->stale.exchange(true))
       thd_request_statement_restart(thd, 1);
-    }
     return 0;
   }
 };

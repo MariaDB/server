@@ -162,16 +162,107 @@ SHOW STATUS WHERE Value = (SELECT b FROM t1);
 SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
 DROP TABLE t1;
 
---echo # inside a stored routine: refused
-CREATE PROCEDURE p1() SELECT b FROM t1;
+--echo # two statements of a stored procedure restart, each alone and the
+--echo # second after its header is buffered; the INSERT before them runs once
+CREATE TABLE t2 (a int) ENGINE=InnoDB;
+delimiter |;
+CREATE PROCEDURE p1()
+BEGIN
+  INSERT INTO t2 VALUES (1);
+  SELECT b FROM t1;
+  SET @@test_sql_lazy_discovery_statement='t1:create table t1 (c int)';
+  SELECT * FROM t1;
+END|
+delimiter ;|
 SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
 SELECT * FROM t1;
 SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
 TRUNCATE TABLE mysql.general_log;
---error ER_BAD_FIELD_ERROR
 CALL p1();
 SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+SELECT * FROM t2;
 DROP PROCEDURE p1;
+DROP TABLE t2, t1;
+
+--echo # a statement of a stored procedure restarts after its header is
+--echo # buffered and fails before the new one: its handler ends no result set
+delimiter |;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'handled';
+  SELECT a FROM t1;
+END|
+delimiter ;|
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (b int)';
+CALL p1();
+DROP PROCEDURE p1;
+DROP TABLE t1;
+
+--echo # an expression of a stored procedure: refused, its failed assignment
+--echo # has set the variable to NULL
+CREATE PROCEDURE p1(x int) SET x= x + (SELECT count(b) FROM t1);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--error ER_BAD_FIELD_ERROR
+CALL p1(5);
+DROP PROCEDURE p1;
+DROP TABLE t1;
+
+--echo # a statement of a stored function: the statement that invoked it is
+--echo # restarted, the function's INSERT is rolled back and runs again
+CREATE TABLE t2 (a int) ENGINE=InnoDB;
+delimiter |;
+CREATE FUNCTION f1() RETURNS int
+BEGIN
+  DECLARE v int;
+  INSERT INTO t2 VALUES (1);
+  SELECT count(b) INTO v FROM t1;
+  RETURN v;
+END|
+delimiter ;|
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+SELECT f1();
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+SELECT * FROM t2;
+DROP FUNCTION f1;
+DROP TABLE t2, t1;
+
+--echo # an expression of a trigger: the statement that fired it is restarted
+CREATE TABLE t2 (a int) ENGINE=InnoDB;
+CREATE TRIGGER tr1 BEFORE INSERT ON t2 FOR EACH ROW SET NEW.a= (SELECT count(b) FROM t1);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+INSERT INTO t2 VALUES (7);
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+SELECT * FROM t2;
+DROP TABLE t2, t1;
+
+--echo # a stored function fails on a new definition in every call: its
+--echo # restarts are counted for the statement that invoked it
+# The definition stops changing after five calls: a lost count shows as six
+delimiter |;
+CREATE FUNCTION f1() RETURNS int
+BEGIN
+  SET @n= @n + 1;
+  SET @@test_sql_lazy_discovery_statement= concat('t1:create table t1 (a', least(@n, 5), ' int)');
+  RETURN (SELECT count(b) FROM t1);
+END|
+delimiter ;|
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @n= 0;
+--error ER_BAD_FIELD_ERROR
+SELECT f1();
+SELECT @n;
+DROP FUNCTION f1;
 DROP TABLE t1;
 
 --echo # a MyISAM row is written before t1 is read: refused

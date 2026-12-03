@@ -1153,6 +1153,8 @@ sp_head::execute(THD *thd, bool merge_da_on_success)
   Diagnostics_area *da= thd->get_stmt_da();
   Warning_info sp_wi(da->warning_info_id(), false, true);
 
+  SCOPE_VALUE(thd->retry_count, thd->in_sub_stmt ? thd->retry_count : 0);
+
   /* this 7*STACK_MIN_SIZE is a complex matter with a long history (see it!) */
   if (check_stack_overrun(thd, 7 * STACK_MIN_SIZE, (uchar*)&old_packet))
     DBUG_RETURN(TRUE);
@@ -1451,6 +1453,22 @@ sp_head::execute(THD *thd, bool merge_da_on_success)
     /* we should cleanup free_list and memroot, used by instruction */
     thd->cleanup_after_query();
     free_root(&execute_mem_root, MYF(0));
+
+    if (!thd->in_sub_stmt)
+    {
+      if (err_status && thd->backoff_requested && !thd->is_fatal_error)
+      {
+        net_discard_buffer(&thd->net);
+        ctx->end_partial_result_set= FALSE;
+        thd->clear_error();
+        thd->retry_count++;
+        ip= i->m_ip;
+        err_status= FALSE;
+        continue;
+      }
+      thd->backoff_requested= false;
+      thd->retry_count= 0;
+    }
 
     /*
       Find and process SQL handlers unless it is a fatal error (fatal

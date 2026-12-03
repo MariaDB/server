@@ -2014,14 +2014,11 @@ THD::~THD()
   * nothing was flushed to the client;
   * only transactional tables are modified, and the transaction is not marked
     for rollback;
-  * outside a stored routine: the retry
-    unit is the whole top-level statement (e.g. CALL), and earlier
-    instructions of the routine may have already committed;
   * not a HANDLER READ that progressed: the retry would skip some rows.
 */
 bool THD::backoff_dispatch_safe() const
 {
-  return !trans_has_updated_non_trans_table(this) && !spcont &&
+  return !trans_has_updated_non_trans_table(this) &&
         !transaction_rollback_request &&
         !(lex->sql_command == SQLCOM_HA_READ && get_sent_row_count()) &&
         !(sql_command_flags() & CF_FORBIDS_BACKOFF) &&

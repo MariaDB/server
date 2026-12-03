@@ -198,19 +198,125 @@ SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument
 argument
 SHOW STATUS WHERE Value = (SELECT b FROM t1)
 DROP TABLE t1;
-# inside a stored routine: refused
-CREATE PROCEDURE p1() SELECT b FROM t1;
+# two statements of a stored procedure restart, each alone and the
+# second after its header is buffered; the INSERT before them runs once
+CREATE TABLE t2 (a int) ENGINE=InnoDB;
+CREATE PROCEDURE p1()
+BEGIN
+INSERT INTO t2 VALUES (1);
+SELECT b FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (c int)';
+SELECT * FROM t1;
+END|
 SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
 SELECT * FROM t1;
 a
 SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
 TRUNCATE TABLE mysql.general_log;
 CALL p1();
-ERROR 42S22: Unknown column 'b' in 'SELECT'
+b
+c
 SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
 argument
 CALL p1()
+SELECT * FROM t2;
+a
+1
 DROP PROCEDURE p1;
+DROP TABLE t2, t1;
+# a statement of a stored procedure restarts after its header is
+# buffered and fails before the new one: its handler ends no result set
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'handled';
+SELECT a FROM t1;
+END|
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+a
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (b int)';
+CALL p1();
+handled
+handled
+DROP PROCEDURE p1;
+DROP TABLE t1;
+# an expression of a stored procedure: refused, its failed assignment
+# has set the variable to NULL
+CREATE PROCEDURE p1(x int) SET x= x + (SELECT count(b) FROM t1);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+a
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+CALL p1(5);
+ERROR 42S22: Unknown column 'b' in 'SELECT'
+DROP PROCEDURE p1;
+DROP TABLE t1;
+# a statement of a stored function: the statement that invoked it is
+# restarted, the function's INSERT is rolled back and runs again
+CREATE TABLE t2 (a int) ENGINE=InnoDB;
+CREATE FUNCTION f1() RETURNS int
+BEGIN
+DECLARE v int;
+INSERT INTO t2 VALUES (1);
+SELECT count(b) INTO v FROM t1;
+RETURN v;
+END|
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+a
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+SELECT f1();
+f1()
+0
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+argument
+SELECT f1()
+INSERT INTO t2 VALUES (1)
+SELECT count(b) INTO v FROM t1
+SELECT f1()
+INSERT INTO t2 VALUES (1)
+SELECT count(b) INTO v FROM t1
+SELECT * FROM t2;
+a
+1
+DROP FUNCTION f1;
+DROP TABLE t2, t1;
+# an expression of a trigger: the statement that fired it is restarted
+CREATE TABLE t2 (a int) ENGINE=InnoDB;
+CREATE TRIGGER tr1 BEFORE INSERT ON t2 FOR EACH ROW SET NEW.a= (SELECT count(b) FROM t1);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+a
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+INSERT INTO t2 VALUES (7);
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+argument
+INSERT INTO t2 VALUES (7)
+INSERT INTO t2 VALUES (7)
+SELECT * FROM t2;
+a
+0
+DROP TABLE t2, t1;
+# a stored function fails on a new definition in every call: its
+# restarts are counted for the statement that invoked it
+CREATE FUNCTION f1() RETURNS int
+BEGIN
+SET @n= @n + 1;
+SET @@test_sql_lazy_discovery_statement= concat('t1:create table t1 (a', least(@n, 5), ' int)');
+RETURN (SELECT count(b) FROM t1);
+END|
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+a
+SET @n= 0;
+SELECT f1();
+ERROR 42S22: Unknown column 'b' in 'SELECT'
+SELECT @n;
+@n
+2
+DROP FUNCTION f1;
 DROP TABLE t1;
 # a MyISAM row is written before t1 is read: refused
 CREATE TABLE t2 (a int PRIMARY KEY) ENGINE=MyISAM;
