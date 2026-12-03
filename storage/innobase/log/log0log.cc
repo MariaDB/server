@@ -1289,6 +1289,17 @@ ATTRIBUTE_COLD void log_write_and_flush() noexcept
   }
 }
 
+ATTRIBUTE_COLD void log_write_buf_prepared() noexcept
+{
+  ut_ad(log_sys.latch_have_wr());
+#ifdef HAVE_PMEM
+  if (log_sys.is_mmap())
+    return;
+#endif
+  ut_ad(write_lock.is_owner());
+  log_sys.write_buf<log_t::RETAIN_LATCH>();
+}
+
 ATTRIBUTE_COLD void log_t::checkpoint_margin() noexcept
 {
   ut_ad(this == &log_sys);

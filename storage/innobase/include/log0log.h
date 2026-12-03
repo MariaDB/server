@@ -72,6 +72,10 @@ ATTRIBUTE_COLD void log_write_and_flush_prepare() noexcept;
 /** Durably write the log up to log_sys.get_lsn(). */
 ATTRIBUTE_COLD void log_write_and_flush() noexcept;
 
+/** Write the log buffer to the log file without releasing
+the write_lock, so that buffer can be reused. */
+ATTRIBUTE_COLD void log_write_buf_prepared() noexcept;
+
 /** Make a checkpoint */
 ATTRIBUTE_COLD void log_make_checkpoint() noexcept;
 
