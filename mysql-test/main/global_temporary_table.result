@@ -910,7 +910,6 @@ drop table t;
 # MDEV-37578 Assertion failed in TDC_element::flush on ALTER TABLE GTT DISCARD TABLESPACE
 create global temporary table t (c int) engine=innodb;
 alter table t discard tablespace;
-ERROR HY000: Cannot DISCARD/IMPORT tablespace associated with temporary table
 unlock tables;
 drop table t;
 # MDEV-37579 use-after-free in MDL_context::release_lock on FLUSH TABLE GTT

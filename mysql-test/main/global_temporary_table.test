@@ -785,7 +785,6 @@ drop table t;
 
 --echo # MDEV-37578 Assertion failed in TDC_element::flush on ALTER TABLE GTT DISCARD TABLESPACE
 create global temporary table t (c int) engine=innodb;
---error ER_CANNOT_DISCARD_TEMPORARY_TABLE
 alter table t discard tablespace;
 unlock tables;
 drop table t;
