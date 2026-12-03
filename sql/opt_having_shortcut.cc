@@ -91,14 +91,8 @@ static bool is_aggr_cmp_const(Item *cond,
     Only numeric comparison is monotonic in the aggregate value. E.g. a
     count compared with a DATE is converted to a date, which is not.
   */
-  switch (cmp->compare_type_handler()->cmp_type()) {
-  case INT_RESULT:
-  case REAL_RESULT:
-  case DECIMAL_RESULT:
-    break;
-  default:
+  if (!is_numeric_cmp_type(cmp->compare_type_handler()->cmp_type()))
     return false;
-  }
 
   /*
     Only accept constants whose value cannot change during the scan: literals
@@ -131,14 +125,7 @@ static bool is_aggr_cmp_const(Item *cond,
     (COUNT(*) < '10abc'). Evaluating it for every row would raise a warning
     for every row, so don't use it.
   */
-  switch ((*const_expr)->cmp_type()) {
-  case INT_RESULT:
-  case REAL_RESULT:
-  case DECIMAL_RESULT:
-    return true;
-  default:
-    return false;
-  }
+  return is_numeric_cmp_type((*const_expr)->cmp_type());
 }
 
 
@@ -166,6 +153,10 @@ static bool is_in_sum_funcs(JOIN *join, Item_sum *sum)
       COUNT(...) <  const
       COUNT(...) <= const
       COUNT(...) = 0
+      MAX(...) <  const
+      MAX(...) <= const
+      MIN(...) >  const
+      MIN(...) >= const
 
   @return
      true    yes
