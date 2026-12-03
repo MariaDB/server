@@ -203,6 +203,9 @@ public:
   my_bool read_types;
   /* the command reads bulk parameters itself in its internal loop */
   bool bulk_optimized;
+  /* A restart executes with the parameters and query text bound before it */
+  bool params_kept;
+  String kept_query;
 
 #ifndef EMBEDDED_LIBRARY
   bool (*set_params)(Prepared_statement *st, uchar *data, uchar *data_end,
@@ -4292,6 +4295,7 @@ Prepared_statement::Prepared_statement(THD *thd_arg)
   start_param(0),
   read_types(0),
   bulk_optimized(0),
+  params_kept(0),
   m_sql_mode(thd->variables.sql_mode),
   m_prepare_time_thd_used_flags(0),
   m_prepare_time_charset_collation_map_version(0),
@@ -4842,7 +4846,11 @@ Prepared_statement::execute_loop(String *expanded_query,
   Reprepare_observer reprepare_observer;
   bool error;
   iterations= FALSE;
-  bool params_are_set= false;
+  /* A restart executes what the last attempt bound, as a reprepare does */
+  bool params_are_set= params_kept && thd->retry_count;
+  params_kept= false;
+  if (params_are_set)
+    expanded_query->swap(kept_query);
 
   // It's not allowed to return a result set from a function
   if (cursor_arg == &cursor/*regular target, not a CURSOR variable*/ &&
@@ -4954,14 +4962,13 @@ start_with_reprepare:
     }
   }
   /*
-    Long data arrived in its own command, so the packet the restart re-reads
-    parameters from does not carry it. Leave them all for that read, unless a
-    conversion has already replaced the bytes the client sent.
+    Long data arrived in its own command and conversion has replaced its
+    bytes, so a restart cannot bind again: it keeps the parameters as bound
   */
-  for (uint i= 0; thd->backoff_requested && i < param_count; i++)
-    thd->backoff_requested= !param_array[i]->has_converted_long_data();
   if (likely(!thd->backoff_requested))
     reset_stmt_params(this);
+  else if ((params_kept= params_are_set))
+    kept_query.swap(*expanded_query);
 #ifdef PROTECT_STATEMENT_MEMROOT
   if (!error)
   {
