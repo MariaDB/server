@@ -20,3 +20,66 @@ FLUSH TABLES;
 --error ER_UNKNOWN_DATA_TYPE
 SHOW CREATE TABLE t1;
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-20865 Extra2_info::write() writes back every extra2 value
+--echo #
+set @save_sql_mode= @@sql_mode;
+set sql_mode= 'ignore_bad_table_options';
+create table t1 (id int, s date, e date, g geometry not null, ip inet6,
+                 h int invisible, key (id) ignored, period for p(s, e),
+                 unique (id, p without overlaps))
+  with system versioning foo='bar';
+set sql_mode= @save_sql_mode;
+# EXTRA2_DEFAULT_PART_ENGINE is tested only if partitioning is available
+let $have_partition= `select count(*) from information_schema.plugins
+                      where plugin_name = 'partition' and
+                            plugin_status = 'active'`;
+if ($have_partition)
+{
+  --disable_query_log
+  create table t2 (a int) partition by hash(a) partitions 2;
+  --enable_query_log
+}
+# EXTRA2_FIELD_FLAGS of 255 and 256 bytes: 1-byte and 3-byte length
+let $i= 1;
+let $cols= c1 int invisible;
+while ($i < 255)
+{
+  inc $i;
+  let $cols= $cols, c$i int;
+}
+--disable_query_log
+eval create table t3 ($cols);
+eval create table t4 ($cols, c256 int);
+--enable_query_log
+# An unknown optional value: EXTRA2_TABLEDEF_VERSION retyped as 100
+create table t5 (a int);
+flush tables;
+let T5_FRM= `select concat(@@datadir, 'test/t5.frm')`;
+perl;
+  my $f= $ENV{T5_FRM};
+  open(my $fh, '+<:raw', $f) or die "open $f: $!";
+  sysread($fh, my $img, 65) == 65 or die "read $f: $!";
+  die "unexpected extra2 start" unless substr($img, 64, 1) eq "\x00";
+  sysseek($fh, 64, 0) or die "seek $f: $!";
+  syswrite($fh, "\x64") == 1 or die "write $f: $!";
+  close($fh);
+EOF
+set @save_dbug= @@debug_dbug;
+set debug_dbug= '+d,extra2_rewrite';
+select count(*) from t1;
+if ($have_partition)
+{
+  --disable_query_log
+  --disable_result_log
+  select count(*) from t2;
+  drop table t2;
+  --enable_result_log
+  --enable_query_log
+}
+select count(*) from t3;
+select count(*) from t4;
+select count(*) from t5;
+set debug_dbug= @save_dbug;
+drop table t1, t3, t4, t5;
