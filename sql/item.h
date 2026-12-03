@@ -2845,6 +2845,8 @@ MEM_ROOT *get_thd_memroot(THD *thd);
 template <class T>
 inline T* get_item_copy (THD *thd, const T* item)
 {
+  // The original can reallocate its String buffers while the copy is in use
+  Binary_string::Deep_copy deep_copy_strings;
   T *copy= new (get_thd_memroot(thd)) T(*item);
   if (likely(copy))
     copy->register_in(thd);

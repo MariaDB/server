@@ -31,6 +31,35 @@
 ** String functions
 *****************************************************************************/
 
+static thread_local bool deep_copy;
+
+Binary_string::Deep_copy::Deep_copy() :saved(deep_copy)
+{
+  deep_copy= true;
+}
+
+Binary_string::Deep_copy::~Deep_copy()
+{
+  deep_copy= saved;
+}
+
+/* Called by the copy constructor if the original owns its buffer */
+void Binary_string::copy_buffer_if_deep_copy()
+{
+  if (!deep_copy)
+    return;
+  const char *str= Ptr;
+  uint32 length= str_length;
+  bool is_const= !Alloced_length;
+  // set_buffer_if_not_allocated() marks str_length undefined
+  MEM_MAKE_DEFINED(&length, sizeof(length));
+  init_private_data();
+  if (!length)
+    set("", 0);
+  else if (!copy(str, length) && is_const)
+    mark_as_const();
+}
+
 bool Binary_string::real_alloc(size_t length)
 {
   size_t arg_length= ALIGN_SIZE(length + 1);

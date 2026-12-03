@@ -308,6 +308,7 @@ protected:
       my_free(Ptr);
     }
   }
+  void copy_buffer_if_deep_copy();
 public:
   Binary_string()
   {
@@ -345,7 +346,21 @@ public:
     Alloced_length= str.Alloced_length;
     extra_alloc= 0;
     alloced= thread_specific= 0;
+    if (unlikely(str.alloced))
+      copy_buffer_if_deep_copy();
   }
+
+  /*
+    While a Deep_copy exists in the thread, a copy of a String that owns its
+    buffer gets its own copy of the data: the original may free the buffer.
+  */
+  class Deep_copy
+  {
+    bool saved;
+  public:
+    Deep_copy();
+    ~Deep_copy();
+  };
 
   ~Binary_string()
   {

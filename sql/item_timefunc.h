@@ -2,7 +2,6 @@
 #define ITEM_TIMEFUNC_INCLUDED
 /* Copyright (c) 2000, 2011, Oracle and/or its affiliates.
    Copyright (c) 2009-2011, Monty Program Ab
-   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1396,15 +1395,6 @@ public:
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_char_typecast>(thd, this); }
-  Item *deep_copy(THD *thd) const override
-  {
-    Item_char_typecast *clone=
-      (Item_char_typecast *) Item_func::deep_copy(thd);
-    // don't share the String buffer with the original item
-    if (clone)
-      clone->tmp_value.release();
-    return clone;
-  }
 };
 
 
@@ -1777,18 +1767,6 @@ public:
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_str_to_date>(thd, this); }
-  Item *deep_copy(THD *thd) const override
-  {
-    Item_func_str_to_date *clone=
-      (Item_func_str_to_date *) Item_func::deep_copy(thd);
-    // don't share the String buffers with the original item
-    if (clone)
-    {
-      clone->subject_converter.release();
-      clone->format_converter.release();
-    }
-    return clone;
-  }
 };
 
 

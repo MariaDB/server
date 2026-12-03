@@ -54,7 +54,6 @@ C_MODE_END
 #include "sql_show.h"                           // append_identifier
 #include <sql_repl.h>
 #include "sql_statistics.h"
-#include <functional>                           // std::cref
 
 /* fmtlib include (https://fmt.dev/). */
 #define FMT_HEADER_ONLY 1
@@ -1424,13 +1423,13 @@ bool Item_func_sformat::fix_length_and_dec(THD *thd)
 namespace fmt {
   template <> struct formatter<String>: formatter<string_view> {
     template <typename FormatContext>
-    auto format(const String &c, FormatContext& ctx) const -> decltype(ctx.out()) {
+    auto format(String c, FormatContext& ctx) const -> decltype(ctx.out()) {
       string_view name = { c.ptr(), c.length() };
       return formatter<string_view>::format(name, ctx);
     };
     /* needed below function for libfmt-7.1.3 compatibility, (not 9.1.0+) */
     template <typename FormatContext>
-    auto format(const String &c, FormatContext& ctx) -> decltype(ctx.out()) {
+    auto format(String c, FormatContext& ctx) -> decltype(ctx.out()) {
       string_view name = { c.ptr(), c.length() };
       return formatter<string_view>::format(name, ctx);
     };
@@ -1484,7 +1483,7 @@ String *Item_func_sformat::val_str(String *res)
       {
         return NULL;
       }
-      arg_store.push_back(std::cref(*parg));
+      arg_store.push_back(*parg);
       break;
     case TIME_RESULT: // TODO
     case ROW_RESULT: // TODO
