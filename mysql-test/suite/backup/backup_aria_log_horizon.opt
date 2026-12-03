@@ -1,0 +1,2 @@
+--aria-log-file-size=8M
+--aria-checkpoint-interval=0
