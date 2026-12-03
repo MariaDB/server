@@ -93,6 +93,8 @@ class select_result;
 #define HA_ADMIN_COMMIT_ERROR   -14
 /* Used by the SQL layer for a GTT without an instance in the connection */
 #define HA_ADMIN_NO_GTT_INSTANCE -15
+/* Used by the SQL layer for commands that are not supported for GTTs */
+#define HA_ADMIN_NOT_FOR_GTT     -16
 
 /**
    Return values for check_if_supported_inplace_alter().

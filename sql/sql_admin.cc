@@ -717,6 +717,8 @@ static bool mysql_admin_table(THD* thd, TABLE_LIST* tables,
     bool collect_eis=  FALSE;
     bool open_for_modify= org_open_for_modify;
     Recreate_info recreate_info;
+    TMP_TABLE_SHARE *tmp_share;
+    bool gtt_definition;
     int compl_result_code, result_code;
 
     compl_result_code= result_code= HA_ADMIN_FAILED;
@@ -756,9 +758,27 @@ static bool mysql_admin_table(THD* thd, TABLE_LIST* tables,
       opened as usual below.
       The table is not written to the binary log, see not_to_be_logged.
     */
-    if (!thd->find_tmp_table_share(table, TMP_TABLE_LOCAL_OR_GLOBAL) &&
-        ha_table_exists(thd, &table->db, &table->table_name) ==
-        TABLE_TYPE_GLOBAL_TEMPORARY)
+    tmp_share= thd->find_tmp_table_share(table, TMP_TABLE_LOCAL_OR_GLOBAL);
+    gtt_definition= (!tmp_share &&
+                     ha_table_exists(thd, &table->db, &table->table_name) ==
+                     TABLE_TYPE_GLOBAL_TEMPORARY);
+
+    /*
+      CACHE INDEX and LOAD INDEX INTO CACHE are not supported for GTTs.
+      The key cache would only be assigned to the GTT instance, and the
+      assignment is lost when the instance is dropped at commit or
+      TRUNCATE. The index of a GTT instance is also already in the key
+      cache, as the rows were just inserted.
+    */
+    if ((lex->sql_command == SQLCOM_ASSIGN_TO_KEYCACHE ||
+         lex->sql_command == SQLCOM_PRELOAD_KEYS) &&
+        (gtt_definition || (tmp_share && tmp_share->is_gtt_instance())))
+    {
+      result_code= HA_ADMIN_NOT_FOR_GTT;
+      goto send_result;
+    }
+
+    if (gtt_definition)
     {
       result_code= HA_ADMIN_NO_GTT_INSTANCE;
       goto send_result;
@@ -1399,6 +1419,13 @@ send_result_message:
       protocol->store(&msg_status, system_charset_info);
       protocol->store(STRING_WITH_LEN("Global temporary table without "
                                       "an instance"),
+                      system_charset_info);
+      break;
+
+    case HA_ADMIN_NOT_FOR_GTT:
+      protocol->store(STRING_WITH_LEN("note"), system_charset_info);
+      protocol->store(STRING_WITH_LEN("Not supported for global temporary "
+                                      "tables"),
                       system_charset_info);
       break;
 
