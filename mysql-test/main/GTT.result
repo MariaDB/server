@@ -2020,3 +2020,96 @@ tmp_gtt_preserve_innodb.frm
 tmp_gtt_preserve_innodb.ibd
 drop table db_import.tmp_gtt_preserve_innodb;
 drop database db_import;
+#
+# SHOW TABLE STATUS and INFORMATION_SCHEMA.TABLES show the GTT
+# instance of the connection like a local temporary table, with
+# Temporary='Y', in addition to the GTT definition. Both have the
+# table type GLOBAL TEMPORARY.
+# SHOW TABLES only shows the GTT definition.
+#
+create table base_1 (a int) engine=myisam;
+create global temporary table tmp_gtt_preserve_myisam (a int) engine=myisam on commit preserve rows;
+create global temporary table tmp_gtt_preserve_innodb (a int) engine=innodb on commit preserve rows;
+create global temporary table tmp_gtt_delete_myisam (a int) engine=myisam on commit delete rows;
+create temporary table tmp_local_1 (a int) engine=myisam;
+insert tmp_local_1 values (1),(2);
+# No instances: only the GTT definitions
+select table_name, table_type, engine, table_rows, temporary from information_schema.tables where table_schema = 'test' and (table_name like 'tmp_gtt%' or table_name like 'base%' or table_name like 'tmp_local%') order by table_name, temporary;
+table_name	table_type	engine	table_rows	temporary
+base_1	BASE TABLE	MyISAM	0	N
+tmp_gtt_delete_myisam	GLOBAL TEMPORARY	MyISAM	0	N
+tmp_gtt_preserve_innodb	GLOBAL TEMPORARY	InnoDB	0	N
+tmp_gtt_preserve_myisam	GLOBAL TEMPORARY	MyISAM	0	N
+tmp_local_1	TEMPORARY	MyISAM	2	Y
+# With instances
+insert tmp_gtt_preserve_myisam select seq from seq_1_to_100000;
+insert tmp_gtt_preserve_innodb select seq from seq_1_to_100000;
+# The GTT instance has the rows, the GTT definition is empty
+show table status like 'tmp_gtt_preserve_myisam';
+Name	Engine	Version	Row_format	Rows	Avg_row_length	Data_length	Max_data_length	Index_length	Data_free	Auto_increment	Create_time	Update_time	Check_time	Collation	Checksum	Create_options	Comment	Max_index_length	Temporary
+tmp_gtt_preserve_myisam	MyISAM	10	Fixed	100000	#	#	#	#	#	NULL	#	#	#	utf8mb4_uca1400_ai_ci	NULL			#	Y
+tmp_gtt_preserve_myisam	MyISAM	10	Fixed	0	#	#	#	#	#	NULL	#	#	#	utf8mb4_uca1400_ai_ci	NULL			#	N
+# Only MyISAM tables, as they have an exact row count
+select table_name, table_type, engine, table_rows, temporary
+from information_schema.tables
+where table_schema = 'test' and engine = 'MyISAM' and
+(table_name like 'tmp_gtt%' or table_name like 'base%' or
+table_name like 'tmp_local%')
+order by table_name, temporary;
+table_name	table_type	engine	table_rows	temporary
+base_1	BASE TABLE	MyISAM	0	N
+tmp_gtt_delete_myisam	GLOBAL TEMPORARY	MyISAM	0	N
+tmp_gtt_preserve_myisam	GLOBAL TEMPORARY	MyISAM	0	N
+tmp_gtt_preserve_myisam	GLOBAL TEMPORARY	MyISAM	100000	Y
+tmp_local_1	TEMPORARY	MyISAM	2	Y
+# The space used by the InnoDB instance is shown
+select table_name, temporary, data_length > 0
+from information_schema.tables
+where table_schema = 'test' and table_name = 'tmp_gtt_preserve_innodb'
+  order by temporary;
+table_name	temporary	data_length > 0
+tmp_gtt_preserve_innodb	N	1
+tmp_gtt_preserve_innodb	Y	1
+# SHOW FULL TABLES only shows the GTT definition
+show full tables like 'tmp_gtt%';
+Tables_in_test (tmp_gtt%)	Table_type
+tmp_gtt_delete_myisam	GLOBAL TEMPORARY
+tmp_gtt_preserve_innodb	GLOBAL TEMPORARY
+tmp_gtt_preserve_myisam	GLOBAL TEMPORARY
+# Other connections only see the GTT definition
+connect  con1,localhost,root,,test;
+select table_name, table_type, engine, table_rows, temporary from information_schema.tables where table_schema = 'test' and (table_name like 'tmp_gtt%' or table_name like 'base%' or table_name like 'tmp_local%') order by table_name, temporary;
+table_name	table_type	engine	table_rows	temporary
+base_1	BASE TABLE	MyISAM	0	N
+tmp_gtt_delete_myisam	GLOBAL TEMPORARY	MyISAM	0	N
+tmp_gtt_preserve_innodb	GLOBAL TEMPORARY	InnoDB	0	N
+tmp_gtt_preserve_myisam	GLOBAL TEMPORARY	MyISAM	0	N
+disconnect con1;
+connection default;
+# ON COMMIT DELETE ROWS: the instance exists until commit
+begin;
+insert tmp_gtt_delete_myisam values (1),(2),(3);
+select table_name, table_type, table_rows, temporary
+from information_schema.tables
+where table_schema = 'test' and table_name = 'tmp_gtt_delete_myisam'
+  order by temporary;
+table_name	table_type	table_rows	temporary
+tmp_gtt_delete_myisam	GLOBAL TEMPORARY	0	N
+tmp_gtt_delete_myisam	GLOBAL TEMPORARY	3	Y
+commit;
+select table_name, table_type, table_rows, temporary
+from information_schema.tables
+where table_schema = 'test' and table_name = 'tmp_gtt_delete_myisam'
+  order by temporary;
+table_name	table_type	table_rows	temporary
+tmp_gtt_delete_myisam	GLOBAL TEMPORARY	0	N
+# After TRUNCATE there is no instance
+truncate tmp_gtt_preserve_myisam;
+select table_name, table_type, table_rows, temporary
+from information_schema.tables
+where table_schema = 'test' and table_name = 'tmp_gtt_preserve_myisam'
+  order by temporary;
+table_name	table_type	table_rows	temporary
+tmp_gtt_preserve_myisam	GLOBAL TEMPORARY	0	N
+drop temporary table tmp_local_1;
+drop table base_1, tmp_gtt_preserve_myisam, tmp_gtt_preserve_innodb, tmp_gtt_delete_myisam;
