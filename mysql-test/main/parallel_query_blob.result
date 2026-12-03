@@ -1,0 +1,92 @@
+SET SESSION optimizer_parallel_setup_cost= 0;
+SET SESSION optimizer_parallel_row_cost= 0;
+CREATE TABLE tb (a INT PRIMARY KEY, g INT, b BLOB, t TEXT, unread LONGBLOB) ENGINE=InnoDB;
+INSERT INTO tb SELECT seq, seq % 17,
+REPEAT(CHAR(65 + seq % 26), 1 + (seq * 37) % 3000),
+IF(seq % 11 = 0, NULL, CONCAT('t', seq % 50)),
+REPEAT('u', 5000) FROM seq_1_to_4000;
+CREATE TABLE t2 (a INT PRIMARY KEY, c TEXT) ENGINE=InnoDB;
+INSERT INTO t2 SELECT seq, REPEAT('c', seq % 700) FROM seq_1_to_4000;
+CREATE TABLE tbig (a INT PRIMARY KEY, b LONGBLOB) ENGINE=InnoDB;
+INSERT INTO tbig SELECT seq, REPEAT(CHAR(48 + seq % 10), 100000 + seq * 1000) FROM seq_1_to_60;
+CREATE TABLE tj (a INT PRIMARY KEY, j JSON) ENGINE=InnoDB;
+INSERT INTO tj SELECT seq, JSON_OBJECT('k', seq, 'v', REPEAT('j', seq % 300)) FROM seq_1_to_2000;
+CREATE TABLE tg (a INT PRIMARY KEY, p GEOMETRY NOT NULL) ENGINE=InnoDB;
+INSERT INTO tg SELECT seq, POINT(seq, seq * 2) FROM seq_1_to_2000;
+ANALYZE TABLE tb, t2, tbig, tj, tg PERSISTENT FOR ALL;
+# the containers kept in memory
+SET SESSION tmp_memory_table_size= 64*1024*1024;
+SET SESSION max_heap_table_size= 64*1024*1024;
+SELECT CONCAT_WS('|', a, b, t) AS r FROM tb
+ran_in_the_workers	rebuilt_on_disk
+1	0
+SELECT CONCAT_WS('|', a, b) AS r FROM tb WHERE a % 97 = 0
+ran_in_the_workers	rebuilt_on_disk
+1	0
+SELECT CONCAT_WS('|', a, t) AS r FROM tb WHERE b LIKE 'C%' AND LENGTH(b) > 500
+ran_in_the_workers	rebuilt_on_disk
+1	0
+SELECT CONCAT_WS('|', a, g) AS r FROM tb
+ran_in_the_workers	rebuilt_on_disk
+1	0
+# the manager sorts rows with a blob in them
+SET SESSION parallel_worker_threads=4;
+FLUSH STATUS;
+SELECT a, t, LEFT(b, 5), LENGTH(b) FROM tb WHERE a % 199 = 0 ORDER BY t, a;
+a	t	LEFT(b, 5)	LENGTH(b)
+2189	NULL	FFFFF	2994
+3980	t30	CCCCC	261
+3781	t31	LLLLL	1898
+3582	t32	UUUUU	535
+3383	t33	DDDDD	2172
+3184	t34	MMMMM	809
+2985	t35	VVVVV	2446
+2786	t36	EEEEE	1083
+2587	t37	NNNNN	2720
+2388	t38	WWWWW	1357
+1990	t40	OOOOO	1631
+1791	t41	XXXXX	268
+1592	t42	GGGGG	1905
+1393	t43	PPPPP	542
+1194	t44	YYYYY	2179
+995	t45	HHHHH	816
+796	t46	QQQQQ	2453
+597	t47	ZZZZZ	1090
+398	t48	IIIII	2727
+199	t49	RRRRR	1364
+ran_in_the_workers
+1
+SELECT CONCAT_WS('|', COUNT(*), COUNT(t), SUM(LENGTH(b)), MIN(t), MAX(t)) AS r FROM tb
+ran_in_the_workers	rebuilt_on_disk
+1	0
+SELECT CONCAT_WS('|', g, MAX(b), MIN(b), MAX(t), MIN(t), COUNT(t)) AS r FROM tb GROUP BY g
+ran_in_the_workers	rebuilt_on_disk
+1	0
+SELECT CONCAT_WS('|', t, COUNT(*), SUM(a)) AS r FROM tb GROUP BY t
+ran_in_the_workers	rebuilt_on_disk
+1	0
+SELECT CONCAT_WS('|', tb.a, t2.c, tb.t) AS r FROM tb JOIN t2 ON t2.a = tb.a
+ran_in_the_workers	rebuilt_on_disk
+1	0
+SELECT CONCAT_WS('|', a, j, JSON_VALUE(j, CONCAT(CHAR(36), '.k'))) AS r FROM tj
+ran_in_the_workers	rebuilt_on_disk
+1	0
+SELECT CONCAT_WS('|', a, ST_AsText(p), HEX(p)) AS r FROM tg
+ran_in_the_workers	rebuilt_on_disk
+1	0
+# the containers rebuilt on disk
+SET SESSION tmp_memory_table_size= 65536;
+SET SESSION max_heap_table_size= 65536;
+SELECT CONCAT_WS('|', a, b, t) AS r FROM tb
+ran_in_the_workers	rebuilt_on_disk
+1	1
+SELECT CONCAT_WS('|', t, COUNT(*), SUM(a)) AS r FROM tb GROUP BY t
+ran_in_the_workers	rebuilt_on_disk
+1	0
+SELECT CONCAT_WS('|', a, b) AS r FROM tbig
+ran_in_the_workers	rebuilt_on_disk
+1	1
+SET SESSION tmp_memory_table_size= default;
+SET SESSION max_heap_table_size= default;
+SET SESSION parallel_worker_threads= default;
+DROP TABLE tb, t2, tbig, tj, tg;

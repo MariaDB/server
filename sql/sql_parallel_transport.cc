@@ -658,6 +658,15 @@ bool pwt_row_layout::make_container_from(THD *thd, List<Item> &defn,
 
 void pwt_row_layout::free_container(THD *thd, pwt_row_container *c)
 {
+  /*
+    The param lives on a mem_root, so nothing runs its destructor: the
+    Copy_field pairs create_tmp_table() made for it have to be destroyed by
+    hand. A pair copying a blob keeps the value in a String of its own
+    (do_save_blob()), whose buffer is on the heap and would otherwise outlive
+    the query.
+  */
+  if (c->param)
+    c->param->cleanup();
   if (c->table)
   {
     free_tmp_table(thd, c->table);

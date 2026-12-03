@@ -285,9 +285,6 @@ double parallel_ship_cost(JOIN *join, double joined_rows,
     through tab_can_be_parallel_scanned():
 
       - a real base table (not an internal/temporary table);
-      - no blob-backed columns (BLOB/TEXT/GEOMETRY/JSON) -- their payload lives
-        off the record buffer and is not reproduced by the by-value row
-        transport;
       - not fulltext-searched -- a MATCH ... AGAINST relevance is derived from
         handler state, not a stored column;
       - not partitioned;
@@ -301,12 +298,24 @@ double parallel_ship_cost(JOIN *join, double joined_rows,
 
     Caller-specific conditions (parallel_worker_threads, the access method being
     a full scan, the join position) are checked by each caller, not here.
+
+    Blob-backed columns (BLOB, TEXT, JSON, GEOMETRY) are not refused. A blob's
+    data lives outside the record, behind a pointer into the reader's own
+    buffer, so a record image cannot carry it from a worker to the manager --
+    but no record image is shipped. A worker writes its rows into its
+    container with ha_write_tmp_row(), which stores the data the pointer
+    names, and the manager reads them back with ha_rnd_next(), whose pointer
+    names the container's own copy. Which engine that is does not matter:
+    HEAP holds blobs in continuation records (MDEV-38975), and a container
+    that fills is rebuilt in Aria by create_internal_tmp_table_from_heap(),
+    which copies the data too. Neither keeps the buffer it reads a blob into
+    per thread, so a container read on a thread other than the one that
+    wrote it is no different for a blob than for any other column.
 */
 
 bool table_can_be_parallel_scanned(TABLE *table)
 {
   return table->s->tmp_table == NO_TMP_TABLE &&
-         table->s->blob_fields == 0 &&
          !table->fulltext_searched &&
 #ifdef WITH_PARTITION_STORAGE_ENGINE
          !table->part_info &&

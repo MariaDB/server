@@ -1,0 +1,72 @@
+# MDEV-40012 Parallel Query: a driving table with BLOB, TEXT, JSON and GEOMETRY columns
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source include/not_embedded.inc
+--disable_view_protocol
+SET SESSION optimizer_parallel_setup_cost= 0;
+SET SESSION optimizer_parallel_row_cost= 0;
+
+CREATE TABLE tb (a INT PRIMARY KEY, g INT, b BLOB, t TEXT, unread LONGBLOB) ENGINE=InnoDB;
+INSERT INTO tb SELECT seq, seq % 17,
+  REPEAT(CHAR(65 + seq % 26), 1 + (seq * 37) % 3000),
+  IF(seq % 11 = 0, NULL, CONCAT('t', seq % 50)),
+  REPEAT('u', 5000) FROM seq_1_to_4000;
+CREATE TABLE t2 (a INT PRIMARY KEY, c TEXT) ENGINE=InnoDB;
+INSERT INTO t2 SELECT seq, REPEAT('c', seq % 700) FROM seq_1_to_4000;
+CREATE TABLE tbig (a INT PRIMARY KEY, b LONGBLOB) ENGINE=InnoDB;
+INSERT INTO tbig SELECT seq, REPEAT(CHAR(48 + seq % 10), 100000 + seq * 1000) FROM seq_1_to_60;
+CREATE TABLE tj (a INT PRIMARY KEY, j JSON) ENGINE=InnoDB;
+INSERT INTO tj SELECT seq, JSON_OBJECT('k', seq, 'v', REPEAT('j', seq % 300)) FROM seq_1_to_2000;
+CREATE TABLE tg (a INT PRIMARY KEY, p GEOMETRY NOT NULL) ENGINE=InnoDB;
+INSERT INTO tg SELECT seq, POINT(seq, seq * 2) FROM seq_1_to_2000;
+--disable_result_log
+ANALYZE TABLE tb, t2, tbig, tj, tg PERSISTENT FOR ALL;
+--enable_result_log
+
+--echo # the containers kept in memory
+SET SESSION tmp_memory_table_size= 64*1024*1024;
+SET SESSION max_heap_table_size= 64*1024*1024;
+--let $query= SELECT CONCAT_WS('|', a, b, t) AS r FROM tb
+--source include/parallel_query_same.inc
+--let $query= SELECT CONCAT_WS('|', a, b) AS r FROM tb WHERE a % 97 = 0
+--source include/parallel_query_same.inc
+--let $query= SELECT CONCAT_WS('|', a, t) AS r FROM tb WHERE b LIKE 'C%' AND LENGTH(b) > 500
+--source include/parallel_query_same.inc
+--let $query= SELECT CONCAT_WS('|', a, g) AS r FROM tb
+--source include/parallel_query_same.inc
+--echo # the manager sorts rows with a blob in them
+SET SESSION parallel_worker_threads=4;
+FLUSH STATUS;
+SELECT a, t, LEFT(b, 5), LENGTH(b) FROM tb WHERE a % 199 = 0 ORDER BY t, a;
+--let $pq_ran= query_get_value(SHOW SESSION STATUS LIKE 'Parallel_queries_executed', Value, 1)
+--disable_query_log
+--eval SELECT $pq_ran > 0 AS ran_in_the_workers
+--enable_query_log
+--let $query= SELECT CONCAT_WS('|', COUNT(*), COUNT(t), SUM(LENGTH(b)), MIN(t), MAX(t)) AS r FROM tb
+--source include/parallel_query_same.inc
+--let $query= SELECT CONCAT_WS('|', g, MAX(b), MIN(b), MAX(t), MIN(t), COUNT(t)) AS r FROM tb GROUP BY g
+--source include/parallel_query_same.inc
+--let $query= SELECT CONCAT_WS('|', t, COUNT(*), SUM(a)) AS r FROM tb GROUP BY t
+--source include/parallel_query_same.inc
+--let $query= SELECT CONCAT_WS('|', tb.a, t2.c, tb.t) AS r FROM tb JOIN t2 ON t2.a = tb.a
+--source include/parallel_query_same.inc
+--let $query= SELECT CONCAT_WS('|', a, j, JSON_VALUE(j, CONCAT(CHAR(36), '.k'))) AS r FROM tj
+--source include/parallel_query_same.inc
+--let $query= SELECT CONCAT_WS('|', a, ST_AsText(p), HEX(p)) AS r FROM tg
+--source include/parallel_query_same.inc
+
+--echo # the containers rebuilt on disk
+SET SESSION tmp_memory_table_size= 65536;
+SET SESSION max_heap_table_size= 65536;
+--let $query= SELECT CONCAT_WS('|', a, b, t) AS r FROM tb
+--source include/parallel_query_same.inc
+--let $query= SELECT CONCAT_WS('|', t, COUNT(*), SUM(a)) AS r FROM tb GROUP BY t
+--source include/parallel_query_same.inc
+--let $query= SELECT CONCAT_WS('|', a, b) AS r FROM tbig
+--source include/parallel_query_same.inc
+
+SET SESSION tmp_memory_table_size= default;
+SET SESSION max_heap_table_size= default;
+SET SESSION parallel_worker_threads= default;
+--enable_view_protocol
+DROP TABLE tb, t2, tbig, tj, tg;

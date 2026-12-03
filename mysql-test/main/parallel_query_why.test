@@ -35,13 +35,13 @@ SET SESSION parallel_worker_threads=4;
 --disable_query_log
 
 --echo # a driving table that cannot be scanned in parallel at all
-CREATE TABLE tb (a INT PRIMARY KEY, b BLOB) ENGINE=InnoDB;
+CREATE TEMPORARY TABLE tb (a INT PRIMARY KEY, b BLOB) ENGINE=InnoDB;
 INSERT INTO tb SELECT seq, REPEAT('x',10) FROM seq_1_to_50;
 --disable_result_log
 SELECT a, b FROM tb WHERE a > 3;
 --enable_result_log
 --source include/parallel_query_why.inc
-DROP TABLE tb;
+DROP TEMPORARY TABLE tb;
 
 --echo # a GROUP BY column too wide to be a key part, in a table that starts on disk
 SET SESSION tmp_memory_table_size=0;

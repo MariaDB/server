@@ -203,9 +203,9 @@ bool jointab_can_be_parallel_scanned(JOIN_TAB *tab, bool trace)
   */
   if (!table_can_be_parallel_scanned(tab->table))
     return pwt_decline_tab(tab->join, trace, tab,
-             "cannot be scanned in parallel: a blob-backed column, a fulltext "
-             "search, a partitioned table, a temporary table, or an engine "
-             "that does not do this");
+             "cannot be scanned in parallel: a fulltext search, a "
+             "partitioned table, a temporary table, or an engine that does "
+             "not do this");
   return true;
 }
 
@@ -1245,8 +1245,8 @@ bool can_run_query_in_workers(JOIN *join, JOIN_TAB *scan_tab, bool trace)
 
   @description
     Asked of the driving table only, and asked about the *access method*: the
-    table-level question -- a real base table, no blob-backed columns, not
-    fulltext-searched, not partitioned, an engine that does this at all -- is
+    table-level question -- a real base table, not fulltext-searched, not
+    partitioned, an engine that does this at all -- is
     table_can_be_parallel_scanned()'s, and the caller asks it first. Keeping
     the two apart matters because the optimizer's cost hook
     (scale_cost_for_parallel_scan) asks only the table-level one, and a copy
