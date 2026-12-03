@@ -279,19 +279,6 @@ public:
   bool find_not_null_fields(table_map allowed) override;
  // bool is_expensive_processor(void *arg);
  // virtual bool is_expensive() { return 0; }
-  inline void raise_numeric_overflow(const char *type_name)
-  {
-    char buf[256];
-    String str(buf, sizeof(buf), system_charset_info);
-    str.length(0);
-    print(&str, QT_NO_DATA_EXPANSION);
-    my_error(ER_DATA_OUT_OF_RANGE, MYF(0), type_name, str.c_ptr_safe());
-  }
-  inline double raise_float_overflow()
-  {
-    raise_numeric_overflow("DOUBLE");
-    return 0.0;
-  }
   inline longlong raise_integer_overflow()
   {
     raise_numeric_overflow(unsigned_flag ? "BIGINT UNSIGNED": "BIGINT");
@@ -301,14 +288,6 @@ public:
   {
     raise_numeric_overflow("DECIMAL");
     return E_DEC_OVERFLOW;
-  }
-  /**
-     Throw an error if the input double number is not finite, i.e. is either
-     +/-INF or NAN.
-  */
-  inline double check_float_overflow(double value)
-  {
-    return std::isfinite(value) ? value : raise_float_overflow();
   }
   /**
     Throw an error if the input BIGINT value represented by the
