@@ -6811,6 +6811,9 @@ Table_type ha_table_exists(THD *thd, const LEX_CSTRING *db,
                            LEX_CUSTRING *table_id, handlerton **hton)
 {
   handlerton *dummy;
+  char engine_buf[NAME_CHAR_LEN + 1];
+  LEX_CSTRING engine= { engine_buf, 0 };
+  Table_type frm_type;
   DBUG_ENTER("ha_table_exists");
 
   if (hton)
@@ -6852,18 +6855,20 @@ Table_type ha_table_exists(THD *thd, const LEX_CSTRING *db,
     {path, path_len, db->str, table_name->str, 0, true};
 
   /*
-    TODO: let file_ext_exists() return a file descriptor and send it to
-    dd_frm_type(). This is also safer as it protects against the file being
-    removed between file_ext_exists() and dd_frm_type()
+    Get the type of the table from the .frm file. If the .frm file can't
+    be opened, ENOENT means that it doesn't exist. For other errors, use
+    access() to find out if the .frm file exists but can't be used (for
+    example because of a permission issue), or if it can't be found (for
+    example if the database directory can't be searched).
+    Discovery will be used if there is no .frm file.
   */
-  if (file_ext_exists(path, path_len, reg_ext))
+  strmake(path + path_len, reg_ext, FN_REFLEN - path_len);
+  frm_type= dd_frm_type(thd, path, &engine, table_id);
+  if (frm_type != TABLE_TYPE_UNKNOWN ||
+      (my_errno != ENOENT && !access(path, F_OK)))
   {
     /* frm file exists. We know that there should be a table behind it */
-    char engine_buf[NAME_CHAR_LEN + 1];
-    LEX_CSTRING engine= { engine_buf, 0 };
-    Table_type type= dd_frm_type(thd, path, &engine, table_id);
-
-    switch (type) {
+    switch (frm_type) {
     case TABLE_TYPE_UNKNOWN:
     case TABLE_TYPE_FRM_ONLY:
       DBUG_PRINT("exit", (".frm exists but cannot be opened"));
@@ -6895,7 +6900,7 @@ Table_type ha_table_exists(THD *thd, const LEX_CSTRING *db,
       }
     }
     DBUG_PRINT("exit", ("Exists"));
-    DBUG_RETURN(type);
+    DBUG_RETURN(frm_type);
   }
 
   args.frm_exists= false;
