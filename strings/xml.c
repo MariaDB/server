@@ -450,8 +450,34 @@ static int my_xml_leave(MY_XML_PARSER *p, const char *str, size_t slen)
 }
 
 
+/*
+  Returns the length of the Byte Order Marker
+  that can be placed in the beginning of the XML document.
+*/
+static size_t read_bom(const char *str, size_t len)
+{
+  /*
+    The XML parser doesn't handle the UTF16/UTF32, so
+    we only check for the UTF8 BOF for now.
+  */
+
+  if (len >= 3 &&
+      (uchar) str[0] == 0xEF &&
+      (uchar) str[1] == 0xBB &&
+      (uchar) str[2] == 0xBF)
+    return 3;
+
+  return 0;
+}
+
+
 int my_xml_parse(MY_XML_PARSER *p,const char *str, size_t len)
 {
+  size_t bom_len;
+
+  bom_len= read_bom(str, len);
+  str+= bom_len;
+  len-= bom_len;
 
   my_xml_attr_rewind(p);
 

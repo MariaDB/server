@@ -2965,6 +2965,15 @@ Warning	1292	Truncated incorrect xmltype value: 'x<r><a>1</a></r>'
 Warning	1292	Truncated incorrect xmltype value: '<r><a>1</a></r>x'
 Warning	1292	Truncated incorrect xmltype value: '<r><a>1</a>'
 drop table t1;
+SET @s= '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="r" type="xs:string"/>
+         </xs:schema>';
+SELECT XMLISVALID(CONCAT(_binary 0xEFBBBF, '<r/>'), @s) Exp1;
+Exp1
+1
+SELECT XMLISVALID('<r/>', CONCAT(_binary 0xEFBBBF, @s)) Exp1;
+Exp1
+1
 
 MDEV-42390 XMLISVALID: stack overflow in XMLSchema_all::check_type / XMLSchema_sequence::validate_tag_name with deeply nested xs:sequence.
 

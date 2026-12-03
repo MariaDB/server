@@ -2943,6 +2943,13 @@ insert into t1 values
 select name, doc, XMLISVALID(doc, @s), CAST(doc AS XMLTYPE)  from t1;
 drop table t1;
 
+SET @s= '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="r" type="xs:string"/>
+         </xs:schema>';
+SELECT XMLISVALID(CONCAT(_binary 0xEFBBBF, '<r/>'), @s) Exp1;
+SELECT XMLISVALID('<r/>', CONCAT(_binary 0xEFBBBF, @s)) Exp1;
+
+
 --echo
 --echo MDEV-42390 XMLISVALID: stack overflow in XMLSchema_all::check_type / XMLSchema_sequence::validate_tag_name with deeply nested xs:sequence.
 --echo
@@ -3356,5 +3363,6 @@ SELECT XMLISVALID('<r><a/><a/></r>', '
             </xs:complexType>
         </xs:element>
     </xs:schema>');
+
 
 
