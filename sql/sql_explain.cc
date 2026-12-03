@@ -1105,18 +1105,20 @@ int Explain_select::print_explain(Explain_query *query,
       }
     }
 
+    bool using_hs= having_shortcut;
     for (uint i=0; i< n_join_tabs; i++)
     {
       join_tabs[i]->print_explain(output, explain_flags, is_analyze, select_id,
-                                  select_type, using_tmp, using_fs);
+                                  select_type, using_tmp, using_fs, using_hs);
       if (i == 0)
       {
         /* 
-          "Using temporary; Using filesort" should only be shown near the 1st
-          table
+          "Using temporary; Using filesort" and "Using having_shortcut"
+          should only be shown near the 1st table
         */
         using_tmp= false;
         using_fs= false;
+        using_hs= false;
       }
     }
     for (uint i=0; i< n_join_tabs; i++)
@@ -1141,7 +1143,8 @@ int Explain_basic_join::print_explain(Explain_query *query,
                                     select_id,
                                     "MATERIALIZED" /*select_type*/, 
                                     FALSE /*using temporary*/, 
-                                    FALSE /*using filesort*/))
+                                    FALSE /*using filesort*/,
+                                    FALSE /*using having_shortcut*/))
       return 1;
   }
   return 0;
@@ -1236,6 +1239,8 @@ void Explain_select::print_explain_json(Explain_query *query,
         writer->add_str("0");
       }
     }
+    if (having_shortcut)
+      writer->add_member("having_shortcut").add_bool(true);
 
     int started_objects= 0;
     
@@ -1550,7 +1555,8 @@ int Explain_table_access::print_explain(select_result_sink *output,
                                         bool is_analyze,
                                         uint select_id, const char *select_type,
                                         bool using_temporary,
-                                        bool using_filesort)
+                                        bool using_filesort,
+                                        bool using_having_shortcut)
 {
   THD *thd= output->thd; // note: for SHOW EXPLAIN, this is target thd.
   MEM_ROOT *mem_root= thd->mem_root;
@@ -1747,6 +1753,15 @@ int Explain_table_access::print_explain(select_result_sink *output,
     else
       extra_buf.append(STRING_WITH_LEN("; "));
     extra_buf.append(STRING_WITH_LEN("Using filesort"));
+  }
+
+  if (using_having_shortcut)
+  {
+    if (first)
+      first= false;
+    else
+      extra_buf.append(STRING_WITH_LEN("; "));
+    extra_buf.append(STRING_WITH_LEN("Using having_shortcut"));
   }
 
   if (rowid_filter)
