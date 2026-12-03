@@ -587,6 +587,7 @@ public:
   //Will be reset when gtid is written into binlog
   uchar  gtid_flags3;
   decltype (rpl_gtid::seq_no) sa_seq_no;
+
 private:
 
   binlog_cache_mngr& operator=(const binlog_cache_mngr& info);
@@ -6368,9 +6369,67 @@ bool THD::binlog_write_annotated_row(bool use_trans_cache)
 
 
 /**
+  Find the position of an id in an ascending array of distinct ids.
+
+  @param a    the ids, sorted ascending
+  @param n    the number of the ids
+  @param key  the id to look for
+
+  @return the index of the first id that is >= key, or n if there is none.
+          The key is in the array if the index is below n and a[index] is
+          the key. Otherwise the index is where the key is to be inserted.
+*/
+
+static size_t lower_index(const ulonglong *a, size_t n, ulonglong key)
+{
+  size_t lo= 0, hi= n;                          /* a[0..lo) < key <= a[hi..n) */
+  while (lo < hi)
+  {
+    const size_t mid= lo + (hi - lo) / 2;
+    if (a[mid] < key)
+      lo= mid + 1;
+    else
+      hi= mid;
+  }
+  return lo;
+}
+
+
+/**
+  Insert an id into an ascending array of distinct ids.
+
+  @param ids  the array
+  @param pos  the position that lower_index() gave for the id
+  @param id   the id to insert
+
+  @retval false ok
+  @retval true  OOM, @c my_error() has been called.
+*/
+
+static bool insert_id_at(Dynamic_array<ulonglong> *ids, size_t pos,
+                         ulonglong id)
+{
+  const size_t n= ids->elements();
+  DBUG_ASSERT(pos <= n);
+  if (ids->append_val(id))
+    return true;
+  ulonglong *const a= ids->front();             /* append may move the buffer */
+  memmove(a + pos + 1, a + pos, (n - pos) * sizeof(*a));
+  a[pos]= id;
+  return false;
+}
+
+
+/**
    Write table map events for all tables that are using row logging.
    This includes all tables used by this statement, including tables
    used in triggers.
+
+   A table is mapped once per call of the function, and the call is one
+   for the top-level "root" statement when all tables for the entire
+   top-level statement get known.
+   The ids of the tables mapped by the call are kept sorted in an array local
+   to the call, so that a table is looked up by a binary search.
 
    Also write annotate events and start transactions.
    This is using the "tables_with_row_logging" list prepared by
@@ -6381,6 +6440,8 @@ bool THD::binlog_write_table_maps()
 {
   bool binlog_using_only_trans_tables= 1;
   MYSQL_LOCK *locks[2], **locks_end= locks;
+  /* Ids of the tables mapped below, sorted. The first 16 are on the mem_root. */
+  Dynamic_array<ulonglong> mapped_ids(mem_root, 16);
   DBUG_ENTER("THD::binlog_write_table_maps");
 
   DBUG_ASSERT(!binlog_table_maps);
@@ -6417,6 +6478,13 @@ bool THD::binlog_write_table_maps()
         /*
           We have to also write table maps for tables that have not yet been
           used, like for tables in after triggers.
+
+          A table map event is thus written for every table of the statement
+          that is locked for write and row logged. Which tables get
+          rows is not known here. The unused ones, e.g. an FK child
+          that a cascade does not touch, or a table of a routine whose scope
+          a SAVEPOINT ended, stay as redundant table map events. They are not
+          the duplicates removed below though, see MDEV-37990.
         */
         if (table->query_id != query_id && file->prepare_for_row_logging())
         {
@@ -6449,8 +6517,20 @@ bool THD::binlog_write_table_maps()
       TABLE *table= *table_ptr;
       if (table->current_lock != F_WRLCK || ! table->file->row_logging)
         continue;
-      if (binlog_write_table_map(table))
-        DBUG_RETURN(1);
+
+      /*
+        Skip an instance of a table mapped already. mapped_ids is sorted, the
+        search is binary and a new id is inserted at its place.
+      */
+      const ulonglong id= table->s->table_map_id;
+      const size_t n= mapped_ids.elements();
+      const size_t pos= lower_index(mapped_ids.front(), n, id);
+      if (pos == n || mapped_ids.at(pos) != id)
+      {
+        if (binlog_write_table_map(table) || insert_id_at(&mapped_ids, pos, id))
+          DBUG_RETURN(1);
+      }
+      /* Not skipped for an instance of a table mapped above */
       if (table->restore_row_logging)
       {
         /*
