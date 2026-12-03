@@ -1,4 +1,5 @@
 --source include/have_sequence.inc
+--source include/have_innodb.inc
 
 --let $show_found_rows= 0
 
@@ -192,7 +193,7 @@ ANALYZE TABLE t1, t2, t4 PERSISTENT FOR ALL;
 --source having_early_stop.inc
 
 --echo # Other aggregates are not used
---let $query= SELECT MAX(b) AS max_b FROM t1 WHERE a > 0 HAVING MAX(b) < 10
+--let $query= SELECT SUM(b) AS sum_b FROM t1 WHERE a > 0 HAVING SUM(b) < 10
 --let $expect_stop= 0
 --source having_early_stop.inc
 
@@ -465,6 +466,247 @@ SELECT COUNT(*) AS cnt FROM t1 WHERE f_err(a) HAVING COUNT(*) < 10;
 SELECT COUNT(*) AS cnt FROM t1 WHERE f_err(a) HAVING COUNT(*) < 2000;
 DROP FUNCTION f_err;
 
-DROP TABLE t1, t2, t4;
+--echo #
+--echo # Section 11: MIN/MAX
+--echo #
+
+--echo # MAX(..) < c, MAX(..) <= c: MAX never decreases
+--let $query= SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < 10
+--let $expect_stop= 1
+--source having_early_stop.inc
+--let $query= SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) <= 10
+--let $expect_stop= 1
+--source having_early_stop.inc
+--let $query= SELECT MAX(d) AS mx FROM t1 HAVING 10.5 > MAX(d)
+--let $expect_stop= 1
+--source having_early_stop.inc
+
+--echo # MIN(..) > c, MIN(..) >= c: MIN never increases
+--let $query= SELECT MIN(a) AS mn FROM t1 HAVING MIN(a) > 5
+--let $expect_stop= 1
+--source having_early_stop.inc
+--let $query= SELECT MIN(a) AS mn FROM t1 HAVING MIN(a) >= 5
+--let $expect_stop= 1
+--source having_early_stop.inc
+
+--echo # The condition is true at the end, so the scan runs to the end
+--let $query= SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < 2000
+--let $expect_stop= 0
+--source having_early_stop.inc
+--let $query= SELECT MIN(a) AS mn FROM t1 HAVING MIN(a) >= 1
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # Wrong direction, can't be shortcut
+--let $query= SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) > 10
+--let $expect_stop= 0
+--source having_early_stop.inc
+--let $query= SELECT MIN(a) AS mn FROM t1 HAVING MIN(a) < 10
+--let $expect_stop= 0
+--source having_early_stop.inc
+--let $query= SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) = 10
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # c is NULL in 1..900: the condition turns FALSE only at row 950, so
+--echo # the scan is long
+--let $query= SELECT MAX(c) AS mx FROM t1 HAVING MAX(c) < 950
+--let $expect_stop= 0
+--source having_early_stop.inc
+--echo # Only NULL values, so the result is NULL and the scan doesn't stop
+--let $query= SELECT MAX(c) AS mx FROM t1 WHERE a <= 900 HAVING MAX(c) < 950
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # String argument is compared as a string, can't be shortcut
+CREATE TABLE t5 (s VARCHAR(10)) ENGINE=MyISAM;
+INSERT INTO t5 SELECT seq FROM seq_1_to_1000;
+--let $query= SELECT MAX(s) AS mx FROM t5 HAVING MAX(s) < 5
+--let $expect_stop= 0
+--source having_early_stop.inc
+--let $query= SELECT MIN(s) AS mn FROM t5 HAVING MIN(s) > 5
+--let $expect_stop= 0
+--source having_early_stop.inc
+DROP TABLE t5;
+
+--echo # DISTINCT does not change MIN/MAX
+--let $query= SELECT MAX(DISTINCT a) AS mx FROM t1 HAVING MAX(DISTINCT a) < 10
+--let $expect_stop= 1
+--source having_early_stop.inc
+
+--echo # Mixed with COUNT
+--let $query= SELECT MAX(a) AS mx, COUNT(*) AS cnt FROM t1 HAVING MAX(a) < 10 AND COUNT(*) < 500
+--let $expect_stop= 1
+--source having_early_stop.inc
+
+--echo # MIN/MAX returning NULL: all-NULL column, NULL-only prefix, no rows
+CREATE TABLE t6 (n INT, v INT) ENGINE=MyISAM;
+INSERT INTO t6 SELECT NULL, IF(seq <= 100, NULL, seq) FROM seq_1_to_1000;
+
+--echo # All values are NULL, the condition is NULL for every row
+--let $query= SELECT MAX(n) AS mx FROM t6 HAVING MAX(n) < 5
+--let $expect_stop= 0
+--source having_early_stop.inc
+--let $query= SELECT MIN(n) AS mn FROM t6 HAVING MIN(n) > 5
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # The NULL result itself is returned when HAVING asks for it
+--let $query= SELECT MAX(n) AS mx FROM t6 HAVING MAX(n) IS NULL
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # First 100 rows are NULL: no stop while the result is NULL, then stop
+--let $query= SELECT MIN(v) AS mn FROM t6 HAVING MIN(v) > 200
+--let $expect_stop= 1
+--source having_early_stop.inc
+--let $query= SELECT MAX(v) AS mx FROM t6 HAVING MAX(v) < 150
+--let $expect_stop= 1
+--source having_early_stop.inc
+
+--echo # NULL prefix, the condition stays true, so the scan runs to the end
+--let $query= SELECT MIN(v) AS mn FROM t6 HAVING MIN(v) > 50
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # WHERE leaves only NULL values or no rows at all
+--let $query= SELECT MAX(v) AS mx FROM t6 WHERE v IS NULL HAVING MAX(v) < 5
+--let $expect_stop= 0
+--source having_early_stop.inc
+--let $query= SELECT MIN(v) AS mn FROM t6 WHERE n > 5 HAVING MIN(v) > 5
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # A NULL conjunct does not hide a FALSE one
+--let $query= SELECT MAX(n) AS mx, COUNT(v) AS cnt FROM t6 HAVING MAX(n) < 5 AND COUNT(v) <= 50
+--let $expect_stop= 1
+--source having_early_stop.inc
+--let $query= SELECT MAX(n) AS mx, MIN(v) AS mn FROM t6 HAVING MAX(n) < 5 AND MIN(v) > 200
+--let $expect_stop= 1
+--source having_early_stop.inc
+
+DROP TABLE t6;
+
+--echo #
+--echo # Section 12: more MIN/MAX cases
+--echo #
+
+--echo # Temporal arguments are not used
+CREATE TABLE t7 (dt DATETIME, dd DATE, tm TIME, dbl DOUBLE, u BIGINT UNSIGNED) ENGINE=MyISAM;
+INSERT INTO t7 SELECT '2000-01-01' + INTERVAL seq DAY, '2000-01-01' + INTERVAL seq DAY, SEC_TO_TIME(seq), seq, seq FROM seq_1_to_1000;
+--let $query= SELECT MAX(dt) AS mx FROM t7 HAVING MAX(dt) < '2000-01-10'
+--let $expect_stop= 0
+--source having_early_stop.inc
+--let $query= SELECT MAX(tm) AS mx FROM t7 HAVING MAX(tm) < '00:01:00'
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # DOUBLE and BIGINT UNSIGNED arguments
+--let $query= SELECT MAX(dbl) AS mx FROM t7 HAVING MAX(dbl) < 10
+--let $expect_stop= 1
+--source having_early_stop.inc
+--let $query= SELECT MIN(dbl) AS mn FROM t7 HAVING MIN(dbl) > 5.5
+--let $expect_stop= 1
+--source having_early_stop.inc
+--let $query= SELECT MAX(u) AS mx FROM t7 HAVING MAX(u) < 10
+--let $expect_stop= 1
+--source having_early_stop.inc
+--let $query= SELECT MAX(u) AS mx FROM t7 HAVING MAX(u) < -1
+--let $expect_stop= 1
+--source having_early_stop.inc
+--let $query= SELECT MIN(u) AS mn FROM t7 HAVING MIN(u) > -1
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # Constant of another type
+--let $query= SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < '10'
+--let $expect_stop= 0
+--source having_early_stop.inc
+--let $query= SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < -1
+--let $expect_stop= 1
+--source having_early_stop.inc
+
+--echo # Expression arguments
+--let $query= SELECT MAX(a+1) AS mx FROM t1 HAVING MAX(a+1) < 10
+--let $expect_stop= 1
+--source having_early_stop.inc
+
+--echo # Negated condition
+--let $query= SELECT MAX(a) AS mx FROM t1 HAVING NOT (MAX(a) >= 10)
+--let $expect_stop= 1
+--source having_early_stop.inc
+
+--echo # ANY_VALUE is not used
+--let $query= SELECT ANY_VALUE(a) AS av FROM t1 HAVING ANY_VALUE(a) > 5
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # Non-deterministic constant
+SET @v= 10;
+--let $query= SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < @v
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # OR with a non-shortcut branch
+--let $query= SELECT MAX(a) AS mx, COUNT(*) AS cnt FROM t1 HAVING MAX(a) < 10 OR COUNT(*) > 5
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # WHERE filters rows
+--let $query= SELECT MAX(a) AS mx FROM t1 WHERE a % 2 = 0 HAVING MAX(a) < 10
+--let $expect_stop= 1
+--source having_early_stop.inc
+
+--echo # GROUP BY: a stop on one group must not hide the others
+CREATE TABLE t8 (g INT, v INT) ENGINE=MyISAM;
+INSERT INTO t8 SELECT IF(seq <= 600, 3, 5), IF(seq <= 600, seq, NULL) FROM seq_1_to_1000;
+--let $query= SELECT g AS grp, MAX(v) AS mx FROM t8 GROUP BY g HAVING MAX(v) < 10
+--let $expect_stop= 0
+--source having_early_stop.inc
+--let $query= SELECT g AS grp, MIN(v) AS mn FROM t8 GROUP BY g HAVING MIN(v) > 100
+--let $expect_stop= 0
+--source having_early_stop.inc
+--let $query= SELECT g AS grp, MAX(v) AS mx FROM t8 GROUP BY g HAVING g = 5 AND MAX(v) < 10
+--let $expect_stop= 0
+--source having_early_stop.inc
+DROP TABLE t8;
+
+--echo # Join: t1 is fully read into the join buffer before the stop applies
+--let $query= SELECT MAX(t1.a) AS mx FROM t1, t2 WHERE t1.a = t2.a HAVING MAX(t1.a) < 10
+--let $expect_stop= 0
+--source having_early_stop.inc
+
+--echo # Subqueries
+--let $query= SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < (SELECT 10)
+--let $expect_stop= 1
+--source having_early_stop.inc
+SELECT a, (SELECT MAX(t2.a) FROM t2 WHERE t2.a <= t1.a HAVING MAX(t2.a) < 3) AS m
+FROM t1 WHERE a <= 5;
+
+--echo # Prepared statement, constant changes between executions
+PREPARE stmt FROM 'SELECT MAX(a) AS mx FROM t1 HAVING MAX(a) < ?';
+SET @lim= 10;
+--let $query= EXECUTE stmt USING @lim
+--let $expect_stop= 1
+--source having_early_stop.inc
+SET @lim= 2000;
+--let $query= EXECUTE stmt USING @lim
+--let $expect_stop= 0
+--source having_early_stop.inc
+SET @lim= 5;
+--let $query= EXECUTE stmt USING @lim
+--let $expect_stop= 1
+--source having_early_stop.inc
+DEALLOCATE PREPARE stmt;
+
+--echo # Another storage engine
+CREATE TABLE t9 (a INT) ENGINE=InnoDB;
+INSERT INTO t9 SELECT seq FROM seq_1_to_1000;
+--let $query= SELECT MAX(a) AS mx FROM t9 HAVING MAX(a) < 10
+--let $expect_stop= 1
+--source having_early_stop.inc
+DROP TABLE t9;
+
+DROP TABLE t1, t2, t4, t7;
 
 --echo # End of 13.3 tests

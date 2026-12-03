@@ -3348,6 +3348,7 @@ EXPLAIN
                       "select_id": 2,
                       "cost": "COST_REPLACED",
                       "having_condition": "x > 0",
+                      "having_shortcut": true,
                       "nested_loop": [
                         {
                           "table": {
