@@ -123,14 +123,12 @@
 #   chmod 700 /home/veeam/mariadb-*.sh
 #
 # Create a DB user:
-#   CREATE USER 'veeam'@'localhost' IDENTIFIED BY 'secure-password';
+#   CREATE USER 'veeam'@'localhost' IDENTIFIED VIA unix_socket;
 #   GRANT RELOAD, PROCESS ON *.* TO 'veeam'@'localhost';
-#   FLUSH PRIVILEGES;
 #
 # Create ~/.my.cnf in the veeam user home directory:
 #   [client]
 #   user=veeam
-#   password=secure-password
 #
 # Test the script and check logs with:
 #   journalctl -t mariadb-stage-backup
@@ -142,10 +140,10 @@
 #   user=veeam
 #   password=secure-password
 #
-# Then you can specify the group suffix via the MYSQL_GROUP_SUFFIX environment
+# Then you can specify the group suffix via the MARIADB_GROUP_SUFFIX environment
 # variable when calling the script, and it will use the credentials from that
 # group. For example:
-#   env MYSQL_GROUP_SUFFIX=-veeam ./mariadb-pre-freeze.sh
+#   env MARIADB_GROUP_SUFFIX=-veeam ./mariadb-pre-freeze.sh
 #
 # Timeout Behavior and Parameters:
 # - PRE_FREEZE_FLOW_TIMEOUT_SEC (default 600s / 10 min): limits this script's
@@ -200,9 +198,10 @@
 #    - Example: journalctl -t mariadb-stage-backup -n 100 | grep -i error
 #
 # 2. "Cannot connect to MariaDB":
-#    - Verify ~/.my.cnf exists and is readable (chmod 600)
+#    - Verify ~/.my.cnf exists and is readable, and not group/other writeable
+#      (chmod 600)
 #    - Test credentials: mariadb -e "SELECT 1;"
-#    - Ensure veeam user has RELOAD + PROCESS grants
+#    - Ensure veeam user has RELOAD + PROCESS grants (SHOW CREATE USER)
 #    - Check MariaDB socket/port in my.cnf [client] section
 #
 # 3. "Another backup process is running":
