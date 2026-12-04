@@ -451,3 +451,21 @@ id	s	e
 1	2000-01-01	2000-01-05
 drop table t1;
 # End of 11.4 tests
+#
+# MDEV-42742 FOR PORTION OF leaks generated BLOB values when a BEFORE
+# INSERT trigger skips the row
+#
+CREATE TABLE t1 (id INT, s DATE, e DATE, PERIOD FOR app(s, e),
+b BLOB AS (REPEAT('x', id + 1000)) VIRTUAL);
+INSERT INTO t1 (id, s, e) VALUES (1, '2000-01-01', '2000-12-31');
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '02TRG';
+DELETE FROM t1 FOR PORTION OF app FROM '2000-03-01' TO '2000-04-01';
+Warnings:
+Error	4208	The row is skipped by a trigger implementation
+Note	4094	At line 1 in test.tr
+Error	4208	The row is skipped by a trigger implementation
+Note	4094	At line 1 in test.tr
+SELECT id, s, e, LENGTH(b) FROM t1;
+id	s	e	LENGTH(b)
+DROP TABLE t1;
+# End of 11.8 tests

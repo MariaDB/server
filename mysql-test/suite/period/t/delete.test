@@ -298,3 +298,19 @@ select * from t1;
 drop table t1;
 
 --echo # End of 11.4 tests
+
+--echo #
+--echo # MDEV-42742 FOR PORTION OF leaks generated BLOB values when a BEFORE
+--echo # INSERT trigger skips the row
+--echo #
+CREATE TABLE t1 (id INT, s DATE, e DATE, PERIOD FOR app(s, e),
+                 b BLOB AS (REPEAT('x', id + 1000)) VIRTUAL);
+INSERT INTO t1 (id, s, e) VALUES (1, '2000-01-01', '2000-12-31');
+CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW SIGNAL SQLSTATE '02TRG';
+
+DELETE FROM t1 FOR PORTION OF app FROM '2000-03-01' TO '2000-04-01';
+SELECT id, s, e, LENGTH(b) FROM t1;
+
+DROP TABLE t1;
+
+--echo # End of 11.8 tests

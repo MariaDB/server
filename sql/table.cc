@@ -9803,6 +9803,10 @@ int TABLE::period_make_insert(Item *src, Field *dst)
     blob_storage= (String *) alloca(sizeof(String) * s->virtual_fields);
     remember_blob_values(blob_storage, true);
   }
+  SCOPE_EXIT([this, blob_storage](){
+    if (blob_storage)
+      restore_blob_values(blob_storage, true);
+  });
   int res= src->save_in_field(dst, true);
 
   if (likely(!res))
@@ -9829,8 +9833,6 @@ int TABLE::period_make_insert(Item *src, Field *dst)
     res= triggers->process_triggers(thd, TRG_EVENT_INSERT,
                                     TRG_ACTION_AFTER, true, nullptr);
 
-  if (blob_storage)
-    restore_blob_values(blob_storage, true);
   restore_record(this, record[1]);
   if (res)
     file->restore_auto_increment(prev_insert_id);
