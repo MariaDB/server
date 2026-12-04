@@ -774,6 +774,167 @@ Handler_read_key	9624
 SET optimizer_switch=@save_optimizer_switch;
 SET optimizer_switch='subquery_cache=off';
 DROP TABLE t_sj_out, t_sj_in;
+# Semi-join strategy: FirstMatch from t_ls_out reads the 2000 rows of
+# a group of t_ls_in for every one of the 100 rows of t_ls_out, and runs
+# the subquery for them. LooseScan reads each group of t_ls_in once.
+CREATE TABLE t_ls_in (id INT PRIMARY KEY, k INT, pad CHAR(50), KEY(k, id));
+INSERT INTO t_ls_in SELECT seq, 1 + seq % 10, 'x' FROM seq_1_to_20000;
+CREATE TABLE t_ls_out (k INT, KEY(k));
+INSERT INTO t_ls_out SELECT 1 + seq % 10 FROM seq_1_to_100;
+ANALYZE TABLE t_ls_in, t_ls_out PERSISTENT FOR ALL;
+SET optimizer_switch='materialization=off';
+SET new_mode= @new_mode_off;
+EXPLAIN SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+(SELECT i.k FROM t_ls_in i
+WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	o	index	k	k	5	NULL	#	Using where; Using index
+1	PRIMARY	i	ref	k	k	5	test.o.k	#	Using where; Using index; FirstMatch(o)
+3	DEPENDENT SUBQUERY	t_attr	ref	obj_id	obj_id	5	test.i.id	#	
+FLUSH STATUS;
+SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+(SELECT i.k FROM t_ls_in i
+WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+COUNT(*)
+10
+SHOW STATUS LIKE 'Handler_read_key';
+Variable_name	Value
+Handler_read_key	185100
+SET new_mode= @new_mode_on;
+EXPLAIN SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+(SELECT i.k FROM t_ls_in i
+WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	i	index	k	k	9	NULL	#	Using where; Using index; LooseScan
+1	PRIMARY	o	ref	k	k	5	test.i.k	#	Using index
+3	DEPENDENT SUBQUERY	t_attr	ref	obj_id	obj_id	5	test.i.id	#	
+FLUSH STATUS;
+SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+(SELECT i.k FROM t_ls_in i
+WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+COUNT(*)
+10
+SHOW STATUS LIKE 'Handler_read_key';
+Variable_name	Value
+Handler_read_key	18501
+# The LooseScan full index scan is charged for the 20000 rows it reads
+SET optimizer_trace='enabled=on';
+SET new_mode= @new_mode_off;
+EXPLAIN SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+(SELECT i.k FROM t_ls_in i
+WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+SELECT MAX(jt.cost) INTO @ls_cost_off FROM information_schema.optimizer_trace,
+JSON_TABLE(JSON_EXTRACT(trace, '$**.semijoin_strategy_choice'), '$[*][*]'
+    COLUMNS (strategy VARCHAR(32) PATH '$.strategy',
+cost DOUBLE PATH '$.cost')) AS jt
+WHERE jt.strategy = 'LooseScan';
+SET new_mode= @new_mode_on;
+EXPLAIN SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+(SELECT i.k FROM t_ls_in i
+WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+SELECT MAX(jt.cost) INTO @ls_cost_on FROM information_schema.optimizer_trace,
+JSON_TABLE(JSON_EXTRACT(trace, '$**.semijoin_strategy_choice'), '$[*][*]'
+    COLUMNS (strategy VARCHAR(32) PATH '$.strategy',
+cost DOUBLE PATH '$.cost')) AS jt
+WHERE jt.strategy = 'LooseScan';
+SET optimizer_trace= @save_optimizer_trace;
+SELECT ROUND((@ls_cost_on - @ls_cost_off) / @exec_cost)
+AS loosescan_charged_executions;
+loosescan_charged_executions
+20000
+# LooseScan over a range of t_ls_in is charged for the rows of the range
+SET optimizer_trace='enabled=on';
+SET new_mode= @new_mode_off;
+EXPLAIN SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+(SELECT i.k FROM t_ls_in i
+WHERE i.k < 6 AND
+(SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+SELECT MAX(jt.cost) INTO @ls_cost_off FROM information_schema.optimizer_trace,
+JSON_TABLE(JSON_EXTRACT(trace, '$**.semijoin_strategy_choice'), '$[*][*]'
+    COLUMNS (strategy VARCHAR(32) PATH '$.strategy',
+cost DOUBLE PATH '$.cost')) AS jt
+WHERE jt.strategy = 'LooseScan';
+SET new_mode= @new_mode_on;
+EXPLAIN SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+(SELECT i.k FROM t_ls_in i
+WHERE i.k < 6 AND
+(SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+SELECT MAX(jt.cost) INTO @ls_cost_on FROM information_schema.optimizer_trace,
+JSON_TABLE(JSON_EXTRACT(trace, '$**.semijoin_strategy_choice'), '$[*][*]'
+    COLUMNS (strategy VARCHAR(32) PATH '$.strategy',
+cost DOUBLE PATH '$.cost')) AS jt
+WHERE jt.strategy = 'LooseScan';
+SET optimizer_trace= @save_optimizer_trace;
+SELECT ROUND((@ls_cost_on - @ls_cost_off) / @exec_cost)
+AS loosescan_charged_executions;
+loosescan_charged_executions
+9804
+CREATE TABLE t_ls_c (id INT PRIMARY KEY, c INT, k INT, d INT, KEY(c, k, id));
+INSERT INTO t_ls_c SELECT seq, seq % 4, 1 + (seq DIV 4) % 10, seq % 100
+FROM seq_1_to_20000;
+CREATE TABLE t_ls_c1 (c INT);
+INSERT INTO t_ls_c1 VALUES (2),(3);
+ANALYZE TABLE t_ls_c, t_ls_c1 PERSISTENT FOR ALL;
+# LooseScan over ref on c = 2 is charged for the rows that ref estimates
+# for c = 2. The estimate includes c = 2, so it is not scaled by the
+# selectivity of the conditions on constants (c = 2 and d < 25)
+SET optimizer_trace='enabled=on';
+SET new_mode= @new_mode_off;
+EXPLAIN SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+(SELECT i.k FROM t_ls_c i
+WHERE i.c = 2 AND i.d < 25 AND
+(SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+SELECT MAX(jt.cost) INTO @ls_cost_off FROM information_schema.optimizer_trace,
+JSON_TABLE(JSON_EXTRACT(trace, '$**.semijoin_strategy_choice'), '$[*][*]'
+    COLUMNS (strategy VARCHAR(32) PATH '$.strategy',
+cost DOUBLE PATH '$.cost')) AS jt
+WHERE jt.strategy = 'LooseScan';
+SET new_mode= @new_mode_on;
+EXPLAIN SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+(SELECT i.k FROM t_ls_c i
+WHERE i.c = 2 AND i.d < 25 AND
+(SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+SELECT MAX(jt.cost) INTO @ls_cost_on FROM information_schema.optimizer_trace,
+JSON_TABLE(JSON_EXTRACT(trace, '$**.semijoin_strategy_choice'), '$[*][*]'
+    COLUMNS (strategy VARCHAR(32) PATH '$.strategy',
+cost DOUBLE PATH '$.cost')) AS jt
+WHERE jt.strategy = 'LooseScan';
+SET optimizer_trace= @save_optimizer_trace;
+SELECT ROUND((@ls_cost_on - @ls_cost_off) / @exec_cost)
+AS loosescan_charged_executions;
+loosescan_charged_executions
+4902
+# LooseScan over ref on c = o1.c is charged for the 5000 rows read for
+# each of the 2 rows of t_ls_c1, scaled by the selectivity of d < 25
+SET optimizer_trace='enabled=on';
+SET new_mode= @new_mode_off;
+EXPLAIN SELECT COUNT(*) FROM t_ls_c1 o1, t_ls_out o WHERE (o1.c, o.k) IN
+(SELECT i.c, i.k FROM t_ls_c i
+WHERE i.d < 25 AND
+(SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+SELECT MAX(jt.cost) INTO @ls_cost_off FROM information_schema.optimizer_trace,
+JSON_TABLE(JSON_EXTRACT(trace, '$**.semijoin_strategy_choice'), '$[*][*]'
+    COLUMNS (strategy VARCHAR(32) PATH '$.strategy',
+cost DOUBLE PATH '$.cost')) AS jt
+WHERE jt.strategy = 'LooseScan';
+SET new_mode= @new_mode_on;
+EXPLAIN SELECT COUNT(*) FROM t_ls_c1 o1, t_ls_out o WHERE (o1.c, o.k) IN
+(SELECT i.c, i.k FROM t_ls_c i
+WHERE i.d < 25 AND
+(SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+SELECT MAX(jt.cost) INTO @ls_cost_on FROM information_schema.optimizer_trace,
+JSON_TABLE(JSON_EXTRACT(trace, '$**.semijoin_strategy_choice'), '$[*][*]'
+    COLUMNS (strategy VARCHAR(32) PATH '$.strategy',
+cost DOUBLE PATH '$.cost')) AS jt
+WHERE jt.strategy = 'LooseScan';
+SET optimizer_trace= @save_optimizer_trace;
+SELECT ROUND((@ls_cost_on - @ls_cost_off) / @exec_cost)
+AS loosescan_charged_executions;
+loosescan_charged_executions
+2500
+SET optimizer_switch=@save_optimizer_switch;
+SET optimizer_switch='subquery_cache=off';
+DROP TABLE t_ls_in, t_ls_out, t_ls_c, t_ls_c1;
 # ORDER BY ... LIMIT: the index read stops after 10 rows
 SET optimizer_trace='enabled=on';
 EXPLAIN SELECT b.id FROM t_big b

@@ -9035,7 +9035,8 @@ best_access_path(JOIN      *join,
 
   bitmap_clear_all(eq_join_set);
 
-  loose_scan_opt.init(join, s, remaining_tables);
+  loose_scan_opt.init(join, s, remaining_tables,
+                      with_subq_penalty ? &subq_penalty : NULL);
 
   if (table->is_splittable())
     best.spl_plan= s->choose_best_splitting(idx,
@@ -9617,7 +9618,7 @@ best_access_path(JOIN      *join,
     got_cost2:
         loose_scan_opt.check_ref_access_part2(key, start_key, records,
                                               file->cost(&tmp) + startup_cost,
-                                              found_ref);
+                                              found_ref, const_part);
       } /* not ft_key */
 
       if (records == DBL_MAX)                   // Key not usable

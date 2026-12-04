@@ -383,6 +383,61 @@ SET optimizer_switch=@save_optimizer_switch;
 SET optimizer_switch='subquery_cache=off';
 DROP TABLE t_sj_out, t_sj_in;
 
+--echo # Semi-join strategy: FirstMatch from t_ls_out reads the 2000 rows of
+--echo # a group of t_ls_in for every one of the 100 rows of t_ls_out, and runs
+--echo # the subquery for them. LooseScan reads each group of t_ls_in once.
+CREATE TABLE t_ls_in (id INT PRIMARY KEY, k INT, pad CHAR(50), KEY(k, id));
+INSERT INTO t_ls_in SELECT seq, 1 + seq % 10, 'x' FROM seq_1_to_20000;
+CREATE TABLE t_ls_out (k INT, KEY(k));
+INSERT INTO t_ls_out SELECT 1 + seq % 10 FROM seq_1_to_100;
+--disable_result_log
+ANALYZE TABLE t_ls_in, t_ls_out PERSISTENT FOR ALL;
+--enable_result_log
+SET optimizer_switch='materialization=off';
+let $query= SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+  (SELECT i.k FROM t_ls_in i
+   WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+--source subselect_cond_cost.inc
+
+--echo # The LooseScan full index scan is charged for the 20000 rows it reads
+--source subselect_cond_cost_loosescan.inc
+
+--echo # LooseScan over a range of t_ls_in is charged for the rows of the range
+let $query= SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+  (SELECT i.k FROM t_ls_in i
+   WHERE i.k < 6 AND
+         (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+--source subselect_cond_cost_loosescan.inc
+
+CREATE TABLE t_ls_c (id INT PRIMARY KEY, c INT, k INT, d INT, KEY(c, k, id));
+INSERT INTO t_ls_c SELECT seq, seq % 4, 1 + (seq DIV 4) % 10, seq % 100
+FROM seq_1_to_20000;
+CREATE TABLE t_ls_c1 (c INT);
+INSERT INTO t_ls_c1 VALUES (2),(3);
+--disable_result_log
+ANALYZE TABLE t_ls_c, t_ls_c1 PERSISTENT FOR ALL;
+--enable_result_log
+
+--echo # LooseScan over ref on c = 2 is charged for the rows that ref estimates
+--echo # for c = 2. The estimate includes c = 2, so it is not scaled by the
+--echo # selectivity of the conditions on constants (c = 2 and d < 25)
+let $query= SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+  (SELECT i.k FROM t_ls_c i
+   WHERE i.c = 2 AND i.d < 25 AND
+         (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+--source subselect_cond_cost_loosescan.inc
+
+--echo # LooseScan over ref on c = o1.c is charged for the 5000 rows read for
+--echo # each of the 2 rows of t_ls_c1, scaled by the selectivity of d < 25
+let $query= SELECT COUNT(*) FROM t_ls_c1 o1, t_ls_out o WHERE (o1.c, o.k) IN
+  (SELECT i.c, i.k FROM t_ls_c i
+   WHERE i.d < 25 AND
+         (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+--source subselect_cond_cost_loosescan.inc
+SET optimizer_switch=@save_optimizer_switch;
+SET optimizer_switch='subquery_cache=off';
+DROP TABLE t_ls_in, t_ls_out, t_ls_c, t_ls_c1;
+
 --echo # ORDER BY ... LIMIT: the index read stops after 10 rows
 let $q_limit= SELECT b.id FROM t_big b
   WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = b.id LIMIT 1) = 'Y'
