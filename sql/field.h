@@ -4756,6 +4756,8 @@ public:
                                            bool with_stored);
   friend void TABLE::restore_blob_values(String *blob_storage,
                                           bool with_stored);
+  friend void TABLE::remember_all_blob_values(String *blob_storage);
+  friend void TABLE::restore_all_blob_values(String *blob_storage);
 };
 
 
