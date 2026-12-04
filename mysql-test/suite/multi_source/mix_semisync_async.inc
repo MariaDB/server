@@ -60,6 +60,16 @@ SHOW STATUS LIKE 'Rpl_semi_sync_slave_status';
   --save_master_pos
 --connection slave
 --sync_with_master 0, master1
+# The slave counts an ACK only after it has sent it, so the master, and
+# thereby this test, can be ahead of the counter. Wait for the ACKs sent so
+# far: two on the connection to `master2` (CREATE and DROP of `t2`) and one
+# on the connection to `master1` (CREATE of `t1`), each only if semi-sync.
+# `>=` lets an unexpected extra ACK show up in the result, not time out.
+--let $status_var= Rpl_semi_sync_slave_send_ack
+--let $status_var_value= `SELECT 2 * $mode2 + $mode1`
+--let $status_var_comparsion= >=
+--source include/wait_for_status_var.inc
+--let $status_var_comparsion=
 SHOW STATUS LIKE 'Rpl_semi_sync_slave_send_ack';
 
 
@@ -77,6 +87,14 @@ SHOW STATUS LIKE 'Rpl_semi_sync_slave_status';
   --save_master_pos
 --connection slave
 --sync_with_master 0, master1
+# Same wait: the connection to `master1` has now sent a second ACK (DROP of
+# `t1`) if it is semi-sync. STOP SLAVE does not reset the counter, only
+# START SLAVE does, so the ACKs of `master2` are still counted.
+--let $status_var= Rpl_semi_sync_slave_send_ack
+--let $status_var_value= `SELECT 2 * $mode2 + 2 * $mode1`
+--let $status_var_comparsion= >=
+--source include/wait_for_status_var.inc
+--let $status_var_comparsion=
 SHOW STATUS LIKE 'Rpl_semi_sync_slave_send_ack';
 
 # Stop `master1`
