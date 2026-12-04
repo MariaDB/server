@@ -1,0 +1,21 @@
+--source include/not_embedded.inc
+--source include/not_as_root.inc
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-41000 LOAD_FILE fails to warn/error if insufficient permissions on file
+--echo #
+
+--let $file= $MYSQLTEST_VARDIR/tmp/mdev41000.txt
+--write_file $file
+hello
+EOF
+
+--chmod 0000 $file
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--replace_regex /\(Errcode: .*\)/(Errcode: ##)/
+eval SELECT LOAD_FILE('$file') AS f;
+--chmod 0644 $file
+--remove_file $file
+
+--echo # End of 11.4 tests

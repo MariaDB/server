@@ -21,6 +21,8 @@ ERROR HY000: File '../../tmp/outfile-test.3' already exists
 select load_file('../../tmp/outfile-test.not-exist');
 load_file('../../tmp/outfile-test.not-exist')
 NULL
+Warnings:
+Warning	29	File '../../tmp/outfile-test.not-exist' not found (Errcode: ##)
 drop table t1;
 select 1 into outfile "../../tmp/outfile-test.4";
 select load_file('../../tmp/outfile-test.4');
