@@ -132,9 +132,18 @@ DROP TABLE t2, t1;
 --echo # array binding, the INSERT runs once for both parameter sets and fails
 --echo # on the second: restarted, one unit result per set
 CREATE TABLE t2 (id int PRIMARY KEY, c int) ENGINE=InnoDB;
---exec $MYSQL_CLIENT_TEST -s -s -s test_mdev_40283_restarted 2>&1
+connect (bulk,localhost,root,,test,,,BULK_UNIT_RESULTS);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--PS_prepare INSERT INTO t2 VALUES (?, IF(? < 4, 0, (SELECT COUNT(*) FROM t1)))
+--PS_bind_array 3,4 3,4
+--PS_execute
+--PS_close
 SELECT * FROM t2;
-DROP TABLE t2;
+DROP TABLE t2, t1;
+disconnect bulk;
+connection default;
 
 --echo # the header overflows a 1024-byte buffer and is sent: refused
 SET @old_net_buffer_length= @@global.net_buffer_length;
@@ -323,9 +332,19 @@ connection default;
 --echo # second run: refused
 CREATE TABLE t2 (id int PRIMARY KEY, c int) ENGINE=InnoDB;
 INSERT INTO t2 VALUES (1, 0), (2, 0);
---exec $MYSQL_CLIENT_TEST -s -s -s test_mdev_40283_refused 2>&1
+connect (bulk,localhost,root,,test,,,BULK_UNIT_RESULTS);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--PS_prepare UPDATE t2 SET c= c + 1 WHERE id = ? AND (id < 2 OR (SELECT COUNT(*) FROM t1) >= 0)
+--PS_bind_array 1,2
+--error ER_TABLE_DEF_CHANGED
+--PS_execute
+--PS_close
 SELECT * FROM t2;
-DROP TABLE t2;
+DROP TABLE t2, t1;
+disconnect bulk;
+connection default;
 
 SET GLOBAL general_log= @old_general_log;
 SET GLOBAL log_output= @old_log_output;
