@@ -42,4 +42,98 @@ connection master;
 drop table tm, ti;
 drop function multi_part_pk_with_autoinc;
 connection slave;
+#
+# MDEV-40456 binlog_format=MIXED primary/replica row divergence with
+# trigger-called stored procedure after savepoint rollback
+#
+# A trigger calls a routine that inserts into two AUTO_INCREMENT
+# tables. A foreign key that references the trigger table must not
+# hide that the statement is unsafe.
+connection master;
+CREATE TABLE t1 (id INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE t2 (seq INT AUTO_INCREMENT PRIMARY KEY, id INT) ENGINE=InnoDB;
+CREATE TABLE t3 (seq INT AUTO_INCREMENT PRIMARY KEY, id INT) ENGINE=InnoDB;
+CREATE PROCEDURE p1(a INT)
+BEGIN
+INSERT INTO t2 (id) VALUES (a);
+INSERT INTO t3 (id) VALUES (a);
+END//
+CREATE FUNCTION f1(a INT) RETURNS INT
+BEGIN
+INSERT INTO t2 (id) VALUES (a);
+INSERT INTO t3 (id) VALUES (a);
+RETURN a;
+END//
+CREATE TRIGGER tr1 AFTER INSERT ON t1 FOR EACH ROW CALL p1(NEW.id);
+set @@binlog_format=statement;
+*** each statement below must give the unsafe warning: ***
+# foreign key on the first table written by the routine
+ALTER TABLE t2 ADD CONSTRAINT fk2 FOREIGN KEY (id) REFERENCES t1 (id);
+INSERT INTO t1 VALUES (1);
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it invokes a trigger or a stored function that inserts into an AUTO_INCREMENT column. Inserted values cannot be logged correctly
+INSERT IGNORE INTO t1 VALUES (2);
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it invokes a trigger or a stored function that inserts into an AUTO_INCREMENT column. Inserted values cannot be logged correctly
+INSERT INTO t1 VALUES (3), (4);
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it invokes a trigger or a stored function that inserts into an AUTO_INCREMENT column. Inserted values cannot be logged correctly
+INSERT INTO t1 SELECT 5;
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it invokes a trigger or a stored function that inserts into an AUTO_INCREMENT column. Inserted values cannot be logged correctly
+# trigger calls a stored function
+DROP TRIGGER tr1;
+CREATE TRIGGER tr1 AFTER INSERT ON t1 FOR EACH ROW SET @a= f1(NEW.id);
+INSERT INTO t1 VALUES (6);
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it invokes a trigger or a stored function that inserts into an AUTO_INCREMENT column. Inserted values cannot be logged correctly
+DROP TRIGGER tr1;
+CREATE TRIGGER tr1 AFTER INSERT ON t1 FOR EACH ROW CALL p1(NEW.id);
+# foreign key on the second table written by the routine
+ALTER TABLE t2 DROP FOREIGN KEY fk2;
+ALTER TABLE t3 ADD CONSTRAINT fk3 FOREIGN KEY (id) REFERENCES t1 (id);
+INSERT INTO t1 VALUES (7);
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it invokes a trigger or a stored function that inserts into an AUTO_INCREMENT column. Inserted values cannot be logged correctly
+# foreign key only on a table that the statement does not write
+ALTER TABLE t3 DROP FOREIGN KEY fk3;
+CREATE TABLE t4 (id INT, FOREIGN KEY (id) REFERENCES t1 (id)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (8);
+Warnings:
+Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it invokes a trigger or a stored function that inserts into an AUTO_INCREMENT column. Inserted values cannot be logged correctly
+DROP TABLE t4;
+ALTER TABLE t2 ADD CONSTRAINT fk2 FOREIGN KEY (id) REFERENCES t1 (id);
+*** a value used up by a rolled-back savepoint must not shift
+*** the AUTO_INCREMENT values on the slave
+set @@binlog_format=mixed;
+BEGIN;
+INSERT INTO t1 VALUES (10);
+SAVEPOINT s1;
+INSERT INTO t1 VALUES (11);
+ROLLBACK TO SAVEPOINT s1;
+COMMIT;
+INSERT INTO t1 VALUES (12);
+SELECT * FROM t3 ORDER BY seq;
+seq	id
+1	1
+2	2
+3	3
+4	4
+5	5
+6	6
+7	7
+8	8
+9	10
+11	12
+connection slave;
+include/diff_tables.inc [master:t2, slave:t2]
+include/diff_tables.inc [master:t3, slave:t3]
+connection master;
+set @@binlog_format=default;
+DROP TRIGGER tr1;
+DROP PROCEDURE p1;
+DROP FUNCTION f1;
+DROP TABLE t3, t2, t1;
+connection slave;
+# End of 10.11 tests
 include/rpl_end.inc
