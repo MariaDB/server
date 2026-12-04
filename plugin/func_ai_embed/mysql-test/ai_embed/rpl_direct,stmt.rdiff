@@ -1,0 +1,42 @@
+--- rpl_direct.result
++++ rpl_direct,stmt.reject
+@@ -1,11 +1,17 @@
+ include/master-slave.inc
+ [connection master]
++call mtr.add_suppression('Unsafe statement written to the binary log using statement format.*system function');
+ set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+ connection slave;
++include/stop_slave.inc
++call mtr.add_suppression('Unsafe statement written to the binary log using statement format.*system function');
++include/start_slave.inc
+ set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+ connection master;
+ create table t1 (id int primary key, embedding vector(2));
+ insert into t1 values (1, ai_embed('abc', 'mock/ada'));
++Warnings:
++Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it uses a system function that may return a different value on the slave
+ select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+ calls
+ 1
+@@ -18,9 +24,11 @@
+ 1	0000803F00004040
+ select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+ calls
+-0
++1
+ connection master;
+ update t1 set embedding=ai_embed('abbc', 'mock/ada') where id=1;
++Warnings:
++Note	1592	Unsafe statement written to the binary log using statement format since BINLOG_FORMAT = STATEMENT. Statement is unsafe because it uses a system function that may return a different value on the slave
+ select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+ calls
+ 2
+@@ -33,7 +41,7 @@
+ 1	0000803F00008040
+ select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+ calls
+-0
++2
+ connection master;
+ drop table t1;
+ connection slave;

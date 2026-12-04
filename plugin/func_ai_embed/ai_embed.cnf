@@ -1,0 +1,4 @@
+# Uncomment these settings to enable the experimental AI_EMBED plugin.
+[mariadb]
+#plugin-maturity=experimental
+#plugin-load-add=ai_embed.so

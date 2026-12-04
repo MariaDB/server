@@ -1,0 +1,64 @@
+source include/have_debug_sync.inc;
+source mock_servers.inc;
+
+let $connection_id= `select connection_id()`;
+set @vectors_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_vectors_generated');
+set debug_sync='ai_embed_check_killed SIGNAL callback WAIT_FOR killed';
+send select ai_embed('a', 'mock/ada');
+
+connect con1, localhost, root;
+set debug_sync='now WAIT_FOR callback';
+evalp kill query $connection_id;
+set debug_sync='now SIGNAL killed';
+
+connection default;
+--error ER_QUERY_INTERRUPTED
+reap;
+set debug_sync='RESET';
+
+# An interrupted request must not generate a vector.
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+select hex(ai_embed('a', 'mock/ada'));
+
+# Time spent in the callback counts towards the request timeout.
+alter server `mock/ada` options (request_timeout '1');
+set debug_sync='ai_embed_check_killed SIGNAL callback WAIT_FOR timed_out';
+send select ai_embed('a', 'mock/ada');
+
+connection con1;
+set debug_sync='now WAIT_FOR callback';
+do sleep(2);
+set debug_sync='now SIGNAL timed_out';
+
+connection default;
+--replace_regex /\(curl error 28\) - .*/(curl error 28) - <libcurl diagnostic>/
+--error ER_UNKNOWN_ERROR
+reap;
+set debug_sync='RESET';
+select hex(ai_embed('a', 'mock/ada'));
+disconnect con1;
+
+--echo # Reuse each server profile within one execution, and refresh it on the next.
+alter server `mock/ada` options (request_timeout '300');
+create table t1 (id int primary key, doc varchar(10), server_name varchar(20));
+insert t1 values (1, 'a', 'mock/ada'), (2, 'a', 'mock/small'),
+                 (3, 'a', 'MOCK/ADA');
+prepare stmt from 'select id, hex(ai_embed(doc, server_name))
+                   from t1 force index (PRIMARY) order by id';
+set debug_sync='ai_embed_check_killed SIGNAL callback WAIT_FOR altered';
+send execute stmt;
+
+connect con1, localhost, root;
+set debug_sync='now WAIT_FOR callback';
+alter server `mock/ada` options (model 'text-embedding-3-small');
+set debug_sync='now SIGNAL altered';
+disconnect con1;
+
+connection default;
+reap;
+set debug_sync='RESET';
+execute stmt;
+deallocate prepare stmt;
+drop table t1;
+
+source drop_servers.inc;

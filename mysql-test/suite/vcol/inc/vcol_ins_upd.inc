@@ -382,3 +382,86 @@ INSERT INTO t1 ( f1, f2, f3, f4 ) SELECT v1, v2, 10,10 FROM t1;
 UPDATE t1 SET f3 = v1 WHERE f2 = 2 AND v2 is null;
 drop table t1;
 set sql_mode=@@global.sql_mode;
+
+--echo #
+--echo # Preserve existing STORED values during unrelated DML
+--echo #
+
+# Division is inexpensive. INSERT IGNORE stores NULL, but an unnecessary
+# recalculation during subsequent statements would fail.
+create table t1 (
+  id int primary key,
+  a int,
+  u int default 0,
+  c text as (10 div a) stored,
+  v int as (c+1) virtual,
+  s int as (v+1) stored,
+  key(c(10))
+);
+insert ignore into t1 (id,a) values (1,0),(2,2),(3,0),(4,0),(5,0);
+
+update t1 set u=1 where id=1 and c is null;
+select * from t1 where id=1;
+
+# Update the second joined table through the buffered multi-update path.
+create table t2 (id int primary key);
+insert into t2 values (1),(2);
+update t2 straight_join t1 using(id) set t1.u=2 where t1.c is null;
+select * from t1 where id=1;
+drop table t2;
+
+# A write to a dependency or directly to the generated column still computes.
+--error ER_DIVISION_BY_ZERO
+update t1 set a=a where id=1;
+--error ER_DIVISION_BY_ZERO
+update t1 set c=default where id=1;
+--error ER_DIVISION_BY_ZERO
+insert into t1 (id,a) values (7,0);
+update t1 set a=5 where id=2;
+select * from t1 where id=2;
+
+# Unrelated trigger writes preserve STORED values; dependency writes do not.
+create trigger tr1 before update on t1 for each row set new.u=new.u+1;
+update t1 set u=3 where id=1;
+select * from t1 where id=1;
+drop trigger tr1;
+create trigger tr1 before update on t1 for each row set new.a=2;
+update t1 set u=4 where id=2;
+select * from t1 where id=2;
+drop trigger tr1;
+create trigger tr1 before update on t1 for each row set new.a=5;
+insert into t1 (id,a,u) values (2,1,5)
+  on duplicate key update u=values(u);
+select * from t1 where id=2;
+drop trigger tr1;
+
+# MDEV-41984: duplicate handling marks all columns and unnecessarily recomputes
+# STORED values even when the UPDATE clause changes only u.
+--error ER_DIVISION_BY_ZERO
+insert into t1 (id,a,u) values (3,1,9),(6,2,6)
+  on duplicate key update u=values(u);
+select * from t1 where id in (3,6) order by id;
+insert into t1 (id,a) values (3,1)
+  on duplicate key update a=values(a);
+select * from t1 where id=3;
+
+# REPLACE computes the new row, and DELETE uses the old stored value.
+replace into t1 (id,a) values (5,2);
+select * from t1 where id=5;
+delete from t1 where id=4 and c is null returning id,c;
+drop table t1;
+
+# ON UPDATE defaults also invalidate STORED dependencies on duplicate updates.
+create table t1 (
+  id int primary key,
+  a int,
+  ts timestamp default current_timestamp on update current_timestamp,
+  c timestamp as (ts) stored
+);
+set timestamp=1000000000;
+insert into t1 (id,a) values (1,0);
+set timestamp=1000000010;
+insert into t1 (id,a) values (1,1) on duplicate key update a=values(a);
+select a,unix_timestamp(ts),unix_timestamp(c) from t1;
+set timestamp=default;
+drop table t1;

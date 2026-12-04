@@ -630,4 +630,34 @@ eval set default_storage_engine= $default_engine;
 
 --echo # End of 10.11 tests
 
+if ($default_engine != MEMORY)
+{
+--echo #
+--echo # Recompute STORED columns when system fields change
+--echo #
+create table t1 (
+  a int,
+  row_start timestamp(6) as row start,
+  row_end timestamp(6) as row end,
+  b timestamp(6) as (row_start) stored,
+  c timestamp(6) as (row_end) stored,
+  period for system_time (row_start, row_end)
+) with system versioning;
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+insert into t1 (a) values (1);
+
+set timestamp= unix_timestamp('2000-01-02 00:00:00');
+update t1 set a=2;
+select a,b=row_start as start_matches,c=row_end as end_matches
+  from t1 for system_time all order by a;
+
+set timestamp= unix_timestamp('2000-01-03 00:00:00');
+delete from t1 where a=2;
+select a,row_end,
+       b=row_start as start_matches,c=row_end as end_matches
+  from t1 for system_time all order by a;
+drop table t1;
+set timestamp=default;
+}
+
 source suite/versioning/common_finish.inc;

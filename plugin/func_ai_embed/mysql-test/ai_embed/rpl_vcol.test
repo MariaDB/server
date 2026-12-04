@@ -1,0 +1,56 @@
+if ($SP_PROTOCOL)
+{
+  --skip sp-protocol interferes with replication setup
+}
+
+source include/master-slave.inc;
+source mock_servers.inc;
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+
+connection slave;
+# Statement replay needs servers; ROW also recalculates STORED columns
+# due to MDEV-36892.
+source include/stop_slave.inc;
+source mock_servers.inc;
+source include/start_slave.inc;
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+
+connection master;
+create table t1 (idx int, a text, b text, profile text,
+                 embedding vector(2) as (ai_embed(concat(a,b), profile)) stored);
+# Known issue: MIXED does not switch to ROW for generated-column calls.
+insert into t1 (idx, a, b, profile) values (1, 'a', 'bc', 'mock/ada');
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select idx, a, b, profile, hex(embedding) from t1;
+
+sync_slave_with_master;
+select idx, a, b, profile, hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+connection master;
+update t1 set profile='mock/small';
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select idx, a, b, profile, hex(embedding) from t1;
+
+sync_slave_with_master;
+select idx, a, b, profile, hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+connection master;
+# An unrelated update preserves the stored embedding.
+# MDEV-36892: ROW recomputes both row images on the slave.
+update t1 set idx=2;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select idx, a, b, profile, hex(embedding) from t1;
+
+sync_slave_with_master;
+select idx, a, b, profile, hex(embedding) from t1;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+
+connection master;
+drop table t1;
+sync_slave_with_master;
+source drop_servers.inc;
+connection master;
+source drop_servers.inc;
+source include/rpl_end.inc;

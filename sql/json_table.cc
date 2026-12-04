@@ -575,7 +575,7 @@ int ha_json_table::fill_column_values(THD *thd, uchar * buf, uchar *pos)
       case Json_table_column::PATH:
       case Json_table_column::EXISTS_PATH:
       {
-        json_path_step_t *cur_step;
+        const json_path_step_t *cur_step;
         int not_found;
         const uchar* node_start;
         const uchar* node_end;
@@ -602,7 +602,8 @@ int ha_json_table::fill_column_values(THD *thd, uchar * buf, uchar *pos)
 
         json_scan_start(&je, m_js->charset(), node_start, node_end);
 
-        cur_step= (json_path_step_t*)(jc->m_path.steps.buffer);
+        cur_step=
+          reinterpret_cast<const json_path_step_t*>(jc->m_path.steps.buffer);
         not_found= json_find_path(&je, &jc->m_path, &cur_step, &array_counters) ||
                    json_read_value(&je);
 

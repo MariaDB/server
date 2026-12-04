@@ -444,7 +444,8 @@ enum enum_vcol_update_mode
     Mode for the row being written: INSERT, the new record in UPDATE,
     row-based replication apply, ALTER ... copy, history rows.
 
-    Compute every vcol in the read_set, both stored and non-stored.
+    Compute non-stored vcols in read_set, and stored vcols in both
+    read_set and write_set.
 
     Blob values are stored into value.
     Errors are reported.
@@ -456,8 +457,8 @@ enum enum_vcol_update_mode
     Invoked only from record_should_be_deleted() while deciding whether to
     delete a row, so the DELETE condition can reference virtual columns.
 
-    Same fields as VCOL_UPDATE_FOR_WRITE: every vcol in the read_set, both
-    stored and non-stored.
+    Compute every non-stored vcol in the read_set. Stored values are already
+    available in the old row.
 
     Blob values are stored into value.
     As on read, errors are downgraded to warnings.
@@ -496,10 +497,11 @@ enum enum_vcol_update_mode
     Used by REPLACE and INSERT ... ON DUPLICATE KEY UPDATE
     (Write_record::locate_dup_record()) on the conflicting row.
 
-    Compute every vcol: update_all_columns is initialized to 1, so the
-    narrower condition (non-stored, part-of-key vcols in the read_set; all
-    vcols only for row-based binary logging with a non-minimal row image)
-    is never applied.
+    Compute every non-stored vcol because update_all_columns is initialized
+    to 1. This bypasses the part-of-key and read_set checks even when
+    row-based binary logging with a non-minimal row image is not enabled.
+    Stored values have already been read from the storage engine as part
+    of the conflicting row.
 
     Blob values are stored into read_value; the record[0] blob held in value
     is preserved.
