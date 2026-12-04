@@ -27,6 +27,7 @@ Created 9/20/1997 Heikki Tuuri
 #include "univ.i"
 
 #include <map>
+#include <unordered_set>
 #include <string>
 #include <my_service_manager.h>
 
@@ -697,6 +698,10 @@ struct recv_rename
   std::string from;
   /** the file name after the rename */
   std::string to;
+  /** file name that the tablespace uses now; nullptr if the
+  tablespace was not found. Set by recv_rename_files(), and not to be
+  dereferenced after it has started to rename files. */
+  const char *on_disk;
 };
 
 /** The parsed FILE_RENAME records, in the order in which they
@@ -2861,7 +2866,8 @@ log_parse_file(const page_id_t id, bool if_exists,
                                   std::string{reinterpret_cast<const char*>(l),
                                               size_t(fnend - l)},
                                   std::string{reinterpret_cast<const char*>(fn2),
-                                              size_t(fn2end - fn2)}});
+                                              size_t(fn2end - fn2)},
+                                  nullptr});
     }
     else if ((b & 0xf0) == FILE_CREATE)
       fname.create_lsn= recv_sys.start_lsn;
@@ -4662,92 +4668,125 @@ recv_init_crash_recovery_spaces(bool rescan, bool& missing_tablespace)
 
 /** Apply any FILE_RENAME records.
 
-The records are replayed in the order in which they were written,
-which is the order in which the server executed the renames.
-Each of those renames required its target file name to be
-unoccupied at the time, and therefore replaying them in the same
-order can never be blocked by an existing file.
-
-A record is applied only if the tablespace is currently using the
-file name that the record is renaming from. That skips the renames
-that had already been executed before the server was killed,
-and it prevents a record from renaming a file backwards
-after a later record has already moved it. */
+The server executed the renames sequentially, and each rename
+required its target file name to be unoccupied. Hence the file names
+in use after a crash are the state after some prefix of the records.
+We find the latest such prefix by comparing the file names with the
+tablespace names that the records produce, and replay the remaining
+records in log order. That can never be blocked by an existing file,
+and it never replays a rename that was already executed and
+then reverted */
 static dberr_t recv_rename_files()
 {
   mysql_mutex_assert_owner(&recv_sys.mutex);
   ut_ad(log_sys.latch_have_wr());
 
+  if (renamed_spaces.empty())
+    return DB_SUCCESS;
+
   dberr_t err= DB_SUCCESS;
 
   mysql_mutex_lock(&fil_system.mutex);
-  for (const recv_rename &r : renamed_spaces)
-  {
-    const uint32_t id= r.id;
-    fil_space_t *space= fil_space_get_by_id(id);
-    if (!space)
-      continue;
-    ut_ad(UT_LIST_GET_LEN(space->chain) == 1);
-    char *old= space->chain.start->name;
-    if (r.from == old)
-    {
-      bool exists;
-      os_file_type_t ftype;
-      const char *new_name= r.to.c_str();
-      const fil_space_t *other= nullptr;
-      if (!space->chain.start->is_open() && space->chain.start->deferred &&
-          (other= fil_system.find(new_name)) &&
-          (other->chain.start->is_open() || !other->chain.start->deferred))
-        other= nullptr;
 
-      if (other)
-      {
-        /* Two tablespaces are associated with the same file name.
-        In normal crash recovery, at most one file rename or creation
-        would normally need to be replayed, so this could only arise
-        if the recovery of both files was deferred (no valid page 0
-        is contained in either file). But when recovering from a
-        backup that was taken with innodb_log_archive=ON, many more
-        FILE_RENAME records may need to be replayed, and the same
-        file name can be freed and reused by different tablespaces
-        more than once, so this situation can legitimately occur
-        even outside that deferred-recovery case. We shall not
-        rename the file, just rename the metadata. */
-        sql_print_information("InnoDB: Renaming tablespace metadata " UINT32PF
-                              " from '%s' to '%s' that is also associated"
-                              " with tablespace " UINT32PF,
-                              id, old, new_name, other->id);
-        space->chain.start->name= mem_strdup(new_name);
-        ut_free(old);
-      }
-      else if (!os_file_status(new_name, &exists, &ftype) || exists)
-      {
-        sql_print_error("InnoDB: Cannot replay rename of tablespace " UINT32PF
-                        " from '%s' to '%s'%s",
-                        id, old, new_name, exists ?
-                        " because the target file exists" : "");
-        err= DB_TABLESPACE_EXISTS;
-      }
-      else
-      {
-        mysql_mutex_unlock(&fil_system.mutex);
-        err= space->rename(new_name, false);
-        if (err != DB_SUCCESS)
-          sql_print_error("InnoDB: Cannot replay rename of tablespace "
-                          UINT32PF " to '%s': %s", id, new_name, ut_strerr(err));
-        mysql_mutex_lock(&fil_system.mutex);
-      }
+  /* The number of tablespaces whose file name differs from the name
+  that the records give it, starting from the state after
+  all records. */
+  size_t n_mismatch_spaces= 0;
+  std::unordered_set<uint32_t> spaces_counted;
+  for (auto r= renamed_spaces.rbegin(); r != renamed_spaces.rend(); ++r)
+    if (const fil_space_t *space= fil_space_get_by_id(r->id))
+    {
+      ut_ad(UT_LIST_GET_LEN(space->chain) == 1);
+      r->on_disk= space->chain.start->name;
+      if (spaces_counted.insert(r->id).second)
+        n_mismatch_spaces+= r->to != r->on_disk;
     }
 
-    if (err != DB_SUCCESS)
+  /* Undo the records from the end, until the state matches the file
+  system. start will be the number of records that were executed. */
+  size_t start= renamed_spaces.size();
+  for (; n_mismatch_spaces; start--)
+  {
+    if (!start)
     {
+      sql_print_error("InnoDB: The tablespace file names do not match"
+                      " any state of the logged FILE_RENAME records");
       recv_sys.set_corrupt_fs();
-      break;
+      mysql_mutex_unlock(&fil_system.mutex);
+      renamed_spaces.clear();
+      return DB_CORRUPTION;
+    }
+    const recv_rename &r= renamed_spaces[start - 1];
+    if (!r.on_disk)
+      continue;
+    /* The later records of the tablespace have been undone, so its
+    name is r.to now, and r.from after this record has been undone. */
+    n_mismatch_spaces+= r.from != r.on_disk;
+    n_mismatch_spaces-= r.to != r.on_disk;
+  }
+
+  for (size_t i= start; i < renamed_spaces.size() && err == DB_SUCCESS; i++)
+  {
+    const recv_rename &r= renamed_spaces[i];
+    if (!r.on_disk)
+      continue;
+    const uint32_t id= r.id;
+    fil_space_t *space= fil_space_get_by_id(id);
+    char *old= space->chain.start->name;
+    ut_ad(r.from == old);
+    bool exists;
+    os_file_type_t ftype;
+    const char *new_name= r.to.c_str();
+    const fil_space_t *other= nullptr;
+    if (!space->chain.start->is_open() && space->chain.start->deferred &&
+        (other= fil_system.find(new_name)) &&
+        (other->chain.start->is_open() || !other->chain.start->deferred))
+      other= nullptr;
+
+    if (other)
+    {
+      /* Two tablespaces are associated with the same file name.
+      In normal crash recovery, at most one file rename or creation
+      would normally need to be replayed, so this could only arise
+      if the recovery of both files was deferred (no valid page 0
+      is contained in either file). But when recovering from a
+      backup that was taken with innodb_log_archive=ON, many more
+      FILE_RENAME records may need to be replayed, and the same
+      file name can be freed and reused by different tablespaces
+      more than once, so this situation can legitimately occur
+      even outside that deferred-recovery case. We shall not
+      rename the file, just rename the metadata. */
+      sql_print_information("InnoDB: Renaming tablespace metadata " UINT32PF
+                            " from '%s' to '%s' that is also associated"
+                            " with tablespace " UINT32PF,
+                            id, old, new_name, other->id);
+      space->chain.start->name= mem_strdup(new_name);
+      ut_free(old);
+    }
+    else if (!os_file_status(new_name, &exists, &ftype) || exists)
+    {
+      sql_print_error("InnoDB: Cannot replay rename of tablespace " UINT32PF
+                      " from '%s' to '%s'%s",
+                      id, old, new_name, exists ?
+                      " because the target file exists" : "");
+      err= DB_TABLESPACE_EXISTS;
+    }
+    else
+    {
+      mysql_mutex_unlock(&fil_system.mutex);
+      err= space->rename(new_name, false);
+      if (err != DB_SUCCESS)
+        sql_print_error("InnoDB: Cannot replay rename of tablespace "
+                        UINT32PF " to '%s': %s", id, new_name, ut_strerr(err));
+      mysql_mutex_lock(&fil_system.mutex);
     }
   }
 
   mysql_mutex_unlock(&fil_system.mutex);
   renamed_spaces.clear();
+
+  if (err != DB_SUCCESS)
+    recv_sys.set_corrupt_fs();
   return err;
 }
 
