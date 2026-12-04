@@ -29,6 +29,7 @@ Created 11/11/1995 Heikki Tuuri
 #include <my_service_manager.h>
 #include <mysql/service_thd_wait.h>
 #include <sql_class.h>
+#include <debug_sync.h>
 
 #include "buf0flu.h"
 #include "buf0lru.h"
@@ -2491,6 +2492,13 @@ ATTRIBUTE_COLD void buf_flush_wait(lsn_t lsn, bool checkpoint) noexcept
       log_sys.latch.wr_unlock();
     mysql_mutex_unlock(&buf_pool.flush_list_mutex);
     os_aio_wait_until_no_pending_writes(false);
+
+    /* If checkpoint==true, the page cleaner has written a checkpoint. A
+    checkpoint that wrote FILE_MODIFY records will be followed by another
+    checkpoint that consists of FILE_CHECKPOINT only, which is requested
+    below. Neither log_sys.latch nor buf_pool.flush_list_mutex is being held
+    here, which allows tests to stop in between (MDEV-42741). */
+    DEBUG_SYNC_C("buf_flush_wait_after_checkpoint");
 
     log_sys.latch.wr_lock();
     mysql_mutex_lock(&buf_pool.flush_list_mutex);

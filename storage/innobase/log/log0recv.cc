@@ -69,6 +69,8 @@ bool	recv_needed_recovery;
 /** TRUE if writing to the redo log (mtr_commit) is forbidden.
 Protected by log_sys.latch. */
 bool	recv_no_log_write = false;
+/** the end of the last found FILE_CHECKPOINT mini-transaction */
+static lsn_t found_checkpoint_end;
 #endif /* UNIV_DEBUG */
 
 /** Error from mlog_decode_len() */
@@ -1961,11 +1963,11 @@ dberr_t recv_sys_t::find_checkpoint()
           if (err == DB_SUCCESS)
           {
             last_checkpoint_no= log_sys.next_checkpoint_no;
-            ut_ad(last_checkpoint_no > uint16_t(4 * log_sys.is_encrypted()) ||
-                  (lsn + SIZE_OF_FILE_CHECKPOINT +
-                   8 * log_sys.is_encrypted()) ==
-                  log_sys.get_first_lsn() + log_sys.capacity());
+            ut_ad(last_checkpoint_no >= uint16_t(4 * log_sys.is_encrypted()));
             ut_ad(last_checkpoint_no <= uint16_t{log_t::START_OFFSET});
+            ut_ad((last_checkpoint_no == uint64_t(4 * log_sys.is_encrypted()))
+                  == (found_checkpoint_end ==
+                      log_sys.get_first_lsn() + log_sys.capacity()));
             if (!recovery_start || i == found_recovery_start)
               return DB_SUCCESS;
             log_sys.next_checkpoint_no= UINT16_MAX;
@@ -5807,6 +5809,7 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
     if (end_lsn == recovery_start)
       recovery_start_checkpoint= checkpoint;
     ut_ad(lsn >= log_sys.get_first_lsn());
+    ut_d(found_checkpoint_end= lsn);
     if (UNIV_LIKELY(lsn != log_sys.get_first_lsn()))
       n_checkpoint++;
     else
