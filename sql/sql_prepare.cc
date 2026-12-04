@@ -203,6 +203,9 @@ public:
   my_bool read_types;
   /* the command reads bulk parameters itself in its internal loop */
   bool bulk_optimized;
+  /* A restart executes with the parameters and query text bound before it */
+  bool params_kept;
+  String kept_query;
 
 #ifndef EMBEDDED_LIBRARY
   bool (*set_params)(Prepared_statement *st, uchar *data, uchar *data_end,
@@ -3660,6 +3663,9 @@ static void mysql_stmt_execute_common(THD *thd,
   else
     stmt->execute_bulk_loop(&expanded_query, open_cursor, packet, packet_end, send_unit_results);
 
+  /* A restart drops the reply, and with it the definitions recorded as sent */
+  if (thd->backoff_requested)
+    stmt->column_info_state.reset();
   thd->cur_stmt= save_cur_stmt;
   thd->protocol= save_protocol;
 
@@ -4289,6 +4295,7 @@ Prepared_statement::Prepared_statement(THD *thd_arg)
   start_param(0),
   read_types(0),
   bulk_optimized(0),
+  params_kept(0),
   m_sql_mode(thd->variables.sql_mode),
   m_prepare_time_thd_used_flags(0),
   m_prepare_time_charset_collation_map_version(0),
@@ -4839,7 +4846,11 @@ Prepared_statement::execute_loop(String *expanded_query,
   Reprepare_observer reprepare_observer;
   bool error;
   iterations= FALSE;
-  bool params_are_set= false;
+  /* A restart executes what the last attempt bound, as a reprepare does */
+  bool params_are_set= params_kept && thd->retry_count;
+  params_kept= false;
+  if (params_are_set)
+    expanded_query->swap(kept_query);
 
   // It's not allowed to return a result set from a function
   if (cursor_arg == &cursor/*regular target, not a CURSOR variable*/ &&
@@ -4917,6 +4928,15 @@ reexecute:
   {
     DBUG_ASSERT(thd->get_stmt_da()->sql_errno() == ER_NEED_REPREPARE);
     thd->clear_error();
+    /*
+      Reprepare and execute again under the caller's SET STATEMENT clause:
+      execute() restored it, unless it returned early. COM_STMT_EXECUTE has
+      no such clause; its thd->lex is main_lex, as the last query left it.
+    */
+    if (is_sql_prepare() &&
+        (thd->lex->restore_set_statement_var() ||
+         run_set_statement_if_requested(thd, thd->lex)))
+      return true;
 
 start_with_reprepare:
     /*
@@ -4941,7 +4961,14 @@ start_with_reprepare:
       goto reexecute;
     }
   }
-  reset_stmt_params(this);
+  /*
+    Long data arrived in its own command and conversion has replaced its
+    bytes, so a restart cannot bind again: it keeps the parameters as bound
+  */
+  if (likely(!thd->backoff_requested))
+    reset_stmt_params(this);
+  else if ((params_kept= params_are_set))
+    kept_query.swap(*expanded_query);
 #ifdef PROTECT_STATEMENT_MEMROOT
   if (!error)
   {
@@ -5030,6 +5057,7 @@ Prepared_statement::execute_bulk_loop(String *expanded_query,
   Reprepare_observer reprepare_observer;
   unsigned char *readbuff= NULL;
   bool error= 0;
+  bool executed= false;
   packet= packet_arg;
   packet_end= packet_end_arg;
   iterations= TRUE;
@@ -5161,6 +5189,7 @@ reexecute:
       set_params_changing_value(true);
     error= execute(expanded_query, open_cursor, &result, &cursor) ||
                    thd->is_error();
+    executed|= !error;
     if (!bulk_optimized)
       thd->get_stmt_da()->set_bulk_warn_count(warn_count);
 
@@ -5202,6 +5231,10 @@ reexecute:
 err:
   error= true;
 end:
+  if (executed)
+    thd->backoff_requested= false;
+  else if (thd->backoff_requested)
+    thd->stop_collecting_unit_results();
   reset_stmt_params(this);
   thd->set_bulk_execution(0);
   thd->set_last_insert_id_from_cur_stmt();

@@ -3128,6 +3128,46 @@ SELECT 1 /* doesn't throw error */;
 
 --echo # End of 11.4 tests
 
+--echo #
+--echo # PS_bind_array binds every parameter to an array of values, and
+--echo # PS_execute runs the statement for each of them in one command
+--echo #
+
+# The PS_ commands are sent as SQL when these protocols are on
+--disable_cursor_protocol
+--disable_ps_protocol
+create table t1 (a varchar(10), b varchar(10), c varchar(10), d varchar(10));
+--PS_prepare insert into t1 values (?, ?, ?, ?)
+--echo # The values of a parameter are typed together, as PS_bind types one:
+--echo # integers, numbers, strings. An empty value is a string
+--PS_bind_array 010,2 010,2.50 010, 010,x
+--PS_execute
+--echo # A later PS_bind executes one parameter set
+--PS_bind 3 3 3 3
+--PS_execute
+--PS_close
+select * from t1;
+
+--echo # BULK_UNIT_RESULTS: PS_execute returns a result per parameter set
+connect (unit_results,localhost,root,,,,,BULK_UNIT_RESULTS);
+--PS_prepare update t1 set b= 0 where a < ?
+--PS_bind_array 3,100
+--PS_execute
+--PS_close
+disconnect unit_results;
+connection default;
+drop table t1;
+
+--echo # Every parameter takes an array, all of the same size
+--error 1
+--exec echo "disable_ps_protocol; PS_prepare select ?, ?; PS_bind_array 1,2;" | $MYSQL_TEST 2>&1
+--error 1
+--exec echo "disable_ps_protocol; PS_prepare select ?, ?; PS_bind_array 1,2 3;" | $MYSQL_TEST 2>&1
+--enable_ps_protocol
+--enable_cursor_protocol
+
+--echo # End of 13.2 tests
+
 # Wait till we reached the initial number of concurrent sessions
 --source include/wait_until_count_sessions.inc
 
