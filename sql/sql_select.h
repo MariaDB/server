@@ -1012,6 +1012,9 @@ end_send_group(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
 enum_nested_loop_state
 end_write_group(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
 		bool end_of_records);
+enum_nested_loop_state
+check_having_shortcut_conds(JOIN *join, JOIN_TAB *join_tab,
+                            bool end_of_records);
 
 
 class Semi_join_strategy_picker
@@ -1775,6 +1778,11 @@ public:
   Item_sum  **sum_funcs, ***sum_funcs_end;
   Procedure *procedure;
   Item	    *having;
+  /*
+    Parts of HAVING that allow to short-cut the execution.
+    See setup_having_shortcut_conds().
+  */
+  List<Item> having_shortcut_conds;
   Item      *tmp_having; ///< To store having when processed temporary table
   Item      *having_history; ///< Store having for explain
   ORDER     *group_list_for_estimates;
@@ -1810,6 +1818,8 @@ public:
     restore_no_rows_in_result() in ::reinit()
   */
   bool no_rows_in_result_called;
+
+  bool setup_having_shortcut_conds();
 
   bool subq_exit_fl;
   
