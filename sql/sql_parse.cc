@@ -101,6 +101,8 @@
 #include "../storage/maria/ha_maria.h"
 #endif
 
+#include "check_syntax.h"
+
 #include "wsrep.h"
 #include "wsrep_mysqld.h"
 #ifdef WITH_WSREP
@@ -7951,8 +7953,16 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
                                  (char *) thd->security_ctx->host_or_ip,
                                  0);
 
-          int error __attribute__((unused));
-          error= mysql_execute_command(thd);
+          int error __attribute__((unused))= 0;
+          if (likely(!parser_state->parse_only))
+            error= mysql_execute_command(thd);
+          else if (lex->sql_command == SQLCOM_SET_OPTION)
+            set_vars_for_syntax_checker(thd);
+#ifndef EMBEDDED_LIBRARY
+          else if (lex->sql_command == SQLCOM_CREATE_PACKAGE ||
+                   lex->sql_command == SQLCOM_DROP_PACKAGE)
+            cache_package_for_syntax_checker(thd);
+#endif
           MYSQL_QUERY_EXEC_DONE(error);
 	}
       }
