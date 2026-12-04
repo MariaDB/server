@@ -3107,6 +3107,14 @@ n	XMLISVALID(doc, @s)
 CALL p_group_chain(1023, '<r><b>x</b></r>');
 n	XMLISVALID(doc, @s)
 1023	0
+# 1024 groups is the longest chain that passes the check of the global
+# groups and also the check through the anonymous type of the element
+CALL p_group_chain(1024, '<r><a>x</a></r>');
+n	XMLISVALID(doc, @s)
+1024	1
+CALL p_group_chain(1024, '<r><b>x</b></r>');
+n	XMLISVALID(doc, @s)
+1024	0
 CALL p_group_chain(1025, '<r><a>x</a></r>');
 ERROR HY000: Invalid XML schema, group g1 is too deep.
 CALL p_group_chain(2047, '<r><a>x</a></r>');

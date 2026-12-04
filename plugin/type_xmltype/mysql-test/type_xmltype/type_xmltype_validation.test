@@ -3109,6 +3109,10 @@ CALL p_group_chain(1000, '<r><a>x</a></r>');
 CALL p_group_chain(1000, '<r><b>x</b></r>');
 CALL p_group_chain(1023, '<r><a>x</a></r>');
 CALL p_group_chain(1023, '<r><b>x</b></r>');
+--echo # 1024 groups is the longest chain that passes the check of the global
+--echo # groups and also the check through the anonymous type of the element
+CALL p_group_chain(1024, '<r><a>x</a></r>');
+CALL p_group_chain(1024, '<r><b>x</b></r>');
 --error ER_UNKNOWN_ERROR
 CALL p_group_chain(1025, '<r><a>x</a></r>');
 --error ER_UNKNOWN_ERROR

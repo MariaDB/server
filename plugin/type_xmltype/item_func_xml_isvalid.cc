@@ -440,7 +440,8 @@ public:
     VALIDATION_OK= 0,
     XML_DOESNT_FIT_SCHEMA= 1,
     OOM_ERROR= 2,
-    REC_LIMIT_ERROR= 4
+    REC_LIMIT_ERROR= 4,
+    KILLED= 8
   };
 
   uint validation_result;
@@ -452,6 +453,7 @@ public:
   XMLSchema_item *s_stack;
   XMLSchema_schema *schema;
   XMLSchema_xml *xml;
+  THD *thd;
   MEM_ROOT *mem_root;
 
   LEX_CSTRING schema_namespace{NULL, 0};
@@ -521,6 +523,15 @@ public:
   {
     validation_result|= REC_LIMIT_ERROR;
     return MY_XML_ERROR;
+  }
+  bool check_killed()
+  {
+    if (unlikely(thd->check_killed()))
+    {
+      validation_result|= KILLED;
+      return true;
+    }
+    return false;
   }
 };
 
@@ -775,10 +786,17 @@ public:
   XMLSchema_attributeGroup_def *m_next_group;
   XMLSchema_tag_attribute m_atr_name;
   bool m_in_check_type;
+  /*
+    check_type() succeeded when called with nesting_depth up to this one.
+    Prevents re-walking the groups referenced many times (exponential time).
+  */
+  int m_checked_depth;
+  const char *m_missed_attr;
 
   XMLSchema_type *m_type;
   XMLSchema_attributeGroup_def(): XMLSchema_tag(),
-    m_atr_name(&xs_name), m_in_check_type(false)
+    m_atr_name(&xs_name), m_in_check_type(false), m_checked_depth(-1),
+    m_missed_attr(NULL)
   {
     declare_attribute(&m_atr_name);
   }
@@ -799,6 +817,28 @@ public:
     name->length= m_atr_name.m_val_len;
   }
   int check_type(int nesting_depth) override;
+  bool validate_attr(MY_XML_VALIDATION_DATA *st,
+                     const char *attr, size_t len) override
+  {
+    /*
+      Avoid exponential lookup, don't check for attribute that was
+      already checked and wasn't found.
+    */
+    if (attr == m_missed_attr)
+      return MY_XML_ERROR;
+
+    if (m_attributes.validate_attr(st, attr, len) == MY_XML_ERROR)
+    {
+      m_missed_attr= attr;
+      return true;
+    }
+    return false;
+  }
+
+  void reset_type()
+  {
+    m_missed_attr= NULL;
+  }
 };
 
 
@@ -831,7 +871,7 @@ public:
     if (!m_group)
       return MY_XML_ERROR;
 
-    return m_group->m_attributes.validate_attr(st, attr, len);
+    return m_group->validate_attr(st, attr, len);
   }
 };
 
@@ -1449,6 +1489,12 @@ protected:
   */
   Compositor_stack_node *m_c_free;
 
+  /*
+    check_type() succeeded when called with nesting_depth up to this one.
+    Prevents re-walking the groups referenced many times (exponential time).
+  */
+  int m_checked_depth;
+
   XMLSchema_schema *m_schema;
   XMLSchema_tag_attribute m_type_name;
   XMLSchema_tag_attribute m_final;
@@ -1464,7 +1510,7 @@ public:
   XMLSchema_user_type *m_next_type;
 
   XMLSchema_user_type(XMLSchema_schema *schema): XMLSchema_type(),
-    m_c_stack(NULL), m_c_free(NULL),
+    m_c_stack(NULL), m_c_free(NULL), m_checked_depth(-1),
     m_schema(schema),
     m_type_name(&xs_name),
     m_final(&xs_final),
@@ -1478,7 +1524,14 @@ public:
             const char *attr, size_t len) override;
   int check_type(int nesting_depth) override
   {
-    return m_compositor->check_type(nesting_depth);
+    int res;
+
+    if (nesting_depth <= m_checked_depth)
+      return CT_OK;         /* already checked, no need to walk it again. */
+    if (!(res= m_compositor->check_type(nesting_depth)))
+      m_checked_depth= nesting_depth;
+
+    return res;
   }
   /*
     Unwinds the validation state of the type: empties the m_c_stack
@@ -1540,6 +1593,11 @@ public:
         st->error_recursion_limit();
         return TRUE;
       }
+
+      DBUG_EXECUTE_IF("xmlisvalid_kill_prepare",
+                      st->thd->set_killed(KILL_QUERY););
+      if (st->check_killed())
+        return TRUE;
 
       /* try to recycle already alloced compositor first. */
       if (m_c_free)
@@ -1948,6 +2006,7 @@ class XMLSchema_all: public XMLSchema_tag
 protected:
   XMLSchema_tag_integer_attribute           m_minOccurs;
   XMLSchema_tag_unbounded_integer_attribute m_maxOccurs;
+  int m_is_emptyable_cached;
 
 public:
   int m_counter;
@@ -1955,7 +2014,8 @@ public:
 
   XMLSchema_all(): XMLSchema_tag(),
     m_minOccurs(&xs_minOccurs),
-    m_maxOccurs(&xs_maxOccurs)
+    m_maxOccurs(&xs_maxOccurs),
+    m_is_emptyable_cached(-1)
   {
     declare_attribute(&m_minOccurs);
     declare_attribute(&m_maxOccurs);
@@ -1987,6 +2047,7 @@ public:
       if((res= cur->check_type(nesting_depth)))
         return res;
     }
+
     return CT_OK;
   }
   bool validate_prepare(MY_XML_VALIDATION_DATA *st) override
@@ -2053,16 +2114,25 @@ public:
   {
     List_iterator_fast<XMLSchema_tag> it(m_tags_list);
     XMLSchema_tag *cur;
+    bool res= true;
+
+    if (m_is_emptyable_cached >= 0)
+      return (bool) m_is_emptyable_cached;
 
     if (m_minOccurs.m_value_int == 0)
-      return true;
+      goto ret;
 
     while ((cur= it++))
     {
       if (!cur->is_emptyable())
-        return false;
+      {
+        res= false;
+        goto ret;
+      }
     }
-    return true;
+ret:
+    m_is_emptyable_cached= (int) res;
+    return res;
   }
 };
 
@@ -2260,18 +2330,25 @@ public:
   {
     List_iterator_fast<XMLSchema_tag> it(m_tags_list);
     XMLSchema_tag *cur;
+    bool res= true;
+
+    if (m_is_emptyable_cached >= 0)
+      return m_is_emptyable_cached;
 
     if (m_minOccurs.m_value_int == 0 ||
         m_tags_list.is_empty())
-      return true;
+      goto ret;
 
     while ((cur= it++))
     {
       if (cur->is_emptyable())
-        return true;
+        goto ret;
     }
 
-    return false;
+    res= false;
+ret:
+    m_is_emptyable_cached= (int) res;
+    return res;
   }
 };
 
@@ -2281,9 +2358,23 @@ class XMLSchema_group_def: public XMLSchema_user_type
 public:
   bool m_in_check_type;
   XMLSchema_group_def *m_next_group;
+  /*
+    The tag (a pointer into the document being validated) that the group,
+    started from scratch, was found not to accept. Another reference to
+    the group asked about the same tag gets the same answer, so
+    the nested references of 'g(n) = g(n+1), g(n+1)' are not walked 2^n times.
+    Cleared by reset_type() after every document.
+  */
+  const char *m_missed_tag;
 
   XMLSchema_group_def(): XMLSchema_user_type(NULL),
-    m_in_check_type(false) {}
+    m_in_check_type(false), m_missed_tag(NULL) {}
+
+  void reset_type()
+  {
+    m_missed_tag= NULL;
+    XMLSchema_user_type::reset_type();
+  }
 
   bool enter_tag(MY_XML_VALIDATION_DATA *st,
                  const char *attr, size_t len) override;
@@ -2295,6 +2386,9 @@ public:
     if (m_in_check_type)
       return CT_CIRCULAR;   /* circular groups are not allowed. */
 
+    if (nesting_depth <= m_checked_depth)
+      return CT_OK;         /* already checked, no need to walk it again. */
+
     /*
       Every group level is a few more frames in the validation recursion
       (group_reference -> group_def -> compositor), so it's counted too.
@@ -2305,6 +2399,9 @@ public:
     m_in_check_type= true;
     res= m_compositor->check_type(nesting_depth);
     m_in_check_type= false;
+
+    if (!res)
+      m_checked_depth= nesting_depth - 1;
     return res;
   }
   void get_group_name(LEX_CSTRING *name) const
@@ -2373,6 +2470,13 @@ retry_group:
 
     if (!m_group_prepared)
     {
+      /* A mismatch is walked through every reference, so it can take long. */
+      DBUG_EXECUTE_IF("xmlisvalid_kill_group",
+                      st->thd->set_killed(KILL_QUERY););
+      if (st->check_killed())
+        return VTN_ERROR;
+      if (m_group->m_missed_tag == attr)
+        return VTN_CONTINUE;  /* the group already refused this very tag. */
       if (m_group->validate_prepare(st))
         return VTN_ERROR;
     }
@@ -2387,6 +2491,7 @@ retry_group:
           If all the group elements are optional, the
           'no elements found' case is still valid.
         */
+        m_group->m_missed_tag= attr;
         return VTN_CONTINUE;
       }
       m_group_prepared= false;
@@ -2973,7 +3078,7 @@ int XMLSchema_std_attributes::validate_attr(MY_XML_VALIDATION_DATA *st,
     return MY_XML_OK;
   }
 
-  return st->validation_failed();
+  return MY_XML_ERROR;
 }
 
 int XMLSchema_attributeGroup_def::check_type(int nesting_depth)
@@ -2982,6 +3087,9 @@ int XMLSchema_attributeGroup_def::check_type(int nesting_depth)
 
   if (m_in_check_type)
     return CT_CIRCULAR;   /* circular groups are not allowed. */
+
+  if (nesting_depth <= m_checked_depth)
+    return CT_OK;         /* already checked, no need to walk it again. */
 
   /*
     Guard against declaring a long list of attributeGroups
@@ -3001,6 +3109,8 @@ int XMLSchema_attributeGroup_def::check_type(int nesting_depth)
   }
 
   m_in_check_type= false;
+  if (!res)
+    m_checked_depth= nesting_depth - 1;
   return res;
 }
 
@@ -3571,6 +3681,11 @@ bool XMLSchema_all::copy_tags(MY_XML_VALIDATION_DATA *st, XMLSchema_all *c)
   while ((cur= it++))
   {
     XMLSchema_tag *t;
+    DBUG_EXECUTE_IF("xmlisvalid_kill_copy_tags",
+                    st->thd->set_killed(KILL_QUERY););
+    if (st->check_killed())
+      return TRUE;
+
     if (!(t= cur->get_copy(st)) ||
         c->append_tag(t, st->mem_root))
       return st->error_oom();
@@ -3980,6 +4095,10 @@ void XMLSchema_schema::reset_types()
 
   for(t= m_anonymous_types; t; t= t->m_next_type)
     t->reset_type();
+
+  for(XMLSchema_attributeGroup_def *grp= m_global_attr_groups;
+      grp; grp= grp->m_next_group)
+    grp->reset_type();
 }
 
 
@@ -4095,6 +4214,11 @@ static int schema_enter(MY_XML_PARSER *st,const char *attr, size_t len)
 {
   MY_XML_VALIDATION_DATA *data= (MY_XML_VALIDATION_DATA *) st->user_data;
 
+  DBUG_EXECUTE_IF("xmlisvalid_kill_schema_parse",
+                  data->thd->set_killed(KILL_QUERY););
+  if ((unlikely(data->check_killed())))
+    return MY_XML_ERROR;
+
   if (st->current_node_type == MY_XML_NODE_TAG)
   {
     if (data->namespace_not_specified() && !xs_xml.eq(attr, len))
@@ -4171,6 +4295,7 @@ static int schema_parse(THD *thd, const String *xml,
   int rc;
 
   user_data->mem_root= thd->mem_root;
+  user_data->thd= thd;
 
   /* Prepare XML parser */
   my_xml_parser_create(&p);
@@ -4181,11 +4306,17 @@ static int schema_parse(THD *thd, const String *xml,
   my_xml_set_leave_handler(&p, schema_leave);
   my_xml_set_user_data(&p, (void*) user_data);
 
+  user_data->validation_result= MY_XML_VALIDATION_DATA::VALIDATION_OK;
+
   /* Execute XML parser */
   rc= my_xml_parse(&p, xml->ptr(), xml->length()) != MY_XML_OK;
 
   if (rc)
   {
+    /* The 'killing' event was already reported. */
+    if (user_data->validation_result & MY_XML_VALIDATION_DATA::KILLED)
+      goto exit;
+
     char buf[128];
     my_snprintf(buf, sizeof(buf)-1,
                 "XML Schema parse error at line %d pos %lu: %s",
@@ -4293,6 +4424,11 @@ static int validation_enter(MY_XML_PARSER *st,const char *attr, size_t len)
   MY_XML_VALIDATION_DATA *data= (MY_XML_VALIDATION_DATA *) st->user_data;
   int result= MY_XML_OK;
 
+  DBUG_EXECUTE_IF("xmlisvalid_kill_validation",
+                  data->thd->set_killed(KILL_QUERY););
+  if (data->check_killed())
+    return MY_XML_ERROR;
+
   if (st->current_node_type == MY_XML_NODE_TAG)
   {
     result= data->s_stack->validate_tag(data, attr, len);
@@ -4348,6 +4484,12 @@ static int validate_schema(const String *xml,
   user_data->schema->m_next= NULL;
   user_data->s_stack= &user_data->root;
 
+  /*
+    That flag is essential as m_missed_attr and m_missed_tag checks rely
+    on it.
+  */
+  DBUG_ASSERT(p.flags & MY_XML_FLAG_RELATIVE_NAMES);
+
   /* Execute XML parser */
   rc= my_xml_parse(&p, xml->ptr(), xml->length()) == MY_XML_OK;
   my_xml_parser_free(&p);
@@ -4366,10 +4508,12 @@ bool Item_func_xml_isvalid::val_bool()
   if ((null_value= !xml || m_data == NULL))
     return FALSE;
 
+  m_data->thd= current_thd;
   res= validate_schema(xml, m_data);
 
   if (!(m_data->validation_result &
         (MY_XML_VALIDATION_DATA::REC_LIMIT_ERROR |
+         MY_XML_VALIDATION_DATA::KILLED |
          MY_XML_VALIDATION_DATA::OOM_ERROR)))
     return res;
 
@@ -4382,9 +4526,11 @@ bool Item_func_xml_isvalid::val_bool()
     my_printf_error(ER_UNKNOWN_ERROR,
         "The recursive depth limit for XML validation was overrun.", MYF(0));
   }
+
   /*
-    (m_data->validation_result & MY_XML_VALIDATION_DATA::OOM_ERROR)
-    already supposed to be reported by the memory allocation.
+    (m_data->validation_result & MY_XML_VALIDATION_DATA::OOM_ERROR) and
+    (m_data->validation_result & MY_XML_VALIDATION_DATA::KILLED)
+    already supposed to be reported.
   */
 
   return FALSE;
