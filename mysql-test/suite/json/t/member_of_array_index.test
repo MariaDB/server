@@ -380,9 +380,7 @@ DROP TABLE t10;
 
 --echo #
 --echo # 11. Unlike VECTOR/SPATIAL, a nullable array-indexed column is fine:
---echo # a NULL row simply has no hlindex entry (json_index::insert_row()
---echo # treats NULL as HA_ERR_BAD_FIELD_VALUE, the same as any other value
---echo # it can't index -- see section 12) and is never matched by MEMBER
+--echo # a NULL row simply has no hlindex entry and is never matched by MEMBER
 --echo # OF, indexed or not. This matters because a generated column --
 --echo # the only way to index an array nested inside a larger JSON
 --echo # document -- can never be declared NOT NULL
@@ -392,7 +390,7 @@ CREATE TABLE t11 (
   INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
 INSERT INTO t11 VALUES (1, '[5, 6]'), (3, '[7, 8]');
-INSERT IGNORE INTO t11 VALUES (2, NULL);
+INSERT INTO t11 VALUES (2, NULL);
 
 --echo # NULL isn't a member of anything, and must not be found via the
 --echo # index either
@@ -417,10 +415,8 @@ CREATE TABLE t11b (
   tags JSON AS (JSON_EXTRACT(doc, '$.a.b.c')),
   INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
---echo # IGNORE for row 3: its path doesn't match, so the generated column
---echo # comes out NULL, which (like any other unindexable value) isn't a
---echo # hard error, only an ignorable one -- see section 12
-INSERT IGNORE INTO t11b (id, doc) VALUES
+
+INSERT INTO t11b (id, doc) VALUES
   (1, '{"a": {"b": {"c": [1, 2, 3]}}}'),
   (2, '{"a": {"b": {"c": [3, 4, 5]}}}'),
   (3, '{"x": "no matching path"}');
@@ -434,15 +430,9 @@ SELECT id FROM t11b WHERE 5 MEMBER OF (tags);
 DROP TABLE t11b;
 
 --echo #
---echo # 12. Valid JSON that cannot be indexed: not an array at all, or an
---echo # array containing a non-scalar (nested array/object) element. The
---echo # column itself has no CHECK(JSON_VALID()) of its own (JSON doesn't
---echo # add one, see sql_type_json.h), so this is only caught on
---echo # INSERT/UPDATE, by json_index::insert_row()/json_index_encode_token()
---echo # rejecting JSON_VALUE_OBJECT/JSON_VALUE_ARRAY -- not at CREATE TABLE
---echo # time. The error reuses HA_ERR_BAD_FIELD_VALUE (a plugin can't add
---echo # its own HA_ERR_* code), chosen because handler::is_fatal_error()
---echo # already treats it as ignorable -- see the INSERT IGNORE case below
+--echo # 12. Not a flat array of scalars: scalars are indexed at any depth,
+--echo # objects are skipped. Only malformed JSON (needs check_constraint_checks=0
+--echo # to get past CHECK(JSON_VALID())) is an error, an ignorable one
 --echo #
 CREATE TABLE t12 (
   id INT PRIMARY KEY,
@@ -451,16 +441,19 @@ CREATE TABLE t12 (
 );
 
 --echo # not a JSON array at all
---error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
 INSERT INTO t12 VALUES (1, '{"a": 1}');
---error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
 INSERT INTO t12 VALUES (2, '42');
 
 --echo # an array, but one of its elements is itself an array/object
---error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
 INSERT INTO t12 VALUES (3, '[1, [2, 3]]');
---error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
 INSERT INTO t12 VALUES (4, '[1, {"a": 1}]');
+
+--echo # not valid JSON
+SET @save_check_constraint= @@check_constraint_checks;
+SET check_constraint_checks= 0;
+--error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+INSERT INTO t12 VALUES (5, '[1, 2');
+SET check_constraint_checks= @save_check_constraint;
 
 --echo # the base row of a failed INSERT is already written by the time
 --echo # json_index::insert_row() notices the problem (see handler.cc's
@@ -492,7 +485,9 @@ CREATE TABLE t12 (
   tags JSON NOT NULL,
   INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
-INSERT IGNORE INTO t12 VALUES (10, '[3, 4]'), (11, '{"bad": 1}'), (12, '[5, 6]');
+SET check_constraint_checks= 0;
+INSERT IGNORE INTO t12 VALUES (10, '[3, 4]'), (11, 'not json'), (12, '[5, 6]');
+SET check_constraint_checks= @save_check_constraint;
 
 --echo # all three rows are there -- IGNORE doesn't drop the row, only the
 --echo # (impossible) array index entry for the one that can't be indexed
@@ -506,10 +501,8 @@ SELECT id FROM t12 WHERE 5 MEMBER OF (tags);
 
 --echo #
 --echo # 14. DELETE/UPDATE of a row whose JSON value can't be indexed must not
---echo # error: a stored-but-unindexable value is not table corruption (it's
---echo # reachable in perfectly ordinary ways -- INSERT IGNORE above, or a
---echo # plain INSERT on a non-transactional engine, see
---echo # member_of_array_index_innodb.test), so json_index::delete_row()
+--echo # error: a stored-but-unindexable value is not table
+--echo # corruption, so json_index::delete_row()
 --echo # (called to remove the old array's hlindex entries, whether by an
 --echo # explicit DELETE or by UPDATE replacing the value) must treat
 --echo # "can't reparse this value" the same as "found no entries to
@@ -527,22 +520,11 @@ SELECT * FROM t12;
 --echo # of the (nonexistent) old entries must not block indexing the new
 --echo # value. INSERT IGNORE here only to get the bad value stored to begin
 --echo # with (see section 13)
-INSERT IGNORE INTO t12 VALUES (13, '{"still": "bad"}');
+SET check_constraint_checks= 0;
+INSERT IGNORE INTO t12 VALUES (13, 'still bad');
+SET check_constraint_checks= @save_check_constraint;
 UPDATE t12 SET tags = '[7, 8]' WHERE id=13;
 SELECT id FROM t12 WHERE 7 MEMBER OF (tags);
-
---echo # an array that's valid up to a point: elements before the bad one
---echo # are indexed normally (json_index::insert_row() stops at the first
---echo # error, same as json_index::delete_row() does below)
-INSERT IGNORE INTO t12 VALUES (14, '[20, 21, {"bad": 1}]');
-SELECT id FROM t12 WHERE 20 MEMBER OF (tags);
-SELECT id FROM t12 WHERE 21 MEMBER OF (tags);
-
---echo # deleting it must clean up exactly those partial entries -- nothing
---echo # left behind for a later row to collide with
-DELETE FROM t12 WHERE id=14;
-INSERT INTO t12 VALUES (15, '[20]');
-SELECT id FROM t12 WHERE 20 MEMBER OF (tags);
 
 DROP TABLE t12;
 
@@ -872,5 +854,50 @@ SELECT id FROM t21 FORCE INDEX (arr_idx) WHERE 1 MEMBER OF (tags);
 --sorted_result
 SELECT id FROM t21 FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (tags);
 DROP TABLE t21, t21_src;
+
+--echo #
+--echo # MEMBER OF treats a scalar as a one-element array, but
+--echo # compares only top-level elements; objects and NULL have no
+--echo # entries, and none of these is an error
+--echo #
+CREATE TABLE t22 (
+  pk INT PRIMARY KEY,
+  js JSON,
+  INDEX i1 (CAST(js AS UNSIGNED ARRAY))
+);
+INSERT INTO t22 SELECT seq,
+  CONCAT('["value-', seq, '", "value-', seq + 1,
+         '", "value-', seq + 2, '", "value-', seq + 3, '"]') FROM seq_1_to_200;
+INSERT INTO t22 VALUES (5015, '"aaa"'), (5016, '7'),
+  (5017, '[[5000, [5001]], 5002]'), (5018, '[{"a": 6000}, 6001]'),
+  (5019, '{"a": 6000}'), (5020, NULL), (5021, '[]');
+SELECT * FROM t22 WHERE "aaa" MEMBER OF (js);
+SELECT * FROM t22 USE INDEX() WHERE "aaa" MEMBER OF (js);
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 7 MEMBER OF (js);
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 7 MEMBER OF (js);
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 5000 MEMBER OF (js);
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 5000 MEMBER OF (js);
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 5001 MEMBER OF (js);
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 5001 MEMBER OF (js);
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 5002 MEMBER OF (js);
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 5002 MEMBER OF (js);
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 6000 MEMBER OF (js);
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 6000 MEMBER OF (js);
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 6001 MEMBER OF (js);
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 6001 MEMBER OF (js);
+
+--echo # UPDATE and DELETE remove exactly the entries INSERT added
+UPDATE t22 SET js = '[8000]' WHERE pk IN (5015, 5017);
+DELETE FROM t22 WHERE pk = 5016;
+UPDATE t22 SET js = '"aaa"' WHERE pk = 5021;
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE "aaa" MEMBER OF (js);
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE "aaa" MEMBER OF (js);
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 7 MEMBER OF (js);
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 5001 MEMBER OF (js);
+--sorted_result
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 8000 MEMBER OF (js);
+--sorted_result
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 8000 MEMBER OF (js);
+DROP TABLE t22;
 
 --echo # End of 13.3 tests
