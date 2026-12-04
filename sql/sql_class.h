@@ -2673,7 +2673,8 @@ struct thd_async_state
   ~thd_async_state()
   {
     mysql_mutex_lock(&m_mtx);
-    DBUG_ASSERT(m_pending_ops == 0);
+    while (m_pending_ops)
+      mysql_cond_wait(&m_cond, &m_mtx);
     mysql_mutex_unlock(&m_mtx);
     mysql_mutex_destroy(&m_mtx);
     mysql_cond_destroy(&m_cond);
