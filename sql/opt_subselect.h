@@ -32,6 +32,7 @@ void cleanup_empty_jtbm_semi_joins(JOIN *join, List<TABLE_LIST> *join_list);
 // used by Loose_scan_opt
 ulonglong get_bound_sj_equalities(TABLE_LIST *sj_nest, 
                                   table_map remaining_tables);
+#include "opt_subquery_cond_cost.h"
 
 /*
   This is a class for considering possible loose index scan optimizations.
@@ -88,6 +89,24 @@ class Loose_scan_opt
 
   uint best_max_loose_keypart;
   table_map best_ref_depend_map;
+  /* Cost of the subqueries in the condition of the table, or NULL */
+  const Subquery_cond_penalty *subq_penalty;
+
+  /*
+    Cost of the subqueries for 'rows' read per row combination of the
+    prefix. LooseScan is not used with outer joins, so it grows linearly
+    with the rows.
+    @param filtered  Whether only the rows that pass the conditions on
+                     constants reach the subqueries, i.e. the access method
+                     uses none of these conditions
+  */
+  double subq_cost(double rows, bool filtered) const
+  {
+    if (!subq_penalty)
+      return 0.0;
+    return subq_penalty->cost(false, 1.0,
+                              filtered ? subq_penalty->filtered(rows) : rows);
+  }
 
 public:
   Loose_scan_opt():
@@ -100,12 +119,19 @@ public:
     best_loose_scan_records(0),
     best_loose_scan_start_key(NULL),
     best_max_loose_keypart(0),
-    best_ref_depend_map(0)
+    best_ref_depend_map(0),
+    subq_penalty(NULL)
   {
   }
 
-  void init(JOIN *join, JOIN_TAB *s, table_map remaining_tables)
+  /*
+    @param subq_penalty_arg  Cost of the subqueries in the condition of the
+                             table, or NULL if there are none
+  */
+  void init(JOIN *join, JOIN_TAB *s, table_map remaining_tables,
+            const Subquery_cond_penalty *subq_penalty_arg)
   {
+    subq_penalty= subq_penalty_arg;
     /*
       Discover the bound equalities. We need to do this if
         1. The next table is an SJ-inner table, and
@@ -233,7 +259,8 @@ public:
         /* The cost is entire index scan cost (divided by 2) */
         read_time= file->cost(file->ha_keyread_and_copy_time(key, 1,
                                                              (ha_rows) records,
-                                                             0));
+                                                             0)) +
+                   subq_cost(records, true);
 
         /*
           Now find out how many different keys we will get (for now we
@@ -259,9 +286,14 @@ public:
     }
   }
   
+  /*
+    @param const_part  Key parts that the ref access binds to constants
+  */
   void check_ref_access_part2(uint key, KEYUSE *start_key, double records, 
-                              double read_time, table_map ref_depend_map_arg)
+                              double read_time, table_map ref_depend_map_arg,
+                              key_part_map const_part)
   {
+    read_time+= subq_cost(records, !const_part);
     if (part1_conds_met && read_time < best_loose_scan_cost)
     {
       /* TODO use rec-per-key-based fanout calculations */
@@ -276,12 +308,15 @@ public:
 
   void check_range_access(JOIN *join, uint idx, QUICK_SELECT_I *quick)
   {
+    /* The rows of a range already pass its conditions on constants */
+    double read_time= quick->read_time +
+                      subq_cost(rows2double(quick->records), false);
     /* TODO: this the right part restriction: */
     if (quick_uses_applicable_index && idx == join->const_tables && 
-        quick->read_time < best_loose_scan_cost)
+        read_time < best_loose_scan_cost)
     {
       best_loose_scan_key= quick->index;
-      best_loose_scan_cost= quick->read_time;
+      best_loose_scan_cost= read_time;
       /* this is ok because idx == join->const_tables */
       best_loose_scan_records= rows2double(quick->records);
       best_max_loose_keypart= quick_max_loose_keypart;
