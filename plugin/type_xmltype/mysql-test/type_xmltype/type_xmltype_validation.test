@@ -3366,3 +3366,18 @@ SELECT XMLISVALID('<r><a/><a/></r>', '
 
 
 
+
+--echo #
+--echo # MDEV-42643 XMLISVALID: recursive type copies its whole compositor at every nesting level, max_session_mem_used ignored
+--echo #
+--source include/have_sequence.inc
+SET @save_glen= @@group_concat_max_len;
+SET SESSION group_concat_max_len= 1<<30;
+SET @w= 4000, @d= 1000;
+SET @s= CONCAT('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="e" type="T"/><xs:complexType name="T"><xs:sequence><xs:element name="e" type="T" minOccurs="0"/>', (SELECT GROUP_CONCAT(CONCAT('<xs:element name="o', seq, '" minOccurs="0"/>') SEPARATOR '') FROM seq_1_to_10000 WHERE seq <= @w), '</xs:sequence></xs:complexType></xs:schema>');
+SET @x= CONCAT(REPEAT('<e>', @d), REPEAT('</e>', @d));
+SET SESSION max_session_mem_used= 100*1024*1024;
+--error ER_OPTION_PREVENTS_STATEMENT
+SELECT XMLISVALID(@x, @s);
+SET SESSION max_session_mem_used= DEFAULT;
+SET SESSION group_concat_max_len= @save_glen;

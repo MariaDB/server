@@ -3359,3 +3359,16 @@ XMLISVALID('<r><a/><a/></r>', '
                 <xs:sequence>
                     <xs:element name="a" type="xs:string" maxOccurs="92233
 1
+#
+# MDEV-42643 XMLISVALID: recursive type copies its whole compositor at every nesting level, max_session_mem_used ignored
+#
+SET @save_glen= @@group_concat_max_len;
+SET SESSION group_concat_max_len= 1<<30;
+SET @w= 4000, @d= 1000;
+SET @s= CONCAT('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="e" type="T"/><xs:complexType name="T"><xs:sequence><xs:element name="e" type="T" minOccurs="0"/>', (SELECT GROUP_CONCAT(CONCAT('<xs:element name="o', seq, '" minOccurs="0"/>') SEPARATOR '') FROM seq_1_to_10000 WHERE seq <= @w), '</xs:sequence></xs:complexType></xs:schema>');
+SET @x= CONCAT(REPEAT('<e>', @d), REPEAT('</e>', @d));
+SET SESSION max_session_mem_used= 100*1024*1024;
+SELECT XMLISVALID(@x, @s);
+ERROR HY000: The MariaDB server is running with the --max-session-mem-used=104857600 option so it cannot execute this statement
+SET SESSION max_session_mem_used= DEFAULT;
+SET SESSION group_concat_max_len= @save_glen;
