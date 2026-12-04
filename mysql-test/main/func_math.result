@@ -4099,4 +4099,64 @@ DROP TABLE t1;
 SELECT ROUND(NAME_CONST('x', 0x0123456789ABCDEF0123456789ABCDEF0123456789AB)) as a;
 a
 14839080548208970155
+#
+# MDEV-42747 SUM() and AVG() over DOUBLE return 0 when an
+#            intermediate partial sum overflows
+#
+CREATE TABLE t_small (c DOUBLE);
+INSERT INTO t_small VALUES (1.5),(2.5),(3.0);
+SELECT SUM(c), AVG(c) FROM t_small;
+SUM(c)	AVG(c)
+7	2.3333333333333335
+DROP TABLE t_small;
+CREATE TABLE t_plain (c DOUBLE);
+INSERT INTO t_plain VALUES (1e308),(1e308),(-1e308);
+SELECT SUM(c), AVG(c) FROM t_plain;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_plain`.`c`)'
+SELECT HEX(SUM(c)) FROM t_plain;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_plain`.`c`)'
+CREATE TABLE t_ctrl (c DOUBLE);
+INSERT INTO t_ctrl VALUES (1e308),(-1e308),(1e308);
+SELECT SUM(c) FROM t_ctrl;
+SUM(c)
+1e308
+CREATE TABLE t_ticket (c DOUBLE);
+INSERT INTO t_ticket VALUES
+(-1.2335708474597002e308),(-6.407464560149157e307),(-6.316691906695407e307),
+(-5.27752975193671e307),(-2.5182980596310596e307),(-2.1287565990777634e307),
+(-1.8990501748552303e307),(-9.183),(1.6136585972362564e307),(3.0015645632310504e307),
+(3.581477414839208e307),(3.8215596581294024e307),(6.961850876826118e307),
+(1.35927471979141e308),(1.6760825551870305e308);
+SELECT SUM(c), AVG(c), MAX(c) FROM t_ticket;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_ticket`.`c`)'
+CREATE TABLE t_group (g INT, c DOUBLE);
+INSERT INTO t_group VALUES (1,1e308),(1,1e308),(1,-1e308),(2,1.5),(2,2.5);
+SELECT g, SUM(c) FROM t_group GROUP BY g ORDER BY g;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_group`.`c`)'
+SELECT SQL_BIG_RESULT g, SUM(c) FROM t_group GROUP BY g;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_group`.`c`)'
+CREATE TABLE t_win (id INT, c DOUBLE);
+INSERT INTO t_win VALUES (1,1e308),(2,1e308),(3,-1e308);
+SELECT id, SUM(c) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t_win;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_win`.`c`)'
+SELECT id, SUM(c) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t_win;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_win`.`c`)'
+SELECT SUM(c) OVER () FROM t_win;
+SUM(c) OVER ()
+1e308
+1e308
+1e308
+CREATE TABLE t_nan (c DOUBLE);
+INSERT INTO t_nan VALUES (1e308),(1e308),(-1e308),(-1e308);
+SELECT SUM(c) FROM t_nan;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_nan`.`c`)'
+SELECT SUM(x) FROM (SELECT c AS x FROM t_plain) d;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_plain`.`c`)'
+SELECT SUM(c)+0 FROM t_plain;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_plain`.`c`)'
+CREATE TABLE t_neg (c DOUBLE);
+INSERT INTO t_neg VALUES (-1e308),(-1e308),(1e308);
+SELECT SUM(c), AVG(c) FROM t_neg;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_neg`.`c`)'
+DROP TABLE t_plain, t_ctrl, t_ticket, t_group, t_win, t_nan, t_neg;
 # End of 10.11 tests
