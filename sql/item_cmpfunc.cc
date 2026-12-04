@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2013, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2021, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -6756,12 +6756,15 @@ bool Item_func_not::fix_fields(THD *thd, Item **ref)
   {
     /* replace  "NOT <field>" with "<field> == 0" */
     Query_arena backup, *arena;
-    Item *new_item;
+    Item_func_eq *new_item;
     bool rc= TRUE;
     arena= thd->activate_stmt_arena_if_needed(&backup);
     if ((new_item= new (thd->mem_root) Item_func_eq(thd, args[0], new (thd->mem_root) Item_int(thd, 0, 1))))
     {
       new_item->name= name;
+      /* args[0] could have been replaced only for this execution */
+      thd->check_and_register_item_tree_change(new_item->arguments(), args,
+                                               thd->mem_root);
       rc= (*ref= new_item)->fix_fields(thd, ref);
     }
     if (arena)

@@ -423,3 +423,22 @@ drop procedure test_proc;
 #
 # End of 11.8 tests
 #
+#
+# MDEV-42868 Use-after-free of an Item_outer_ref on the second CALL of a stored procedure
+#
+CREATE TABLE t1 (a INT);
+INSERT t1 VALUES (0),(1),(2);
+CREATE PROCEDURE p1() SELECT a, (SELECT !a) FROM t1 GROUP BY a;
+CALL p1();
+a	(SELECT !a)
+0	1
+1	0
+2	0
+CALL p1();
+a	(SELECT !a)
+0	1
+1	0
+2	0
+DROP PROCEDURE p1;
+DROP TABLE t1;
+# End of 10.11 tests
