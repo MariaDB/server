@@ -261,6 +261,14 @@ bool compare_table_with_partition(THD *thd, TABLE *table, TABLE *part_table,
     DBUG_RETURN(TRUE);
   }
 
+  /* Reject handlers that already report inconsistent unique key order. */
+  if ((table->file->ha_table_flags() & HA_DUPLICATE_KEY_NOT_IN_ORDER) ||
+      (part_table->file->ha_table_flags() & HA_DUPLICATE_KEY_NOT_IN_ORDER))
+  {
+    my_error(ER_TABLES_DIFFERENT_METADATA, MYF(0));
+    DBUG_RETURN(TRUE);
+  }
+
   if (table->s->db_create_options != part_table->s->db_create_options)
   {
     my_error(ER_TABLES_DIFFERENT_METADATA, MYF(0));
