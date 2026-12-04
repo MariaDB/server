@@ -1699,5 +1699,16 @@ SELECT * FROM t2;
 id	t1_id	sort_value
 12	1	0
 21	2	20
+# The same UPDATE without strict mode
+SET sql_mode='';
+DELETE FROM t2;
+INSERT INTO t2 VALUES (12,1,10),(21,2,20);
+UPDATE t1 LEFT JOIN t2 ON t1.id=t2.t1_id SET t2.sort_value=0
+ORDER BY COALESCE(t2.sort_value,-1), t1.id, t2.id LIMIT 2;
+SELECT * FROM t2;
+id	t1_id	sort_value
+12	1	0
+21	2	20
+SET sql_mode=DEFAULT;
 DROP TABLE t1, t2;
 # End of 11.8 tests

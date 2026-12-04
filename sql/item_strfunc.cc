@@ -5830,6 +5830,16 @@ bool Item_temptable_rowid::fix_length_and_dec(THD *thd)
 {
   used_tables_cache= table->map;
   const_item_cache= false;
+  /*
+    The rowid of a table null complemented by an outer join is NULL.
+    The temp table columns created from this item store that NULL.
+    Multitable DELETE and UPDATE leave the table unchanged on
+    a row with a NULL rowid.  String functions are nullable in strict
+    mode because an invalid character string becomes NULL there.  This
+    item returns a NULL rowid in every sql_mode, so it is nullable in
+    every sql_mode.
+  */
+  set_maybe_null();
   return FALSE;
 }
 
