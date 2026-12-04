@@ -109,11 +109,16 @@ Type_handler_json_common::json_type_handler_sum(const Item_sum *item)
 
 bool Type_handler_json_common::has_json_valid_constraint(const Field *field)
 {
-  return field->check_constraint &&
-         field->check_constraint->expr &&
-         field->check_constraint->expr->type() == Item::FUNC_ITEM &&
-         static_cast<const Item_func *>(field->check_constraint->expr)->
-           functype() == Item_func::JSON_VALID_FUNC;
+  if (!field->check_constraint || !field->check_constraint->expr ||
+      field->check_constraint->expr->type() != Item::FUNC_ITEM)
+    return false;
+  const Item_func *f=
+    static_cast<const Item_func *>(field->check_constraint->expr);
+  if (f->functype() != Item_func::JSON_VALID_FUNC || f->argument_count() != 1)
+    return false;
+  const Item *arg= f->arguments()[0]->real_item();
+  return arg->type() == Item::FIELD_ITEM &&
+    static_cast<const Item_field *>(arg)->field == field;
 }
 
 

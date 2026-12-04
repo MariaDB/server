@@ -412,9 +412,7 @@ t10	CREATE TABLE `t10` (
 DROP TABLE t10;
 #
 # 11. Unlike VECTOR/SPATIAL, a nullable array-indexed column is fine:
-# a NULL row simply has no hlindex entry (json_index::insert_row()
-# treats NULL as HA_ERR_BAD_FIELD_VALUE, the same as any other value
-# it can't index -- see section 12) and is never matched by MEMBER
+# a NULL row simply has no hlindex entry and is never matched by MEMBER
 # OF, indexed or not. This matters because a generated column --
 # the only way to index an array nested inside a larger JSON
 # document -- can never be declared NOT NULL
@@ -424,9 +422,7 @@ tags JSON,
 INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
 INSERT INTO t11 VALUES (1, '[5, 6]'), (3, '[7, 8]');
-INSERT IGNORE INTO t11 VALUES (2, NULL);
-Warnings:
-Warning	1366	Incorrect json value: '' for column `test`.`t11`.`tags` at row 1
+INSERT INTO t11 VALUES (2, NULL);
 # NULL isn't a member of anything, and must not be found via the
 # index either
 EXPLAIN SELECT id FROM t11 WHERE 5 MEMBER OF (tags);
@@ -458,15 +454,10 @@ doc JSON NOT NULL,
 tags JSON AS (JSON_EXTRACT(doc, '$.a.b.c')),
 INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
-# IGNORE for row 3: its path doesn't match, so the generated column
-# comes out NULL, which (like any other unindexable value) isn't a
-# hard error, only an ignorable one -- see section 12
-INSERT IGNORE INTO t11b (id, doc) VALUES
+INSERT INTO t11b (id, doc) VALUES
 (1, '{"a": {"b": {"c": [1, 2, 3]}}}'),
 (2, '{"a": {"b": {"c": [3, 4, 5]}}}'),
 (3, '{"x": "no matching path"}');
-Warnings:
-Warning	1366	Incorrect json value: '' for column `test`.`t11b`.`tags` at row 3
 SELECT id, tags FROM t11b;
 id	tags
 1	[1, 2, 3]
@@ -487,15 +478,9 @@ id
 2
 DROP TABLE t11b;
 #
-# 12. Valid JSON that cannot be indexed: not an array at all, or an
-# array containing a non-scalar (nested array/object) element. The
-# column itself has no CHECK(JSON_VALID()) of its own (JSON doesn't
-# add one, see sql_type_json.h), so this is only caught on
-# INSERT/UPDATE, by json_index::insert_row()/json_index_encode_token()
-# rejecting JSON_VALUE_OBJECT/JSON_VALUE_ARRAY -- not at CREATE TABLE
-# time. The error reuses HA_ERR_BAD_FIELD_VALUE (a plugin can't add
-# its own HA_ERR_* code), chosen because handler::is_fatal_error()
-# already treats it as ignorable -- see the INSERT IGNORE case below
+# 12. Not a flat array of scalars: scalars are indexed at any depth,
+# objects are skipped. Only malformed JSON (needs check_constraint_checks=0
+# to get past CHECK(JSON_VALID())) is an error, an ignorable one
 #
 CREATE TABLE t12 (
 id INT PRIMARY KEY,
@@ -504,14 +489,16 @@ INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
 # not a JSON array at all
 INSERT INTO t12 VALUES (1, '{"a": 1}');
-ERROR 22007: Incorrect json value: '{"a": 1}' for column `test`.`t12`.`tags` at row 1
 INSERT INTO t12 VALUES (2, '42');
-ERROR 22007: Incorrect json value: '42' for column `test`.`t12`.`tags` at row 1
 # an array, but one of its elements is itself an array/object
 INSERT INTO t12 VALUES (3, '[1, [2, 3]]');
-ERROR 22007: Incorrect json value: '[1, [2, 3]]' for column `test`.`t12`.`tags` at row 1
 INSERT INTO t12 VALUES (4, '[1, {"a": 1}]');
-ERROR 22007: Incorrect json value: '[1, {"a": 1}]' for column `test`.`t12`.`tags` at row 1
+# not valid JSON
+SET @save_check_constraint= @@check_constraint_checks;
+SET check_constraint_checks= 0;
+INSERT INTO t12 VALUES (5, '[1, 2');
+ERROR 22007: Incorrect json value: '[1, 2' for column `test`.`t12`.`tags` at row 1
+SET check_constraint_checks= @save_check_constraint;
 # the base row of a failed INSERT is already written by the time
 # json_index::insert_row() notices the problem (see handler.cc's
 # ha_write_row(): the hlindex insert happens after, not instead of,
@@ -543,15 +530,17 @@ id INT PRIMARY KEY,
 tags JSON NOT NULL,
 INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
 );
-INSERT IGNORE INTO t12 VALUES (10, '[3, 4]'), (11, '{"bad": 1}'), (12, '[5, 6]');
+SET check_constraint_checks= 0;
+INSERT IGNORE INTO t12 VALUES (10, '[3, 4]'), (11, 'not json'), (12, '[5, 6]');
 Warnings:
-Warning	1366	Incorrect json value: '{"bad": 1}' for column `test`.`t12`.`tags` at row 2
+Warning	1366	Incorrect json value: 'not json' for column `test`.`t12`.`tags` at row 2
+SET check_constraint_checks= @save_check_constraint;
 # all three rows are there -- IGNORE doesn't drop the row, only the
 # (impossible) array index entry for the one that can't be indexed
 SELECT * FROM t12;
 id	tags
 10	[3, 4]
-11	{"bad": 1}
+11	not json
 12	[5, 6]
 # the un-indexable row is simply invisible to an indexed MEMBER OF
 # lookup -- as it must be: it has no array to search to begin with
@@ -563,10 +552,8 @@ id
 12
 #
 # 14. DELETE/UPDATE of a row whose JSON value can't be indexed must not
-# error: a stored-but-unindexable value is not table corruption (it's
-# reachable in perfectly ordinary ways -- INSERT IGNORE above, or a
-# plain INSERT on a non-transactional engine, see
-# member_of_array_index_innodb.test), so json_index::delete_row()
+# error: a stored-but-unindexable value is not table
+# corruption, so json_index::delete_row()
 # (called to remove the old array's hlindex entries, whether by an
 # explicit DELETE or by UPDATE replacing the value) must treat
 # "can't reparse this value" the same as "found no entries to
@@ -584,32 +571,15 @@ id	tags
 # of the (nonexistent) old entries must not block indexing the new
 # value. INSERT IGNORE here only to get the bad value stored to begin
 # with (see section 13)
-INSERT IGNORE INTO t12 VALUES (13, '{"still": "bad"}');
+SET check_constraint_checks= 0;
+INSERT IGNORE INTO t12 VALUES (13, 'still bad');
 Warnings:
-Warning	1366	Incorrect json value: '{"still": "bad"}' for column `test`.`t12`.`tags` at row 1
+Warning	1366	Incorrect json value: 'still bad' for column `test`.`t12`.`tags` at row 1
+SET check_constraint_checks= @save_check_constraint;
 UPDATE t12 SET tags = '[7, 8]' WHERE id=13;
 SELECT id FROM t12 WHERE 7 MEMBER OF (tags);
 id
 13
-# an array that's valid up to a point: elements before the bad one
-# are indexed normally (json_index::insert_row() stops at the first
-# error, same as json_index::delete_row() does below)
-INSERT IGNORE INTO t12 VALUES (14, '[20, 21, {"bad": 1}]');
-Warnings:
-Warning	1366	Incorrect json value: '[20, 21, {"bad": 1}]' for column `test`.`t12`.`tags` at row 1
-SELECT id FROM t12 WHERE 20 MEMBER OF (tags);
-id
-14
-SELECT id FROM t12 WHERE 21 MEMBER OF (tags);
-id
-14
-# deleting it must clean up exactly those partial entries -- nothing
-# left behind for a later row to collide with
-DELETE FROM t12 WHERE id=14;
-INSERT INTO t12 VALUES (15, '[20]');
-SELECT id FROM t12 WHERE 20 MEMBER OF (tags);
-id
-15
 DROP TABLE t12;
 #
 # 15. AND of two independent MEMBER OF predicates against the same
@@ -847,4 +817,288 @@ SELECT id FROM t19 IGNORE INDEX (arr_idx) WHERE 'exactly17-bytes!!' MEMBER OF (t
 id
 5
 DROP TABLE t19;
+#
+# 20. Optimizer hints on a table with an ARRAY index: the per-key hint
+# array must have a slot for the ARRAY key (key number s->keys)
+#
+CREATE TABLE t20 (id INT PRIMARY KEY, a INT, tags JSON, KEY ka (a),
+INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY)));
+INSERT INTO t20 SELECT seq, seq % 10, JSON_ARRAY(seq, seq + 1000)
+FROM seq_1_to_1000;
+# A key-level hint on another key, ARRAY key a range candidate
+# (asserted in Mem_root_array::at() before the fix)
+EXPLAIN SELECT /*+ NO_RANGE_OPTIMIZATION(t20 ka) */ id FROM t20
+WHERE 5 MEMBER OF (tags);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t20	range	arr_idx	arr_idx	19	NULL	#	Using where
+EXPLAIN SELECT /*+ NO_INDEX_MERGE(t20 ka) */ id FROM t20
+WHERE 5 MEMBER OF (tags) AND a < 3;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t20	range	ka,arr_idx	arr_idx	19	NULL	#	Using where
+# The same hint, ARRAY key not a candidate
+EXPLAIN SELECT /*+ NO_RANGE_OPTIMIZATION(t20 ka) */ id FROM t20 WHERE id < 100;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t20	range	PRIMARY	PRIMARY	4	NULL	#	#
+# A hint naming the ARRAY index now resolves
+EXPLAIN SELECT /*+ NO_RANGE_OPTIMIZATION(t20 arr_idx) */ id FROM t20
+WHERE 5 MEMBER OF (tags);
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t20	ALL	arr_idx	NULL	NULL	NULL	#	Using where
+SELECT /*+ NO_RANGE_OPTIMIZATION(t20 ka) */ COUNT(*) FROM t20
+WHERE 5 MEMBER OF (tags);
+COUNT(*)
+1
+INSERT INTO t20 SELECT seq, 4, JSON_ARRAY(seq, seq + 1000)
+FROM seq_1001_to_2000;
+EXPLAIN SELECT id FROM t20 IGNORE INDEX (arr_idx)
+WHERE 5 MEMBER OF (tags) AND a < 3;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t20	range	ka	ka	5	NULL	#	Using index condition; Using where
+EXPLAIN SELECT id FROM t20 USE INDEX (ka)
+WHERE 5 MEMBER OF (tags) AND a < 3;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t20	range	ka	ka	5	NULL	#	Using index condition; Using where
+ALTER TABLE t20 ALTER INDEX arr_idx IGNORED;
+EXPLAIN SELECT id FROM t20 WHERE 5 MEMBER OF (tags) AND a < 3;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t20	range	ka	ka	5	NULL	#	Using index condition; Using where
+ALTER TABLE t20 ALTER INDEX arr_idx NOT IGNORED;
+DROP TABLE t20;
+CREATE TABLE t20 (id INT PRIMARY KEY, tags JSON,
+INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY)));
+INSERT INTO t20 SELECT seq, JSON_ARRAY(seq % 5, 1000 - seq)
+FROM seq_1_to_1000;
+# arr_idx is ordered by element, not by tags: must not skip filesort
+EXPLAIN SELECT id, tags FROM t20 FORCE INDEX (arr_idx) WHERE 3 MEMBER OF (tags)
+ORDER BY tags LIMIT 3;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t20	range	arr_idx	arr_idx	19	NULL	#	Using where; Using filesort
+SELECT id, tags FROM t20 FORCE INDEX (arr_idx) WHERE 3 MEMBER OF (tags)
+ORDER BY tags LIMIT 3;
+id	tags
+997	[2, 3]
+898	[3, 102]
+893	[3, 107]
+SELECT id, tags FROM t20 IGNORE INDEX (arr_idx) WHERE 3 MEMBER OF (tags)
+ORDER BY tags LIMIT 3;
+id	tags
+997	[2, 3]
+898	[3, 102]
+893	[3, 107]
+# DESC: no reverse scan on the ARRAY key
+EXPLAIN SELECT id, tags FROM t20 FORCE INDEX (arr_idx) WHERE 3 MEMBER OF (tags)
+ORDER BY tags DESC LIMIT 3;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t20	range	arr_idx	arr_idx	19	NULL	#	Using where; Using filesort
+SELECT id, tags FROM t20 FORCE INDEX (arr_idx) WHERE 3 MEMBER OF (tags)
+ORDER BY tags DESC LIMIT 3;
+id	tags
+3	[3, 997]
+8	[3, 992]
+13	[3, 987]
+SELECT id, tags FROM t20 IGNORE INDEX (arr_idx) WHERE 3 MEMBER OF (tags)
+ORDER BY tags DESC LIMIT 3;
+id	tags
+3	[3, 997]
+8	[3, 992]
+13	[3, 987]
+DROP TABLE t20;
+# REPLACE ... SELECT, j from its DEFAULT: not in write_set yet
+CREATE TABLE t21 (id INT PRIMARY KEY, x INT, j JSON DEFAULT '[7]',
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY)));
+INSERT INTO t21 VALUES (1, 0, '[1, 2]'), (2, 0, '[3]'), (3, 0, '[4]');
+REPLACE INTO t21 (id, x) SELECT 1, 5;
+SELECT id, j FROM t21 ORDER BY id;
+id	j
+1	[7]
+2	[3]
+3	[4]
+SELECT id FROM t21 FORCE INDEX (arr_idx) WHERE 7 MEMBER OF (j);
+id
+1
+SELECT id FROM t21 IGNORE INDEX (arr_idx) WHERE 7 MEMBER OF (j);
+id
+1
+DROP TABLE t21;
+#
+# 21. UPDATE-path reindexing must look at the write_set as it is when
+# the row is written, not at prepare_for_modify() time.
+#
+# INSERT ... SELECT ... ODKU on a generated column
+CREATE TABLE t21 (id INT PRIMARY KEY, doc JSON,
+j JSON AS (JSON_EXTRACT(doc, '$.a')),
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY)));
+INSERT INTO t21 (id, doc) VALUES (1, '{"a": [1]}'), (2, '{"a": [3]}'), (3, '{"a": [4]}');
+INSERT INTO t21 (id, doc) SELECT 1, '{"a": [2]}'
+  ON DUPLICATE KEY UPDATE doc = VALUES(doc);
+SELECT id, j FROM t21 ORDER BY id;
+id	j
+1	[2]
+2	[3]
+3	[4]
+SELECT id FROM t21 FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (j);
+id
+1
+SELECT id FROM t21 IGNORE INDEX (arr_idx) WHERE 2 MEMBER OF (j);
+id
+1
+DROP TABLE t21;
+# MULTI UPDATE. A regression guard
+CREATE TABLE t21 (
+id INT PRIMARY KEY,
+tags JSON NOT NULL,
+INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
+);
+INSERT INTO t21 VALUES (1, '[1]'), (2, '[2]'), (3, '[3]');
+CREATE TABLE t21_src (id INT PRIMARY KEY, v INT);
+INSERT INTO t21_src VALUES (1, 11), (3, 33);
+UPDATE t21, t21_src SET t21.tags = JSON_ARRAY(t21_src.v)
+WHERE t21.id = t21_src.id;
+UPDATE t21_src, t21 SET t21_src.v = t21_src.v + 1,
+t21.tags = JSON_ARRAY(t21_src.id + 100)
+WHERE t21.id = t21_src.id AND t21.id = 3;
+SELECT id, tags FROM t21 ORDER BY id;
+id	tags
+1	[11]
+2	[2]
+3	[103]
+SELECT id FROM t21 FORCE INDEX (arr_idx) WHERE 11 MEMBER OF (tags);
+id
+1
+SELECT id FROM t21 FORCE INDEX (arr_idx) WHERE 103 MEMBER OF (tags);
+id
+3
+SELECT id FROM t21 FORCE INDEX (arr_idx) WHERE 33 MEMBER OF (tags);
+id
+SELECT id FROM t21 FORCE INDEX (arr_idx) WHERE 1 MEMBER OF (tags);
+id
+SELECT id FROM t21 FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (tags);
+id
+2
+DROP TABLE t21, t21_src;
+#
+# MEMBER OF treats a scalar as a one-element array, but
+# compares only top-level elements; objects and NULL have no
+# entries, and none of these is an error
+#
+CREATE TABLE t22 (
+pk INT PRIMARY KEY,
+js JSON,
+INDEX i1 (CAST(js AS UNSIGNED ARRAY))
+);
+INSERT INTO t22 SELECT seq,
+CONCAT('["value-', seq, '", "value-', seq + 1,
+'", "value-', seq + 2, '", "value-', seq + 3, '"]') FROM seq_1_to_200;
+INSERT INTO t22 VALUES (5015, '"aaa"'), (5016, '7'),
+(5017, '[[5000, [5001]], 5002]'), (5018, '[{"a": 6000}, 6001]'),
+(5019, '{"a": 6000}'), (5020, NULL), (5021, '[]');
+SELECT * FROM t22 WHERE "aaa" MEMBER OF (js);
+pk	js
+5015	"aaa"
+SELECT * FROM t22 USE INDEX() WHERE "aaa" MEMBER OF (js);
+pk	js
+5015	"aaa"
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 7 MEMBER OF (js);
+pk
+5016
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 7 MEMBER OF (js);
+pk
+5016
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 5000 MEMBER OF (js);
+pk
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 5000 MEMBER OF (js);
+pk
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 5001 MEMBER OF (js);
+pk
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 5001 MEMBER OF (js);
+pk
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 5002 MEMBER OF (js);
+pk
+5017
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 5002 MEMBER OF (js);
+pk
+5017
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 6000 MEMBER OF (js);
+pk
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 6000 MEMBER OF (js);
+pk
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 6001 MEMBER OF (js);
+pk
+5018
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 6001 MEMBER OF (js);
+pk
+5018
+# UPDATE and DELETE remove exactly the entries INSERT added
+UPDATE t22 SET js = '[8000]' WHERE pk IN (5015, 5017);
+DELETE FROM t22 WHERE pk = 5016;
+UPDATE t22 SET js = '"aaa"' WHERE pk = 5021;
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE "aaa" MEMBER OF (js);
+pk
+5021
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE "aaa" MEMBER OF (js);
+pk
+5021
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 7 MEMBER OF (js);
+pk
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 5001 MEMBER OF (js);
+pk
+SELECT pk FROM t22 FORCE INDEX (i1) WHERE 8000 MEMBER OF (js);
+pk
+5015
+5017
+SELECT pk FROM t22 IGNORE INDEX (i1) WHERE 8000 MEMBER OF (js);
+pk
+5015
+5017
+DROP TABLE t22;
+#
+# 23. DELETE/UPDATE ... LIMIT through the array index stops
+# before EOF: the hlindex scan must still be ended.
+#
+CREATE TABLE t23 (
+id INT PRIMARY KEY,
+other INT,
+tags JSON NOT NULL,
+INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
+);
+INSERT INTO t23 VALUES
+(1, 0, '[5]'), (2, 0, '[5]'), (3, 0, '[5]'), (4, 0, '[5]'), (5, 0, '[1]');
+EXPLAIN DELETE FROM t23 WHERE 5 MEMBER OF (tags) LIMIT 1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t23	range	arr_idx	arr_idx	19	NULL	#	Using where
+DELETE FROM t23 WHERE 5 MEMBER OF (tags) LIMIT 1;
+DELETE FROM t23 WHERE 5 MEMBER OF (tags) LIMIT 1;
+SELECT id FROM t23 FORCE INDEX (arr_idx) WHERE 5 MEMBER OF (tags);
+id
+3
+4
+SELECT id FROM t23 IGNORE INDEX (arr_idx) WHERE 5 MEMBER OF (tags);
+id
+3
+4
+FLUSH TABLES;
+DROP TABLE t23;
+# UPDATE ... LIMIT
+CREATE TABLE t23 (
+id INT PRIMARY KEY,
+other INT,
+tags JSON NOT NULL,
+INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
+);
+INSERT INTO t23 VALUES
+(1, 0, '[5]'), (2, 0, '[5]'), (3, 0, '[5]'), (4, 0, '[5]'), (5, 0, '[1]');
+EXPLAIN UPDATE t23 SET other = 9 WHERE 5 MEMBER OF (tags) LIMIT 1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t23	range	arr_idx	arr_idx	19	NULL	#	Using where
+UPDATE t23 SET other = 9 WHERE 5 MEMBER OF (tags) LIMIT 1;
+UPDATE t23 SET other = 8 WHERE 5 MEMBER OF (tags) LIMIT 1;
+SELECT id, other FROM t23 ORDER BY id;
+id	other
+1	8
+2	0
+3	0
+4	0
+5	0
+FLUSH TABLES;
+DROP TABLE t23;
 # End of 13.3 tests

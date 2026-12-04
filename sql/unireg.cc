@@ -135,6 +135,14 @@ static uchar *extra2_write_index_properties(uchar *pos, const KEY *keyinfo,
   return pos;
 }
 
+static uint newest_key_algorithm(const KEY *keyinfo, uint keys)
+{
+  uint newest= HA_KEY_ALG_UNDEF;
+  for (uint i= 0; i < keys; i++)
+    set_if_bigger(newest, (uint) keyinfo[i].algorithm);
+  return newest;
+}
+
 static field_index_t
 get_fieldno_by_name(HA_CREATE_INFO *create_info,
                     List<Create_field> &create_fields,
@@ -424,6 +432,12 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
   if (keys)
     extra2_size+= 1 + extra2_str_size(keys);
 
+  uint newest_algorithm= newest_key_algorithm(key_info, keys);
+  bool newest_key_algorithm_needed=
+    newest_algorithm > HA_KEY_ALG_LAST_WITHOUT_EXTRA2;
+  if (newest_key_algorithm_needed)
+    extra2_size+= 1 + extra2_str_size(1);
+
   for (i= 0; i < keys; i++)
     if (key_info[i].algorithm == HA_KEY_ALG_LONG_HASH)
       e_unique_hash_extra_parts++;
@@ -543,6 +557,13 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
 
   if (keys)
     pos= extra2_write_index_properties(pos, key_info, keys);
+
+  if (newest_key_algorithm_needed)
+  {
+    *pos++= EXTRA2_NEWEST_KEY_ALGORITHM;
+    pos= extra2_write_len(pos, 1);
+    *pos++= (uchar) newest_algorithm;
+  }
 
   int4store(pos, filepos); // end of the extra2 segment
   pos+= 4;
