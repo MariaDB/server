@@ -33851,6 +33851,30 @@ AGGR_OP::put_record(bool end_of_records)
 }
 
 
+/*
+  Multitable UPDATE and DELETE set tmp_table_keep_current_rowid and
+  save the rowid from each target table in the join temp table.  A
+  NULL rowid means the outer join null complemented that table.
+  While the statement reads the rows back, STATUS_NULL_ROW of each
+  base table describes the last row the join produced.  If that row
+  null complemented a target table, then STATUS_NULL_ROW makes the
+  statement skip the table for every row read back, including rows
+  matching it.  Clearing STATUS_NULL_ROW makes the NULL rowid the test
+  for each row.
+*/
+
+static void clear_stale_null_row_status(JOIN *join, JOIN_TAB *tmp_tab)
+{
+  if (!join->tmp_table_keep_current_rowid)
+    return;
+  for (JOIN_TAB *tab= join->join_tab; tab < tmp_tab; tab++)
+  {
+    if (tab->keep_current_rowid)
+      tab->table->status&= ~STATUS_NULL_ROW;
+  }
+}
+
+
 /**
   @brief Finish rnd/index scan after accumulating records, switch ref_array,
          and send accumulated records further.
@@ -33896,6 +33920,8 @@ AGGR_OP::end_send()
   }
 
   table->reginfo.lock_type= TL_UNLOCK;
+
+  clear_stale_null_row_status(join, join_tab);
 
   bool in_first_read= true;
 
