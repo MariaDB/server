@@ -128,6 +128,12 @@ enum ha_key_alg {
   HA_KEY_ALG_ARRAY=       8             /* Vector search index          */
 };
 
+/*
+  The newest key algorithm this server knows; a frm with a newer one is
+  refused
+*/
+#define HA_KEY_ALG_LAST HA_KEY_ALG_ARRAY
+
         /* Storage media types */ 
 
 enum ha_storage_media {

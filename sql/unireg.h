@@ -171,7 +171,21 @@ enum extra2_frm_value_type {
   EXTRA2_FIELD_FLAGS=129,
   EXTRA2_FIELD_DATA_TYPE_INFO=130,
   EXTRA2_PERIOD_WITHOUT_OVERLAPS=131,
+  /*
+    One byte: the newest enum ha_key_alg used by any key. Written only when
+    it is newer than HA_KEY_ALG_LAST_WITHOUT_EXTRA2, so that servers
+    predating this section refuse the table instead of misreading the key
+    as a regular index. Servers that know this section refuse algorithms
+    newer than their own HA_KEY_ALG_LAST.
+  */
+  EXTRA2_NEWEST_KEY_ALGORITHM=132,
 };
+
+/*
+  The newest key algorithm known by servers predating
+  EXTRA2_NEWEST_KEY_ALGORITHM
+*/
+#define HA_KEY_ALG_LAST_WITHOUT_EXTRA2 HA_KEY_ALG_VECTOR
 
 enum extra2_field_flags {
   VERS_OPTIMIZED_UPDATE= 1 << INVISIBLE_MAX_BITS,
