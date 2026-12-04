@@ -763,7 +763,9 @@ drop table t1;
 # Bug #10418: LOAD_FILE does not behave like in manual if file does not exist
 #
 
+--replace_regex /\(Errcode: .*\)/(Errcode: ##)/
 select load_file("lkjlkj");
+--replace_regex /\(Errcode: .*\)/(Errcode: ##)/
 select ifnull(load_file("lkjlkj"),"it's null");
 
 #
@@ -1439,6 +1441,7 @@ DROP TABLE t1;
 --echo #
 CREATE TABLE t1 (a TINYBLOB);
 INSERT INTO t1 VALUES ('aaaaaaaa');
+--replace_regex /\(Errcode: .*\)/(Errcode: ##)/
 SELECT LOAD_FILE(a) FROM t1;
 DROP TABLE t1;
 

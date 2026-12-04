@@ -34,6 +34,7 @@ eval SELECT load_file('$MYSQL_TMP_DIR_UCASE/B11764517.tmp') AS x;
 eval SELECT load_file('$MYSQL_TMP_DIR_LCASE/B11764517.tmp') AS x;
 
 --replace_result $MYSQL_TMP_DIR MYSQL_TMP_DIR
+--error ER_OPTION_PREVENTS_STATEMENT
 eval SELECT load_file('$MYSQL_TMP_DIR\\\\..a..\\\\..\\\\..\\\\B11764517.tmp') AS x;
 
 --replace_result $MYSQL_TMP_DIR MYSQL_TMP_DIR
