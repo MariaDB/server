@@ -170,6 +170,52 @@ DROP TABLE t1;
 
 --echo # End of 10.3 tests
 
+--echo #
+--echo # MDEV-39647 Purge does not remove secondary index records
+--echo #            on virtual columns
+--echo #
+
+SET @save_purge_batch_size = @@GLOBAL.innodb_purge_batch_size;
+SET @save_purge_threads = @@GLOBAL.innodb_purge_threads;
+# Make purge batches end inside the undo log of a transaction.
+SET GLOBAL innodb_purge_batch_size = 1;
+SET GLOBAL innodb_purge_threads = 1;
+
+CREATE TABLE t1 (id INT PRIMARY KEY, value VARCHAR(5),
+vresult CHAR(1) AS (SUBSTR(value,2,1)), KEY(vresult)) ENGINE=InnoDB;
+INSERT INTO t1(id,value) VALUES (1,'0A');
+
+SET GLOBAL innodb_max_purge_lag_wait=0;
+
+BEGIN;
+UPDATE t1 SET value = '1B';
+UPDATE t1 SET value = '2C';
+UPDATE t1 SET value = '3D';
+UPDATE t1 SET value = '4E';
+UPDATE t1 SET value = '5F';
+UPDATE t1 SET value = '6G';
+COMMIT;
+
+SET GLOBAL innodb_max_purge_lag_wait=0;
+CHECK TABLE t1 EXTENDED;
+SELECT * FROM t1;
+
+# The INSERT reuses the delete-marked clustered index record
+# (TRX_UNDO_UPD_DEL_REC) with a longer value, so the previous version
+# is delete-marked and must still be built for purge.
+BEGIN;
+DELETE FROM t1 WHERE id=1;
+INSERT INTO t1(id,value) VALUES (1,'7HHHH');
+COMMIT;
+
+SET GLOBAL innodb_max_purge_lag_wait=0;
+CHECK TABLE t1 EXTENDED;
+SELECT * FROM t1;
+DROP TABLE t1;
+
+SET GLOBAL innodb_purge_batch_size = @save_purge_batch_size;
+SET GLOBAL innodb_purge_threads = @save_purge_threads;
+
 SET GLOBAL innodb_stats_persistent = @save_stats_persistent;
 
---echo # End of 10.6 tests
+--echo # End of 10.11 tests
