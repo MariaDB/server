@@ -2167,6 +2167,124 @@ String *Item_func_substr_index::val_str(String *str)
   return NULL;
 }
 
+
+bool Item_func_split_part::fix_length_and_dec(THD *thd)
+{
+  if (agg_arg_charsets_for_string_result_with_comparison(collation, args, 2))
+    return TRUE;
+  fix_char_length(args[0]->max_char_length());
+  return FALSE;
+}
+
+
+static const char *find_delim_pos(const char *ptr, const char *strend,
+                                  const char *delim, uint delim_len,
+                                  CHARSET_INFO *cs, bool use_mb)
+{
+  const char *end= strend - delim_len + 1;
+#ifndef USE_MB
+  (void)cs;
+  (void)use_mb;
+#endif
+  while (ptr < end)
+  {
+    if (*ptr == *delim && memcmp(ptr, delim, delim_len) == 0)
+      return ptr;
+#ifdef USE_MB
+    if (use_mb)
+    {
+      uint32 l= my_ismbchar(cs, ptr, strend);
+      ptr+= l ? l : 1;
+      continue;
+    }
+#endif
+    ++ptr;
+  }
+  return NULL;
+}
+
+
+String *Item_func_split_part::val_str(String *str)
+{
+  DBUG_ASSERT(fixed());
+  char buff[MAX_FIELD_WIDTH];
+  String tmp(buff, sizeof(buff), system_charset_info);
+  String *res= args[0]->val_str(&tmp_value);
+  String *delimiter= args[1]->val_str(&tmp);
+  longlong field= args[2]->val_int();
+
+  if (args[0]->null_value || args[1]->null_value || args[2]->null_value)
+  {
+    null_value= 1;
+    return 0;
+  }
+  if (!field)
+  {
+    my_error(ER_WRONG_ARGUMENTS, MYF(0), func_name());
+    null_value= 1;
+    return NULL;
+  }
+  null_value= 0;
+
+  if (!res->length())
+    return make_empty_result(str);
+
+  uint delimiter_length= delimiter->length();
+  if (!delimiter_length)
+  {
+    if (field == 1 || field == -1)
+    {
+      str->copy(res->ptr(), res->length(), collation.collation);
+      return str;
+    }
+    return make_empty_result(str);
+  }
+
+  CHARSET_INFO *cs= collation.collation;
+  bool use_mb= cs->use_mb();
+  const char *base= res->ptr();
+  const char *strend= base + res->length();
+  const char *delim= delimiter->ptr();
+
+  ulonglong target;
+  if (field < 0)
+  {
+    ulonglong n_delims= 0;
+    const char *p= base;
+    while ((p= find_delim_pos(p, strend, delim, delimiter_length, cs, use_mb)))
+    {
+      ++n_delims;
+      p+= delimiter_length;
+    }
+    ulonglong neg= (ulonglong)(-(field + 1)) + 1ULL;
+    if (neg > n_delims + 1)
+      return make_empty_result(str);
+    target= n_delims + 2 - neg;
+  }
+  else
+  {
+    target= (ulonglong)field;
+  }
+
+  const char *tok_start= base;
+  for (ulonglong i= 1; i < target; ++i)
+  {
+    const char *match= find_delim_pos(tok_start, strend, delim,
+                                      delimiter_length, cs, use_mb);
+    if (!match)
+      return make_empty_result(str);
+    tok_start= match + delimiter_length;
+  }
+
+  const char *tok_end= find_delim_pos(tok_start, strend, delim,
+                                      delimiter_length, cs, use_mb);
+  if (!tok_end)
+    tok_end= strend;
+
+  str->copy(tok_start, (uint32)(tok_end - tok_start), collation.collation);
+  return str;
+}
+
 /*
 ** The trim functions are extension to ANSI SQL because they trim substrings
 ** They ltrim() and rtrim() functions are optimized for 1 byte strings
