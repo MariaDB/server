@@ -33,7 +33,7 @@
 #
 # MariaDB Post-Thaw Script for MariaDB 11.5+ (InnoDB only)
 #
-# Use this script together with the mariadb-pre-freeze.sh script. Read the
+# Use this script together with the mariadb-pre-freeze script. Read the
 # documentation there first!
 #
 # Purpose:
@@ -135,7 +135,7 @@ fi
 readonly LOG_PREFIX="[post-thaw]"
 readonly SQL_MARKER="---MARKER---"
 
-# Same as in mariadb-pre-freeze.sh!
+# Same as in mariadb-pre-freeze!
 readonly LOG_TAG="mariadb-stage-backup"
 readonly RUN_DIR="${HOME}/.mariadb-stage-backup-run-dir"
 readonly MARIADB_PID_FILE="${RUN_DIR}/mariadb.pid"

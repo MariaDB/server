@@ -16,6 +16,8 @@ usr/bin/mariadb-service-convert
 usr/bin/mariadbd-multi
 usr/bin/mariadbd-safe
 usr/bin/mariadbd-safe-helper
+usr/bin/mariadb-pre-freeze
+usr/bin/mariadb-post-thaw
 usr/bin/myisam_ftdump
 usr/bin/myisamchk
 usr/bin/myisamlog
