@@ -89,6 +89,7 @@ struct extra2_fields
   LEX_CUSTRING field_data_type_info;
   LEX_CUSTRING without_overlaps;
   LEX_CUSTRING index_flags;
+  LEX_CUSTRING newest_key_algorithm;
   void reset()
   { bzero((void*)this, sizeof(*this)); }
 };
@@ -848,6 +849,8 @@ static bool create_key_infos(THD *thd, const uchar *strpos,
       keyinfo->key_length= (uint) uint2korr(strpos+2);
       keyinfo->user_defined_key_parts=  (uint) strpos[4];
       keyinfo->algorithm=  (enum ha_key_alg) strpos[5];
+      if (keyinfo->algorithm > HA_KEY_ALG_LAST)
+        return 1;
       keyinfo->block_size= uint2korr(strpos+6);
       strpos+=8;
     }
@@ -1726,6 +1729,10 @@ bool read_extra2(const uchar *frm_image, size_t len, extra2_fields *fields)
         case EXTRA2_INDEX_FLAGS:
           fail= read_extra2_section_once(extra2, length, &fields->index_flags);
           break;
+        case EXTRA2_NEWEST_KEY_ALGORITHM:
+          fail= read_extra2_section_once(extra2, length,
+                                         &fields->newest_key_algorithm);
+          break;
         default:
           /* abort frm parsing if it's an unknown but important extra2 value */
           if (type >= EXTRA2_ENGINE_IMPORTANT)
@@ -1915,6 +1922,7 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
   bool *interval_unescaped= NULL;
   extra2_fields extra2;
   bool extra_index_flags_present= FALSE;
+  uint newest_algorithm= HA_KEY_ALG_UNDEF;
   key_map sort_keys_in_use(0);
   LEX_CSTRING connect_string= {0, 0};
   static const Lex_ident_ci connect_keyword={ STRING_WITH_LEN("CONNECTION") };
@@ -2081,6 +2089,10 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
     goto err;
 
   if (extra2.index_flags.str && extra2.index_flags.length != keys)
+    goto err;
+
+  if (extra2.newest_key_algorithm.str &&
+      extra2.newest_key_algorithm.length != 1)
     goto err;
 
   len= (uint) uint2korr(disk_buff+4);
@@ -2285,9 +2297,15 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
     else
       keyinfo->is_ignored= FALSE;
 
+    set_if_bigger(newest_algorithm, (uint) keyinfo->algorithm);
+
     if (keyinfo->algorithm == HA_KEY_ALG_LONG_HASH)
       hash_fields++;
   }
+
+  if (extra2.newest_key_algorithm.str &&
+      extra2.newest_key_algorithm.str[0] != newest_algorithm)
+    goto err;
 
   share->set_ignored_indexes();
 
