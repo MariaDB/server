@@ -1,0 +1,53 @@
+#
+# MDEV-42602: Empty_queries is not incremented for a SELECT with an
+# IN subquery executed via materialization
+#
+CREATE TABLE t1(a INT);
+INSERT INTO t1 VALUES (1),(2);
+CREATE TABLE t2(a INT);
+INSERT INTO t2 VALUES (3),(4);
+#
+# Materialization: the subquery returns rows, but the outer query
+# returns none. Empty_queries must be incremented.
+#
+SET SESSION optimizer_switch='semijoin=off,materialization=on,in_to_exists=off';
+FLUSH STATUS;
+SELECT a FROM t1 WHERE a IN (SELECT a FROM t2);
+a
+SHOW SESSION STATUS LIKE 'Empty_queries';
+Variable_name	Value
+Empty_queries	1
+#
+# Control: the same query with in_to_exists increments Empty_queries.
+#
+SET SESSION optimizer_switch='semijoin=off,materialization=off,in_to_exists=on';
+FLUSH STATUS;
+SELECT a FROM t1 WHERE a IN (SELECT a FROM t2);
+a
+SHOW SESSION STATUS LIKE 'Empty_queries';
+Variable_name	Value
+Empty_queries	1
+#
+# Materialization: the subquery itself is empty, so the outer query
+# returns none. Empty_queries must be incremented.
+#
+SET SESSION optimizer_switch='semijoin=off,materialization=on,in_to_exists=off';
+FLUSH STATUS;
+SELECT a FROM t1 WHERE a IN (SELECT a FROM t2 WHERE a=99);
+a
+SHOW SESSION STATUS LIKE 'Empty_queries';
+Variable_name	Value
+Empty_queries	1
+#
+# Materialization: a non-empty result must not increment Empty_queries.
+#
+FLUSH STATUS;
+SELECT a FROM t1 WHERE a IN (SELECT a FROM t1);
+a
+1
+2
+SHOW SESSION STATUS LIKE 'Empty_queries';
+Variable_name	Value
+Empty_queries	0
+DROP TABLE t1, t2;
+# End of 11.4 tests
