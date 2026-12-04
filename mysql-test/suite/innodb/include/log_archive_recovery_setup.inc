@@ -89,6 +89,8 @@ if (`SELECT $n NOT IN (10,18)`)
 --let $cp=`SELECT $n+6`
 
 --let $lap= `SELECT 0x$FIRST_LSN + ($lsn - 0x$FIRST_LSN) DIV $capacity * $capacity`
+# The archive file is named after the start of the current lap
+--let FIRST_LSN= `SELECT LPAD(LOWER(HEX($lap)), 16, '0')`
 --let $end= `SELECT $lap + ($lsn + $cp + $n * $n - $lap + 4095) DIV 4096 * 4096`
 --let SIZE= `SELECT $end - $lap + 12288`
 if (`SELECT $SIZE < 4194304`)
