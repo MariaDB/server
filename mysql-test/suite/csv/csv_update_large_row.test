@@ -1,0 +1,27 @@
+--source include/big_test.inc
+--source include/have_64bit.inc
+--source include/not_valgrind.inc
+--source include/not_msan.inc
+--source include/have_csv.inc
+
+--echo #
+--echo # MDEV-42539 UPDATE of a CSV row to over 2 GB fails with Errcode 14,
+--echo # and the row is lost
+--echo #
+
+SET @save_max_allowed_packet= @@global.max_allowed_packet;
+SET GLOBAL max_allowed_packet= 1073741824;
+--connect (con1,localhost,root)
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES ('1','1'),('2','2'),('3','3');
+UPDATE t1 SET a= REPEAT('a',1073741824), b= REPEAT('b',1073741824)
+  WHERE a= '2';
+SELECT COUNT(*), SUM(LENGTH(a)), SUM(LENGTH(b)) FROM t1;
+CHECK TABLE t1;
+INSERT INTO t1 VALUES (REPEAT('c',1073741824), REPEAT('d',1073741824));
+SELECT COUNT(*), SUM(LENGTH(a)), SUM(LENGTH(b)) FROM t1;
+CHECK TABLE t1;
+DROP TABLE t1;
+--disconnect con1
+--connection default
+SET GLOBAL max_allowed_packet= @save_max_allowed_packet;
