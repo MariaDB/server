@@ -552,3 +552,39 @@ set tmp_memory_table_size=default;
 drop table t1,t2;
 
 --echo # End of 10.4 tests
+
+--echo #
+--echo # MDEV-42753 EXISTS returns wrong results for SELECT * with EXCEPT or
+--echo # INTERSECT
+--echo #
+
+create table t1 (a int);
+insert into t1 values (1),(2);
+create table t2 (a int);
+insert into t2 values (1);
+create table t3 (a int);
+insert into t3 values (3);
+create table t4 (a int, b int);
+insert into t4 values (10,20);
+
+select exists (select * from t1 except select * from t2) as e_star,
+       exists (select a from t1 except select a from t2) as e_col;
+select exists (select * from t2 intersect select * from t3) as i_star,
+       exists (select a from t2 intersect select a from t3) as i_col;
+select not exists (select * from t1 except select * from t2) as ne_star;
+select count(*) from t3 where exists (select * from t1 except select * from t2);
+
+select exists (select a,b from t4 union select * from t4);
+select exists (select * from t4 except select a,b from t4);
+
+--echo # MDEV-42063
+select exists (select 1,2 union all (select 3,4 intersect select 5,6));
+
+prepare stmt from "select exists (select * from t1 except select * from t2)";
+execute stmt;
+execute stmt;
+deallocate prepare stmt;
+
+drop table t1,t2,t3,t4;
+
+--echo # End of 10.11 tests
