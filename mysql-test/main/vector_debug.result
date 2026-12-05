@@ -13,3 +13,64 @@ set debug_sync= 'now SIGNAL go';
 connection con1;
 DROP TABLE t;
 disconnect con1;
+connection default;
+#
+# MDEV-37009 bulk insert into vector index
+#
+create table t1 (id int primary key, v vector(4) not null);
+insert t1 select seq, vec_fromtext(concat('[', seq, ',', -seq, ',', seq % 7, ',', seq % 13, ']')) from seq_1_to_4000;
+# KILL during the build
+connect con1,localhost,root;
+set debug_sync= 'mhnsw_bulk_build SIGNAL building WAIT_FOR go';
+alter table t1 add vector index (v);
+connection default;
+set debug_sync= 'now WAIT_FOR building';
+# online ALTER: copy, enable keys, build graph, save graph, two binlog stages
+select stage, max_stage from information_schema.processlist where id=$con1_id;
+stage	max_stage
+3	6
+kill query $con1_id;
+connection con1;
+ERROR 70100: Query execution was interrupted
+disconnect con1;
+connection default;
+set debug_sync= 'reset';
+# error in one worker
+set @old_dbug= @@global.debug_dbug;
+set global debug_dbug= '+d,mhnsw_bulk_worker_error';
+alter table t1 add vector index (v);
+ERROR HY000: Out of memory.
+set global debug_dbug= @old_dbug;
+# error when starting the bulk build
+set debug_dbug= '+d,mhnsw_bulk_begin_error';
+alter table t1 add vector index (v);
+ERROR HY000: Out of memory.
+set debug_dbug= @old_dbug;
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int(11) NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+# error during the copy discards the collected nodes without a build
+set debug_sync= 'mhnsw_bulk_build SIGNAL built';
+alter table t1 add vector index (v), modify id tinyint;
+ERROR 22003: Out of range value for column 'id' at row 128
+select @@debug_sync;
+@@debug_sync
+ON - current signals: ''
+set debug_sync= 'reset';
+alter table t1 add vector index (v);
+Warnings:
+Note	1105	MHNSW: bulk insert using 4 threads
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `id` int(11) NOT NULL,
+  `v` vector(4) NOT NULL,
+  PRIMARY KEY (`id`),
+  VECTOR KEY `v` (`v`)
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+drop table t1;
+# End of 13.3 tests

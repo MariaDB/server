@@ -1,5 +1,5 @@
 /*
-   Copyright (c) 2024, MariaDB plc
+   Copyright (c) 2024, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -34,8 +34,8 @@ int mhnsw_invalidate(TABLE *table, const uchar *rec, KEY *keyinfo);
 int mhnsw_delete_all(TABLE *table, KEY *keyinfo, bool truncate);
 void mhnsw_free(TABLE_SHARE *share);
 Item_func_vec_distance::distance_kind mhnsw_uses_distance(const TABLE *table, KEY *keyinfo);
-int mhnsw_bulk_insert_begin(TABLE *table, KEY *keyinfo, ha_rows rows);
-int mhnsw_bulk_insert_end(TABLE *table, KEY *keyinfo);
+int mhnsw_start_bulk_insert(TABLE *table, KEY *keyinfo, ha_rows rows);
+int mhnsw_end_bulk_insert(TABLE *table, KEY *keyinfo, bool discard);
 
 extern ha_create_table_option mhnsw_index_options[];
 extern st_plugin_int *mhnsw_plugin;
