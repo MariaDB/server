@@ -2734,4 +2734,29 @@ SHOW CREATE TABLE t1;
 DROP TABLE t0, t1;
 
 
+--echo #
+--echo # MDEV-42703 HAVING references to a GROUP BY column of a merged derived
+--echo # table read the wrong row after temporary-table grouping
+--echo #
+
+CREATE TABLE t1 (a BIGINT, b BIGINT, c BIGINT);
+INSERT INTO t1 VALUES (1,1,1),(2,2,2),(3,3,3),(4,4,4),(5,5,5);
+
+--sorted_result
+SELECT MAX(ta1.a) FROM (SELECT a, b, c FROM t1) AS ta1
+  GROUP BY ta1.b
+  HAVING (ta1.b = MIN(ta1.b));
+
+--sorted_result
+SELECT MAX(ta1.a) FROM (SELECT a, b, c FROM t1) AS ta1
+  GROUP BY ta1.b
+  HAVING ((ta1.b + MIN(ta1.c)) NOT BETWEEN 2 AND 2);
+
+CREATE VIEW v1 AS SELECT a, b, c FROM t1;
+--sorted_result
+SELECT MAX(a) FROM v1 GROUP BY b HAVING (b = MIN(b));
+DROP VIEW v1;
+
+DROP TABLE t1;
+
 --echo # End of 10.11 tests
