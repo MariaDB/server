@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2024, MariaDB
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -10657,7 +10657,7 @@ int TABLE::hlindex_read_end()
   return mhnsw_read_end(this);
 }
 
-int TABLE::hlindexes_bulk_insert_begin(ha_rows rows)
+int TABLE::hlindexes_start_bulk_insert(ha_rows rows)
 {
   if (s->hlindexes())
   {
@@ -10665,16 +10665,16 @@ int TABLE::hlindexes_bulk_insert_begin(ha_rows rows)
       if (int err= open_hlindexes_for_write())
         return err;
 
-    DBUG_ASSERT(hlindex && hlindex->in_use);
-    if (int err= mhnsw_bulk_insert_begin(this, key_info + s->keys, rows))
-      return err;
+    DBUG_ASSERT(hlindex);
+    DBUG_ASSERT(hlindex->in_use);
+    return mhnsw_start_bulk_insert(this, key_info + s->keys, rows);
   }
-  return 0;
+  return -1;
 }
 
-int TABLE::hlindexes_bulk_insert_end()
+int TABLE::hlindexes_end_bulk_insert(bool discard)
 {
   if (hlindex && hlindex->in_use)
-    return mhnsw_bulk_insert_end(this, key_info + s->keys);
+    return mhnsw_end_bulk_insert(this, key_info + s->keys, discard);
   return 0;
 }

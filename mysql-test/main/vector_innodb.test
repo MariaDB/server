@@ -383,18 +383,3 @@ INSERT INTO t1 VALUES (0,'');
 DROP TABLE t2,t1;
 
 --echo # End of 11.8 tests
-
---echo #
---echo # MDEV-37009 bulk insert into vector index
---echo #
---echo # explicit rebuild rebuilds the vector index too
-create table t1 (id int primary key, v vector(2) not null, vector index (v)) engine=innodb;
-insert t1 select seq, vec_fromtext(json_array(seq, -seq)) from seq_1_to_100;
-delete from t1 where id <= 50;
-optimize table t1;
-select total_nodes, deleted_rows from information_schema.vector_indexes where table_name='t1';
---error ER_ALTER_OPERATION_NOT_SUPPORTED
-alter table t1 force, algorithm=inplace;
-drop table t1;
-
---echo # End of 13.3 tests

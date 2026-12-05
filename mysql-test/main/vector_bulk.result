@@ -1,54 +1,57 @@
-set @old_cache_size= @@global.mhnsw_max_cache_size;
-set global mhnsw_max_cache_size= 1073741824;
+#
+# MDEV-37009 bulk insert into vector index
+#
 #
 # Test bulk construction and memory-budget fallback
 #
 # 1. ALTER TABLE completes entirely through bulk construction
-create table t1 (id int auto_increment primary key, v vector(1) not null);
-insert into t1 (id, v) values (1000000000, vec_fromtext('[-1]'));
+create table t1 (id int auto_increment primary key, v vector(8) not null);
+insert into t1 (v) select vec_fromtext(json_arrayagg(rand(1)))
+from seq_1_to_8 d, seq_1_to_4000 r group by r.seq;
+insert into t1 (id, v) values (1000000000, vec_fromtext('[0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]'));
 alter table t1 add vector index (v) m=6;
-show warnings;
-Level	Code	Message
+Warnings:
+Note	1105	MHNSW: bulk insert using 4 threads
 # Normal inserts work after bulk construction has released its context
-insert into t1 (id, v) values (1000000001, vec_fromtext('[-2]'));
-select id, vec_distance_euclidean(v, vec_fromtext('[-2]')) d
-from t1 order by d limit 1;
+insert into t1 (id, v) values (1000000001, vec_fromtext('[0.25,0.75,0.25,0.75,0.25,0.75,0.25,0.75]'));
+select id, vec_distance_euclidean(v, vec_fromtext('[0.25,0.75,0.25,0.75,0.25,0.75,0.25,0.75]')) d from t1 order by d limit 1;
 id	d
 1000000001	0
 # 2. OPTIMIZE TABLE completes entirely through bulk construction
-delete from t1 where id in (2, 3);
+delete from t1 where id between 200 and 300;
 optimize table t1;
 Table	Op	Msg_type	Msg_text
 test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
 test.t1	optimize	status	OK
-select id, vec_distance_euclidean(v, vec_fromtext('[-2]')) d
+Warnings:
+Note	1105	MHNSW: bulk insert using 3 threads
+select id, vec_distance_euclidean(v, vec_fromtext('[0.25,0.75,0.25,0.75,0.25,0.75,0.25,0.75]')) d
 from t1 order by d limit 1;
 id	d
 1000000001	0
+select deleted_rows from information_schema.vector_indexes
+where table_schema = database() and table_name = 't1';
+deleted_rows
+0
 drop table t1;
 # 3. ALTER TABLE switches from bulk construction to normal inserts
 set global mhnsw_max_cache_size= 1048576;
-create table t1 (id int auto_increment primary key, v vector(1) not null);
-insert into t1 (id, v) values (1000000000, vec_fromtext('[-1]'));
+create table t1 (id int auto_increment primary key, v vector(8) not null);
+insert into t1 (v) select vec_fromtext(json_arrayagg(rand(1)))
+from seq_1_to_8 d, seq_1_to_4000 r group by r.seq;
+insert into t1 (id, v) values (1000000000, vec_fromtext('[0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]'));
 alter table t1 add vector index (v) m=6;
 Warnings:
-Note	1105	MHNSW: Bulk insert disabled because memory usage (memory_usage) exceeds mhnsw_max_cache_size (1048576). Falling back to normal insert.
-show warnings;
-Level	Code	Message
-Note	1105	MHNSW: Bulk insert disabled because memory usage (memory_usage) exceeds mhnsw_max_cache_size (1048576). Falling back to normal insert.
-# The cutoff row occurs once, and the normal-insert suffix is searchable
-select id, vec_distance_euclidean(v, vec_fromtext('[1]')) d
-from t1 order by d limit 2;
-id	d
-1	0
-2	1
-select id, vec_distance_euclidean(v, vec_fromtext('[-1]')) d
+Note	1105	MHNSW: bulk insert using 4 threads
+Note	1038	MHNSW: bulk insert disabled because memory usage (memory_usage) exceeds mhnsw_max_cache_size (1048576). Falling back to normal insert.
+# A row from the bulk part is indexed once, the normal-insert suffix is searchable
+select id, vec_distance_euclidean(v, vec_fromtext('[0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]')) d
 from t1 order by d limit 1;
 id	d
 1000000000	0
 # Normal inserts remain usable after the mid-build switch
-insert into t1 (id, v) values (1000000001, vec_fromtext('[-2]'));
-select id, vec_distance_euclidean(v, vec_fromtext('[-2]')) d
+insert into t1 (id, v) values (1000000001, vec_fromtext('[0.25,0.75,0.25,0.75,0.25,0.75,0.25,0.75]'));
+select id, vec_distance_euclidean(v, vec_fromtext('[0.25,0.75,0.25,0.75,0.25,0.75,0.25,0.75]')) d
 from t1 order by d limit 1;
 id	d
 1000000001	0
@@ -58,13 +61,13 @@ optimize table t1;
 Table	Op	Msg_type	Msg_text
 test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
 test.t1	optimize	status	OK
-select id, vec_distance_euclidean(v, vec_fromtext('[1]')) d
-from t1 order by d limit 1;
-id	d
-1	0
-select id, vec_distance_euclidean(v, vec_fromtext('[-2]')) d
+Warnings:
+Note	1105	MHNSW: bulk insert using 4 threads
+Note	1038	MHNSW: bulk insert disabled because memory usage (memory_usage) exceeds mhnsw_max_cache_size (1048576). Falling back to normal insert.
+select id, vec_distance_euclidean(v, vec_fromtext('[0.25,0.75,0.25,0.75,0.25,0.75,0.25,0.75]')) d
 from t1 order by d limit 1;
 id	d
 1000000001	0
 drop table t1;
-set global mhnsw_max_cache_size= @old_cache_size;
+set global mhnsw_max_cache_size= default;
+# End of 13.3 tests

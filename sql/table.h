@@ -1,7 +1,7 @@
 #ifndef TABLE_INCLUDED
 #define TABLE_INCLUDED
 /* Copyright (c) 2000, 2017, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2022, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -2007,8 +2007,8 @@ public:
   int hlindexes_on_update();
   int hlindexes_on_delete(const uchar *buf);
   int hlindexes_on_delete_all(bool truncate);
-  int hlindexes_bulk_insert_begin(ha_rows rows);
-  int hlindexes_bulk_insert_end();
+  int hlindexes_start_bulk_insert(ha_rows rows);
+  int hlindexes_end_bulk_insert(bool discard);
   int unlock_hlindexes();
 
   void prepare_triggers_for_insert_stmt_or_event();
