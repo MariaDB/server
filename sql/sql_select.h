@@ -2178,7 +2178,7 @@ public:
   {
     /* Setup CharsetNarrowing to be done if necessary */
     do_cset_narrowing=
-      Utf8_narrow::should_do_narrowing(to_field,
+      Utf8_narrow::should_do_narrowing_for_key_value(to_field,
                                        item->collation.collation);
   }
   store_key_item(store_key &arg, Item *new_item, bool val)
