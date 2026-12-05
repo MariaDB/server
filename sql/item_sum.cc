@@ -1513,12 +1513,30 @@ Item* Item_sum_sp::copy_or_same(THD *thd)
   @todo
   check if the following assignments are really needed
 */
+static inline void add_double_shifted(double &sum, int16 &shift, double val)
+{
+  if (sum == 0.0)
+    shift= 0;
+  double scaled= unlikely(shift) ? std::ldexp(val, -shift) : val;
+  double next= sum + scaled;
+  if (unlikely(!std::isfinite(next)) &&
+      std::isfinite(sum) && std::isfinite(val))
+  {
+    shift++;
+    sum= std::ldexp(sum, -1) + std::ldexp(val, -shift);
+    return;
+  }
+  sum= next;
+}
+
+
 Item_sum_sum::Item_sum_sum(THD *thd, Item_sum_sum *item) 
   :Item_sum_num(thd, item),
    Type_handler_hybrid_field_type(item),
    direct_added(FALSE), direct_reseted_field(FALSE),
    curr_dec_buff(item->curr_dec_buff),
-   count(item->count)
+   count(item->count),
+   shift(item->shift)
 {
   /* TODO: check if the following assignments are really needed */
   if (result_type() == DECIMAL_RESULT)
@@ -1556,7 +1574,10 @@ void Item_sum_sum::clear()
     my_decimal_set_zero(dec_buffs);
   }
   else
+  {
     sum= 0.0;
+    shift= 0;
+  }
   DBUG_VOID_RETURN;
 }
 
@@ -1566,6 +1587,7 @@ void Item_sum_sum::fix_length_and_dec_double()
   set_handler(&type_handler_double); // Change FLOAT to DOUBLE
   decimals= args[0]->decimals;
   sum= 0.0;
+  shift= 0;
 }
 
 
@@ -1697,17 +1719,18 @@ void Item_sum_sum::add_helper(bool perform_removal)
       direct_added= FALSE;
       if (!direct_sum_is_null)
       {
-        sum+= direct_sum_real;
+        add_double_shifted(sum, shift, direct_sum_real);
         null_value= 0;
       }
     }
     else
     {
       direct_reseted_field= FALSE;
+      double val= aggr->arg_val_real();
       if (perform_removal && count > 0)
-        sum-= aggr->arg_val_real();
+        add_double_shifted(sum, shift, -val);
       else
-        sum+= aggr->arg_val_real();
+        add_double_shifted(sum, shift, val);
       if (!aggr->arg_is_null(true))
       {
         if (perform_removal)
@@ -1746,7 +1769,31 @@ double Item_sum_sum::val_real()
     aggr->endup();
   if (result_type() == DECIMAL_RESULT)
     sum= dec_buffs[curr_dec_buff].to_double();
-  return check_float_overflow(sum);
+  double res= shift ? std::ldexp(sum, shift) : sum;
+  return check_float_overflow(res);
+}
+
+
+Field *Item_sum_sum::create_tmp_field(MEM_ROOT *root, bool group, TABLE *table)
+{
+  if (group && result_type() == REAL_RESULT)
+  {
+    Field *field= new (root)
+      Field_string(sizeof(double) + sizeof(int16), maybe_null(), &name,
+                   &my_charset_bin);
+    if (field)
+      field->init(table);
+    return field;
+  }
+  return Item_sum::create_tmp_field(root, group, table);
+}
+
+
+Item *Item_sum_sum::result_item(THD *thd, Field *field)
+{
+  if (field->type() == MYSQL_TYPE_STRING)
+    return new (thd->mem_root) Item_sum_field_double(thd, this);
+  return Item_sum_num::result_item(thd, field);
 }
 
 
@@ -2038,10 +2085,10 @@ Field *Item_sum_avg::create_tmp_field(MEM_ROOT *root, bool group, TABLE *table)
       The easiest way is to do this is to store both value in a string
       and unpack on access.
     */
-    Field *field= new (root)
-      Field_string(((result_type() == DECIMAL_RESULT) ?
-                   dec_bin_size : sizeof(double)) + sizeof(longlong),
-                   0, &name, &my_charset_bin);
+    uint size= (result_type() == DECIMAL_RESULT) ?
+               (dec_bin_size + sizeof(longlong)) :
+               (sizeof(double) + sizeof(longlong) + sizeof(int16));
+    Field *field= new (root) Field_string(size, 0, &name, &my_charset_bin);
     if (field)
       field->init(table);
     return field;
@@ -2086,7 +2133,12 @@ double Item_sum_avg::val_real()
     null_value=1;
     return 0.0;
   }
-  return Item_sum_sum::val_real() / ulonglong2double(count);
+  if (result_type() == DECIMAL_RESULT)
+    return Item_sum_sum::val_real() / ulonglong2double(count);
+  double res= sum / ulonglong2double(count);
+  if (shift)
+    res= std::ldexp(res, shift);
+  return check_float_overflow(res);
 }
 
 
@@ -2888,8 +2940,8 @@ void Item_sum_sum::reset_field()
   {
     DBUG_ASSERT(result_type() == REAL_RESULT);
     double nr= likely(!direct_added) ? args[0]->val_real() : direct_sum_real;
-    nr= check_float_overflow(nr);
     float8store(result_field->ptr, nr);
+    int2store(result_field->ptr + sizeof(double), 0);
   }
 
   if (unlikely(direct_added))
@@ -2947,13 +2999,15 @@ void Item_sum_avg::reset_field()
     double nr= args[0]->val_real();
 
     if (args[0]->null_value)
-      bzero(res,sizeof(double)+sizeof(longlong));
+      bzero(res, sizeof(double) + sizeof(longlong) + sizeof(int16));
     else
     {
       longlong tmp= 1;
-      float8store(res,nr);
-      res+=sizeof(double);
-      int8store(res,tmp);
+      float8store(res, nr);
+      res+= sizeof(double);
+      int8store(res, tmp);
+      res+= sizeof(longlong);
+      int2store(res, 0);
     }
   }
 }
@@ -3018,11 +3072,13 @@ void Item_sum_sum::update_field()
   }
   else
   {
-    double old_nr,nr;
+    double old_nr, nr;
+    int16 shift;
     uchar *res= result_field->ptr;
     my_bool null_flag;
 
-    float8get(old_nr,res);
+    float8get(old_nr, res);
+    shift= sint2korr(res + sizeof(double));
     if (unlikely(direct_added || direct_reseted_field))
     {
       direct_added= direct_reseted_field= FALSE;
@@ -3036,11 +3092,11 @@ void Item_sum_sum::update_field()
     }
     if (!null_flag)
     {
-      old_nr+=nr;
+      add_double_shifted(old_nr, shift, nr);
       result_field->set_notnull();
     }
-    old_nr= check_float_overflow(old_nr);
-    float8store(res,old_nr);
+    float8store(res, old_nr);
+    int2store(res + sizeof(double), shift);
   }
 }
 
@@ -3095,13 +3151,17 @@ void Item_sum_avg::update_field()
     if (!args[0]->null_value)
     {
       double old_nr;
+      int16 shift;
       float8get(old_nr, res);
       field_count= sint8korr(res + sizeof(double));
-      old_nr+= nr;
-      float8store(res,old_nr);
+      shift= sint2korr(res + sizeof(double) + sizeof(longlong));
+      add_double_shifted(old_nr, shift, nr);
+      float8store(res, old_nr);
       res+= sizeof(double);
       field_count++;
       int8store(res, field_count);
+      res+= sizeof(longlong);
+      int2store(res, shift);
     }
   }
 }
@@ -3109,6 +3169,8 @@ void Item_sum_avg::update_field()
 
 Item *Item_sum_avg::result_item(THD *thd, Field *field)
 {
+  if (field->type() != MYSQL_TYPE_STRING)
+    return Item_sum_num::result_item(thd, field);
   return
     result_type() == DECIMAL_RESULT ?
     (Item_avg_field*) new (thd->mem_root) Item_avg_field_decimal(thd, this) :
@@ -3303,20 +3365,38 @@ Item_sum_min_max::min_max_update_decimal_field()
 }
 
 
+double Item_sum_field_double::val_real()
+{
+  if ((null_value= field->is_null()))
+    return 0.0;
+  double nr;
+  float8get(nr, field->ptr);
+  int16 shift= sint2korr(field->ptr + sizeof(double));
+  if (shift)
+    nr= std::ldexp(nr, shift);
+  return check_float_overflow(nr);
+}
+
+
 double Item_avg_field_double::val_real()
 {
   // fix_fields() never calls for this Item
   double nr;
   longlong count;
+  int16 shift;
   uchar *res;
 
-  float8get(nr,field->ptr);
-  res= (field->ptr+sizeof(double));
+  float8get(nr, field->ptr);
+  res= (field->ptr + sizeof(double));
   count= sint8korr(res);
+  shift= sint2korr(res + sizeof(longlong));
 
   if ((null_value= !count))
     return 0.0;
-  return check_float_overflow(nr/(double) count);
+  double avg= nr / (double) count;
+  if (shift)
+    avg= std::ldexp(avg, shift);
+  return check_float_overflow(avg);
 }
 
 

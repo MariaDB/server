@@ -826,6 +826,8 @@ protected:
   bool fix_length_and_dec(THD *thd) override;
 
 public:
+  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table) override;
+  Item *result_item(THD *thd, Field *field) override;
   Item_sum_sum(THD *thd, Item *item_par, bool distinct):
     Item_sum_num(thd, item_par), direct_added(FALSE),
     direct_reseted_field(FALSE)
@@ -877,6 +879,7 @@ private:
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_sum_sum>(thd, this); }
+  int16 shift= 0;
 };
 
 
@@ -1567,6 +1570,31 @@ public:
   {
     return type_handler()->Item_get_date_with_warn(thd, this, ltime, fuzzydate);
   }
+};
+
+
+class Item_sum_field_double :public Item_sum_field
+{
+public:
+  Item_sum_field_double(THD *thd, Item_sum_sum *item)
+   :Item_sum_field(thd, item)
+  { }
+  enum Type type() const override { return FIELD_SUM_ITEM; }
+  bool is_null() override { update_null_value(); return null_value; }
+  const Type_handler *type_handler() const override
+  { return &type_handler_double; }
+  longlong val_int() override { return val_int_from_real(); }
+  my_decimal *val_decimal(my_decimal *dec) override
+  { return val_decimal_from_real(dec); }
+  String *val_str(String *str) override
+  { return val_string_from_real(str); }
+  double val_real() override;
+
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_sum_field_double>(thd, this); }
+  Item *deep_copy(THD *thd) const override
+  { return shallow_copy_with_checks(thd); }
 };
 
 
