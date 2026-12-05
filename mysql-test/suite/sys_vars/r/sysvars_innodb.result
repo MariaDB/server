@@ -1479,7 +1479,7 @@ SESSION_VALUE	OFF
 DEFAULT_VALUE	OFF
 VARIABLE_SCOPE	SESSION
 VARIABLE_TYPE	BOOLEAN
-VARIABLE_COMMENT	Use snapshot isolation (write-write conflict detection).
+VARIABLE_COMMENT	Use REPEATABLE READ and SERIALIZABLE snapshot isolation (write-write conflict detection) and disable 'semi-consistent read' for READ COMMITTED.
 NUMERIC_MIN_VALUE	NULL
 NUMERIC_MAX_VALUE	NULL
 NUMERIC_BLOCK_SIZE	NULL
