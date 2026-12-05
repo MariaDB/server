@@ -28980,6 +28980,27 @@ find_order_in_list(THD *thd, Ref_ptr_array ref_pointer_array,
     order->counter_used= 1;
     return FALSE;
   }
+  /*
+    NEW/OLD in a trigger is the trigger row, unless the name is an alias of
+    the select list, as in SELECT 5 AS new ORDER BY new.
+  */
+  if (order_item->type() == Item::TRIGGER_ROW_ITEM && !order_item->fixed())
+  {
+    Item_ident *col= static_cast<Item_trigger_row*>(order_item)->
+                       create_column_ref(thd);
+    if (!col)
+      return TRUE;
+    Item **found= find_item_in_list(col, fields, &counter,
+                                    REPORT_EXCEPT_NOT_FOUND, &resolution);
+    if (!found)
+      return TRUE;
+    if (found != not_found_item)
+    {
+      thd->change_item_tree(order->item, col);
+      order_item= col;
+    }
+  }
+
   /* Lookup the current GROUP/ORDER field in the SELECT clause. */
   select_item= find_item_in_list(order_item, fields, &counter,
                                  REPORT_EXCEPT_NOT_FOUND, &resolution);

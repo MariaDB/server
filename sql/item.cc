@@ -11205,7 +11205,19 @@ bool Item_trigger_row::fix_fields(THD *thd, Item **it)
     in the query block. This can't be decided by the parser: in
     SELECT old FROM t the select list is parsed before the table list.
   */
-  if (it && cxt && cxt->first_name_resolution_table)
+  bool tables_visible= false;
+  for (Name_resolution_context *c= cxt; c && !tables_visible;
+       c= c->outer_context)
+    tables_visible= c->first_name_resolution_table != nullptr;
+
+  /*
+    HAVING can refer to an alias of the select list, there may be no tables.
+  */
+  if (!tables_visible && thd->lex->current_select &&
+      thd->lex->current_select->having_fix_field)
+    tables_visible= true;
+
+  if (it && tables_visible)
   {
     /*
       fix_fields() can replace the item (e.g. for a column of a view) and
@@ -11214,7 +11226,7 @@ bool Item_trigger_row::fix_fields(THD *thd, Item **it)
       outlive this function, it can't be a local variable.
     */
     Item **col= thd->alloc<Item*>(1);
-    if (!col || !(*col= new (thd->mem_root) Item_field(thd, cxt, m_name)))
+    if (!col || !(*col= create_column_ref(thd)))
       return true;
     /*
       Don't raise the error of the lookup, so that it is not left in the
@@ -11237,7 +11249,7 @@ bool Item_trigger_row::fix_fields(THD *thd, Item **it)
     */
     if (no_such_column.got_error() != ER_BAD_FIELD_ERROR)
     {
-      if ((*col= new (thd->mem_root) Item_field(thd, cxt, m_name)))
+      if ((*col= create_column_ref(thd)))
         (*col)->fix_fields(thd, col);
       return true;
     }
@@ -11267,6 +11279,17 @@ bool Item_trigger_row::fix_fields(THD *thd, Item **it)
   base_flags|= item_base_t::FIXED;
   return false;
 }
+
+Item_ident *Item_trigger_row::create_column_ref(THD *thd)
+{
+  /* The same as LEX::create_item_ident_field() does for an identifier */
+  SELECT_LEX *select= thd->lex->current_select;
+  if (select && select->having_fix_field && !thd->lex->in_sum_func)
+    return new (thd->mem_root) Item_ref(thd, cxt, null_clex_str,
+                                        null_clex_str, m_name);
+  return new (thd->mem_root) Item_field(thd, cxt, m_name);
+}
+
 
 void Item_trigger_row::setup_field(THD *thd, TABLE *table,
                                    GRANT_INFO *table_grant_info)

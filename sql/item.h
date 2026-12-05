@@ -8037,6 +8037,11 @@ public:
   Type type() const override
   { return TRIGGER_ROW_ITEM; }
   void setup_field(THD *thd, TABLE *table, GRANT_INFO *table_grant_info);
+  /**
+    The column reference with the name of this item (NEW or OLD), to look it
+    up as a select list alias or a column instead of the trigger row.
+  */
+  Item_ident *create_column_ref(THD *thd);
   bool set_value(THD *thd, sp_rcontext *ctx, Item **it) override;
   uint cols() const override { return m_cols; }
   bool is_read_only() const { return read_only; }
