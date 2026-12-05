@@ -3876,7 +3876,12 @@ in_row::~in_row()
 uchar *in_row::get_value(Item *item)
 {
   tmp.store_value(item);
-  if (item->is_null())
+  /*
+    cmp_item_row::store_value() has just set item->null_value.
+    Do not call item->is_null() here: the item can be a subquery returning
+    a row, and is_null() is not defined for it.
+  */
+  if (item->null_value)
     return 0;
   return (uchar *)&tmp;
 }
