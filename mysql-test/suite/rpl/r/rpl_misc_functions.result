@@ -56,4 +56,50 @@ DROP PROCEDURE test_replication_sp1;
 DROP PROCEDURE test_replication_sp2;
 DROP FUNCTION test_replication_sf;
 connection slave;
+#
+# MDEV-42765 Replica data differs from the primary: AES_ENCRYPT() uses
+# the session value of block_encryption_mode, which the replica does
+# not get
+#
+connection master;
+CREATE TABLE t1 (id INT PRIMARY KEY, b VARBINARY(64));
+CREATE TABLE t4 (id INT PRIMARY KEY, b VARBINARY(64));
+CREATE TRIGGER tr BEFORE INSERT ON t4 FOR EACH ROW
+SET NEW.b= AES_ENCRYPT('abc', 'key', '1234567890123456');
+CREATE FUNCTION f1() RETURNS VARBINARY(64) NO SQL
+RETURN AES_ENCRYPT('abc', 'key', '1234567890123456');
+CREATE VIEW v1 AS SELECT AES_ENCRYPT('abc', 'key', '1234567890123456') AS e;
+SET SESSION block_encryption_mode= 'aes-256-ecb';
+INSERT INTO t1 VALUES (1, AES_ENCRYPT('abc', 'key'));
+INSERT INTO t1 VALUES (2, AES_DECRYPT(AES_ENCRYPT('abc', 'key', '',
+'aes-256-ecb'), 'key'));
+SET SESSION block_encryption_mode= 'aes-256-cbc';
+INSERT INTO t1 VALUES (3, AES_ENCRYPT('abc', 'key', '1234567890123456'));
+INSERT INTO t1 VALUES (4, AES_DECRYPT(AES_ENCRYPT('abc', 'key',
+'1234567890123456', 'aes-256-cbc'), 'key', '1234567890123456'));
+INSERT INTO t1 VALUES (5, f1());
+INSERT INTO t1 SELECT 6, e FROM v1;
+INSERT INTO t4 (id) VALUES (1);
+CREATE TABLE t3 AS SELECT AES_ENCRYPT('abc', 'key', '1234567890123456') AS b;
+INSERT INTO t1 VALUES (9, AES_ENCRYPT('abc', 'key', '1234567890123456',
+'aes-256-cbc'));
+INSERT INTO t1 SELECT 10, AES_ENCRYPT('abc', 'key', '1234567890123456', m)
+FROM (SELECT 'aes-256-cbc' AS m) d;
+DELETE FROM t1 WHERE id= 9 AND
+b= AES_ENCRYPT('abc', 'key', '1234567890123456');
+INSERT INTO t1 VALUES (12, KDF('key', 'salt'));
+INSERT INTO t1 VALUES (13, AES_ENCRYPT('abc', KDF('key', 'salt'),
+'1234567890123456', 'aes-256-cbc'));
+CREATE TABLE t5 AS SELECT KDF('key', 'salt') AS k;
+INSERT INTO t1 VALUES (14, KDF('key', 'salt', 1000, 'pbkdf2_hmac', 256));
+INSERT INTO t1 SELECT 15, KDF('key', 'salt', 1000, 'pbkdf2_hmac', w)
+FROM (SELECT 256 AS w) d;
+SET SESSION block_encryption_mode= DEFAULT;
+connection slave;
+connection master;
+DROP VIEW v1;
+DROP FUNCTION f1;
+DROP TABLE t1, t3, t4, t5;
+connection slave;
+# End of 11.4 tests
 include/rpl_end.inc
