@@ -5739,4 +5739,24 @@ having insert(m, 1, 0, cast('x' as binary)) <> '' and char_length(m) = 1;
 h	m
 D0B4	д
 drop table t1;
+#
+# MDEV-42268: CHR(NULL) returns an empty string instead of NULL in a view or a generated column
+#
+SELECT CHR(NULL) AS v, CHR(NULL) IS NULL AS is_null;
+v	is_null
+NULL	1
+CREATE VIEW vchr AS SELECT CHR(NULL) AS c;
+SELECT c, c IS NULL AS is_null FROM vchr;
+c	is_null
+NULL	1
+SHOW CREATE VIEW vchr;
+View	Create View	character_set_client	collation_connection
+vchr	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `vchr` AS select chr(NULL) AS `c`	utf8mb3	utf8mb3_general_ci
+DROP VIEW vchr;
+CREATE TABLE tg (a INT DEFAULT 1, c VARCHAR(30) AS (CHR(NULL)) VIRTUAL);
+INSERT INTO tg (a) VALUES (1);
+SELECT c, c IS NULL AS is_null FROM tg;
+c	is_null
+NULL	1
+DROP TABLE tg;
 # End of 10.11 tests
