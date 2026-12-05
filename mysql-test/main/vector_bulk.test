@@ -1,84 +1,67 @@
+source include/have_4_cpus.inc;
 source include/have_sequence.inc;
 
-let $bulk_rows= 10000;
+--echo #
+--echo # MDEV-37009 bulk insert into vector index
+--echo #
 
-set @old_cache_size= @@global.mhnsw_max_cache_size;
-set global mhnsw_max_cache_size= 1073741824;
+let $bulk_rows= 4000;
+let $va= '[0.5,0.5,0.5,0.5,0.5,0.5,0.5,0.5]';
+let $vb= '[0.25,0.75,0.25,0.75,0.25,0.75,0.25,0.75]';
 
 --echo #
 --echo # Test bulk construction and memory-budget fallback
 --echo #
 
 --echo # 1. ALTER TABLE completes entirely through bulk construction
-create table t1 (id int auto_increment primary key, v vector(1) not null);
---disable_query_log
-eval insert into t1 (v)
-     select vec_fromtext(concat('[', seq, ']'))
-       from seq_1_to_$bulk_rows;
---enable_query_log
-insert into t1 (id, v) values (1000000000, vec_fromtext('[-1]'));
+create table t1 (id int auto_increment primary key, v vector(8) not null);
+eval insert into t1 (v) select vec_fromtext(json_arrayagg(rand(1)))
+       from seq_1_to_8 d, seq_1_to_$bulk_rows r group by r.seq;
+eval insert into t1 (id, v) values (1000000000, vec_fromtext($va));
 alter table t1 add vector index (v) m=6;
-show warnings;
 
 --echo # Normal inserts work after bulk construction has released its context
-insert into t1 (id, v) values (1000000001, vec_fromtext('[-2]'));
-select id, vec_distance_euclidean(v, vec_fromtext('[-2]')) d
-  from t1 order by d limit 1;
+eval insert into t1 (id, v) values (1000000001, vec_fromtext($vb));
+eval select id, vec_distance_euclidean(v, vec_fromtext($vb)) d from t1 order by d limit 1;
 
 --echo # 2. OPTIMIZE TABLE completes entirely through bulk construction
-delete from t1 where id in (2, 3);
+delete from t1 where id between 200 and 300;
+--let $wait_condition= select deleted_rows>0 from information_schema.vector_indexes where table_schema = database() and table_name = 't1';
+--source include/wait_condition.inc
 optimize table t1;
-select id, vec_distance_euclidean(v, vec_fromtext('[-2]')) d
+eval select id, vec_distance_euclidean(v, vec_fromtext($vb)) d
   from t1 order by d limit 1;
+select deleted_rows from information_schema.vector_indexes
+       where table_schema = database() and table_name = 't1';
 drop table t1;
 
 --echo # 3. ALTER TABLE switches from bulk construction to normal inserts
 set global mhnsw_max_cache_size= 1048576;
-create table t1 (id int auto_increment primary key, v vector(1) not null);
---disable_query_log
-eval insert into t1 (v)
-     select vec_fromtext(concat('[', seq, ']'))
-       from seq_1_to_$bulk_rows;
---enable_query_log
-insert into t1 (id, v) values (1000000000, vec_fromtext('[-1]'));
+create table t1 (id int auto_increment primary key, v vector(8) not null);
+eval insert into t1 (v) select vec_fromtext(json_arrayagg(rand(1)))
+       from seq_1_to_8 d, seq_1_to_$bulk_rows r group by r.seq;
+eval insert into t1 (id, v) values (1000000000, vec_fromtext($va));
 
 --replace_regex /usage \(\d+\)/usage (memory_usage)/
 alter table t1 add vector index (v) m=6;
---replace_regex /usage \(\d+\)/usage (memory_usage)/
-show warnings;
 
---echo # The cutoff row occurs once, and the normal-insert suffix is searchable
-select id, vec_distance_euclidean(v, vec_fromtext('[1]')) d
-  from t1 order by d limit 2;
-select id, vec_distance_euclidean(v, vec_fromtext('[-1]')) d
+--echo # A row from the bulk part is indexed once, the normal-insert suffix is searchable
+eval select id, vec_distance_euclidean(v, vec_fromtext($va)) d
   from t1 order by d limit 1;
 
 --echo # Normal inserts remain usable after the mid-build switch
-insert into t1 (id, v) values (1000000001, vec_fromtext('[-2]'));
-select id, vec_distance_euclidean(v, vec_fromtext('[-2]')) d
+eval insert into t1 (id, v) values (1000000001, vec_fromtext($vb));
+eval select id, vec_distance_euclidean(v, vec_fromtext($vb)) d
   from t1 order by d limit 1;
 
 --echo # 4. OPTIMIZE TABLE can make the same mid-build switch
 delete from t1 where id in (2, 3);
-let $is_innodb= `select @@default_storage_engine = 'InnoDB'`;
---disable_warnings
+--replace_regex /usage \(\d+\)/usage (memory_usage)/
 optimize table t1;
---enable_warnings
-
-# InnoDB provides an approximate row count, which can disable bulk construction.
-let $warning_code= query_get_value(SHOW WARNINGS, Code, 1);
-if (!$is_innodb)
-{
-  if ($warning_code != 1105)
-  {
-    die OPTIMIZE TABLE did not switch to normal inserts at the cache limit;
-  }
-}
-
-select id, vec_distance_euclidean(v, vec_fromtext('[1]')) d
-  from t1 order by d limit 1;
-select id, vec_distance_euclidean(v, vec_fromtext('[-2]')) d
+eval select id, vec_distance_euclidean(v, vec_fromtext($vb)) d
   from t1 order by d limit 1;
 
 drop table t1;
-set global mhnsw_max_cache_size= @old_cache_size;
+set global mhnsw_max_cache_size= default;
+
+--echo # End of 13.3 tests

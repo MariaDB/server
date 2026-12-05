@@ -1,0 +1,3 @@
+--loose-feedback
+--loose-feedback-url=
+--plugin-load-add=$FEEDBACK_SO
