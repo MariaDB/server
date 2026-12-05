@@ -363,22 +363,16 @@ int TP_pool_win::init()
     */
     SYSVAR_AUTOSIZE(threadpool_max_threads,std::max(500U,(uint)max_connections + 10));
   }
-  else
-  {
-    SetThreadpoolThreadMaximum(pool, threadpool_max_threads);
-  }
+  SetThreadpoolThreadMaximum(pool, threadpool_max_threads);
 
   if (IS_SYSVAR_AUTOSIZE(&threadpool_min_threads))
   {
     SYSVAR_AUTOSIZE(threadpool_min_threads,1);
   }
-  else
+  if (!SetThreadpoolThreadMinimum(pool, threadpool_min_threads))
   {
-    if (!SetThreadpoolThreadMinimum(pool, threadpool_min_threads))
-    {
-      tp_log_warning("Can't set threadpool minimum threads",
-        "SetThreadpoolThreadMinimum");
-    }
+    tp_log_warning("Can't set threadpool minimum threads",
+      "SetThreadpoolThreadMinimum");
   }
 
 
