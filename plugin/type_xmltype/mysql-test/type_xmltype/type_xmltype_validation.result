@@ -3372,3 +3372,15 @@ SELECT XMLISVALID(@x, @s);
 ERROR HY000: The MariaDB server is running with the --max-session-mem-used=104857600 option so it cannot execute this statement
 SET SESSION max_session_mem_used= DEFAULT;
 SET SESSION group_concat_max_len= @save_glen;
+#
+# MDEV-42645 XMLISVALID: attribute declared in a simpleContent base type is rejected in the derived type
+#
+SELECT XMLISVALID('<r y="2">5</r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="c"/><xs:complexType name="c"><xs:simpleContent><xs:extension base="d"><xs:attribute name="x" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType><xs:complexType name="d"><xs:simpleContent><xs:extension base="xs:int"><xs:attribute name="y" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType></xs:schema>') base_attr;
+base_attr
+1
+SELECT XMLISVALID('<r x="1" y="2">5</r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="c"/><xs:complexType name="c"><xs:simpleContent><xs:extension base="d"><xs:attribute name="x" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType><xs:complexType name="d"><xs:simpleContent><xs:extension base="xs:int"><xs:attribute name="y" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType></xs:schema>') both_attrs;
+both_attrs
+1
+SELECT XMLISVALID('<r z="2">5</r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="c"/><xs:complexType name="c"><xs:simpleContent><xs:extension base="d"><xs:attribute name="x" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType><xs:complexType name="d"><xs:simpleContent><xs:extension base="xs:int"><xs:attribute name="y" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType></xs:schema>') undeclared_attr;
+undeclared_attr
+0

@@ -3381,3 +3381,10 @@ SET SESSION max_session_mem_used= 100*1024*1024;
 SELECT XMLISVALID(@x, @s);
 SET SESSION max_session_mem_used= DEFAULT;
 SET SESSION group_concat_max_len= @save_glen;
+
+--echo #
+--echo # MDEV-42645 XMLISVALID: attribute declared in a simpleContent base type is rejected in the derived type
+--echo #
+SELECT XMLISVALID('<r y="2">5</r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="c"/><xs:complexType name="c"><xs:simpleContent><xs:extension base="d"><xs:attribute name="x" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType><xs:complexType name="d"><xs:simpleContent><xs:extension base="xs:int"><xs:attribute name="y" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType></xs:schema>') base_attr;
+SELECT XMLISVALID('<r x="1" y="2">5</r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="c"/><xs:complexType name="c"><xs:simpleContent><xs:extension base="d"><xs:attribute name="x" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType><xs:complexType name="d"><xs:simpleContent><xs:extension base="xs:int"><xs:attribute name="y" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType></xs:schema>') both_attrs;
+SELECT XMLISVALID('<r z="2">5</r>', '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="r" type="c"/><xs:complexType name="c"><xs:simpleContent><xs:extension base="d"><xs:attribute name="x" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType><xs:complexType name="d"><xs:simpleContent><xs:extension base="xs:int"><xs:attribute name="y" type="xs:int"/></xs:extension></xs:simpleContent></xs:complexType></xs:schema>') undeclared_attr;

@@ -1892,7 +1892,10 @@ public:
   bool validate_attr(MY_XML_VALIDATION_DATA *st,
                      const char *attr, size_t len) override
   {
-    return m_attributes.validate_attr(st, attr, len);
+    /* Check attributes in the extension itself, then inherited ones. */
+    if (m_attributes.validate_attr(st, attr, len) == MY_XML_OK)
+      return MY_XML_OK;
+    return m_base_type->validate_attr(st, attr, len);
   }
   bool validate_value(MY_XML_VALIDATION_DATA *st,
                       const char *attr, size_t len) override;
