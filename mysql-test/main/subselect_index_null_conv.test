@@ -1,0 +1,58 @@
+--echo #
+--echo # MDEV-42705 (index_subquery NULL-complement, unconvertible left operand): IN (SELECT indexed_temporal_col) is FALSE instead of NULL
+--echo # when the left operand can't be converted to the column type
+--echo #
+
+CREATE TABLE t (c1 TIME, UNIQUE KEY (c1));
+INSERT INTO t VALUES (NULL), ('00:56:38');
+CREATE TABLE r (v TIME);
+INSERT INTO r VALUES ('20:37:50'), (NULL);
+
+EXPLAIN SELECT (QUOTE(v) IN (SELECT c1 FROM t)) FROM r;
+SELECT v, QUOTE(v) IN (SELECT c1 FROM t) FROM r;
+SELECT v, QUOTE(v) NOT IN (SELECT c1 FROM t) FROM r;
+SELECT v, (QUOTE(v) IN (SELECT c1 FROM t)) IS NULL FROM r;
+SELECT v FROM r WHERE (QUOTE(v) IN (SELECT c1 FROM t)) IS NOT UNKNOWN;
+SELECT v FROM r WHERE (QUOTE(v) IN (SELECT c1 FROM t)) IS FALSE;
+SELECT v FROM r WHERE QUOTE(v) NOT IN (SELECT c1 FROM t);
+SELECT v, CONCAT('x', v) IN (SELECT c1 FROM t) FROM r;
+SELECT v, CONCAT('x', v) IN (SELECT c1 FROM (SELECT c1 FROM t) d) FROM r;
+--echo # Numeric left operand that can't be converted to TIME
+SELECT 99999999999 IN (SELECT c1 FROM t), 99999999999 NOT IN (SELECT c1 FROM t);
+SELECT v, 99999999999 NOT IN (SELECT c1 FROM t) FROM r;
+--echo # Matching value is still found
+SELECT '00:56:38' IN (SELECT c1 FROM t), CONCAT('00:56:38') IN (SELECT c1 FROM t);
+
+--echo # No NULL in the subquery: result is FALSE
+DELETE FROM t WHERE c1 IS NULL;
+SELECT v, QUOTE(v) IN (SELECT c1 FROM t), QUOTE(v) NOT IN (SELECT c1 FROM t) FROM r;
+INSERT INTO t VALUES (NULL);
+
+--echo # The NULL row must also satisfy the subquery WHERE
+CREATE TABLE t2 (c1 TIME, c2 INT, KEY (c1));
+INSERT INTO t2 VALUES (NULL, 1), ('00:56:38', 2), ('01:00:00', 3);
+SELECT v, QUOTE(v) IN (SELECT c1 FROM t2 WHERE c2 > 1) FROM r;
+SELECT v, QUOTE(v) IN (SELECT c1 FROM t2 WHERE c2 = 1) FROM r;
+
+--echo # Other key part is a correlated reference
+CREATE TABLE t3 (c1 TIME, c2 INT, KEY (c1, c2));
+INSERT INTO t3 VALUES (NULL, 1), ('00:56:38', 2), (NULL, 5);
+CREATE TABLE r3 (v TIME, w INT);
+INSERT INTO r3 VALUES ('20:37:50', 1), ('20:37:50', 2), ('20:37:50', 3);
+EXPLAIN SELECT w, QUOTE(v) IN (SELECT c1 FROM t3 WHERE t3.c2 = r3.w) FROM r3;
+SELECT w, QUOTE(v) IN (SELECT c1 FROM t3 WHERE t3.c2 = r3.w) FROM r3;
+--echo # Correlated key part itself can't be converted: no row, FALSE
+SELECT w, QUOTE(v) IN (SELECT c1 FROM t3 WHERE t3.c2 = CONCAT('x', r3.w)) FROM r3;
+
+--echo # DATETIME and DATE
+CREATE TABLE t4 (dt DATETIME, d DATE, KEY (dt), KEY (d));
+INSERT INTO t4 VALUES (NULL, NULL), ('2020-01-01 10:00:00', '2020-01-01');
+SELECT QUOTE(v) IN (SELECT dt FROM t4), QUOTE(v) IN (SELECT d FROM t4) FROM r;
+SELECT 'abc' IN (SELECT dt FROM t4), 'abc' IN (SELECT d FROM t4);
+
+--echo # Compare with no index
+CREATE TABLE t5 (c1 TIME);
+INSERT INTO t5 SELECT c1 FROM t;
+SELECT v, QUOTE(v) IN (SELECT c1 FROM t5), QUOTE(v) NOT IN (SELECT c1 FROM t5) FROM r;
+
+DROP TABLE t, t2, t3, t4, t5, r, r3;
