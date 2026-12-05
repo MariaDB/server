@@ -1,0 +1,68 @@
+--source include/have_innodb.inc
+
+# The test pauses a statement mid-execution with GET_LOCK(). Named-lock
+# results are not idempotent under the prepared-statement protocols (a
+# released lock returns NULL on the second execution), so disable them as
+# main.func_misc does for its GET_LOCK concurrency case.
+--disable_ps_protocol
+--disable_ps2_protocol
+
+--echo #
+--echo # MDEV-42658: INSERT ... SELECT ... ON DUPLICATE KEY UPDATE with a no-op
+--echo #
+
+CREATE TABLE t1 (c1 VARCHAR(10) NOT NULL, c2 VARCHAR(10) NOT NULL)
+  ENGINE=InnoDB;
+INSERT INTO t1 VALUES ('A1','B1'),('A2','B2'),('A3','B3'),('A4','B4'),
+  ('A5','B5'),('A6','B6'),('A7','B7');
+CREATE TABLE t2 (c1 VARCHAR(10) NOT NULL, c2 VARCHAR(10) NOT NULL)
+  ENGINE=InnoDB;
+INSERT INTO t2 VALUES ('A3','B3'),('A2','B2'),('A4','B4'),('A5','B5');
+
+--connect (con1,localhost,root,,)
+--connection default
+
+--let $i= 2
+while ($i)
+{
+  if ($i == 2)
+  {
+    --echo # Case 1: the ODKU update changes the row (control)
+    --let $odku= c2=VALUES(c2), c3=CONCAT(VALUES(c3),'u')
+  }
+  if ($i == 1)
+  {
+    --echo # Case 2: the ODKU update is a no-op
+    --let $odku= c2=VALUES(c2), c3=VALUES(c3)
+  }
+  CREATE TABLE result (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    c1 VARCHAR(10) NOT NULL, c2 VARCHAR(10), c3 VARCHAR(10),
+    PRIMARY KEY (id), UNIQUE KEY (c1)) ENGINE=InnoDB;
+
+  SELECT GET_LOCK('mdev42658_pause', 0);
+
+  --connection con1
+  # Writes A1 (id 1), then blocks while evaluating the WHERE of A2
+  --send_eval INSERT INTO result (c1, c2, c3) SELECT c1, c2, 'X' FROM t1 WHERE IF(c1 = 'A2', GET_LOCK('mdev42658_pause', 300), 1) ON DUPLICATE KEY UPDATE $odku
+
+  --connection default
+  let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.processlist WHERE state = 'User lock' AND info LIKE 'INSERT INTO result%';
+  --source include/wait_condition.inc
+  # Takes ids 2..5 while con1 owns only id 1
+  INSERT INTO result (c1, c2, c3) SELECT c1, c2, 'X' FROM t2;
+  SELECT RELEASE_LOCK('mdev42658_pause');
+
+  --connection con1
+  --reap
+  SELECT RELEASE_LOCK('mdev42658_pause');
+
+  --connection default
+  SELECT c1, c2, c3 FROM result ORDER BY c1;
+  DROP TABLE result;
+  --dec $i
+}
+
+--disconnect con1
+DROP TABLE t1, t2;
+
+--echo # End of 10.11 tests

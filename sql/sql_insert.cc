@@ -2304,6 +2304,15 @@ int Write_record::insert_on_duplicate_update(ha_rows *inserted,
 
     ++*inserted; // Conforms the older behavior;
   }
+  else
+  {
+    /*
+      The row was not changed, but the auto-increment value generated for
+      it is still unused. Restore the cursor to it below, so the next row
+      does not reuse a stale value taken by a concurrent session.
+    */
+    prev_insert_id_for_cur_row= table->file->insert_id_for_cur_row;
+  }
 
   if (use_triggers && table->triggers->process_triggers(
                           thd, TRG_EVENT_UPDATE, TRG_ACTION_AFTER, TRUE))
