@@ -1237,3 +1237,107 @@ a	b
 set tmp_memory_table_size=default;
 drop table t1,t2;
 # End of 10.4 tests
+#
+# MDEV-42753 EXISTS returns wrong results for SELECT * with EXCEPT or
+# INTERSECT
+#
+create table t1 (a int);
+insert into t1 values (1),(2);
+create table t2 (a int);
+insert into t2 values (1);
+create table t3 (a int);
+insert into t3 values (3);
+create table t4 (a int, b int);
+insert into t4 values (10,20);
+select exists (select * from t1 except select * from t2) as e_star,
+exists (select a from t1 except select a from t2) as e_col;
+e_star	e_col
+1	1
+select exists (select * from t2 intersect select * from t3) as i_star,
+exists (select a from t2 intersect select a from t3) as i_col;
+i_star	i_col
+0	0
+select not exists (select * from t1 except select * from t2) as ne_star;
+ne_star
+0
+select count(*) from t3 where exists (select * from t1 except select * from t2);
+count(*)
+1
+select exists (select a,b from t4 union select * from t4);
+exists (select a,b from t4 union select * from t4)
+1
+select exists (select * from t4 except select a,b from t4);
+exists (select * from t4 except select a,b from t4)
+0
+# MDEV-42063
+select exists (select 1,2 union all (select 3,4 intersect select 5,6));
+exists (select 1,2 union all (select 3,4 intersect select 5,6))
+1
+prepare stmt from "select exists (select * from t1 except select * from t2)";
+execute stmt;
+exists (select * from t1 except select * from t2)
+1
+execute stmt;
+exists (select * from t1 except select * from t2)
+1
+deallocate prepare stmt;
+drop table t1,t2,t3,t4;
+#
+# MDEV-41928 Mixed UNION/INTERSECT query with an explicit expression and
+# wildcard fails with ER 1222
+#
+create table t1 (a int, b int);
+insert into t1 values (10,20);
+select 0 as x, t1.* from t1
+union
+select 0 as x, t1.* from t1
+intersect
+select 0 as x, t1.* from t1;
+x	a	b
+0	10	20
+select t1.*, 0 as x from t1
+except
+select t1.*, 1 as x from t1
+intersect
+select t1.*, 1 as x from t1;
+a	b	x
+10	20	0
+select 0 as x, t1.* from t1
+union
+select 0 as x, t1.* from t1
+intersect
+select 0 as x, t1.* from t1
+union
+select 1 as x, t1.* from t1;
+x	a	b
+0	10	20
+1	10	20
+create view v1 as
+select 0 as x, t1.* from t1
+union
+select 0 as x, t1.* from t1
+intersect
+select 0 as x, t1.* from t1;
+select x, a, b from v1;
+x	a	b
+0	10	20
+drop view v1;
+set sql_mode=oracle;
+select 0 as x, t1.* from t1
+union
+select 1 as x, t1.* from t1
+intersect
+select 1 as x, t1.* from t1;
+x	a	b
+1	10	20
+set sql_mode=default;
+# EXISTS over the same query
+select exists (select 0 as x, t1.* from t1
+union
+select 0 as x, t1.* from t1
+intersect
+select 0 as x, t1.* from t1) as e;
+e
+1
+drop table t1;
+# End of 10.11 tests
