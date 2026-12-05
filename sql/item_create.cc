@@ -3188,6 +3188,9 @@ Create_func_aes_encrypt::create_native(THD *thd, const LEX_CSTRING *name,
 
   for (uint i=0; i < MY_MIN(array_elements(a), arg_count); i++)
     a[i]= item_list->pop();
+  /* Without the mode argument @@block_encryption_mode is used */
+  if (arg_count < 4)
+    thd->lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_SYSTEM_VARIABLE);
   switch (arg_count)
   {
   case 2:
@@ -3216,6 +3219,9 @@ Create_func_aes_decrypt::create_native(THD *thd, const LEX_CSTRING *name,
 
   for (uint i=0; i < MY_MIN(array_elements(a), arg_count); i++)
     a[i]= item_list->pop();
+  /* Without the mode argument @@block_encryption_mode is used */
+  if (arg_count < 4)
+    thd->lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_SYSTEM_VARIABLE);
   switch (arg_count)
   {
   case 2:
@@ -3244,6 +3250,9 @@ Create_func_kdf::create_native(THD *thd, const LEX_CSTRING *name,
 
   for (uint i=0; i < MY_MIN(array_elements(a), arg_count); i++)
     a[i]= item_list->pop();
+  /* Without the width argument @@block_encryption_mode decides the length */
+  if (arg_count < 5)
+    thd->lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_SYSTEM_VARIABLE);
   switch (arg_count)
   {
   case 2:
