@@ -1599,3 +1599,22 @@ CREATE TRIGGER tr BEFORE INSERT ON t1 FOR EACH ROW
 INSERT INTO t1 VALUES (1);
 SELECT * FROM log;
 DROP TABLE t1, t2, log;
+
+--echo #
+--echo # A trigger statement that fails to re-parse must be re-parsed again
+--echo # on the next execution
+--echo #
+CREATE TABLE t (a INT, zz INT);
+CREATE TABLE src (a INT);
+INSERT INTO t VALUES (1,1);
+CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW
+  SET @x = OLD.zz + (SELECT MAX(a) FROM src);
+ALTER TABLE t DROP COLUMN zz;
+--error ER_BAD_FIELD_ERROR
+UPDATE t SET a = a;
+ALTER TABLE src ADD COLUMN q INT;
+--error ER_BAD_FIELD_ERROR
+UPDATE t SET a = a;
+--error ER_BAD_FIELD_ERROR
+UPDATE t SET a = a;
+DROP TABLE t, src;

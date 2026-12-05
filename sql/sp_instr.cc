@@ -596,7 +596,16 @@ int sp_lex_keeper::validate_lex_and_exec_core(THD *thd, uint *nextp,
       free_lex(thd);
       LEX *lex= instr->parse_expr(thd, thd->spcont->m_sp, m_lex);
 
-      if (!lex) return true;
+      if (!lex)
+      {
+        /*
+          Re-parsing failed, and free_lex() has already released m_lex.
+          Keep the instruction invalid, so that the next execution re-parses
+          it (and reports the error again) instead of using the freed LEX.
+        */
+        instr->invalidate();
+        return true;
+      }
 
       /*
         m_lex != nullptr in case it points to sp_lex_cursor.

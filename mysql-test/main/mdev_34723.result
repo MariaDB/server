@@ -1431,3 +1431,21 @@ SELECT * FROM log;
 v
 3
 DROP TABLE t1, t2, log;
+#
+# A trigger statement that fails to re-parse must be re-parsed again
+# on the next execution
+#
+CREATE TABLE t (a INT, zz INT);
+CREATE TABLE src (a INT);
+INSERT INTO t VALUES (1,1);
+CREATE TRIGGER tr BEFORE UPDATE ON t FOR EACH ROW
+SET @x = OLD.zz + (SELECT MAX(a) FROM src);
+ALTER TABLE t DROP COLUMN zz;
+UPDATE t SET a = a;
+ERROR 42S22: Unknown column 'zz' in 'OLD'
+ALTER TABLE src ADD COLUMN q INT;
+UPDATE t SET a = a;
+ERROR 42S22: Unknown column 'zz' in 'OLD'
+UPDATE t SET a = a;
+ERROR 42S22: Unknown column 'zz' in 'OLD'
+DROP TABLE t, src;
