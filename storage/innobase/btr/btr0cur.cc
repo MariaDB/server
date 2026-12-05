@@ -5167,10 +5167,13 @@ the right leaf parent. After the right leaf page is fetched, commit mtr.
 @param index B-tree
 @param range_start first key
 @param range_end   last key
+@param legacy_doubling double extrapolated estimates in multi-level trees
+                       old behaviour, will be removed in upcoming release
 @return estimated number of rows; */
 ha_rows btr_estimate_n_rows_in_range(trx_t *trx, dict_index_t *index,
                                      btr_pos_t *range_start,
-                                     btr_pos_t *range_end)
+                                     btr_pos_t *range_end,
+                                     bool legacy_doubling)
 {
   DBUG_ENTER("btr_estimate_n_rows_in_range");
 
@@ -5392,9 +5395,7 @@ search_loop:
       n_rows+= should_count_the_left_border + should_count_the_right_border;
   }
 
-  if (root_height > divergence_height && !is_n_rows_exact)
-    /* In trees whose height is > 1 our algorithm tends to underestimate:
-    multiply the estimate by 2: */
+  if (legacy_doubling && root_height > divergence_height && !is_n_rows_exact)
     n_rows*= 2;
 
   DBUG_EXECUTE_IF("bug14007649", DBUG_RETURN(n_rows););

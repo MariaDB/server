@@ -14705,8 +14705,10 @@ func_exit:
 	} else {
 		btr_pos_t tuple1(range_start, mode1, pages->first_page);
 		btr_pos_t tuple2(range_end,   mode2, pages->last_page);
-		n_rows = btr_estimate_n_rows_in_range(m_prebuilt->trx,
-						      index, &tuple1, &tuple2);
+		n_rows = btr_estimate_n_rows_in_range(
+			   m_prebuilt->trx, index, &tuple1, &tuple2,
+			   !TEST_NEW_MODE_FLAG(ha_thd(),
+					       NEW_MODE_FIX_RECORDS_IN_RANGE));
 		pages->first_page= tuple1.page_id.raw();
 		pages->last_page=  tuple2.page_id.raw();
 	}
