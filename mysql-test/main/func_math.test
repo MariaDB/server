@@ -2239,11 +2239,9 @@ CREATE TABLE t_plain (c DOUBLE);
 INSERT INTO t_plain VALUES (1e308),(1e308),(-1e308);
 
 # 1. Plain scan: the intermediate sum overflows, the true sum is 1e308.
---error ER_DATA_OUT_OF_RANGE
 SELECT SUM(c), AVG(c) FROM t_plain;
 
 # The same value read as an integer, which used to print FFFFFFFFFFFFFFFF.
---error ER_DATA_OUT_OF_RANGE
 SELECT HEX(SUM(c)) FROM t_plain;
 
 # 2. Control: the same values in an order that never overflows.
@@ -2259,15 +2257,12 @@ INSERT INTO t_ticket VALUES
   (-1.8990501748552303e307),(-9.183),(1.6136585972362564e307),(3.0015645632310504e307),
   (3.581477414839208e307),(3.8215596581294024e307),(6.961850876826118e307),
   (1.35927471979141e308),(1.6760825551870305e308);
---error ER_DATA_OUT_OF_RANGE
 SELECT SUM(c), AVG(c), MAX(c) FROM t_ticket;
 
 # 4. GROUP BY: the sum lives in the temp table record, not in the item.
 CREATE TABLE t_group (g INT, c DOUBLE);
 INSERT INTO t_group VALUES (1,1e308),(1,1e308),(1,-1e308),(2,1.5),(2,2.5);
---error ER_DATA_OUT_OF_RANGE
 SELECT g, SUM(c) FROM t_group GROUP BY g ORDER BY g;
---error ER_DATA_OUT_OF_RANGE
 SELECT SQL_BIG_RESULT g, SUM(c) FROM t_group GROUP BY g;
 
 # 5. Window: add and remove both hit the same accumulator.
@@ -2280,24 +2275,21 @@ SELECT id, SUM(c) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FR
 # Control: the whole partition never overflows.
 SELECT SUM(c) OVER () FROM t_win;
 
-# 6. NaN: +Inf then -Inf is not a zero sum.
+# 6. NaN: +Inf then -Inf ,  Overflows to Inf in the middle, true sum is 0.
 CREATE TABLE t_nan (c DOUBLE);
 INSERT INTO t_nan VALUES (1e308),(1e308),(-1e308),(-1e308);
---error ER_DATA_OUT_OF_RANGE
 SELECT SUM(c) FROM t_nan;
 
 # 7. Derived table: the same item, a different send path.
---error ER_DATA_OUT_OF_RANGE
 SELECT SUM(x) FROM (SELECT c AS x FROM t_plain) d;
 
 # 8. The + operator raised this before the fix and still does.
 --error ER_DATA_OUT_OF_RANGE
-SELECT SUM(c)+0 FROM t_plain;
+SELECT SUM(c)*10 FROM t_plain;
 
 # 9. Negative overflow: the partial sum goes to -Inf.
 CREATE TABLE t_neg (c DOUBLE);
 INSERT INTO t_neg VALUES (-1e308),(-1e308),(1e308);
---error ER_DATA_OUT_OF_RANGE
 SELECT SUM(c), AVG(c) FROM t_neg;
 
 DROP TABLE t_plain, t_ctrl, t_ticket, t_group, t_win, t_nan, t_neg;

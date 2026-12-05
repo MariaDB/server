@@ -4112,9 +4112,11 @@ DROP TABLE t_small;
 CREATE TABLE t_plain (c DOUBLE);
 INSERT INTO t_plain VALUES (1e308),(1e308),(-1e308);
 SELECT SUM(c), AVG(c) FROM t_plain;
-ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_plain`.`c`)'
+SUM(c)	AVG(c)
+1e308	3.333333333333333e307
 SELECT HEX(SUM(c)) FROM t_plain;
-ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_plain`.`c`)'
+HEX(SUM(c))
+FFFFFFFFFFFFFFFF
 CREATE TABLE t_ctrl (c DOUBLE);
 INSERT INTO t_ctrl VALUES (1e308),(-1e308),(1e308);
 SELECT SUM(c) FROM t_ctrl;
@@ -4128,13 +4130,18 @@ INSERT INTO t_ticket VALUES
 (3.581477414839208e307),(3.8215596581294024e307),(6.961850876826118e307),
 (1.35927471979141e308),(1.6760825551870305e308);
 SELECT SUM(c), AVG(c), MAX(c) FROM t_ticket;
-ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_ticket`.`c`)'
+SUM(c)	AVG(c)	MAX(c)
+1.2450184333104107e308	8.300122888736071e306	1.6760825551870305e308
 CREATE TABLE t_group (g INT, c DOUBLE);
 INSERT INTO t_group VALUES (1,1e308),(1,1e308),(1,-1e308),(2,1.5),(2,2.5);
 SELECT g, SUM(c) FROM t_group GROUP BY g ORDER BY g;
-ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_group`.`c`)'
+g	SUM(c)
+1	1e308
+2	4
 SELECT SQL_BIG_RESULT g, SUM(c) FROM t_group GROUP BY g;
-ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_group`.`c`)'
+g	SUM(c)
+1	1e308
+2	4
 CREATE TABLE t_win (id INT, c DOUBLE);
 INSERT INTO t_win VALUES (1,1e308),(2,1e308),(3,-1e308);
 SELECT id, SUM(c) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t_win;
@@ -4149,14 +4156,17 @@ SUM(c) OVER ()
 CREATE TABLE t_nan (c DOUBLE);
 INSERT INTO t_nan VALUES (1e308),(1e308),(-1e308),(-1e308);
 SELECT SUM(c) FROM t_nan;
-ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_nan`.`c`)'
+SUM(c)
+0
 SELECT SUM(x) FROM (SELECT c AS x FROM t_plain) d;
-ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_plain`.`c`)'
-SELECT SUM(c)+0 FROM t_plain;
-ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_plain`.`c`)'
+SUM(x)
+1e308
+SELECT SUM(c)*10 FROM t_plain;
+ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_plain`.`c`) * 10'
 CREATE TABLE t_neg (c DOUBLE);
 INSERT INTO t_neg VALUES (-1e308),(-1e308),(1e308);
 SELECT SUM(c), AVG(c) FROM t_neg;
-ERROR 22003: DOUBLE value is out of range in 'sum(`test`.`t_neg`.`c`)'
+SUM(c)	AVG(c)
+-1e308	-3.333333333333333e307
 DROP TABLE t_plain, t_ctrl, t_ticket, t_group, t_win, t_nan, t_neg;
 # End of 10.11 tests
