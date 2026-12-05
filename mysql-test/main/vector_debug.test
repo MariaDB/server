@@ -1,3 +1,6 @@
+--source include/have_4_cpus.inc
+--source include/have_debug.inc
+--source include/have_sequence.inc
 --source include/have_debug_sync.inc
 --source include/not_embedded.inc
 
@@ -20,3 +23,54 @@ set debug_sync= 'now SIGNAL go';
 # Cleanup
 DROP TABLE t;
 --disconnect con1
+--connection default
+
+--echo #
+--echo # MDEV-37009 bulk insert into vector index
+--echo #
+create table t1 (id int primary key, v vector(4) not null);
+insert t1 select seq, vec_fromtext(concat('[', seq, ',', -seq, ',', seq % 7, ',', seq % 13, ']')) from seq_1_to_4000;
+
+--echo # KILL during the build
+--connect con1,localhost,root
+--let $con1_id= `select connection_id()`
+set debug_sync= 'mhnsw_bulk_build SIGNAL building WAIT_FOR go';
+--send alter table t1 add vector index (v)
+--connection default
+set debug_sync= 'now WAIT_FOR building';
+--echo # online ALTER: copy, enable keys, build graph, save graph, two binlog stages
+--evalp select stage, max_stage from information_schema.processlist where id=$con1_id
+--evalp kill query $con1_id
+--connection con1
+--error ER_QUERY_INTERRUPTED
+--reap
+--disconnect con1
+--connection default
+set debug_sync= 'reset';
+
+--echo # error in one worker
+set @old_dbug= @@global.debug_dbug;
+set global debug_dbug= '+d,mhnsw_bulk_worker_error';
+--error ER_OUT_OF_RESOURCES
+alter table t1 add vector index (v);
+set global debug_dbug= @old_dbug;
+
+--echo # error when starting the bulk build
+set debug_dbug= '+d,mhnsw_bulk_begin_error';
+--error ER_OUT_OF_RESOURCES
+alter table t1 add vector index (v);
+set debug_dbug= @old_dbug;
+show create table t1;
+
+--echo # error during the copy discards the collected nodes without a build
+set debug_sync= 'mhnsw_bulk_build SIGNAL built';
+--error ER_WARN_DATA_OUT_OF_RANGE
+alter table t1 add vector index (v), modify id tinyint;
+select @@debug_sync;
+set debug_sync= 'reset';
+
+alter table t1 add vector index (v);
+show create table t1;
+drop table t1;
+
+--echo # End of 13.3 tests

@@ -76,4 +76,8 @@ template <typename Type>
 using Atomic_relaxed = Atomic_ordered<Type, std::memory_order_relaxed,
       std::memory_order_relaxed, std::memory_order_relaxed>;
 
+template <typename Type>
+using Atomic_acq_rel = Atomic_ordered<Type, std::memory_order_acquire,
+      std::memory_order_release, std::memory_order_acq_rel>;
+
 #endif /* __cplusplus */

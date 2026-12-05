@@ -13094,6 +13094,8 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
   bool hlindex_bulk_started= 0;
   Field *to_row_start= NULL, *to_row_end= NULL, *from_row_end= NULL;
   MYSQL_TIME query_start;
+  List_iterator<Create_field> it(alter_info->create_list);
+  Create_field *def;
   DBUG_ENTER("copy_data_between_tables");
 
   /*
@@ -13139,8 +13141,14 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
 
   if (to->s->hlindexes())
   {
-    if (to->hlindexes_bulk_insert_begin(from->file->stats.records) == 0)
-      hlindex_bulk_started= 1;
+    int res= to->hlindexes_start_bulk_insert(from->file->stats.records);
+    if (res > 0)
+    {
+      if (!thd->is_error())
+        to->file->print_error(res, MYF(0));
+      goto err;
+    }
+    hlindex_bulk_started= res == 0;
   }
   if (!to->s->long_unique_table &&
       (!to->s->hlindexes() || hlindex_bulk_started))
@@ -13150,8 +13158,6 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
     bulk_insert_started= 1;
   }
   mysql_stage_set_work_estimated(thd->m_stage_progress_psi, from->file->stats.records);
-  List_iterator<Create_field> it(alter_info->create_list);
-  Create_field *def;
   copy_end=copy;
   error= 1;
   if (to->s->table_type == TABLE_TYPE_SEQUENCE &&
@@ -13488,13 +13494,17 @@ copy_data_between_tables(THD *thd, TABLE *from, TABLE *to,
       to->file->print_error(my_errno,MYF(0));
     error= 1;
   }
-
   bulk_insert_started= 0;
-  if (hlindex_bulk_started && to->hlindexes_bulk_insert_end() && error <= 0)
+
+  if (hlindex_bulk_started)
   {
-    if (!thd->is_error())
-      to->file->print_error(my_errno, MYF(0));
-    error= 1;
+    int res= to->hlindexes_end_bulk_insert(error > 0);
+    if (res && error <= 0)
+    {
+      if (!thd->is_error())
+        to->file->print_error(res, MYF(0));
+      error= 1;
+    }
   }
   hlindex_bulk_started= 0;
 
@@ -13690,7 +13700,7 @@ end:
   if (bulk_insert_started)
     (void) to->file->ha_end_bulk_insert();
   if (hlindex_bulk_started)
-    (void) to->hlindexes_bulk_insert_end();
+    (void) to->hlindexes_end_bulk_insert(true);
 
   if (init_read_record_done)
     end_read_record(&info);
