@@ -1,0 +1,39 @@
+#
+# MDEV-41000 LOAD_FILE fails to warn/error if insufficient permissions on file
+#
+SELECT LOAD_FILE('MYSQLTEST_VARDIR/tmp/mdev41000.txt') AS f;
+f
+hello
+
+SELECT LOAD_FILE(NULL) AS f;
+f
+NULL
+SELECT LOAD_FILE('MYSQLTEST_VARDIR/tmp/mdev41000_missing.txt') AS f;
+f
+NULL
+Warnings:
+Warning	29	File 'MYSQLTEST_VARDIR/tmp/mdev41000_missing.txt' not found (Errcode: ##)
+SELECT LOAD_FILE('/etc/passwd');
+ERROR HY000: The MariaDB server is running with the --secure-file-priv option so it cannot execute this statement
+CREATE USER u1@localhost;
+connect con1,localhost,u1;
+SELECT LOAD_FILE('MYSQLTEST_VARDIR/tmp/mdev41000.txt');
+ERROR 42000: Access denied; you need (at least one of) the FILE privilege(s) for this operation
+disconnect con1;
+connection default;
+DROP USER u1@localhost;
+CREATE TABLE t1 (a BLOB);
+SET @save_sql_mode= @@sql_mode;
+SET sql_mode= '';
+INSERT INTO t1 VALUES (LOAD_FILE('MYSQLTEST_VARDIR/tmp/mdev41000_missing.txt'));
+Warnings:
+Warning	29	File 'MYSQLTEST_VARDIR/tmp/mdev41000_missing.txt' not found (Errcode: ##)
+SET sql_mode= 'STRICT_ALL_TABLES';
+INSERT INTO t1 VALUES (LOAD_FILE('MYSQLTEST_VARDIR/tmp/mdev41000_missing.txt'));
+ERROR HY000: File 'MYSQLTEST_VARDIR/tmp/mdev41000_missing.txt' not found (Errcode: ##)
+SET sql_mode= @save_sql_mode;
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+1
+DROP TABLE t1;
+# End of 11.4 tests

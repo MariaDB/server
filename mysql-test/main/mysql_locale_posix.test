@@ -19,7 +19,7 @@
 
 --disable_query_log
 --exec locale -a > $MYSQLTEST_VARDIR/tmp/locale_a.output 2>/dev/null || true
-SET @file=REPLACE(LOAD_FILE('../../tmp/locale_a.output'), '-', '');
+eval SET @file=REPLACE(LOAD_FILE('$MYSQLTEST_VARDIR/tmp/locale_a.output'), '-', '');
 #
 # Note, file content must be case sensitive.
 # Some platforms are case sensitive regarding to locale name.
