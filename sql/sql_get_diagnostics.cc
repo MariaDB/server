@@ -220,6 +220,10 @@ Condition_information::aggregate(THD *thd, const Diagnostics_area *da)
   if (m_cond_number_expr->fix_fields_if_needed(thd, &m_cond_number_expr))
     DBUG_RETURN(true);
 
+  /* A row (e.g. NEW or OLD in a trigger) is not a condition number. */
+  if (m_cond_number_expr->check_cols(1))
+    DBUG_RETURN(true);
+
   cond_number= m_cond_number_expr->val_int();
 
   /*
