@@ -1,0 +1,55 @@
+#
+# A crash report is written to the current error log after the error log
+# was rotated with buffered error logging. Buffered messages are written
+# to the error log before the crash report.
+#
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+call mtr.add_suppression("Access denied for user");
+call mtr.add_suppression("got signal 6");
+call mtr.add_suppression("Attempting backtrace");
+
+SET @old_log_warnings= @@global.log_warnings;
+SET GLOBAL log_warnings= 2;
+
+# Write enough messages to rotate the error log
+--disable_query_log
+--disable_result_log
+--let $i= 0
+while ($i < 120)
+{
+  --error ER_ACCESS_DENIED_ERROR
+  --connect (con_bad_$i,localhost,no_such_user_$i,wrong_password,test)
+  --inc $i
+}
+--enable_result_log
+--enable_query_log
+--connection default
+
+SET GLOBAL log_warnings= @old_log_warnings;
+
+--file_exists $MYSQLTEST_VARDIR/log/mysqld.1.err.1
+
+--let PID_FILE= `SELECT @@pid_file`
+--let $_expect_file_name= `select regexp_replace(@@tmpdir, '^.*/','')`
+--let $_expect_file_name= $MYSQLTEST_VARDIR/tmp/$_expect_file_name.expect
+--write_line wait $_expect_file_name
+
+--echo # Crash the server with SIGABRT
+--perl
+open(my $fh, '<', $ENV{PID_FILE}) or die "Cannot open $ENV{PID_FILE}: $!";
+my $pid= <$fh>;
+close($fh);
+chomp($pid);
+kill('ABRT', $pid);
+EOF
+--source include/wait_until_disconnected.inc
+
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN= \[Warning\] Access denied for user 'no_such_user_119'
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN= got signal 6
+--source include/search_pattern_in_file.inc
+
+--source include/start_mysqld.inc
