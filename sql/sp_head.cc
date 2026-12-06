@@ -569,6 +569,7 @@ sp_head::sp_head(MEM_ROOT *mem_root_arg, sp_package *parent,
      an assert when this is done.
    */
    m_qname(null_clex_str),
+   m_cache_key(null_clex_str),
    m_params(null_clex_str),
    m_body(null_clex_str),
    m_body_utf8(null_clex_str),

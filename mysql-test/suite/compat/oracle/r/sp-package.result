@@ -3373,3 +3373,35 @@ DROP TABLE t1;
 DROP FUNCTION f1_deterministic;
 DROP FUNCTION f2_not_deterministic;
 DROP PACKAGE pkg1;
+#
+# MDEV-42704 Package variables are not shared between calls which spell
+# the package name differently
+#
+SET NAMES utf8mb4;
+CREATE PACKAGE sp AS
+PROCEDURE inc;
+FUNCTION val RETURN INT;
+END;
+$$
+CREATE PACKAGE BODY sp AS
+cnt INT:= 0;
+PROCEDURE inc AS BEGIN cnt:= cnt + 1; END;
+FUNCTION val RETURN INT AS BEGIN RETURN cnt; END;
+END;
+$$
+SELECT ſp.val() AS spelling_long_s, śp.val() AS spelling_s_acute;
+spelling_long_s	spelling_s_acute
+0	0
+CALL sp.inc;
+CALL ſp.inc;
+CALL śp.inc;
+CALL SP.inc;
+SELECT sp.val() AS spelling_s, ſp.val() AS spelling_long_s,
+śp.val() AS spelling_s_acute, SP.val() AS spelling_upper;
+spelling_s	spelling_long_s	spelling_s_acute	spelling_upper
+4	4	4	4
+DROP PACKAGE ſp;
+CALL sp.inc;
+ERROR 42000: PROCEDURE sp.inc does not exist
+SET NAMES DEFAULT;
+# End of 10.11 tests

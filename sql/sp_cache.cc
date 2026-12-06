@@ -176,6 +176,66 @@ void sp_cache_insert(sp_cache **cp, sp_head *sp)
 
 
 /*
+  The longest possible cache key: the database name, a 0x00 separator and the
+  weights of the routine name. A package routine name is "package.routine",
+  and utf8mb3_general_ci makes two bytes of weights for every character.
+*/
+static const size_t SP_CACHE_KEY_MAX_LENGTH= NAME_LEN * 5 + 4;
+
+
+/*
+  Write the cache key of a routine to a buffer.
+
+  The key must be the same for all spellings of a name which find the same
+  row in mysql.proc, otherwise a session loads several copies of one routine,
+  each package copy having its own package variables.
+
+  The database name is compared as binary, like mysql.proc.db. The name is
+  compared using the collation of mysql.proc.name. HASH only treats keys of
+  equal length as equal, while equal names can have different lengths in bytes
+  (e.g. "s" and U+017F), so the key stores the weights of the name rather than
+  the name itself. The 0x00 byte cannot be a part of a name, which keeps e.g.
+  `a.b`.`c` and `a`.`b.c` apart.
+
+  RETURN
+    The length of the key
+*/
+
+static size_t sp_cache_make_key(char *dst, size_t dstlen,
+                                const Database_qualified_name *name)
+{
+  size_t length= name->m_db.length;
+  DBUG_ASSERT(length < dstlen);
+  memcpy(dst, name->m_db.str, length);
+  dst[length++]= '\0';
+  /* A name cannot have more characters than bytes */
+  length+= system_charset_info->strnxfrm(dst + length, dstlen - length,
+                                         (uint) name->m_name.length,
+                                         name->m_name.str, name->m_name.length,
+                                         0);
+  DBUG_ASSERT(length <= dstlen);
+  return length;
+}
+
+
+/*
+  Make the cache key of a routine, allocated on mem_root.
+
+  RETURN
+    The key, or {NULL,0} in case of out of memory
+*/
+
+LEX_CSTRING sp_cache_make_key(MEM_ROOT *mem_root,
+                              const Database_qualified_name *name)
+{
+  char buf[SP_CACHE_KEY_MAX_LENGTH];
+  size_t length= sp_cache_make_key(buf, sizeof(buf), name);
+  const char *str= (const char *) memdup_root(mem_root, buf, length);
+  return {str, str ? length : 0};
+}
+
+
+/*
   Look up a routine in the cache.
   SYNOPSIS
     sp_cache_lookup()
@@ -193,11 +253,11 @@ void sp_cache_insert(sp_cache **cp, sp_head *sp)
 
 sp_head *sp_cache_lookup(sp_cache **cp, const Database_qualified_name *name)
 {
-  char buf[NAME_LEN * 2 + 2];
+  char buf[SP_CACHE_KEY_MAX_LENGTH];
   sp_cache *c= *cp;
   if (! c)
     return NULL;
-  return c->lookup(buf, name->make_qname(buf, sizeof(buf), true));
+  return c->lookup(buf, sp_cache_make_key(buf, sizeof(buf), name));
 }
 
 
@@ -273,8 +333,8 @@ extern "C" void hash_free_sp_head(void *p);
 const uchar *hash_get_key_for_sp_head(const void *ptr, size_t *plen, my_bool)
 {
   auto sp= static_cast<const sp_head *>(ptr);
-  *plen= sp->m_qname.length;
-  return reinterpret_cast<const uchar *>(sp->m_qname.str);
+  *plen= sp->m_cache_key.length;
+  return reinterpret_cast<const uchar *>(sp->m_cache_key.str);
 }
 
 

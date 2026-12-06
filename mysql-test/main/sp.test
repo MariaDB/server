@@ -9606,3 +9606,21 @@ CREATE PROCEDURE sp() SET @=1;
 CREATE PROCEDURE sp() SELECT @;
 
 --echo # End of 10.7 tests
+
+--echo #
+--echo # MDEV-42704 Package variables are not shared between calls which spell
+--echo # the package name differently
+--echo #
+--echo # Dots in names must not make two routines share a routine cache entry
+--echo #
+
+CREATE DATABASE `a.b`;
+CREATE DATABASE a;
+CREATE PROCEDURE `a.b`.c() SELECT 'database a.b, procedure c' AS called;
+CREATE PROCEDURE a.`b.c`() SELECT 'database a, procedure b.c' AS called;
+CALL `a.b`.c();
+CALL a.`b.c`();
+DROP DATABASE `a.b`;
+DROP DATABASE a;
+
+--echo # End of 10.11 tests
