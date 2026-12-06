@@ -216,6 +216,7 @@ public:
   sql_mode_t m_sql_mode;		///< For SHOW CREATE and execution
   bool       m_explicit_name;                   /**< Prepend the db name? */
   LEX_CSTRING m_qname;		///< db.name
+  LEX_CSTRING m_cache_key;	///< Key in sp_cache, see sp_cache_make_key()
   LEX_CSTRING m_params;
   LEX_CSTRING m_body;
   LEX_CSTRING m_body_utf8;

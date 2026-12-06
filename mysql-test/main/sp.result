@@ -8837,3 +8837,22 @@ ERROR 42000: You have an error in your SQL syntax; check the manual that corresp
 CREATE PROCEDURE sp() SELECT @;
 ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '' at line 1
 # End of 10.7 tests
+#
+# MDEV-42704 Package variables are not shared between calls which spell
+# the package name differently
+#
+# Dots in names must not make two routines share a routine cache entry
+#
+CREATE DATABASE `a.b`;
+CREATE DATABASE a;
+CREATE PROCEDURE `a.b`.c() SELECT 'database a.b, procedure c' AS called;
+CREATE PROCEDURE a.`b.c`() SELECT 'database a, procedure b.c' AS called;
+CALL `a.b`.c();
+called
+database a.b, procedure c
+CALL a.`b.c`();
+called
+database a, procedure b.c
+DROP DATABASE `a.b`;
+DROP DATABASE a;
+# End of 10.11 tests
