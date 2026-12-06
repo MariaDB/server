@@ -127,5 +127,163 @@ DROP FUNCTION test_replication_sf;
 --remove_file $MYSQLD_DATADIR/test/rpl_misc_functions.outfile
 --sync_slave_with_master
 
+--echo #
+--echo # MDEV-42765 Replica data differs from the primary: AES_ENCRYPT() uses
+--echo # the session value of block_encryption_mode, which the replica does
+--echo # not get
+--echo #
+connection master;
+CREATE TABLE t1 (id INT PRIMARY KEY, b VARBINARY(64));
+CREATE TABLE t4 (id INT PRIMARY KEY, b VARBINARY(64));
+CREATE TRIGGER tr BEFORE INSERT ON t4 FOR EACH ROW
+  SET NEW.b= AES_ENCRYPT('abc', 'key', '1234567890123456');
+CREATE FUNCTION f1() RETURNS VARBINARY(64) NO SQL
+  RETURN AES_ENCRYPT('abc', 'key', '1234567890123456');
+CREATE VIEW v1 AS SELECT AES_ENCRYPT('abc', 'key', '1234567890123456') AS e;
+# Without the mode argument the statement is unsafe: with
+# binlog_format=STATEMENT it gets a "system variable" warning
+--let $unsafe= `SELECT @@binlog_format = 'STATEMENT'`
+--disable_warnings
+SET SESSION block_encryption_mode= 'aes-256-ecb';
+INSERT INTO t1 VALUES (1, AES_ENCRYPT('abc', 'key'));
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die AES_ENCRYPT() with 2 arguments: $w
+}
+INSERT INTO t1 VALUES (2, AES_DECRYPT(AES_ENCRYPT('abc', 'key', '',
+  'aes-256-ecb'), 'key'));
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die AES_DECRYPT() with 2 arguments: $w
+}
+SET SESSION block_encryption_mode= 'aes-256-cbc';
+INSERT INTO t1 VALUES (3, AES_ENCRYPT('abc', 'key', '1234567890123456'));
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die AES_ENCRYPT() with 3 arguments: $w
+}
+INSERT INTO t1 VALUES (4, AES_DECRYPT(AES_ENCRYPT('abc', 'key',
+  '1234567890123456', 'aes-256-cbc'), 'key', '1234567890123456'));
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die AES_DECRYPT() with 3 arguments: $w
+}
+INSERT INTO t1 VALUES (5, f1());
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die AES_ENCRYPT() in a stored function: $w
+}
+INSERT INTO t1 SELECT 6, e FROM v1;
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die AES_ENCRYPT() in a view: $w
+}
+INSERT INTO t4 (id) VALUES (1);
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die AES_ENCRYPT() in a trigger: $w
+}
+CREATE TABLE t3 AS SELECT AES_ENCRYPT('abc', 'key', '1234567890123456') AS b;
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die AES_ENCRYPT() in CREATE TABLE ... SELECT: $w
+}
+# The mode is an argument: safe
+INSERT INTO t1 VALUES (9, AES_ENCRYPT('abc', 'key', '1234567890123456',
+  'aes-256-cbc'));
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT LOCATE('system variable', '$w') > 0`)
+{
+  --die AES_ENCRYPT() with 4 arguments: $w
+}
+INSERT INTO t1 SELECT 10, AES_ENCRYPT('abc', 'key', '1234567890123456', m)
+  FROM (SELECT 'aes-256-cbc' AS m) d;
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT LOCATE('system variable', '$w') > 0`)
+{
+  --die AES_ENCRYPT() with the mode in a column: $w
+}
+# Row 9 matches only with the session mode of the primary
+DELETE FROM t1 WHERE id= 9 AND
+  b= AES_ENCRYPT('abc', 'key', '1234567890123456');
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die AES_ENCRYPT() in DELETE ... WHERE: $w
+}
+# Without the width argument KDF() takes the key length from
+# block_encryption_mode
+INSERT INTO t1 VALUES (12, KDF('key', 'salt'));
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die KDF() with 2 arguments: $w
+}
+INSERT INTO t1 VALUES (13, AES_ENCRYPT('abc', KDF('key', 'salt'),
+  '1234567890123456', 'aes-256-cbc'));
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die KDF() as the key of AES_ENCRYPT() with 4 arguments: $w
+}
+CREATE TABLE t5 AS SELECT KDF('key', 'salt') AS k;
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT (LOCATE('system variable', '$w') > 0) <> $unsafe`)
+{
+  --die KDF() in CREATE TABLE ... SELECT: $w
+}
+# The width is an argument: safe
+INSERT INTO t1 VALUES (14, KDF('key', 'salt', 1000, 'pbkdf2_hmac', 256));
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT LOCATE('system variable', '$w') > 0`)
+{
+  --die KDF() with 5 arguments: $w
+}
+INSERT INTO t1 SELECT 15, KDF('key', 'salt', 1000, 'pbkdf2_hmac', w)
+  FROM (SELECT 256 AS w) d;
+--let $w= query_get_value(SHOW WARNINGS, Message, 1)
+if (`SELECT LOCATE('system variable', '$w') > 0`)
+{
+  --die KDF() with the width in a column: $w
+}
+--enable_warnings
+SET SESSION block_encryption_mode= DEFAULT;
+--let $n= `SELECT COUNT(*) FROM t1 WHERE b IS NULL`
+if ($n)
+{
+  --die $n rows of t1 are NULL on the primary
+}
+--let $m1= query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--let $m2= query_get_value(CHECKSUM TABLE t4, Checksum, 1)
+--let $m3= query_get_value(CHECKSUM TABLE t3, Checksum, 1)
+--let $m4= query_get_value(CHECKSUM TABLE t5, Checksum, 1)
+--sync_slave_with_master
+--let $s1= query_get_value(CHECKSUM TABLE t1, Checksum, 1)
+--let $s2= query_get_value(CHECKSUM TABLE t4, Checksum, 1)
+--let $s3= query_get_value(CHECKSUM TABLE t3, Checksum, 1)
+--let $s4= query_get_value(CHECKSUM TABLE t5, Checksum, 1)
+# With ROW and MIXED the replica gets the values of the primary
+if (!$unsafe)
+{
+  if (`SELECT '$m1 $m2 $m3 $m4' <> '$s1 $s2 $s3 $s4'`)
+  {
+    --die The replica stored other values than the primary
+  }
+}
+connection master;
+DROP VIEW v1;
+DROP FUNCTION f1;
+DROP TABLE t1, t3, t4, t5;
+--sync_slave_with_master
+
+--echo # End of 11.4 tests
 
 --source include/rpl_end.inc
