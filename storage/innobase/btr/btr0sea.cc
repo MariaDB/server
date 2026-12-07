@@ -926,12 +926,18 @@ btr_sea::partition::erase(hash_chain &cell, const rec_t *rec) noexcept
   buf_block_t *block= nullptr;
   if (!ex) hash_lock->lock();
 
+  /* The record may be missing even if ex holds:
+  btr_search_update_hash_on_delete() releases part.latch and the
+  hash cell latch between erase<false>() and erase<true>(). Meanwhile,
+  insert() for a record in another page (typically of the same index)
+  may have replaced node->rec, because it looks up the node by the
+  fold value only, and the node may also have been removed thereafter. */
   ahi_node **prev= cell.search([rec](const ahi_node *node)
-  { return (!ex && !node) || node->rec == rec; });
+  { return !node || node->rec == rec; });
 
   ahi_node *node= *prev;
 
-  if (ex || node)
+  if (node)
   {
 #if defined UNIV_AHI_DEBUG || defined UNIV_DEBUG
     buf_block_t *const node_block{node->block};
@@ -1813,18 +1819,19 @@ void btr_search_update_hash_on_delete(btr_cur_t *cursor) noexcept
     if (s == btr_sea::partition::ERASE_RETRY)
     {
       part.latch.wr_lock(SRW_LOCK_CALL);
-      btr_sea::hash_chain &cell{part.table.cell_get(fold)};
 
-      if (UNIV_LIKELY(cell.first != nullptr))
+      /* While we were not holding part.latch, btr_sea::disable() may
+      have freed part.table and reset block->index. Because we are
+      holding a latch on the page, nothing else can reset block->index
+      or change block->ahi_left_bytes_fields. */
+      if (UNIV_LIKELY(block->index != nullptr))
       {
-        s= part.erase<true>(cell, rec);
+        ut_ad(btr_search.enabled);
+        s= part.erase<true>(part.table.cell_get(fold), rec);
         ut_ad(s != btr_sea::partition::ERASE_RETRY);
       }
       else
-      {
-        ut_ad(!index->any_ahi_pages());
         part.latch.wr_unlock();
-      }
     }
 
     if (s == btr_sea::partition::ERASED)
