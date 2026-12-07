@@ -1240,7 +1240,7 @@ public:
   List<TABLE_LIST> sj_nests;      /* Semi-join nests within this join */
   /*
     Beginning of the list of leaves in a FROM clause, where the leaves
-    inlcude all base tables including view tables. The tables are connected
+    include all base tables including view tables. The tables are connected
     by TABLE_LIST::next_leaf, so leaf_tables points to the left-most leaf.
 
     List of all base tables local to a subquery including all view
@@ -3013,7 +3013,7 @@ private:
   /** Starting position of the previous token parsed, in the raw buffer. */
   const char *m_tok_start_prev;
 
-  /** Begining of the query text in the input stream, in the raw buffer. */
+  /** Beginning of the query text in the input stream, in the raw buffer. */
   const char *m_buf;
 
   /** Length of the raw buffer. */
@@ -4880,7 +4880,7 @@ public:
 
   /*
     Generate "increment" instructions followed by a jump to the
-    condition test in the beginnig of the loop.
+    condition test in the beginning of the loop.
     "Increment" depends on the loop type and can be:
     - index:= index + 1;       -- integer range loops
     - index:= index - 1;       -- integer range reverse loops

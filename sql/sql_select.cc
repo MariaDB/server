@@ -311,12 +311,12 @@ static bool make_group_fields(JOIN *main_join, JOIN *curr_join);
 static bool alloc_group_fields(JOIN *join, ORDER *group);
 static bool alloc_order_fields(JOIN *join, ORDER *group,
                                uint max_number_of_elements);
-// Create list for using with tempory table
+// Create list for using with temporary table
 static bool change_to_use_tmp_fields(THD *thd, Ref_ptr_array ref_pointer_array,
 				     List<Item> &new_list1,
 				     List<Item> &new_list2,
 				     uint elements, List<Item> &items);
-// Create list for using with tempory table
+// Create list for using with temporary table
 static bool change_refs_to_tmp_fields(THD *thd, Ref_ptr_array ref_pointer_array,
 				      List<Item> &new_list1,
 				      List<Item> &new_list2,
@@ -1849,7 +1849,7 @@ JOIN::prepare(TABLE_LIST *tables_init, COND *conds_init, uint og_num,
     DBUG_RETURN(-1);
   }
   {
-    /* Caclulate the number of groups */
+    /* Calculate the number of groups */
     send_group_parts= 0;
     for (ORDER *group_tmp= group_list ; group_tmp ; group_tmp= group_tmp->next)
       send_group_parts++;
@@ -3634,7 +3634,7 @@ setup_subq_exit:
   {
     choose_tableless_subquery_plan();
 
-    /* The output has atmost one row */
+    /* The output has at most one row */
     if (group_list)
     {
       group_list= NULL;
@@ -6698,7 +6698,7 @@ static uint get_semi_join_select_list_index(Field *field)
     @param key_fields      Pointer to add key, if usable
     @param and_level       And level, to be stored in KEY_FIELD
     @param cond            Condition predicate
-    @param field           Field used in comparision
+    @param field           Field used in comparison
     @param eq_func         True if we used =, <=> or IS NULL
     @param value           Value used for comparison with field
     @param num_values      Number of values[] that we are comparing against
@@ -8487,7 +8487,7 @@ apply_filter(THD *thd, TABLE *table, ALL_READ_COST *cost,
 
   @param join             JOIN structure
   @param tab              JOIN_TAB for the current table
-  @param remaining_tables Map of tables not yet accessable
+  @param remaining_tables Map of tables not yet accessible
   @param rnd_records      Number of accepted rows in the table, after taking
                           selectivity into account.
   @param hj_start_key     Pointer to hash key
@@ -8547,7 +8547,7 @@ double hash_join_fanout(JOIN *join, JOIN_TAB *tab, table_map remaining_tables,
     Our current solution is to be very conservative and use selectivity
     of one column with the lowest avg_frequency.
 
-    In the future, we should an approach that cautiosly takes into account
+    In the future, we should an approach that cautiously takes into account
     multiple KEYUSEs either multiply by number of equalities or by sqrt
     of the second most selective equality.
   */
@@ -10130,7 +10130,7 @@ best_access_path(JOIN      *join,
     }
     else
     {
-      /* Scan trough join cache */
+      /* Scan through join cache */
       double cmp_time, row_copy_cost, tmp_refills;
 
       /*
@@ -13148,7 +13148,7 @@ prev_record_reads(const POSITION *position, uint idx, table_map found_ref,
 
     However if there was a reduction of rows (records_out < 1) before
     the referencing table then found could be >= record_count.
-    To get resonable numbers, we limit prev_record_read to be between
+    To get reasonable numbers, we limit prev_record_read to be between
     1.0 and record_count as we have to always do at least one read
     anyway.
   */
@@ -14193,7 +14193,7 @@ inline void add_cond_and_fix(THD *thd, Item **e1, Item *e2)
       @code
       SELECT A.f2 FROM t1 LEFT JOIN t2 A ON A.f2 = f1
       WHERE A.f3=(SELECT MIN(f3) FROM  t2 C WHERE A.f4 = C.f4) OR A.f3 IS NULL;
-      @endocde
+      @endcode
       Here condition A.f3 IS NOT NULL is going to be added to the WHERE
       condition of the embedding query.
       Another example:
@@ -17815,7 +17815,7 @@ remove_const(JOIN *join,ORDER *first_order, COND *cond,
     'join->rollup.state == ROLLUP::STATE_NONE'
 
     I deleted this because the ROLLUP was never enforced because of a
-    bug where the inital value of simple_order was ignored.  Having
+    bug where the initial value of simple_order was ignored.  Having
     ROLLUP tested now when the code is fixed, causes many test failure
     and some wrong results so better to leave the code as it was
     related to ROLLUP.
@@ -20553,7 +20553,7 @@ static uint reset_nj_counters(JOIN *join, List<TABLE_LIST> *join_list)
            checking "!(remaining_tables & s->dependent)" before calling this 
            function. X-bracket may have a pair in Y-bracket.
 
-         When "writing" we store/update this auxilary info about the current
+         When "writing" we store/update this auxiliary info about the current
          position:
           1. join->cur_embedding_map - bitmap of pairs of brackets (aka nested
              joins) we've opened but didn't close.
@@ -24914,7 +24914,7 @@ do_select(JOIN *join, Procedure *procedure)
 
     /*
       HAVING will be checked after processing aggregate functions,
-      But WHERE should checked here (we alredy have read tables).
+      But WHERE should checked here (we already have read tables).
       Notice that make_join_select() splits all conditions in this case
       into two groups exec_const_cond and outer_ref_cond.  exec_const_cond
       is checked before the join starts, and it is sufficient to check
@@ -27711,7 +27711,7 @@ make_cond_for_table_from_pred(THD *thd, Item *root_cond, Item *cond,
         if (is_top_and_level && used_table == rand_table_bit &&
             (item->used_tables() & ~OUTER_REF_TABLE_BIT) != rand_table_bit)
         {
-          /* The conjunct with RAND_TABLE_BIT has been allready pushed */
+          /* The conjunct with RAND_TABLE_BIT has been already pushed */
           continue;
         }
 	Item *fix=make_cond_for_table_from_pred(thd, root_cond, item, 
@@ -28452,7 +28452,7 @@ void compute_part_of_sort_key_for_equals(JOIN *join, TABLE *table,
   {
     Item_equal_fields_iterator it(*item_eq);
     Item *item;
-    /* Loop through other members that belong to table table */
+    /* Loop through other members that belong to table */
     while ((item= it++))
     {
       if (item->type() == Item::FIELD_ITEM &&
@@ -29752,7 +29752,7 @@ find_order_in_list(THD *thd, Ref_ptr_array ref_pointer_array,
     return TRUE; /* The item is not unique, or some other error occurred. */
 
 
-  /* Check whether the resolved field is not ambiguos. */
+  /* Check whether the resolved field is not ambiguous. */
   if (select_item != not_found_item)
   {
     Item *view_ref= NULL;
@@ -31538,7 +31538,7 @@ bool JOIN::rollup_init()
    into temporary tables whenever the result of the ROLLUP
    operation has to be written into a temporary table, e.g. when
    ROLLUP is used together with DISTINCT in the SELECT list.
-   Usually when creating temporary tables for a intermidiate
+   Usually when creating temporary tables for a intermediate
    result we do not include fields for constant expressions.
 
    @retval
@@ -32863,7 +32863,7 @@ static void print_table_array(THD *thd,
          (curr->nested_join && !(curr->nested_join->used_tables &
                                 ~eliminated_tables))))
     {
-      /* as of 5.5, print_join doesnt put eliminated elements into array */
+      /* as of 5.5, print_join doesn't put eliminated elements into array */
       DBUG_ASSERT(0); 
       continue;
     }
@@ -33707,7 +33707,7 @@ void st_select_lex::print_hints(THD *thd, String *str)
     opt_hints_qb->print(thd, str);
   }
 
-  // If no hints were added, then rollback the previouly added header.
+  // If no hints were added, then rollback the previously added header.
   if (str->length() <= len_before_hints)
   {
     str->length(len_before_hints - header.length);
@@ -35377,7 +35377,7 @@ void JOIN::init_join_cache_and_keyread()
     bool init_for_explain= false;
 
     /*
-       Can we use lightweight initalization mode just for EXPLAINs? We can if
+       Can we use lightweight initialization mode just for EXPLAINs? We can if
        we're certain that the optimizer will not execute the subquery.
        The optimzier will not execute the subquery if it's too expensive. For
        the exact criteria, see Item_subselect::is_expensive().

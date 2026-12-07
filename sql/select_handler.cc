@@ -33,7 +33,7 @@
   initiates execution of the query by a foreign engine, receives the rows of
   the result set, put it in a buffer of a temporary table and send them from
   the buffer directly into output. The method uses the functions of the
-  select_handler interface to do this. It also employes plus some helper
+  select_handler interface to do this. It also employs plus some helper
   functions to create the needed temporary table and to send rows from the
   temporary table into output.
 

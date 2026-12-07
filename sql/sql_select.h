@@ -1661,7 +1661,7 @@ public:
   table_map outer_join;
   /* Tables that has HA_NON_COMPARABLE_ROWID (does not support rowid) set */
   table_map not_usable_rowid_map;
-  /* Tables that have a possiblity to use EQ_ref */
+  /* Tables that have a possibility to use EQ_ref */
   table_map eq_ref_tables;
 
   table_map allowed_top_level_tables;

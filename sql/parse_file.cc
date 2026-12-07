@@ -704,7 +704,7 @@ bool get_file_options_ulllist(const char *&ptr, const char *end,
     case '\n':
       goto end_of_nlist;
     case ' ':
-      // we cant go over buffer bounds, because we have \0 at the end
+      // we can't go over buffer bounds, because we have \0 at the end
       ptr++;
       break;
     default:
@@ -867,7 +867,7 @@ File_parser::parse(uchar* base, MEM_ROOT *mem_root,
 	    case '\n':
 	      goto end_of_list;
 	    case ' ':
-	      // we cant go over buffer bounds, because we have \0 at the end
+	      // we can't go over buffer bounds, because we have \0 at the end
 	      ptr++;
 	      break;
 	    default:

@@ -2530,7 +2530,7 @@ int wsrep_sst_donate(const std::string& msg,
   if (remote_auth())
   {
     /* wsp::string is just a dynamically allocated char* underneath
-     * so we can safely do all that arithmetics */
+     * so we can safely do all that arithmetic */
     const char* col= sst_strchrnul(remote_auth(), ':');
     auth.remote_name_ = std::string(remote_auth(), col - remote_auth());
     auth.remote_pswd_ = std::string(':' == *col ? col + 1 : "");

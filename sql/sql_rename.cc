@@ -416,7 +416,7 @@ do_rename(THD *thd, const rename_param *param, DDL_LOG_STATE *ddl_log_state,
                                  new_db, new_alias, &param->old_version,
                                  param->rename_flags | QRMT_DEFAULT)))
     {
-      /* Table rename succeded.
+      /* Table rename succeeded.
          It's safe to start recovery at rename trigger phase
       */
       debug_crash_here("ddl_log_rename_before_phase_trigger");

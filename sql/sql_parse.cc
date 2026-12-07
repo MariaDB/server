@@ -54,7 +54,7 @@
 #include "sql_test.h"         // mysql_print_status
 #include "sql_select.h"       // handle_select, mysql_select,
                               // mysql_explain_union
-#include "sql_cursor.h"       // Select_materialzie
+#include "sql_cursor.h"       // Select_materialize
 #include "sql_load.h"         // mysql_load
 #include "sql_servers.h"      // create_servers, alter_servers,
                               // drop_servers, servers_reload
@@ -1629,7 +1629,7 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
     goto resume;
   }
 
-  /* keep it withing 1 byte */
+  /* keep it within 1 byte */
   compile_time_assert(COM_END == 255);
 
 #if defined(ENABLED_PROFILING)
@@ -2064,7 +2064,7 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
     }
     table_list.init_one_table(&db, (LEX_CSTRING*) &table_name, 0, TL_READ);
     /*
-      Init TABLE_LIST members necessary when the undelrying
+      Init TABLE_LIST members necessary when the underlying
       table is view.
     */
     table_list.select_lex= thd->lex->first_select_lex();
@@ -2543,7 +2543,7 @@ void log_slow_statement(THD *thd)
 
   /*
     The following should never be true with our current code base,
-    but better to keep this here so we don't accidently try to log a
+    but better to keep this here so we don't accidentally try to log a
     statement in a trigger or stored function
   */
   if (unlikely(thd->in_sub_stmt))
@@ -3164,7 +3164,7 @@ mysql_create_routine(THD *thd, LEX *lex)
   if (!lex->sphead->m_handler->sp_create_routine(thd, lex->sphead))
   {
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
-    /* only add privileges if really neccessary */
+    /* only add privileges if really necessary */
 
     Security_context security_context;
     bool restore_backup_context= false;
@@ -3173,7 +3173,7 @@ mysql_create_routine(THD *thd, LEX *lex)
     /*
       We're going to issue an implicit GRANT statement so we close all
       open tables. We have to keep metadata locks as this ensures that
-      this statement is atomic against concurent FLUSH TABLES WITH READ
+      this statement is atomic against concurrent FLUSH TABLES WITH READ
       LOCK. Deadlocks which can arise due to fact that this implicit
       statement takes metadata locks should be detected by a deadlock
       detector in MDL subsystem and reported as errors.
@@ -3607,7 +3607,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
                                        table_list.first);
 
   /*
-    Remember last commmand executed, so that we can use it in places
+    Remember last command executed, so that we can use it in places
     like mysql_audit_plugin.
   */
   thd->last_sql_command= lex->sql_command;
@@ -6575,7 +6575,7 @@ absent:
                "FUNCTION (UDF)", lex->spname->m_name.str);
       return 1;
     }
-    /* Fall trough to test for a stored function */
+    /* Fall through to test for a stored function */
   }
 #endif /* HAVE_DLOPEN */
 
@@ -6595,7 +6595,7 @@ absent:
   /*
     We're going to issue an implicit REVOKE statement so we close all
     open tables. We have to keep metadata locks as this ensures that
-    this statement is atomic against concurent FLUSH TABLES WITH READ
+    this statement is atomic against concurrent FLUSH TABLES WITH READ
     LOCK. Deadlocks which can arise due to fact that this implicit
     statement takes metadata locks should be detected by a deadlock
     detector in MDL subsystem and reported as errors.
@@ -7940,7 +7940,7 @@ static bool wsrep_mysql_parse(THD *thd, char *rawbuf, uint length,
   Parse a query.
 
   @param       thd     Current thread
-  @param       rawbuf  Begining of the query text
+  @param       rawbuf  Beginning of the query text
   @param       length  Length of the query text
 */
 
@@ -9725,7 +9725,7 @@ static TABLE_LIST *multi_delete_table_match(LEX *lex, TABLE_LIST *tbl,
 
 
 /**
-  Link tables in auxilary table list of multi-delete with corresponding
+  Link tables in auxiliary table list of multi-delete with corresponding
   elements in main table list, and set proper locks for them.
 
   @param lex   pointer to LEX representing multi-delete

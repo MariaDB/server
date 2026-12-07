@@ -202,7 +202,7 @@ public:
     executed. This event is part of the current group.
     Formerly we only had the immediately above coordinates, plus a 'pending'
     variable, but this dealt wrong with the case of a transaction starting on a
-    relay log and finishing (commiting) on another relay log. Case which can
+    relay log and finishing (committing) on another relay log. Case which can
     happen when, for example, the relay log gets rotated because of
     max_binlog_size.
 
@@ -379,7 +379,7 @@ public:
   ulong until_log_name_extension;   
   /* 
      Cached result of comparison of until_log_name and current log name
-     -2 means unitialised, -1,0,1 are comarison results 
+     -2 means uninitialised, -1,0,1 are comparison results
   */
   enum 
   { 

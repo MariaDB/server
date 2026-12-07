@@ -797,7 +797,7 @@ public:
   {
     if (left_expr->with_ora_join() && left_expr->cols() > 1)
     {
-      // used in ROW operaton
+      // used in ROW operation
       my_error(ER_INVALID_USE_OF_ORA_JOIN_WRONG_FUNC, MYF(0));
       return TRUE;
     }

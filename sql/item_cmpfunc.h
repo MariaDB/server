@@ -2179,7 +2179,7 @@ public:
      to the leftmost pair that uses exactly the same Type_handler for
      comparison. m_handler_index helps to maintain unique data type handlers.
    - m_comparators[i].m_handler_index==i means that this is the
-     leftmost pair that uses the Type_handler m_handler for comparision.
+     leftmost pair that uses the Type_handler m_handler for comparison.
    - If m_comparators[i].m_handlex_index!=i, it means that some earlier
      element m_comparators[j<i] is already using this Type_handler
      pointed by m_handler.
@@ -3554,7 +3554,7 @@ class Item_equal: public Item_bool_func
     If the list contains a constant item this item is always first in the list.
     The list contains at least two elements.
     Currently all Item_fields/Item_direct_view_ref items in the list should
-    refer to table columns with equavalent type definitions. In particular
+    refer to table columns with equivalent type definitions. In particular
     if these are string columns they should have the same charset/collation.
 
     Use objects of the companion class Item_equal_fields_iterator to iterate

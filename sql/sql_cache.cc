@@ -3483,7 +3483,7 @@ my_bool Query_cache::register_all_tables(THD *thd,
 	 tmp != block_table;
 	 tmp++)
     {
-      if (tmp->prev) // not marked as failed and unuseable
+      if (tmp->prev) // not marked as failed and unusable
         unlink_table(tmp);
       else
         break;
@@ -4426,7 +4426,7 @@ my_bool Query_cache::move_by_type(uchar **border,
                             j, ntable_j, table_j, table_n));
 
       /*
-        Use aligment from beginning of table if 'next' is in same block:
+        Use alignment from beginning of table if 'next' is in same block:
 
         If ntable_j->next is intra-block (inside old block->table() elements),
         then shift it by memmove() distance.
@@ -4438,7 +4438,7 @@ my_bool Query_cache::move_by_type(uchar **border,
         ntable_j->next= shifted;
       }
 
-      // use aligment from beginning of table if 'prev' is in same block
+      // use alignment from beginning of table if 'prev' is in same block
       if ((table_j <= ntable_j->prev) && (ntable_j->prev < table_n))
       {
         shifted= (Query_cache_block_table *) ((uchar *) ntable_j->prev + move_distance);

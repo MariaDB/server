@@ -1026,7 +1026,7 @@ bool sp_cursor::Select_fetch_into_spvars::send_data_with_return_type(
   if (m_return_type->sp_set_from_select_list(thd, items))
     return true;
 
-  // Now send the fetched data from the virtual table into the tagret list
+  // Now send the fetched data from the virtual table into the target list
   const sp_fetch_target *target_head= m_fetch_target_list->head();
   sp_rcontext *target_head_rctx= thd->get_rcontext(*target_head);
   Item *target_head_item=

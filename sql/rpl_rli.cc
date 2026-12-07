@@ -755,7 +755,7 @@ int Relay_log_info::wait_for_pos(THD* thd, String* log_name,
      Why do we have this mechanism instead of simply monitoring slave_running
      in the loop (we do this too), as CHANGE MASTER/RESET SLAVE require that
      the SQL thread be stopped?
-     This is becasue if someones does:
+     This is because if someones does:
      STOP SLAVE;CHANGE MASTER/RESET SLAVE; START SLAVE;
      the change may happen very quickly and we may not notice that
      slave_running briefly switches between 1/0/1.
@@ -1014,7 +1014,7 @@ void Relay_log_info::inc_group_relay_log_pos(ulonglong log_pos,
     value which would lead to badly broken replication.
     Even the relay_log_pos will be corrupted in this case, because the len is
     the relay log is not "val".
-    With the end_log_pos solution, we avoid computations involving lengthes.
+    With the end_log_pos solution, we avoid computations involving lengths.
   */
   mysql_cond_broadcast(&data_cond);
   if (!skip_lock)
@@ -1228,7 +1228,7 @@ err:
      when current log name changes. If we have UNTIL_MASTER_POS condition we
      need to do this only after Rotate_log_event::do_apply_event() (which is
      rare, so caching gives real benefit), and if we have UNTIL_RELAY_POS
-     condition then we should invalidate cached comarison value after
+     condition then we should invalidate cached comparison value after
      inc_group_relay_log_pos() which called for each group of events (so we
      have some benefit if we have something like queries that use
      autoincrement or if we have transactions).

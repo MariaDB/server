@@ -3598,7 +3598,7 @@ void st_select_lex_unit::exclude_level()
   }
   else
   {
-    // exclude currect unit from list of nodes
+    // exclude correct unit from list of nodes
     (*prev)= next;
     if (next)
       next->prev= prev;
@@ -3632,7 +3632,7 @@ bool st_select_lex::mark_as_dependent(THD *thd, st_select_lex *last,
     Mark all selects from resolved to 1 before select where was
     found table as depended (of select where was found table)
 
-    We move by name resolution context, bacause during merge can some select
+    We move by name resolution context, because during merge can some select
     be excluded from SELECT tree
   */
   Name_resolution_context *c= &this->context;
@@ -6575,7 +6575,7 @@ bool LEX::is_partition_management() const
 
 /**
   Exclude last added SELECT_LEX (current) in the UNIT and return pointer in it
-  (previous become currect)
+  (previous become correct)
 
   @return detached SELECT_LEX or NULL in case of error
 */
@@ -7083,7 +7083,7 @@ bool LEX::check_create_package_cycle_dependency(const Lex_ident_sys_st &db,
     {
       /*
         The exact raised error is not important here.
-        It will be overriden to: Unknown data type: '`pkg`.`type`'
+        It will be overridden to: Unknown data type: '`pkg`.`type`'
       */
       DBUG_ASSERT(thd->get_internal_handler());
       my_error(ER_UNKNOWN_ERROR, MYF(0), "Cycle found in TYPE definition");
@@ -14578,12 +14578,12 @@ LEX::parse_optimizer_hints(const Lex_comment_st &hints_str)
 
   @detail
     Hints in this SELECT have already been parsed, but not resolved.
-    Hint resoution requires that
+    Hint resolution requires that
     A. Children SELECT have done their hint resolution.
     B. SELECT_SELECT objects have their correct select_number.
 
     Because of A, we have this call that is invoked at the end of each SELECT.
-    Due to B, we don't do resulution right here, we just remember the order in
+    Due to B, we don't do resolution right here, we just remember the order in
     which SELECTs must do name resolution.
     See opt_hints.h, Section "Hint Resolution" for details.
 */

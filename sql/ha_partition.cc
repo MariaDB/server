@@ -1625,7 +1625,7 @@ bool ha_partition::check_and_repair(THD *thd)
 
 
 /**
-  @breif Check if the table can be automatically repaired
+  @brief Check if the table can be automatically repaired
 
   @retval TRUE  Can be auto repaired
   @retval FALSE Cannot be auto repaired
@@ -1644,7 +1644,7 @@ bool ha_partition::auto_repair(int error) const
 
 
 /**
-  @breif Check if the table is crashed
+  @brief Check if the table is crashed
 
   @retval TRUE  Crashed
   @retval FALSE Not crashed
@@ -2617,7 +2617,7 @@ reg_query_cache_dependant_table(THD *thd,
   DBUG_ENTER("ha_partition::reg_query_cache_dependant_table");
   qc_engine_callback engine_callback;
   ulonglong engine_data;
-  /* ask undelying engine */
+  /* ask underlying engine */
   if (!file->register_query_cache_table(thd, engine_key,
                                         engine_key_len,
                                         &engine_callback,
@@ -9208,7 +9208,7 @@ int ha_partition::open_read_partitions(char *name_buff, size_t name_buff_size)
 
     /*
       TODO: we can close some opened partitions if they're not
-      used in the query. It probably should be syncronized with the
+      used in the query. It probably should be synchronized with the
       table_open_cache value.
 
       if (is_open && !should_be_open)
@@ -9438,7 +9438,7 @@ static int end_keyread_cb(handler* h, void *unused)
     used from UPDATE statements. It is not used from DELETE statements
     with ORDER BY and LIMIT but it is used in normal scan loop in DELETE
     statements. The reason here is that DELETE's in MyISAM doesn't move
-    existings data rows.
+    existing data rows.
 
     It is also set in copy_data_between_tables when scanning the old table
     to copy over to the new table.
@@ -10343,7 +10343,7 @@ ha_rows ha_partition::records_in_range(uint inx, const key_range *min_key,
     if (estimated_rows && checked_rows &&
         checked_rows >= min_rows_to_check)
     {
-      /* We cannot use page ranges when there is more than one partion */
+      /* We cannot use page ranges when there is more than one partition */
       *pages= unused_page_range;
       DBUG_PRINT("info",
                  ("records_in_range(inx %u): %lu (%lu * %lu / %lu)",
@@ -10358,7 +10358,7 @@ ha_rows ha_partition::records_in_range(uint inx, const key_range *min_key,
   DBUG_PRINT("info", ("records_in_range(inx %u): %lu",
                       inx,
                       (ulong) estimated_rows));
-  /* We cannot use page ranges when there is more than one partion */
+  /* We cannot use page ranges when there is more than one partition */
   *pages= unused_page_range;
   DBUG_RETURN(estimated_rows);
 }
@@ -11259,7 +11259,7 @@ int ha_partition::cmp_ref(const uchar *ref1, const uchar *ref2)
 
 
 /**
-   Retreive new values for part_share->next_auto_inc_val if needed
+   Retrieve new values for part_share->next_auto_inc_val if needed
 
    This is needed if the value has not been initialized or if one of
    the underlying partitions require that the value should be re-calculated

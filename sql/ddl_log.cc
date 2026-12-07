@@ -762,7 +762,7 @@ static bool create_ddl_log()
       my_realloc(key_memory_DDL_LOG_MEMORY_ENTRY,
                  global_ddl_log.file_entry_buf, DDL_LOG_IO_SIZE,
                  MYF(MY_WME | MY_ALLOW_ZERO_PTR));
-    if (ptr)                                    // Resize succeded */
+    if (ptr)                                    // Resize succeeded */
     {
       global_ddl_log.file_entry_buf= ptr;
       global_ddl_log.io_size= DDL_LOG_IO_SIZE;
@@ -799,7 +799,7 @@ static bool create_ddl_log()
 
 /**
   Open ddl log and initialise ddl log variables
-  Create a backuip of of
+  Create a backup of
 */
 
 bool ddl_log_initialize()

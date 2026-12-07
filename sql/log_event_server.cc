@@ -1700,7 +1700,7 @@ int Query_log_event::handle_split_alter_query_log_event(rpl_group_info *rgi,
     if (is_CA)
     {
       /*
-        error handling, direct_commit_alter is turned on, so that we dont
+        error handling, direct_commit_alter is turned on, so that we don't
         wait for master reply in mysql_alter_table (in wait_for_master)
       */
       rgi->direct_commit_alter= true;
@@ -3018,7 +3018,7 @@ Gtid_log_event::get_size() const noexcept
     However, clang MSAN, when used without -fno-sanitize-memory-param-retval,
     complains that passing undefined value as function parameter is undefined
     behaviour (even when value is not used by the function). So here we
-    break the pattern somehwat with fl_xa to work-around this overzealous use
+    break the pattern somewhat with fl_xa to work-around this overzealous use
     of MSAN.
   */
   bool fl_xa= flags2 & (FL_PREPARED_XA | FL_COMPLETED_XA);
@@ -5951,7 +5951,7 @@ bool Partial_rows_log_event::write_data_header(Log_event_writer *writer)
   size_t header_size= PARTIAL_ROWS_HEADER_LEN;
 
   /*
-    Mandatory fields occuring in all Partial_rows_log_events
+    Mandatory fields occurring in all Partial_rows_log_events
   */
   int4store(buf + PRW_TOTAL_SEQS_OFFSET, this->total_fragments);
   int4store(buf + PRW_SELF_SEQ_OFFSET, this->seq_no);
@@ -8301,7 +8301,7 @@ int Rows_log_event::find_row(rpl_group_info *rgi)
     rpl_row_tabledefs.test specifies that
     if the extra field on the slave does not have a default value
     and this is okay with Delete or Update events.
-    Todo: fix wl3228 hld that requires defauls for all types of events
+    Todo: fix wl3228 hld that requires defaults for all types of events
   */
   
   restore_record(table, s->default_values);

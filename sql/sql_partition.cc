@@ -4840,7 +4840,7 @@ bool set_part_state(Alter_info *alter_info, partition_info *tab_part_info,
 
 
 /**
-  @brief Check if partition is exchangable with table by checking table options
+  @brief Check if partition is exchangeable with table by checking table options
 
   @param table_create_info Table options from table.
   @param part_elem         All the info of the partition.
@@ -6215,7 +6215,7 @@ the generated partition syntax in a correct manner.
 
       /*
         Set up partition default_engine_type either from the create_info
-        or from the previus table
+        or from the previous table
       */
       if (create_info->used_fields & HA_CREATE_USED_ENGINE)
         part_info->default_engine_type= create_info->db_type;
@@ -8255,7 +8255,7 @@ void make_used_partitions_str(MEM_ROOT *alloc,
     If both (1) and (3) are applicable, (1) is preferred over (3).
     
     This function sets part_info::get_part_iter_for_interval according to
-    this criteria, and also sets some auxilary fields that the function
+    this criteria, and also sets some auxiliary fields that the function
     uses.
 */
 #ifdef WITH_PARTITION_STORAGE_ENGINE

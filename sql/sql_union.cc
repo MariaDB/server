@@ -2142,7 +2142,7 @@ void st_select_lex_unit::optimize_bag_operation(bool is_outer_distinct)
   bool any_intersect_distinct= false;
   SELECT_LEX *prev_sl= first_select();
 
-  /* process INTERSECT subsequence in the begining */
+  /* process INTERSECT subsequence in the beginning */
   for (sl= prev_sl->next_select(); sl; prev_sl= sl, sl= sl->next_select())
   {
     if (sl->linkage != INTERSECT_TYPE)
@@ -2879,7 +2879,7 @@ void st_select_lex_unit::reinit_exec_mechanism()
 
 /**
   Change the select_result object used to return the final result of
-  the unit, replacing occurences of old_result with new_result.
+  the unit, replacing occurrences of old_result with new_result.
 
   @param new_result New select_result object
   @param old_result Old select_result object

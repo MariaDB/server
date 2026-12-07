@@ -711,7 +711,7 @@ protected:
                        (see TIME_MAX_INTERVAL_HOUR)
 
       If we ever need wider intervals, this code switching between
-      full datetime and interval-only should be rewised.
+      full datetime and interval-only should be revised.
     */
     DBUG_ASSERT(TIME_MAX_INTERVAL_HOUR <= 999999995959);
     /*            (YYMMDDhhmmss) */
@@ -1078,7 +1078,7 @@ public:
                                        const char *field_name,
                                        const char *value);
   /*
-    This method is used if the item was not null but convertion to
+    This method is used if the item was not null but conversion to
     TIME/DATE/DATETIME failed. We return a zero date if allowed,
     otherwise - null.
   */

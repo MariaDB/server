@@ -7283,7 +7283,7 @@ Field *find_field_in_table_sef(TABLE *table, const Lex_ident_column &name)
 
   RETURN VALUES
     0			If error: the found field is not unique, or there are
-                        no sufficient access priviliges for the found field,
+                        no sufficient access privileges for the found field,
                         or the field is qualified with non-existing table.
     not_found_field	The function was called with report_error ==
                         (IGNORE_ERRORS || IGNORE_EXCEPT_NON_UNIQUE) and a
@@ -7472,7 +7472,7 @@ find_field_in_tables(THD *thd, Item_ident *item,
       {
         /*
           We have just found a field allowed to cache (1) and
-          it is not dublicate search (2).
+          it is not duplicate search (2).
         */
         item->cached_table= actual_table;
       }
@@ -8432,7 +8432,7 @@ err:
     Apply the procedure 'store_top_level_join_columns' to each of the
     top-level table references of the FROM clause. Adjust the list of tables
     for name resolution - context->first_name_resolution_table to the
-    top-most, lef-most NATURAL/USING join.
+    top-most, left-most NATURAL/USING join.
 
   IMPLEMENTATION
     Notice that the table references in 'from_clause' are in reverse
@@ -9279,7 +9279,7 @@ insert_fields(THD *thd, Name_resolution_context *context,
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
       /*
         Set privilege information for the fields of newly created views.
-        We have that (any_priviliges == TRUE) if and only if we are creating
+        We have that (any_privileges == TRUE) if and only if we are creating
         a view. In the time of view creation we can't use the MERGE algorithm,
         therefore if 'tables' is itself a view, it is represented by a
         temporary table. Thus in this case we can be sure that 'item' is an
@@ -10134,7 +10134,7 @@ my_bool mysql_rm_tmp_tables(void)
                                        file->name);
         if (!strcmp(reg_ext, ext))
         {
-          /* We should cut file extention before deleting of table */
+          /* We should cut file extension before deleting of table */
           memcpy(path_copy, path, path_len - ext_len);
           path_copy[path_len - ext_len]= 0;
           init_tmp_table_share(thd, &share, "", 0, "", path_copy, true);

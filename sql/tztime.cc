@@ -356,7 +356,7 @@ prepare_tz_info(TIME_ZONE_INFO *sp, MEM_ROOT *storage)
   cur_offset= sp->ttis[i].tt_gmtoff;
 
 
-  /* let us find leap correction... unprobable, but... */
+  /* let us find leap correction... improbable, but... */
   for (next_leap_idx= 0; next_leap_idx < sp->leapcnt &&
          cur_t >= sp->lsis[next_leap_idx].ls_trans;
          ++next_leap_idx)
@@ -367,7 +367,7 @@ prepare_tz_info(TIME_ZONE_INFO *sp, MEM_ROOT *storage)
   else
     cur_corr= 0;
 
-  /* Iterate trough t space */
+  /* Iterate through t space */
   while (sp->revcnt < TZ_MAX_REV_RANGES - 1)
   {
     cur_off_and_corr= cur_offset - cur_corr;
@@ -840,7 +840,7 @@ sec_since_epoch(int year, int mon, int mday, int hour, int min ,int sec)
     and we have two possible answers).
 
     We use completely different approach. It is better since it is both
-    faster than iterative implementations and fully determenistic. If you
+    faster than iterative implementations and fully deterministic. If you
     look at my_time_t to MYSQL_TIME conversion then you'll find that it consist
     of two steps:
     The first is calculating shifted my_time_t value and the second - TIME
@@ -849,7 +849,7 @@ sec_since_epoch(int year, int mon, int mday, int hour, int min ,int sec)
     my_time_t conversion. It is piecewise linear function which is defined
     by combination of transition times as break points and times offset
     as changing function parameter. The possible inverse function for this
-    conversion would be ambiguos but with MySQL's restrictions we can use
+    conversion would be ambiguous but with MySQL's restrictions we can use
     some function which is the same as inverse function on unambiguous
     ranges and coincides with one of branches of inverse function in
     other ranges. Thus we just need to build table which will determine
@@ -916,7 +916,7 @@ a  */
     /*
       We will pass (t->day - shift) to sec_since_epoch(), and
       want this value to be a positive number, so we shift
-      only dates > max_day (to avoid owerflow).
+      only dates > max_day (to avoid overflow).
     */
     shift= 2;
   }
@@ -2416,7 +2416,7 @@ bool Time_zone::is_monotone_continuous_around(my_time_t sec) const
   /*
     Let's check that the TIMESTAMP range [sec - width, sec + width]
     converts back to a DATETIME range [dtmin, dtmax], and the difference
-    (dtmax-dtmin), calculated using DATETIME arithmetics,
+    (dtmax-dtmin), calculated using DATETIME arithmetic,
     is also equal to exactly 2*width.
 
     This should almost guarantee that the TIMESTAMP range around sec

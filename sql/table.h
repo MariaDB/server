@@ -863,7 +863,7 @@ struct TABLE_SHARE
   Field **found_next_number_field;
   KEY  *key_info;			/* data of keys in database */
   Virtual_column_info **check_constraints;
-  uint	*blob_field;			/* Index to blobs in Field arrray*/
+  uint	*blob_field;			/* Index to blobs in Field array*/
   LEX_CUSTRING vcol_defs;               /* definitions of generated columns */
 
   union {
@@ -1697,7 +1697,7 @@ public:
     The first flag is set for the dynamic contexts where it is prohibited
     to write any null into the table.
     The second flag is set only if the first flag is set on.
-    The informs the outer scope that there was an attept to write null
+    The informs the outer scope that there was an attempt to write null
     into a field of the table in the context where it is prohibited.
     This flag should be set off as soon as the first flag is set on.
     Currently these flags are used only the tables tno_rows_with_nulls set
@@ -3194,7 +3194,7 @@ struct TABLE_LIST
   /*
     Attributes to save/load view creation context in/from frm-file.
 
-    Ther are required only to be able to use existing parser to load
+    They are required only to be able to use existing parser to load
     view-definition file. As soon as the parser parsed the file, view
     creation context is initialized and the attributes become redundant.
 
@@ -3219,7 +3219,7 @@ struct TABLE_LIST
 
     slave_fk_event_map is filled on the slave side with bitmaps value
     representing row-based event operation to help find and prelock
-    possible FK constrain-related child tables.
+    possible FK constraint-related child tables.
   */
   uint8 trg_event_map, slave_fk_event_map;
   /* TRUE <=> this table is a const one and was optimized away. */
@@ -3786,7 +3786,7 @@ static inline void dbug_tmp_restore_column_map(MY_BITMAP **bitmap,
 
 /* 
   Variant of the above : handle both read and write sets.
-  Provide for the possiblity of the read set being the same as the write set
+  Provide for the possibility of the read set being the same as the write set
 */
 static inline void dbug_tmp_use_all_columns(TABLE *table,
                                             MY_BITMAP **save,

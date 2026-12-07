@@ -1310,7 +1310,7 @@ int Repl_semi_sync_master::commit_trx(Repl_semi_sync_trx_info *inf)
 
           DBUG_EXECUTE_IF("testing_cond_var_per_thd", {
             /*
-              DBUG log warning to ensure we have either recieved our ACK; or
+              DBUG log warning to ensure we have either received our ACK; or
               have timed out and are awoken in an off state. Test
               rpl.rpl_semi_sync_cond_var_per_thd scans the logs to ensure this
               warning is not present.

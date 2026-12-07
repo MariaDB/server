@@ -195,7 +195,7 @@
       it creates special KEYUSE structures for pushable equi-join conditions
       PC. These structures are used to add new elements to the container
       of KEYUSE structures built for T. The specifics of these elements is
-      that they can be ebabled and disabled during the process of choosing
+      that they can be enabled and disabled during the process of choosing
       the best plan for Q.
 
    5. When the optimizer extends a partial join order with a potentially
@@ -789,10 +789,10 @@ double spl_postjoin_oper_cost(THD *thd, double join_record_count, uint rec_len)
   cost= tmp_cost.write * join_record_count;
   /* cost to perform post join operation used here */
   cost+= tmp_cost.lookup * join_record_count;
-  /* cost to preform sorting */
+  /* cost to perform sorting */
   /* QQQ
      We should use cost_of_filesort() for computing sort.
-     Do we always preform sorting ? If not, this should be done conditionally
+     Do we always perform sorting ? If not, this should be done conditionally
   */
   cost+= ((join_record_count == 0 ? 0 :
            join_record_count * log2 (join_record_count)) *

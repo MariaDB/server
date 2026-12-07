@@ -54,7 +54,7 @@ public:
   /* Destroy the target. The target must be disabled when this call is made. */
   void destroy() { DBUG_ASSERT(!enabled); }
 
-  /* Enter ther state where the target is available for serving APC requests */
+  /* Enter the state where the target is available for serving APC requests */
   void enable() { enabled++; }
 
   /*

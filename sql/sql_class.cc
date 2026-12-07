@@ -4535,7 +4535,7 @@ trg_event_type Statement::current_trg_event()
     both on handling DML statements INSERT/UPDATE/DELETE and DDL statement
     CREATE TRIGGER. For the last one, m_running_trgs is empty since the
     method push_current_trg_event() is run only on processing triggers, not on
-    thier creation. So take care about this case.
+    their creation. So take care about this case.
   */
   if (unlikely(m_running_trgs.elements() == 0))
     return TRG_EVENT_MAX;
@@ -6353,7 +6353,7 @@ print_check_msg(THD *thd, const char *db_name, const char *table_name, const cha
     Seed for random() is saved for the first! usage of RAND()
     We reset examined_row_count and cuted_fields and add these to the
     result to ensure that if we have a bug that would reset these within
-    a function, we are not loosing any rows from the main statement.
+    a function, we are not losing any rows from the main statement.
 
     We do not reset value of last_insert_id().
 ****************************************************************************/
@@ -8398,7 +8398,7 @@ int THD::binlog_query(THD::enum_binlog_query_type qtype, char const *query_arg,
   DBUG_ASSERT(query_arg);
   DBUG_ASSERT(WSREP_EMULATE_BINLOG_NNULL(this) || mysql_bin_log.is_open());
 
-  /* If this is withing a BEGIN ... COMMIT group, don't log it */
+  /* If this is within a BEGIN ... COMMIT group, don't log it */
   if (variables.option_bits & OPTION_GTID_BEGIN)
   {
     direct= 0;

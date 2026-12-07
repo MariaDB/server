@@ -1590,7 +1590,7 @@ void multi_delete::abort_result_set()
     }
   }
   /*
-    Mark all temporay tables as not completely binlogged
+    Mark all temporary tables as not completely binlogged
     All future usage of these tables will enforce row level logging, which
     ensures that all future usage of them enforces row level logging.
   */
@@ -1960,7 +1960,7 @@ bool Sql_cmd_delete::precheck(THD *thd)
       return true;
 
     SELECT_LEX *select_lex= lex->first_select_lex();
-    /* condition will be TRUE on SP re-excuting */
+    /* condition will be TRUE on SP re-executing */
     if (select_lex->item_list.elements != 0)
       select_lex->item_list.empty();
     if (add_item_to_list(thd, new (thd->mem_root) Item_null(thd)))

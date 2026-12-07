@@ -64,7 +64,7 @@ static const char *get_pushed_down_select_text(const char *select_type)
 }
 
 
-/* See enum ha_parititon::partition_index_scan_method */
+/* See enum ha_partition::partition_index_scan_method */
 const char *partitions_index_scan_method_str[]=
   {NULL, "merge_ordered_scans", "iterate_over_partitions", "both"};
 

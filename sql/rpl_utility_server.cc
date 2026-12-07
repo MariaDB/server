@@ -696,7 +696,7 @@ Field_datetimef::rpl_conv_type_from(const Conv_source &source,
     'MariaDB-5.3 DATETIME(N)' does not provide information about fractional
     precision in metadata. So we assume the precision on the master is equal
     to the precision on the slave.
-    TODO: See MDEV-17394 what happend in case precisions are in case different
+    TODO: See MDEV-17394 what happened in case precisions are in case different
     'MariaDB-5.3 DATETIME(0)' to 'MySQL56 DATETIME(0)' is non-lossy
   */
   if (source.metadata() == 0 &&

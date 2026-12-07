@@ -248,7 +248,7 @@ public:
   }
 
   /**
-    This function is called everytime when anything is being written into the
+    This function is called every time when anything is being written into the
     cache_log. To support rename binlog cache to binlog file, the cache_log
     should be initialized with reserved space.
   */

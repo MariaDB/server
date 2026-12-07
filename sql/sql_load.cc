@@ -1444,7 +1444,7 @@ READ_INFO::unescape(char chr)
 
 /*
   Read a line using buffering
-  If last line is empty (in line mode) then it isn't outputed
+  If last line is empty (in line mode) then it isn't outputted
 */
 
 
@@ -1667,7 +1667,7 @@ int READ_INFO::read_field(CHARSET_INFO *cs)
       if (chr == found_enclosed_char)
       {
 	if ((chr=GET) == found_enclosed_char)
-	{					// Remove dupplicated
+	{					// Remove duplicated
 	  data.append(chr);
 	  continue;
 	}

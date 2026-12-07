@@ -467,7 +467,7 @@ void wsrep_init_schema()
       WSREP_ERROR("Failed to init wsrep schema");
       unireg_abort(1);
     }
-    // If we are bootstraping new cluster we should 
+    // If we are bootstrapping new cluster we should
     // clear allowlist table and populate it from variable
     if (wsrep_new_cluster) 
     {
@@ -4573,7 +4573,7 @@ const std::string wsrep_get_checkpoint()
   std::ostringstream gtid_oss;
   gtid_oss << gtid;
 
-  // Build checkpoint using wsrep_start_posistion format
+  // Build checkpoint using wsrep_start_position format
   std::string wsrep_checkpoint= gtid_oss.str();
 
   return wsrep_checkpoint;

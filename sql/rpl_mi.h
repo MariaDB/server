@@ -336,7 +336,7 @@ class Master_info: public Master_info_file, public Slave_reporting_capability
        got replicated elsewhere right before the crash before commit,
        and finally at recovery the transaction gets evicted from the
        server's binlog and its gtid (slave) state; OR
-    B. in a general circular configuration and then when a recieved (returned
+    B. in a general circular configuration and then when a received (returned
        to slave) gtid exists in the server's binlog. Then, in gtid strict mode,
        it must be ignored similarly to the replicate-same-server-id rule.
  */

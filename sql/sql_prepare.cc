@@ -2735,7 +2735,7 @@ void mysqld_stmt_prepare(THD *thd, const char *packet, uint packet_length)
   sp_cache_enforce_limit(thd->sp_package_spec_cache, stored_program_cache_size);
   sp_cache_enforce_limit(thd->sp_package_body_cache, stored_program_cache_size);
 
-  /* check_prepared_statemnt sends the metadata packet in case of success */
+  /* check_prepared_statement sends the metadata packet in case of success */
 end:
   DBUG_VOID_RETURN;
 }
@@ -2941,7 +2941,7 @@ Lex_ident_sys Lex_prepared_stmt::evaluate_name(THD *thd,
              ErrConvString(copier.most_important_error_pos(), length,
                            var_value->charset()).ptr(),
              op);
-    return Lex_ident_sys(); // The PS name does not convert/re-enterpret to utf8
+    return Lex_ident_sys(); // The PS name does not convert/re-interpret to utf8
   }
   return Lex_ident_sys(tmp.str, tmp.length);
 }

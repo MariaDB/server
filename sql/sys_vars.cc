@@ -3324,7 +3324,7 @@ static bool fix_read_only(sys_var *self, THD *thd, enum_var_type type)
   fix_read_only() compares them and runs needed operations for the
   transition (especially when transitioning from false to true) and
   synchronizes both booleans in the end.
-  The FALSE and TRUE options are only for compatability with old config files.
+  The FALSE and TRUE options are only for compatibility with old config files.
   They will be mapped to OFF and ON respectively.
 */
 

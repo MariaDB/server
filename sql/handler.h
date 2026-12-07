@@ -1544,7 +1544,7 @@ struct handlerton : public transaction_participant
     For engines that have more than one file name extensions (separate
     metadata, index, and/or data files), the order of elements is relevant.
     First element of engine file name extensions array should be metadata
-    file extention. This is assumed by the open_table_error()
+    file extension. This is assumed by the open_table_error()
     and the default discovery implementation.
 
     Second element - data file extension. This is
@@ -1891,7 +1891,7 @@ struct handlerton : public transaction_participant
      file.
 
      This is mainly used to verify in recovery to check if an inplace
-     ALTER TABLE succeded.
+     ALTER TABLE succeeded.
      Storage engines that does not support inplace alter table does not
      have to implement this function.
 
@@ -2901,7 +2901,7 @@ public:
   */
   const char *unsupported_reason= nullptr;
 
-  /* Alter operations involving parititons are strored here */
+  /* Alter operations involving partitions are stored here */
   ulong partition_flags;
 
   /**
@@ -4146,7 +4146,7 @@ public:
   }
 
   /*
-    This cost if when we are calling rnd_pos() explict in the call
+    This cost if when we are calling rnd_pos() explicit in the call
     For the moment this function is identical to ha_rnd_pos time,
     but that may change in the future after we do more cost checks for
     more engines.
@@ -4188,7 +4188,7 @@ public:
   IO_AND_CPU_COST ha_keyread_time(uint index, ulong ranges, ha_rows rows,
                                   ulonglong blocks);
 
-  /* Same as above, but take into account copying the key the the SQL layer */
+  /* Same as above, but take into account copying the key the SQL layer */
   inline IO_AND_CPU_COST ha_keyread_and_copy_time(uint index, ulong ranges,
                                                   ha_rows rows,
                                                   ulonglong blocks)
@@ -5760,7 +5760,7 @@ public:
   /**
     Find unique record by index or unique constrain
 
-    @param record        record to find (also will be fillded with
+    @param record        record to find (also will be filled with
                          actual record fields)
     @param unique_ref    index or unique constraint number (depends
                          on how it is implemented by the engine)

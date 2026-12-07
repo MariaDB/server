@@ -72,7 +72,7 @@ public:
   */
   enum enum_alter_table_lock
   {
-    // Maximum supported level of concurency for the given operation.
+    // Maximum supported level of concurrency for the given operation.
     ALTER_TABLE_LOCK_DEFAULT,
 
     // Allow concurrent reads & writes. If not supported, give error.

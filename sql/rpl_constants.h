@@ -20,7 +20,7 @@
 #include <my_sys.h>
 #include <my_crypt.h>
 
-/** Size of the `"\xfe""bin"` magic mumber */
+/** Size of the `"\xfe""bin"` magic number */
 #define BIN_LOG_HEADER_SIZE 4
 
 /**

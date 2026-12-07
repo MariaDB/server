@@ -165,7 +165,7 @@ handler::multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
   */
   ulonglong single_point_ranges= 0;
   /*
-    The counter of single point ranges that we succeded to assign
+    The counter of single point ranges that we succeeded to assign
     to some blocks
   */
   ulonglong assigned_single_point_ranges= 0;
@@ -903,7 +903,7 @@ int Mrr_ordered_rndpos_reader::init(handler *h_arg,
   rowid and return.
 
   When this function returns, either rowid buffer is not empty, or the source
-  of lookup keys (i.e. ranges) is exhaused.
+  of lookup keys (i.e. ranges) is exhausted.
   
   @retval 0      OK, the next portion of rowids is in the buffer,
                  properly ordered

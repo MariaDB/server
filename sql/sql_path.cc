@@ -316,10 +316,10 @@ void Sql_path::set(Sql_path &&rhs)
     including tricky ones such as swe7, ucs2, utf32.
     It is expected to convert to utf8mb3 without data loss.
   - A binary string.
-    It is expected to re-enterpret to utf8mb3 without errors
+    It is expected to re-interpret to utf8mb3 without errors
     (i.e. be a well-formed utf8mb3)
 
-  If the string does not convert or re-enterpret to utf8mb3 without
+  If the string does not convert or re-interpret to utf8mb3 without
   errors or data loss, then an SQL error is raised.
 */
 bool Sql_path::from_text(const system_variables &sv, String *str0)
@@ -335,7 +335,7 @@ bool Sql_path::from_text(const system_variables &sv, String *str0)
   DBUG_ASSERT(cs->cset->casedn_multiply(cs) == 1);
   DBUG_ASSERT(str0->ptr());
 
-  // Convert convert/re-intepret str0 to utf8mb3
+  // Convert convert/re-interpret str0 to utf8mb3
   String_copier copier;
   StringBuffer<128> str;
   if (str.copy(cs, str0->charset(), str0->ptr(), str0->length(),

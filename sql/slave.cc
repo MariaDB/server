@@ -535,7 +535,7 @@ slave_deadlock_handler(void *arg __attribute__((unused)))
   Start the slave deadlock handler thread.
 
   This thread is used to kill worker thread transactions during parallel
-  replication, when a storage engine attempts to take an errorneous
+  replication, when a storage engine attempts to take an erroneous
   conflicting lock that would cause a deadlock. Killing is done
   asynchroneously, as the kill may not be safe within the context of a
   callback from inside storage engine locking code.
@@ -4250,7 +4250,7 @@ static int exec_relay_log_event(THD* thd, Relay_log_info* rli,
           and has been waiting for new events.
           We update last_master_timestamp before executing the event to not
           have Seconds_after_master ==  0 while executing the event.
-          last_master_timestamp will be updated again when the event is commited.
+          last_master_timestamp will be updated again when the event is committed.
         */
         if (rli->last_master_timestamp < ev->when)
         {
@@ -4595,7 +4595,7 @@ pthread_handler_t handle_slave_io(void *arg)
   DBUG_ASSERT(mi->inited);
   mysql= NULL ;
 
-  thd= new THD(next_thread_id()); // note that contructor of THD uses DBUG_ !
+  thd= new THD(next_thread_id()); // note that constructor of THD uses DBUG_ !
 
   mysql_mutex_lock(&mi->run_lock);
   /* Inform waiting threads that slave has started */
@@ -5260,7 +5260,7 @@ pthread_handler_t handle_slave_sql(void *arg)
 #endif
 
   serial_rgi= new rpl_group_info(rli);
-  thd = new THD(next_thread_id()); // note that contructor of THD uses DBUG_ !
+  thd = new THD(next_thread_id()); // note that constructor of THD uses DBUG_ !
   thd->system_thread_info.rpl_sql_info= &sql_info;
 
   DBUG_ASSERT(rli->inited);
@@ -6749,7 +6749,7 @@ dbug_gtid_accept:
     DBUG_EXECUTE_IF("kill_slave_io_before_commit",
                     {
                       if ((uchar)buf[EVENT_TYPE_OFFSET] == XID_EVENT ||
-                          ((uchar)buf[EVENT_TYPE_OFFSET] == QUERY_EVENT &&    /* QUERY_COMPRESSED_EVENT would never be commmit or rollback */
+                          ((uchar)buf[EVENT_TYPE_OFFSET] == QUERY_EVENT &&    /* QUERY_COMPRESSED_EVENT would never be commit or rollback */
                            Query_log_event::peek_is_commit_rollback(buf,
                                                                     event_len,
                                                                     checksum_alg)))
@@ -7023,7 +7023,7 @@ dbug_gtid_accept:
         (!mi->last_queued_gtid_standalone &&
          ((uchar)buf[EVENT_TYPE_OFFSET] == XID_EVENT ||
           (uchar)buf[EVENT_TYPE_OFFSET] == XA_PREPARE_LOG_EVENT ||
-          ((uchar)buf[EVENT_TYPE_OFFSET] == QUERY_EVENT &&    /* QUERY_COMPRESSED_EVENT would never be commmit or rollback */
+          ((uchar)buf[EVENT_TYPE_OFFSET] == QUERY_EVENT &&    /* QUERY_COMPRESSED_EVENT would never be commit or rollback */
            Query_log_event::peek_is_commit_rollback(buf, event_len,
                                                     checksum_alg))))))
     {

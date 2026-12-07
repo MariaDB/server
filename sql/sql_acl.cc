@@ -5036,7 +5036,7 @@ bool change_password(THD *thd, LEX_USER *user)
     row-based replication.  The flag will be reset at the end of the
     statement.
     This has to be handled here as it's called by set_var.cc, which is
-    not automaticly handled by sql_parse.cc
+    not automatically handled by sql_parse.cc
   */
   save_binlog_format= thd->set_current_stmt_binlog_format_stmt();
 
@@ -5186,7 +5186,7 @@ int acl_set_default_role(THD *thd,
     row-based replication.  The flag will be reset at the end of the
     statement.
     This has to be handled here as it's called by set_var.cc, which is
-    not automaticly handled by sql_parse.cc
+    not automatically handled by sql_parse.cc
   */
   save_binlog_format= thd->set_current_stmt_binlog_format_stmt();
 
@@ -9142,7 +9142,7 @@ int mysql_table_grant(THD *thd, TABLE_LIST *table_list,
           grant_column->rights= grant_column->init_rights;
         }
       }
-      /* scan trough all columns to get new column grant */
+      /* scan through all columns to get new column grant */
       column_priv= NO_ACL;
       for (uint idx=0 ; idx < grant_table->hash_columns.records ; idx++)
       {
@@ -10181,7 +10181,7 @@ bool grant_reload(THD *thd)
 
   /*
     Create a new memory pool but save the current memory pool to make an undo
-    opertion possible in case of failure.
+    operation possible in case of failure.
   */
   old_mem= grant_memroot;
 
@@ -10589,7 +10589,7 @@ bool check_grant_column(THD *thd, GRANT_INFO *grant,
   mysql_rwlock_unlock(&LOCK_grant);
 
 
-  // column level denies are on "leaf" hierachy level, no subtree
+  // column level denies are on "leaf" hierarchy level, no subtree
   DBUG_ASSERT(!acc.deny_subtree());
 
   want_access= grant->want_privilege & ~acc;
@@ -11183,7 +11183,7 @@ access_t get_table_grant(THD *thd, TABLE_LIST *table)
 
 
 /*
-  Determine the access priviliges for a field.
+  Determine the access privileges for a field.
 
   SYNOPSIS
     get_column_grant()
@@ -11197,7 +11197,7 @@ access_t get_table_grant(THD *thd, TABLE_LIST *table)
     The procedure may also modify: grant->grant_table and grant->version.
 
   RETURN
-    The access priviliges for the field db_name.table_name.field_name
+    The access privileges for the field db_name.table_name.field_name
 */
 
 access_t get_column_grant(THD *thd, GRANT_INFO *grant,
@@ -13338,7 +13338,7 @@ bool mysql_create_user(THD *thd, List <LEX_USER> &list, bool handle_as_role)
 
       /*
         just like with routines, views, triggers, and events we allow
-        non-existant definers here with a warning (see sp_process_definer())
+        non-existent definers here with a warning (see sp_process_definer())
       */
       if (grantee)
         add_role_user_mapping(grantee, role);

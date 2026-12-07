@@ -84,7 +84,7 @@ int cmp_items_by_used_tables(const void *a_val, const void *b_val)
       to work and return join_output_card).
     * Compute n_groups estimate for each table and its GROUP BY sub-list.
     * Compute a product of these estimates, n_groups_prod.
-    * Return MIN(join_ouput_card, n_groups_prod).
+    * Return MIN(join_output_card, n_groups_prod).
 
   @param
     join_output_card  Number of rows after join operation

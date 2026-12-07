@@ -481,7 +481,7 @@ public:
   friend
   void TABLE::init_cost_info_for_usable_range_rowid_filters(THD *thd);
 
-  /* Best range row id filter for parital join */
+  /* Best range row id filter for partial join */
   friend
   Range_rowid_filter_cost_info *
   TABLE::best_range_rowid_filter(uint access_key_no,

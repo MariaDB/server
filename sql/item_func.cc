@@ -3645,7 +3645,7 @@ udf_handler::fix_fields(THD *thd, Item_func_or_sum *func,
 	The result collation should be calculated according to arguments
 	derivations in some cases and should not in other cases.
 	Moreover, some arguments can represent a numeric input
-	which doesn't effect the result character set and collation.
+	which doesn't affect the result character set and collation.
 	There is no a general rule for UDF. Everything depends on
         the particular user defined function.
       */
@@ -5338,7 +5338,7 @@ Item_func_set_user_var::update()
     {
       /*
         There are no user variable methods in Type_handler yet.
-        Also all INT-alike expresions do not preserve the exact data type on
+        Also all INT-alike expressions do not preserve the exact data type on
         a user variable assignment: they all get converted into BIGINT.
         Let's disallow complex data types with side effects for now,
         to avoid side effect resources leaking, e.g. m_statement_cursors
@@ -7362,7 +7362,7 @@ longlong Item_func_lastval::val_int()
   }
   if (entry->check_version(table))
   {
-    /* Table droped and re-created, remove current version */
+    /* Table dropped and re-created, remove current version */
     my_hash_delete(&thd->sequences, (uchar*) entry);
     null_value= 1;
     DBUG_RETURN(0);

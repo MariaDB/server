@@ -112,7 +112,7 @@ bool run_backup_stage(THD *thd, backup_stages stage)
     }
     else
     {
-      /* Go trough all not used stages until we reach 'stage' */
+      /* Go through all not used stages until we reach 'stage' */
       next_stage= (backup_stages) ((uint) thd->current_backup_stage + 1);
     }
   }
@@ -693,7 +693,7 @@ static bool add_bool_to_buffer(String *str, bool value)
   Write to backup log
 
   Sets backup_log_error in case of error.  The backup thread could check this
-  to ensure that all logging had succeded
+  to ensure that all logging had succeeded
 */
 
 void backup_log_ddl(const backup_log_info *info)

@@ -18,7 +18,7 @@
   @file
 
   @brief
-  functions to update persitent statistical tables and to read from them
+  functions to update persistent statistical tables and to read from them
 
   @defgroup Query_Optimizer  Query Optimizer
   @{
@@ -2015,7 +2015,7 @@ public:
 
 
   /** 
-    @breif
+    @brief
     Change the elements of calc_state after reading the next index entry
 
     @details
@@ -3932,7 +3932,7 @@ int rename_indexes_in_stat_table(THD *thd, TABLE *tab,
       }
     }
     if (!found)
-      it.remove();                              // All renames succeded
+      it.remove();                              // All renames succeeded
   }
 
   if (!indexes->is_empty())

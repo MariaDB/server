@@ -86,7 +86,7 @@
 
 #ifdef WITH_WSREP
 #include "wsrep_mysqld.h" /* wsrep_append_table_keys() */
-#include "wsrep_trans_observer.h" /* wsrep_start_transction() */
+#include "wsrep_trans_observer.h" /* wsrep_start_transaction() */
 #endif /* WITH_WSREP */
 
 #ifndef EMBEDDED_LIBRARY
@@ -1953,7 +1953,7 @@ int mysql_prepare_insert(THD *thd, TABLE_LIST *table_list,
     }
   }
   /*
-    Only call prepare_for_posistion() if we are not performing a DELAYED
+    Only call prepare_for_position() if we are not performing a DELAYED
     operation. It will instead be executed by delayed insert thread.
   */
   if (duplic == DUP_UPDATE || duplic == DUP_REPLACE)
@@ -2171,7 +2171,7 @@ int Write_record::locate_dup_record()
    fail, so we're better off just deleting the row and trying to insert again.
 
    Additionally we don't use ha_update_row in following cases:
-   * when triggers should be invoked, as it may spoil the intermedite NEW_ROW
+   * when triggers should be invoked, as it may spoil the intermediate NEW_ROW
      representation
    * when we have referenced keys, as there can be different ON DELETE/ON UPDATE
      actions
@@ -3116,7 +3116,7 @@ TABLE *Delayed_insert::get_local_table(THD* client_thd)
     creating one record only, the other record buffers and alignment
     are unnecessary.
     As the table will also need to calculate default values and
-    expresions, we have to allocate own version of fields. keys and key
+    expressions, we have to allocate own version of fields. keys and key
     parts. The key and key parts are needed as parse_vcol_defs() changes
     them in case of long hash keys.
   */
@@ -3722,7 +3722,7 @@ pthread_handler_t handle_delayed_insert(void *arg)
 
       /*
         The code depends on that the following ASSERT always hold.
-        I don't want to accidently introduce and bugs in the following code
+        I don't want to accidentally introduce and bugs in the following code
         in this commit, so I leave the small cleaning up of the code to
         a future commit
       */

@@ -240,7 +240,7 @@ File_option sql_modes_parameters=
   above, as it specifies the number of required parameters of the trigger in
   .trg file.
   This defines the maximum number of parameters that is read.  If there are
-  more paramaters in the file they are ignored.  Less number of parameters
+  more parameters in the file they are ignored.  Less number of parameters
   is regarded as ok.
 */
 
@@ -2100,7 +2100,7 @@ bool Table_triggers_list::check_n_load(THD *thd, const LEX_CSTRING *db,
       if (!names_only && trigger_list->prepare_record_accessors(table))
         goto error;
 
-      /* Ensure no one is accidently using the temporary load lists */
+      /* Ensure no one is accidentally using the temporary load lists */
       trigger_list->empty_lists();
       DBUG_RETURN(0);
 
@@ -2111,7 +2111,7 @@ err_with_lex_cleanup:
       thd->variables.sql_mode= save_sql_mode;
       thd->set_db(&null_clex_str); // my_free() the copy made by set_db(db)
       thd->reset_db(&save_db);
-      /* Fall trough to error */
+      /* Fall through to error */
     }
   }
 

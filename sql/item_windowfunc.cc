@@ -32,7 +32,7 @@ Item_window_func::resolve_window_name(THD *thd)
 
   /* !TODO: Add the code to resolve ref_name in outer queries */ 
   /* 
-    First look for the deinition of the window with 'window_name'
+    First look for the definition of the window with 'window_name'
     in the current select
   */
   List<Window_spec> curr_window_specs= 
@@ -160,7 +160,7 @@ Item_window_func::fix_fields(THD *thd, Item **ref)
     transformations on their arguments. This is because grouping operation
     does not need to read from the temp.table.
     (Q: what happens when we first sort and then do grouping in a
-      group-after-group mode? dont group by items read from temp.table, then?)
+      group-after-group mode? don't group by items read from temp.table, then?)
 */
 
 void Item_window_func::split_sum_func(THD *thd, Ref_ptr_array ref_pointer_array,
