@@ -627,6 +627,22 @@ bool Sql_cmd_alter_table::execute(THD *thd)
   if (check_grant(thd, priv_needed, first_table, FALSE, UINT_MAX, FALSE))
     DBUG_RETURN(TRUE);                  /* purecov: inspected */
 
+  /*
+    Check INSERT, CREATE on the new name before TOI begins (MDEV-42677):
+    other nodes apply a replicated statement with all privileges, so a
+    refusal after TOI has begun leaves the nodes inconsistent.
+  */
+  if (lex->name.str && !test_all_bits(priv, INSERT_ACL | CREATE_ACL))
+  {
+    // Rename of table
+    TABLE_LIST tmp_table;
+    tmp_table.init_one_table(&select_lex->db, &lex->name, 0, TL_IGNORE);
+    tmp_table.grant.privilege= priv;
+    if (check_grant(thd, INSERT_ACL | CREATE_ACL, &tmp_table, FALSE,
+                    UINT_MAX, FALSE))
+      DBUG_RETURN(TRUE);                  /* purecov: inspected */
+  }
+
 #ifdef WITH_WSREP
   if (WSREP(thd) && wsrep_thd_is_local(thd) &&
       (!thd->is_current_stmt_binlog_format_row() ||
@@ -662,17 +678,6 @@ bool Sql_cmd_alter_table::execute(THD *thd)
     DEBUG_SYNC(thd, "wsrep_alter_table_after_toi");
   }
 #endif
-
-  if (lex->name.str && !test_all_bits(priv, INSERT_ACL | CREATE_ACL))
-  {
-    // Rename of table
-    TABLE_LIST tmp_table;
-    tmp_table.init_one_table(&select_lex->db, &lex->name, 0, TL_IGNORE);
-    tmp_table.grant.privilege= priv;
-    if (check_grant(thd, INSERT_ACL | CREATE_ACL, &tmp_table, FALSE,
-                    UINT_MAX, FALSE))
-      DBUG_RETURN(TRUE);                  /* purecov: inspected */
-  }
 
   /* Don't yet allow changing of symlinks with ALTER TABLE */
   if (create_info.data_file_name)
