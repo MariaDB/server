@@ -143,6 +143,26 @@ bool wsrep_on_update (sys_var *self, THD* thd, enum_var_type var_type)
 
   wsrep_set_wsrep_on(thd);
 
+  if (WSREP_ON)
+  {
+    bool ignored= false;
+    if (var_type == OPT_GLOBAL &&
+        global_system_variables.binlog_alter_two_phase)
+    {
+      global_system_variables.binlog_alter_two_phase= false;
+      ignored= true;
+    }
+    if (WSREP(thd) && thd->variables.binlog_alter_two_phase)
+    {
+      thd->variables.binlog_alter_two_phase= false;
+      ignored= true;
+    }
+    if (ignored)
+      push_warning(thd, Sql_condition::WARN_LEVEL_WARN,
+                   ER_WRONG_VALUE_FOR_VAR,
+                   WSREP_BINLOG_ALTER_TWO_PHASE_IGNORED);
+  }
+
   if (var_type == OPT_GLOBAL)
   {
     if (thd->variables.wsrep_on &&

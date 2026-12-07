@@ -1,0 +1,47 @@
+connection node_2;
+connection node_1;
+connection node_1;
+SET SESSION binlog_alter_two_phase= 1;
+ERROR HY000: binlog_alter_two_phase=ON can't be set if wsrep_on=ON
+SET GLOBAL binlog_alter_two_phase= 1;
+ERROR HY000: binlog_alter_two_phase=ON can't be set if wsrep_on=ON
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+@@session.binlog_alter_two_phase	@@global.binlog_alter_two_phase
+0	0
+# A session with wsrep_on=OFF can set the session value
+SET SESSION wsrep_on= OFF;
+SET SESSION binlog_alter_two_phase= 1;
+SET GLOBAL binlog_alter_two_phase= 1;
+ERROR HY000: binlog_alter_two_phase=ON can't be set if wsrep_on=ON
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+@@session.binlog_alter_two_phase	@@global.binlog_alter_two_phase
+1	0
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+ALTER TABLE t1 ADD COLUMN b INT;
+SHOW BINLOG EVENTS IN 'BINLOG_FILE' FROM BINLOG_START;
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+#	#	Gtid	#	#	GTID # START ALTER
+#	#	Query	#	#	use `test`; ALTER TABLE t1 ADD COLUMN b INT
+#	#	Gtid	#	#	GTID # COMMIT ALTER id=#
+#	#	Query	#	#	use `test`; ALTER TABLE t1 ADD COLUMN b INT
+INSERT INTO t1 VALUES (1, 1);
+SELECT * FROM t1;
+a	b
+1	1
+connection node_2;
+SELECT COUNT(*) FROM information_schema.tables
+WHERE table_schema = 'test' AND table_name = 't1';
+COUNT(*)
+0
+connection node_1;
+DROP TABLE t1;
+# SET wsrep_on=ON sets the session value to OFF
+SET SESSION wsrep_on= ON;
+Warnings:
+Warning	1231	binlog_alter_two_phase=ON has no effect when Galera is used
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+@@session.binlog_alter_two_phase	@@global.binlog_alter_two_phase
+0	0
+# End of 10.11 tests
+disconnect node_2;
+disconnect node_1;
