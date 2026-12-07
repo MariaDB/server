@@ -13,7 +13,8 @@ CREATE TABLE t (
 );
 INSERT INTO t VALUES (1, '[1, 2, 3]'), (2, '[4, 5, 6]');
 SET optimizer_trace='enabled=on';
-SELECT id FROM t WHERE 2 MEMBER OF (tags);
+SELECT id FROM t FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (tags);
+--source include/explain-no-costs.inc
 SELECT * FROM information_schema.OPTIMIZER_TRACE;
 SET optimizer_trace='enabled=off';
 DROP TABLE t;
@@ -32,7 +33,8 @@ CREATE TABLE t (
 );
 INSERT INTO t VALUES (1, '[1, 2, 3]'), (2, '[4, 5, 6]');
 SET optimizer_trace='enabled=on';
-SELECT id FROM t WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags);
+SELECT id FROM t FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (tags) AND 5 MEMBER OF (tags);
+--source include/explain-no-costs.inc
 SELECT * FROM information_schema.OPTIMIZER_TRACE;
 SET optimizer_trace='enabled=off';
 DROP TABLE t;
@@ -50,7 +52,8 @@ CREATE TABLE t (
 );
 INSERT INTO t VALUES (1, '[1, 2, 3]'), (2, '[4, 5, 6]');
 SET optimizer_trace='enabled=on';
-SELECT id FROM t WHERE 2 MEMBER OF (tags) OR 5 MEMBER OF (tags);
+SELECT id FROM t FORCE INDEX (arr_idx) WHERE 2 MEMBER OF (tags) OR 5 MEMBER OF (tags);
+--source include/explain-no-costs.inc
 SELECT * FROM information_schema.OPTIMIZER_TRACE;
 SET optimizer_trace='enabled=off';
 DROP TABLE t;
