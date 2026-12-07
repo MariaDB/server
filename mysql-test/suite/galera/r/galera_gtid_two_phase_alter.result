@@ -1,0 +1,66 @@
+connection node_2;
+connection node_1;
+connection node_1;
+connection node_2;
+connection node_1;
+SET GLOBAL gtid_strict_mode= 1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+SET SESSION binlog_alter_two_phase= 1;
+Warnings:
+Warning	1231	binlog_alter_two_phase=ON has no effect when Galera is used
+SET GLOBAL binlog_alter_two_phase= 1;
+Warnings:
+Warning	1231	binlog_alter_two_phase=ON has no effect when Galera is used
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+@@session.binlog_alter_two_phase	@@global.binlog_alter_two_phase
+0	0
+ALTER TABLE t1 ADD COLUMN b INT;
+INSERT INTO t1 VALUES (1, 1);
+connect node_1b, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET SESSION wsrep_sync_wait= 0;
+INSERT INTO t1 VALUES (2, 2);
+connection node_1;
+SET SESSION wsrep_sync_wait= 0;
+connection node_2;
+SET SESSION wsrep_sync_wait= 0;
+Both INSERTs committed on both nodes
+connection node_1b;
+connection node_1;
+DROP TABLE t1;
+SET GLOBAL gtid_strict_mode= 0;
+# SET wsrep_on=ON sets binlog_alter_two_phase to OFF
+connect node_1c, 127.0.0.1, root, , test, $NODE_MYPORT_1;
+SET GLOBAL wsrep_on= OFF;
+SET SESSION binlog_alter_two_phase= 1;
+SET GLOBAL binlog_alter_two_phase= 1;
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+@@session.binlog_alter_two_phase	@@global.binlog_alter_two_phase
+1	1
+SET GLOBAL wsrep_on= ON;
+Warnings:
+Warning	1231	binlog_alter_two_phase=ON has no effect when Galera is used
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+@@session.binlog_alter_two_phase	@@global.binlog_alter_two_phase
+0	0
+SET GLOBAL wsrep_on= OFF;
+SET SESSION binlog_alter_two_phase= 1;
+connection node_1;
+SET GLOBAL wsrep_on= ON;
+connection node_1c;
+SET SESSION wsrep_on= ON;
+Warnings:
+Warning	1231	binlog_alter_two_phase=ON has no effect when Galera is used
+SELECT @@session.binlog_alter_two_phase;
+@@session.binlog_alter_two_phase
+0
+disconnect node_1c;
+# Startup sets binlog_alter_two_phase to OFF
+connection node_2;
+CALL mtr.add_suppression("WSREP: binlog_alter_two_phase=ON has no effect when Galera is used");
+SELECT @@global.binlog_alter_two_phase;
+@@global.binlog_alter_two_phase
+0
+FOUND 1 /\[ERROR\] WSREP: binlog_alter_two_phase=ON has no effect when Galera is used/ in mysqld.2.err
+# End of 10.11 tests
+disconnect node_2;
+disconnect node_1;
