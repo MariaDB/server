@@ -1,0 +1,146 @@
+# Copyright (c) 2026, MariaDB Foundation
+--source include/not_embedded.inc
+--source include/have_innodb.inc
+if (`SELECT @@global.log_bin AND @@session.sql_log_bin AND @@session.binlog_format='STATEMENT'`)
+{
+  --skip The tuning workload requires row or mixed logging
+}
+
+CREATE DATABASE vt_data;
+CREATE DATABASE vt_queries;
+CREATE DATABASE vt_work;
+CREATE TABLE vt_data.docs (
+  id INT PRIMARY KEY, `v``1` VECTOR(2) NOT NULL,
+  VECTOR INDEX original (`v``1`) DISTANCE=cosine
+) ENGINE=InnoDB;
+INSERT INTO vt_data.docs VALUES
+  (1,VEC_FromText('[5,0]')), (2,VEC_FromText('[1,1]')),
+  (3,VEC_FromText('[-4,0]')), (4,VEC_FromText('[0,-4]'));
+CREATE TABLE vt_queries.q (v VECTOR(2)) ENGINE=InnoDB;
+INSERT INTO vt_queries.q VALUES (VEC_FromText('[1,0]')), (NULL);
+
+CREATE USER vt_user@localhost;
+GRANT EXECUTE ON PROCEDURE sys.vector_tune TO vt_user@localhost;
+GRANT SELECT (`v``1`) ON vt_data.docs TO vt_user@localhost;
+GRANT SELECT (v) ON vt_queries.q TO vt_user@localhost;
+GRANT CREATE TEMPORARY TABLES ON sys.* TO vt_user@localhost;
+GRANT CREATE, ALTER, DROP, INSERT, SELECT ON vt_work.* TO vt_user@localhost;
+--connect (invoker,localhost,vt_user,,vt_work)
+
+--error ER_TABLEACCESS_DENIED_ERROR
+DELETE FROM vt_data.docs;
+SET SESSION mhnsw_ef_search=37, timestamp=1600000000, sql_safe_updates=1;
+DO LAST_INSERT_ID(73);
+--let $source='vt_data','docs','v`1'
+--let $queries='vt_queries','q','v'
+--let $sample=NULL,NULL,NULL
+
+# K=1 even though the widths arrive unsorted. One index per M.
+--replace_column 4 BUILD_TIME 5 QPS
+eval CALL sys.vector_tune($source,'euclidean',$queries,100,'[5,4]','[3,1]',1,'vt_work');
+# The four distinct directions each retrieve themselves. Match the named
+# index in the first measured statement's plan without recording estimates.
+--replace_column 4 BUILD_TIME 5 QPS
+--replace_regex /(?s)^[{].*"access_type": "index".*"key": "mvt_ann".*[}]$/vector_index_lookup/
+eval CALL sys.vector_tune($source,'cosine',$sample,100,'[6]','[1]',4,'vt_work',1);
+SELECT @@mhnsw_ef_search, @@timestamp, @@sql_safe_updates, LAST_INSERT_ID();
+
+--error ER_SIGNAL_EXCEPTION
+eval CALL sys.vector_tune($source,'cosine');
+--error ER_SIGNAL_EXCEPTION
+eval CALL sys.vector_tune($source,'cosine',$sample,100,'[4]','[1]',1,'mysql');
+--error ER_SIGNAL_EXCEPTION
+eval CALL sys.vector_tune($source,'dot',$sample,100,'[4]','[1]',1,'vt_work');
+--error ER_SIGNAL_EXCEPTION
+eval CALL sys.vector_tune($source,'cosine',$sample,100,'[4]','[1,1]',1,'vt_work');
+--error ER_SIGNAL_EXCEPTION
+eval CALL sys.vector_tune($source,'cosine',$sample,100,'["4"]','[1]',1,'vt_work');
+--error ER_SIGNAL_EXCEPTION
+eval CALL sys.vector_tune($source,'cosine','vt_queries','q',NULL,100,'[4]','[1]',1,'vt_work');
+START TRANSACTION;
+--error ER_SIGNAL_EXCEPTION
+eval CALL sys.vector_tune($source,'cosine',$sample,100,'[4]','[1]',1,'vt_work');
+SELECT @@in_transaction;
+ROLLBACK;
+
+# Failure after allocation must clean up. A colliding caller table survives.
+--error ER_SIGNAL_EXCEPTION
+eval CALL sys.vector_tune($source,'cosine',$sample,100,'[4]','[5]',1,'vt_work');
+CREATE TEMPORARY TABLE sys.tmp_mvt_truth (caller INT);
+INSERT INTO sys.tmp_mvt_truth VALUES (17);
+--error ER_TABLE_EXISTS_ERROR
+eval CALL sys.vector_tune($source,'cosine',$sample,100,'[4]','[1]',1,'vt_work');
+SELECT * FROM sys.tmp_mvt_truth;
+DROP TEMPORARY TABLE sys.tmp_mvt_truth;
+CREATE TEMPORARY TABLE sys.tmp_mvt_query (id INT);
+CREATE TEMPORARY TABLE sys.tmp_mvt_found (id INT);
+CREATE TEMPORARY TABLE sys.tmp_mvt_report (id INT);
+DROP TEMPORARY TABLE sys.tmp_mvt_query, sys.tmp_mvt_found, sys.tmp_mvt_report;
+SELECT @@mhnsw_ef_search, LAST_INSERT_ID();
+
+--connection default
+# Known exact neighbors differ by metric for [1,0]. Scan the source.
+SELECT id FROM vt_data.docs IGNORE INDEX (original)
+  ORDER BY VEC_DISTANCE_EUCLIDEAN(`v``1`, VEC_FromText('[1,0]')), id LIMIT 1;
+SELECT id FROM vt_data.docs IGNORE INDEX (original)
+  ORDER BY VEC_DISTANCE_COSINE(`v``1`, VEC_FromText('[1,0]')), id LIMIT 1;
+SELECT id, VEC_ToText(`v``1`) FROM vt_data.docs ORDER BY id;
+SELECT DISTINCT index_name FROM information_schema.statistics
+  WHERE table_schema='vt_data' AND table_name='docs' ORDER BY index_name;
+
+# Mixed signed zero in an external workload.
+INSERT INTO vt_queries.q VALUES (X'0000000000000080');
+--connection invoker
+--error ER_SIGNAL_EXCEPTION
+eval CALL sys.vector_tune($source,'cosine',$queries,100,'[4]','[1]',1,'vt_work');
+--replace_column 4 BUILD_TIME 5 QPS
+eval CALL sys.vector_tune($source,'euclidean',$queries,100,'[4]','[1]',1,'vt_work');
+--disconnect invoker
+--connection default
+
+# A dimension mismatch and an empty external workload are diagnosed.
+# A vector with a subnormal component and unit norm is valid for cosine.
+CREATE TABLE vt_queries.other (v VECTOR(3));
+--error ER_SIGNAL_EXCEPTION
+eval CALL sys.vector_tune($source,'cosine','vt_queries','other','v',100,'[4]','[1]',1,'vt_work');
+TRUNCATE vt_queries.q;
+--error ER_SIGNAL_EXCEPTION
+eval CALL sys.vector_tune($source,'cosine',$queries,100,'[4]','[1]',1,'vt_work');
+INSERT INTO vt_queries.q VALUES (X'010000000000803F');
+--replace_column 4 BUILD_TIME 5 QPS
+eval CALL sys.vector_tune($source,'cosine',$queries,100,'[4]','[1]',1,'vt_work');
+
+# The two exact Euclidean neighbors are distinct. The indexed query vectors
+# quantize to the same MHNSW coordinates, so one of the two top-1 IDs misses
+# whichever row ANN returns. This checks the actual intersection and divisor.
+CREATE TABLE vt_data.pair (v VECTOR(2) NOT NULL) ENGINE=InnoDB;
+INSERT INTO vt_data.pair VALUES (VEC_FromText('[1,0.000001]')),
+                                (VEC_FromText('[1,-0.000001]'));
+--replace_column 4 BUILD_TIME 5 QPS
+CALL sys.vector_tune('vt_data','pair','v','euclidean','vt_data','pair','v',
+                     100,'[4]','[1]',2,'vt_work');
+
+# Any two of three identical rows may be returned. They must overlap
+# the two reference IDs in one or two places.
+UPDATE vt_data.pair SET v=VEC_FromText('[1,1]');
+INSERT INTO vt_data.pair VALUES (VEC_FromText('[1,1]'));
+--replace_column 4 BUILD_TIME 5 QPS
+--replace_regex /^(0[.]5|1)$/valid_recall/
+CALL sys.vector_tune('vt_data','pair','v','cosine','vt_data','pair','v',
+                     100,'[4]','[2]',2,'vt_work');
+
+# Default candidate grid. Exercise K=10 with 16 vectors. Graph quality and
+# timings can vary; the candidate pairs and report shape are contractual.
+TRUNCATE vt_data.pair;
+INSERT INTO vt_data.pair
+  SELECT VEC_FromText(JSON_ARRAY(a.id,b.id)) FROM vt_data.docs a CROSS JOIN vt_data.docs b;
+--replace_column 3 RECALL 4 BUILD_TIME 5 QPS
+CALL sys.vector_tune('vt_data','pair','v','euclidean',NULL,NULL,NULL,
+                     100,NULL,NULL,1,'vt_work');
+
+SELECT COUNT(*) AS leftover_tables FROM information_schema.tables
+  WHERE table_schema='vt_work';
+DROP USER vt_user@localhost;
+DROP DATABASE vt_data;
+DROP DATABASE vt_queries;
+DROP DATABASE vt_work;

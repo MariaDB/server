@@ -1,0 +1,175 @@
+CREATE DATABASE vt_data;
+CREATE DATABASE vt_queries;
+CREATE DATABASE vt_work;
+CREATE TABLE vt_data.docs (
+id INT PRIMARY KEY, `v``1` VECTOR(2) NOT NULL,
+VECTOR INDEX original (`v``1`) DISTANCE=cosine
+) ENGINE=InnoDB;
+INSERT INTO vt_data.docs VALUES
+(1,VEC_FromText('[5,0]')), (2,VEC_FromText('[1,1]')),
+(3,VEC_FromText('[-4,0]')), (4,VEC_FromText('[0,-4]'));
+CREATE TABLE vt_queries.q (v VECTOR(2)) ENGINE=InnoDB;
+INSERT INTO vt_queries.q VALUES (VEC_FromText('[1,0]')), (NULL);
+CREATE USER vt_user@localhost;
+GRANT EXECUTE ON PROCEDURE sys.vector_tune TO vt_user@localhost;
+GRANT SELECT (`v``1`) ON vt_data.docs TO vt_user@localhost;
+GRANT SELECT (v) ON vt_queries.q TO vt_user@localhost;
+GRANT CREATE TEMPORARY TABLES ON sys.* TO vt_user@localhost;
+GRANT CREATE, ALTER, DROP, INSERT, SELECT ON vt_work.* TO vt_user@localhost;
+connect  invoker,localhost,vt_user,,vt_work;
+DELETE FROM vt_data.docs;
+ERROR 42000: DELETE command denied to user 'vt_user'@'localhost' for table `vt_data`.`docs`
+SET SESSION mhnsw_ef_search=37, timestamp=1600000000, sql_safe_updates=1;
+DO LAST_INSERT_ID(73);
+CALL sys.vector_tune('vt_data','docs','v`1','euclidean','vt_queries','q','v',100,'[5,4]','[3,1]',1,'vt_work');
+M	ef_search	recall	built_time	qps
+4	1	1	BUILD_TIME	QPS
+4	3	1	BUILD_TIME	QPS
+5	1	1	BUILD_TIME	QPS
+5	3	1	BUILD_TIME	QPS
+CALL sys.vector_tune('vt_data','docs','v`1','cosine',NULL,NULL,NULL,100,'[6]','[1]',4,'vt_work',1);
+EXPLAIN
+vector_index_lookup
+M	ef_search	recall	built_time	qps
+6	1	1	BUILD_TIME	QPS
+SELECT @@mhnsw_ef_search, @@timestamp, @@sql_safe_updates, LAST_INSERT_ID();
+@@mhnsw_ef_search	@@timestamp	@@sql_safe_updates	LAST_INSERT_ID()
+37	1600000000.000000	1	73
+CALL sys.vector_tune('vt_data','docs','v`1','cosine');
+ERROR 45000: Specify an existing non-system work schema for the regular graph table
+CALL sys.vector_tune('vt_data','docs','v`1','cosine',NULL,NULL,NULL,100,'[4]','[1]',1,'mysql');
+ERROR 45000: Specify an existing non-system work schema for the regular graph table
+CALL sys.vector_tune('vt_data','docs','v`1','dot',NULL,NULL,NULL,100,'[4]','[1]',1,'vt_work');
+ERROR 45000: Invalid distance, sample percentage, fallback query count or explain flag
+CALL sys.vector_tune('vt_data','docs','v`1','cosine',NULL,NULL,NULL,100,'[4]','[1,1]',1,'vt_work');
+ERROR 45000: Duplicate or out-of-range candidate (M 3..127, ef 1..10000)
+CALL sys.vector_tune('vt_data','docs','v`1','cosine',NULL,NULL,NULL,100,'["4"]','[1]',1,'vt_work');
+ERROR 45000: Parameter lists must be nonempty JSON arrays of positive integers
+CALL sys.vector_tune('vt_data','docs','v`1','cosine','vt_queries','q',NULL,100,'[4]','[1]',1,'vt_work');
+ERROR 45000: Provide all three query identifiers, or omit all three
+START TRANSACTION;
+CALL sys.vector_tune('vt_data','docs','v`1','cosine',NULL,NULL,NULL,100,'[4]','[1]',1,'vt_work');
+ERROR 45000: Use an idle autocommit session; scratch DDL commits implicitly
+SELECT @@in_transaction;
+@@in_transaction
+1
+ROLLBACK;
+CALL sys.vector_tune('vt_data','docs','v`1','cosine',NULL,NULL,NULL,100,'[4]','[5]',1,'vt_work');
+ERROR 45000: Fewer sampled source vectors than K
+CREATE TEMPORARY TABLE sys.tmp_mvt_truth (caller INT);
+INSERT INTO sys.tmp_mvt_truth VALUES (17);
+CALL sys.vector_tune('vt_data','docs','v`1','cosine',NULL,NULL,NULL,100,'[4]','[1]',1,'vt_work');
+ERROR 42S01: Table 'tmp_mvt_truth' already exists
+SELECT * FROM sys.tmp_mvt_truth;
+caller
+17
+DROP TEMPORARY TABLE sys.tmp_mvt_truth;
+CREATE TEMPORARY TABLE sys.tmp_mvt_query (id INT);
+CREATE TEMPORARY TABLE sys.tmp_mvt_found (id INT);
+CREATE TEMPORARY TABLE sys.tmp_mvt_report (id INT);
+DROP TEMPORARY TABLE sys.tmp_mvt_query, sys.tmp_mvt_found, sys.tmp_mvt_report;
+SELECT @@mhnsw_ef_search, LAST_INSERT_ID();
+@@mhnsw_ef_search	LAST_INSERT_ID()
+37	73
+connection default;
+SELECT id FROM vt_data.docs IGNORE INDEX (original)
+ORDER BY VEC_DISTANCE_EUCLIDEAN(`v``1`, VEC_FromText('[1,0]')), id LIMIT 1;
+id
+2
+SELECT id FROM vt_data.docs IGNORE INDEX (original)
+ORDER BY VEC_DISTANCE_COSINE(`v``1`, VEC_FromText('[1,0]')), id LIMIT 1;
+id
+1
+SELECT id, VEC_ToText(`v``1`) FROM vt_data.docs ORDER BY id;
+id	VEC_ToText(`v``1`)
+1	[5,0]
+2	[1,1]
+3	[-4,0]
+4	[0,-4]
+SELECT DISTINCT index_name FROM information_schema.statistics
+WHERE table_schema='vt_data' AND table_name='docs' ORDER BY index_name;
+index_name
+original
+PRIMARY
+INSERT INTO vt_queries.q VALUES (X'0000000000000080');
+connection invoker;
+CALL sys.vector_tune('vt_data','docs','v`1','cosine','vt_queries','q','v',100,'[4]','[1]',1,'vt_work');
+ERROR 45000: Non-finite vector or zero-length cosine operand
+CALL sys.vector_tune('vt_data','docs','v`1','euclidean','vt_queries','q','v',100,'[4]','[1]',1,'vt_work');
+M	ef_search	recall	built_time	qps
+4	1	1	BUILD_TIME	QPS
+disconnect invoker;
+connection default;
+CREATE TABLE vt_queries.other (v VECTOR(3));
+CALL sys.vector_tune('vt_data','docs','v`1','cosine','vt_queries','other','v',100,'[4]','[1]',1,'vt_work');
+ERROR 45000: Expected a visible query VECTOR column with matching dimensions
+TRUNCATE vt_queries.q;
+CALL sys.vector_tune('vt_data','docs','v`1','cosine','vt_queries','q','v',100,'[4]','[1]',1,'vt_work');
+ERROR 45000: Empty query workload
+INSERT INTO vt_queries.q VALUES (X'010000000000803F');
+CALL sys.vector_tune('vt_data','docs','v`1','cosine','vt_queries','q','v',100,'[4]','[1]',1,'vt_work');
+M	ef_search	recall	built_time	qps
+4	1	1	BUILD_TIME	QPS
+CREATE TABLE vt_data.pair (v VECTOR(2) NOT NULL) ENGINE=InnoDB;
+INSERT INTO vt_data.pair VALUES (VEC_FromText('[1,0.000001]')),
+(VEC_FromText('[1,-0.000001]'));
+CALL sys.vector_tune('vt_data','pair','v','euclidean','vt_data','pair','v',
+100,'[4]','[1]',2,'vt_work');
+M	ef_search	recall	built_time	qps
+4	1	0.5	BUILD_TIME	QPS
+UPDATE vt_data.pair SET v=VEC_FromText('[1,1]');
+INSERT INTO vt_data.pair VALUES (VEC_FromText('[1,1]'));
+CALL sys.vector_tune('vt_data','pair','v','cosine','vt_data','pair','v',
+100,'[4]','[2]',2,'vt_work');
+M	ef_search	recall	built_time	qps
+4	2	valid_recall	BUILD_TIME	QPS
+TRUNCATE vt_data.pair;
+INSERT INTO vt_data.pair
+SELECT VEC_FromText(JSON_ARRAY(a.id,b.id)) FROM vt_data.docs a CROSS JOIN vt_data.docs b;
+CALL sys.vector_tune('vt_data','pair','v','euclidean',NULL,NULL,NULL,
+100,NULL,NULL,1,'vt_work');
+M	ef_search	recall	built_time	qps
+4	10	RECALL	BUILD_TIME	QPS
+4	20	RECALL	BUILD_TIME	QPS
+4	30	RECALL	BUILD_TIME	QPS
+4	40	RECALL	BUILD_TIME	QPS
+5	10	RECALL	BUILD_TIME	QPS
+5	20	RECALL	BUILD_TIME	QPS
+5	30	RECALL	BUILD_TIME	QPS
+5	40	RECALL	BUILD_TIME	QPS
+6	10	RECALL	BUILD_TIME	QPS
+6	20	RECALL	BUILD_TIME	QPS
+6	30	RECALL	BUILD_TIME	QPS
+6	40	RECALL	BUILD_TIME	QPS
+8	10	RECALL	BUILD_TIME	QPS
+8	20	RECALL	BUILD_TIME	QPS
+8	30	RECALL	BUILD_TIME	QPS
+8	40	RECALL	BUILD_TIME	QPS
+12	10	RECALL	BUILD_TIME	QPS
+12	20	RECALL	BUILD_TIME	QPS
+12	30	RECALL	BUILD_TIME	QPS
+12	40	RECALL	BUILD_TIME	QPS
+16	10	RECALL	BUILD_TIME	QPS
+16	20	RECALL	BUILD_TIME	QPS
+16	30	RECALL	BUILD_TIME	QPS
+16	40	RECALL	BUILD_TIME	QPS
+24	10	RECALL	BUILD_TIME	QPS
+24	20	RECALL	BUILD_TIME	QPS
+24	30	RECALL	BUILD_TIME	QPS
+24	40	RECALL	BUILD_TIME	QPS
+32	10	RECALL	BUILD_TIME	QPS
+32	20	RECALL	BUILD_TIME	QPS
+32	30	RECALL	BUILD_TIME	QPS
+32	40	RECALL	BUILD_TIME	QPS
+48	10	RECALL	BUILD_TIME	QPS
+48	20	RECALL	BUILD_TIME	QPS
+48	30	RECALL	BUILD_TIME	QPS
+48	40	RECALL	BUILD_TIME	QPS
+SELECT COUNT(*) AS leftover_tables FROM information_schema.tables
+WHERE table_schema='vt_work';
+leftover_tables
+0
+DROP USER vt_user@localhost;
+DROP DATABASE vt_data;
+DROP DATABASE vt_queries;
+DROP DATABASE vt_work;

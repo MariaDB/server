@@ -156,6 +156,7 @@ ps_trace_thread	PROCEDURE
 ps_truncate_all_tables	PROCEDURE
 statement_performance_analyzer	PROCEDURE
 table_exists	PROCEDURE
+vector_tune	PROCEDURE
 SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = 'sys' ORDER BY TRIGGER_NAME;
 TRIGGER_NAME
 SELECT sys_version FROM sys.version;
