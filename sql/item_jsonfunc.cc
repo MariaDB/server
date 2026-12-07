@@ -1666,6 +1666,9 @@ bool Item_func_json_extract::val_bool()
 /*
   Parse `value' as a list of scalar elements using column's charset.
   Succeeds only if value is an array or a scalar.
+
+  TODO: reuse logic in json_index methods: parse_array_first,
+  parse_array_next, and parse_value to support nested array candidates
 */
 Json_range_elements json_get_range_elements(THD *thd, Item *value,
                                             CHARSET_INFO *cs,
@@ -7146,13 +7149,6 @@ SEL_TREE *Item_func_member_of::get_mm_tree(RANGE_OPT_PARAM *param,
   DBUG_RETURN(get_full_func_mm_tree_for_args(param, args[1], args[0]));
 }
 
-SEL_TREE *Item_func_member_of::get_func_mm_tree(RANGE_OPT_PARAM *param,
-                                                Field *field, Item *value)
-{
-  DBUG_ENTER("Item_func_member_of::get_func_mm_tree");
-  DBUG_RETURN(get_mm_parts(param, field, functype(), value));
-}
-
 static SEL_ARG sel_arg_impossible_member_of(SEL_ARG::IMPOSSIBLE);
 
 static SEL_ARG *json_array_point_leaf(RANGE_OPT_PARAM *param, Field *field,
@@ -7170,7 +7166,7 @@ static SEL_ARG *json_array_point_leaf(RANGE_OPT_PARAM *param, Field *field,
     return 0; // out of memory
 
   if (param->table->hli->make_key(param->thd, json_value, key_buf))
-    return &sel_arg_impossible_member_of; // NULL, or a JSON object/array
+    return &sel_arg_impossible_member_of;
 
   SEL_ARG *tree;
   if (!(tree= new (param->mem_root) SEL_ARG(field, key_buf, key_buf)))
@@ -7213,15 +7209,7 @@ Item_func_member_of::get_mm_leaf(RANGE_OPT_PARAM *param, Field *field,
                                  Item *value)
 {
   DBUG_ENTER("Item_func_member_of::get_mm_leaf");
-  /*
-    json_quote_item (built once in fix_length_and_dec(), for the same
-    args[0]) already renders the candidate as JSON text -- the same
-    rendering val_bool()'s JSON_CONTAINS(array, JSON_QUOTE(value)) uses.
-    Reuse it instead of building another Item_func_json_quote here.
-  */
-  DBUG_ASSERT(value == args[0]);
-  Item *json_value= json_quote_item ? (Item *) json_quote_item : value;
-  DBUG_RETURN(json_array_point_leaf(param, field, key_part, json_value));
+  DBUG_RETURN(json_array_point_leaf(param, field, key_part, value));
 }
 
 SEL_ARG *

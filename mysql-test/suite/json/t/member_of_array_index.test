@@ -1003,4 +1003,74 @@ select pk from t1 where js is not null and pk < 5;
 
 drop table t1;
 
+--echo #
+--echo # 24. MEMBER OF with an array or object candidate matches an equal
+--echo # array element / an object element containing it.
+--echo #
+CREATE TABLE t24 (
+  id INT PRIMARY KEY,
+  j JSON NOT NULL,
+  INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t24 VALUES
+  (1, '[[1, 2], 3]'),
+  (2, '[{"a": 1}, 4]'),
+  (3, '[1, 2]'),
+  (4, '[[], 5]'),
+  (5, '[[1, [2]], 3]'),
+  (6, '[1, [2]]'),
+  (7, '[null, 6]');
+
+--echo # array candidate: an element equal to [1, 2] (row 1 only)
+--replace_column 9 #
+EXPLAIN SELECT id FROM t24 WHERE JSON_ARRAY(1, 2) MEMBER OF (j);
+SELECT id FROM t24 WHERE JSON_ARRAY(1, 2) MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_ARRAY(1, 2) MEMBER OF (j);
+
+EXPLAIN SELECT id FROM t24 WHERE JSON_ARRAY(1, JSON_ARRAY(2)) MEMBER OF (j);
+SELECT id FROM t24 WHERE JSON_ARRAY(1, JSON_ARRAY(2)) MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_ARRAY(1, JSON_ARRAY(2)) MEMBER OF (j);
+
+--echo # object candidate: an element containing {"a": 1} (row 2)
+SELECT id FROM t24 WHERE JSON_OBJECT('a', 1) MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_OBJECT('a', 1) MEMBER OF (j);
+
+--echo # empty array candidate (row 4)
+SELECT id FROM t24 WHERE JSON_ARRAY() MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_ARRAY() MEMBER OF (j);
+
+--echo # the array branch of an OR must not be dropped (rows 1, 7)
+--sorted_result
+SELECT id FROM t24 WHERE 6 MEMBER OF (j) OR JSON_ARRAY(1, 2) MEMBER OF (j);
+--sorted_result
+SELECT id FROM t24 IGNORE INDEX (arr_idx)
+  WHERE 6 MEMBER OF (j) OR JSON_ARRAY(1, 2) MEMBER OF (j);
+
+--echo # an array candidate ANDed with a scalar one (row 1)
+SELECT id FROM t24 WHERE 3 MEMBER OF (j) AND JSON_ARRAY(1, 2) MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx)
+  WHERE 3 MEMBER OF (j) AND JSON_ARRAY(1, 2) MEMBER OF (j);
+
+--echo # SQL NULL candidate is rendered as JSON null (row 7)
+SELECT id FROM t24 WHERE NULL MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE NULL MEMBER OF (j);
+
+--echo # JSON_OVERLAPS / JSON_CONTAINS with non-scalar elements: no range
+explain SELECT id FROM t24 WHERE JSON_OVERLAPS(j, '[[1, 2], 6]');
+--sorted_result
+SELECT id FROM t24 WHERE JSON_OVERLAPS(j, '[[1, 2], 6]');
+--sorted_result
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[[1, 2], 6]');
+explain SELECT id FROM t24 WHERE JSON_CONTAINS(j, '[[1, 2]]');
+--sorted_result
+SELECT id FROM t24 WHERE JSON_CONTAINS(j, '[[1, 2]]');
+--sorted_result
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_CONTAINS(j, '[[1, 2]]');
+explain SELECT id FROM t24 WHERE JSON_CONTAINS(j, '{"a": 1}');
+--sorted_result
+SELECT id FROM t24 WHERE JSON_CONTAINS(j, '{"a": 1}');
+--sorted_result
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_CONTAINS(j, '{"a": 1}');
+DROP TABLE t24;
+
 --echo # End of 13.3 tests
