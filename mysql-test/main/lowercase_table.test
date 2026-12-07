@@ -1,4 +1,5 @@
 --source include/have_lowercase1.inc
+--source include/have_innodb.inc
 #
 # Test of --lower-case-table-names
 #
@@ -237,3 +238,60 @@ DROP TABLE t1;
 --echo #
 --echo # End of 11.7 tests
 --echo #
+
+--echo #
+--echo # MDEV-20865 CHECK TABLE finds a referenced table named in another
+--echo #            letter case
+--echo #
+create table p (id int primary key) engine innodb;
+create table c (a int, foreign key (a) references P (id)) engine innodb;
+check table c, p;
+--echo # ... and does not call it missing when it cannot be read
+create table g (a int, foreign key (a) references p (id)) engine innodb;
+let $datadir= `select @@datadir`;
+flush tables;
+--copy_file $datadir/test/g.frm $datadir/test/g.bak
+--remove_file $datadir/test/g.frm
+--write_file $datadir/test/g.frm
+garbage
+EOF
+--replace_result $datadir ./
+check table c;
+--remove_file $datadir/test/g.frm
+--move_file $datadir/test/g.bak $datadir/test/g.frm
+flush tables;
+drop table g, c, p;
+--echo # ... also in a multibyte character
+set names utf8mb4;
+create table `Ö` (id int primary key) engine innodb;
+create table c (id int primary key, pid int,
+                foreign key (pid) references `ö` (id)) engine innodb;
+create table `Ä` (id int primary key, pid int,
+                  foreign key (pid) references `ä` (id)) engine innodb;
+flush tables;
+check table c, `Ö`, `Ä`;
+--error ER_ROW_IS_REFERENCED_2
+drop table `ö`;
+drop table `ä`, c, `Ö`;
+--echo # ... while names that differ in lowercase are different tables, even
+--echo # when the collation compares them equal
+create table s (id int primary key) engine innodb;
+create table `ſ` (id int primary key, pid int,
+                  foreign key (pid) references s (id)) engine innodb;
+check table `ſ`;
+check table s;
+--error ER_ROW_IS_REFERENCED_2
+drop table s;
+--error ER_TRUNCATE_ILLEGAL_FK
+truncate table s;
+--echo # ... and ALTER TABLE s DROP FOREIGN KEY of its own key keeps the key
+--echo # of `ſ` with the same name: the referenced column cannot change
+alter table s add sid int, add foreign key (sid) references s (id);
+--error ER_FK_COLUMN_CANNOT_CHANGE_CHILD
+alter table s drop foreign key `1`, modify id bigint, algorithm=copy;
+alter table s drop foreign key `1`, algorithm=copy;
+check table s;
+check table `ſ`;
+drop table `ſ`;
+drop table s;
+set names default;

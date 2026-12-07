@@ -9335,35 +9335,44 @@ get_referential_constraints_record(THD *thd, TABLE_LIST *tables,
     if (!get_schema_privileges_for_show(thd, tables, need, true))
       DBUG_RETURN(0);
 
-    /** Preacquire shares */
-    Share_map ref_shares;
-    for (const FK_info &fk: show_table->s->foreign_keys)
-      if (fk.get_referenced_share(thd, &ref_shares, ME_WARNING))
-        DBUG_RETURN(1);
-
     for (const FK_info &fk: show_table->s->foreign_keys)
     {
-      TABLE_SHARE *ref_share= NULL;
       Lex_cstring ref_key_name;
 
       if (!fk.self_ref())
       {
+        /*
+          Only the keys of the referenced table are needed, not the tables
+          that reference it. The share and its lock are released once its
+          keys are read: no share is held while the next referenced table
+          is locked.
+        */
         Table_name ref(fk.ref_db(), fk.referenced_table);
-        auto ref_it= ref_shares.find(ref);
-        if (ref_it != ref_shares.end())
+        if (lower_case_table_names && ref.lowercase(thd->mem_root))
+          DBUG_RETURN(1);
+        Share_acquire sa;
+        sa.acquire(thd, ref, 0, Share_acquire::INEXISTENT_IGNORE, false,
+                   false);
+        if (sa.error)
         {
-          ref_share= ref_it->second.share;
-          DBUG_ASSERT(ref_share);
+          if (thd->killed || thd->is_fatal_error)
+            DBUG_RETURN(1);
+          /* The row is returned without the name of the key */
+          if (thd->is_error())
+            convert_error_to_warning(thd);
+          push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                              ER_WRONG_FK_DEF, ER_THD(thd, ER_WRONG_FK_DEF),
+                              ref.name.str, "referenced table failed");
+        }
+        else if (sa.share)
+        {
+          KEY *k= fk.find_referenced_idx(sa.share, ME_WARNING);
+          if (k && ref_key_name.strdup(thd->mem_root, k->name))
+            DBUG_RETURN(1);
         }
       }
-      else
-        ref_share= tables->table->s;
-
-      if (ref_share)
-      {
-        if (KEY *k= fk.find_referenced_idx(ref_share, ME_WARNING))
-          ref_key_name= k->name;
-      }
+      else if (KEY *k= fk.find_referenced_idx(tables->table->s, ME_WARNING))
+        ref_key_name= k->name;
 
       restore_record(table, s->default_values);
       table->field[0]->store(STRING_WITH_LEN("def"), cs);

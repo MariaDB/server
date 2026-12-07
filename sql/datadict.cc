@@ -454,6 +454,8 @@ static void fk_shadow_frm_name(THD *thd, char *buff, size_t bufflen,
 
 int TABLE_SHARE::fk_write_shadow_frm(THD *thd)
 {
+  /* The hints are written from the referenced keys */
+  DBUG_ASSERT(!fk_is_unresolved());
   const uchar * frm_src;
   uchar * frm_dst;
   uchar * pos;

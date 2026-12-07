@@ -121,42 +121,20 @@ static const char *fk_info_str(THD *thd, FOREIGN_KEY_INFO *fk_info)
 bool fk_truncate_illegal_if_parent(THD *thd, TABLE *table,
                                    const char *ddl, int err_code)
 {
-  FOREIGN_KEY_INFO *fk_info;
-  List_iterator_fast<FOREIGN_KEY_INFO> it;
+  if (table->s->fk_resolve_hints(thd))
+    return TRUE;
 
   /*
-    Bail out early if the table is not referenced by a foreign key.
-    In this case, the table could only be, if at all, a child table.
+    A self-reference is kept only in foreign_keys: a referenced key is
+    always of another table
   */
-  if (! table->s->referenced_by_foreign_key())
+  if (table->s->referenced_keys.is_empty())
     return FALSE;
 
-  /*
-    This table _is_ referenced by a foreign key. At this point, only
-    self-referencing keys are acceptable. For this reason, get the list
-    of foreign keys referencing this table in order to check the name
-    of the child (dependent) tables.
-  */
-  it.init(table->s->referenced_keys);
-
-  /* Loop over the set of foreign keys for which this table is a parent. */
-  while ((fk_info= it++))
-  {
-    if (!table->s->db.streq(fk_info->ref_db()) ||
-        !table->s->table_name.streq(fk_info->referenced_table) ||
-        !table->s->db.streq(fk_info->foreign_db) ||
-        !table->s->table_name.streq(fk_info->foreign_table))
-      break;
-  }
-
-  /* Table is parent in a non-self-referencing foreign key. */
-  if (fk_info)
-  {
-    my_error(err_code, MYF(0), ddl, fk_info_str(thd, fk_info));
-    return TRUE;
-  }
-
-  return FALSE;
+  DBUG_ASSERT(!table->s->referenced_keys.head()->self_ref());
+  my_error(err_code, MYF(0), ddl,
+           fk_info_str(thd, table->s->referenced_keys.head()));
+  return TRUE;
 }
 
 

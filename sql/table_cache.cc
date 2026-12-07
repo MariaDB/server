@@ -1371,8 +1371,104 @@ Share_acquire::~Share_acquire()
 }
 
 
+void Share_acquire::release()
+{
+  if (share)
+  {
+    if (flush_unused)
+      share->tdc->flush_unused(true);
+    tdc_release_share(share);
+    share= NULL;
+  }
+  if (mdl_ticket)
+  {
+    mdl_context->release_lock(mdl_ticket);
+    mdl_ticket= NULL;
+  }
+}
+
+
+/*
+  Add a request for a statement lock of the given type on the table to the
+  list. A shared request is not added when the statement holds a shared or
+  a stronger lock on the table already.
+
+  @return  true on out of memory, with the error raised
+*/
+bool fk_add_lock_request(THD *thd, MDL_request_list *list,
+                         const Table_name &table, enum_mdl_type type)
+{
+  if (type < MDL_SHARED_UPGRADABLE &&
+      thd->mdl_context.is_lock_owner(MDL_key::TABLE, table.db.str,
+                                     table.name.str, MDL_SHARED))
+    return false;
+  MDL_request *req= new (thd->mem_root) MDL_request;
+  if (!req)
+  {
+    my_error(ER_OUT_OF_RESOURCES, MYF(0));
+    return true;
+  }
+  MDL_REQUEST_INIT(req, MDL_key::TABLE, table.db.str, table.name.str, type,
+                   MDL_STATEMENT);
+  list->push_front(req);
+  return false;
+}
+
+
 void Share_acquire::acquire(THD *thd, TABLE_LIST &tl, uint flags,
-                            inexistent_t inexistent_check)
+                            inexistent_t inexistent_check, bool resolve,
+                            bool keep_lock)
+{
+  /* What an earlier acquire() of this object holds */
+  release();
+  error= false;
+  /*
+    The frm and the share of a table are accessed under its metadata lock.
+    A table the statement has not locked (an intention lock does not count:
+    it conflicts with nothing) gets a shared lock.
+
+    A caller that keeps the share while it waits for other locks locks the
+    table itself before it comes here (ALTER TABLE takes upgradable locks on
+    its related tables, the other DDL exclusive ones). The lock taken here
+    for one that does not is kept to the end of the statement: without it,
+    DROP TABLE of that table gets its exclusive lock and waits for the share
+    to be released, which the deadlock detector does not see. A caller that
+    only reads the share and releases it before it waits for anything passes
+    keep_lock false: the lock is released with the share, so that it does
+    not make a later exclusive lock of another connection wait.
+  */
+  if (thd->mdl_context.is_lock_owner(MDL_key::TABLE, tl.db.str,
+                                     tl.table_name.str, MDL_SHARED))
+  {
+    acquire_share(thd, tl, flags, inexistent_check, resolve);
+    return;
+  }
+  MDL_request mdl_request;
+  MDL_REQUEST_INIT(&mdl_request, MDL_key::TABLE, tl.db.str,
+                   tl.table_name.str, MDL_SHARED_HIGH_PRIO,
+                   keep_lock ? MDL_STATEMENT : MDL_EXPLICIT);
+  if (thd->mdl_context.acquire_lock(&mdl_request,
+                                    thd->variables.lock_wait_timeout))
+  {
+    error= true;
+    return;
+  }
+  acquire_share(thd, tl, flags, inexistent_check, resolve);
+  if (keep_lock)
+    return;
+  if (share)
+  {
+    mdl_context= &thd->mdl_context;
+    mdl_ticket= mdl_request.ticket;
+  }
+  else
+    thd->mdl_context.release_lock(mdl_request.ticket);
+}
+
+
+void Share_acquire::acquire_share(THD *thd, TABLE_LIST &tl, uint flags,
+                                  inexistent_t inexistent_check,
+                                  bool resolve)
 {
   Diagnostics_area *da= thd->get_stmt_da();
   Warning_info tmp_wi(thd->query_id, false, true);
@@ -1413,8 +1509,37 @@ void Share_acquire::acquire(THD *thd, TABLE_LIST &tl, uint flags,
   share= tdc_acquire_share(thd, &tl, GTS_TABLE|flags);
   if (ignore_missing)
     thd->pop_internal_handler();
+  bool resolve_failed= false;
+  const Sql_condition *resolve_error= NULL;
+  if (share && resolve && share->fk_resolve_hints(thd))
+  {
+    release();
+    resolve_failed= true;
+    /*
+      The warnings of the resolution stay in the temporary Warning_info:
+      in the middle of a DDL statement they describe states that the
+      statement is changing. Its error is kept: it says which table failed
+      and why.
+    */
+    Diagnostics_area::Sql_condition_iterator it= da->sql_conditions();
+    while (const Sql_condition *cond= it++)
+    {
+      if (cond->get_level() == Sql_condition::WARN_LEVEL_ERROR)
+      {
+        resolve_error= cond;
+        break;
+      }
+    }
+  }
   thd->pop_internal_handler();
   da->pop_warning_info();
+  /*
+    Raised again, as the first time it went to the temporary Warning_info:
+    the handlers that let it go then let it go now
+  */
+  if (resolve_error)
+    my_message(resolve_error->get_sql_errno(),
+               resolve_error->get_message_text(), MYF(0));
 
   error= false;
   if (!share)
@@ -1423,7 +1548,7 @@ void Share_acquire::acquire(THD *thd, TABLE_LIST &tl, uint flags,
       A fatal error (out of memory) is not passed to the internal handlers,
       so it is not counted.
     */
-    if (unsuppressed.errors || thd->is_fatal_error)
+    if (resolve_failed || unsuppressed.errors || thd->is_fatal_error)
       error= true;
     else if (!ignore_missing || !no_such_table.safely_trapped_errors())
     {
@@ -1434,7 +1559,7 @@ void Share_acquire::acquire(THD *thd, TABLE_LIST &tl, uint flags,
         failed to load (see TABLE_SHARE::init_from_binary_frm_image()).
       */
       if (!thd->is_error())
-        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+        my_error(ER_OUT_OF_RESOURCES, MYF(ME_FATAL));
       error= true;
     }
   }

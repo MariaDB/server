@@ -97,12 +97,20 @@ extern void tc_release_table(TABLE *table);
 extern TABLE *tc_acquire_table(THD *thd, TDC_element *element);
 
 
+bool fk_add_lock_request(THD *thd, MDL_request_list *list,
+                         const Table_name &table, enum_mdl_type type);
+
 class Share_acquire
 {
 public:
   bool flush_unused;
   TABLE_SHARE *share;
   bool error= false;  // set by acquire(): non-suppressed acquisition error
+private:
+  /* The lock acquire() took with keep_lock false, released with the share */
+  MDL_context *mdl_context= NULL;
+  MDL_ticket *mdl_ticket= NULL;
+public:
 
   /*
     Inexistent table error suppression policy (ER_NO_SUCH_TABLE,
@@ -132,7 +140,7 @@ public:
   template <class TABLE_NAME>
   Share_acquire(THD *thd, TABLE_NAME &tn, uint flags= 0,
                 inexistent_t inexistent_check= INEXISTENT_RESPECT) :
-  flush_unused(false)
+  flush_unused(false), share(NULL)
   {
     acquire(thd, tn, flags, inexistent_check);
   }
@@ -140,9 +148,11 @@ public:
 
   // NB: noexcept is required for STL containers
   Share_acquire(Share_acquire &&src) noexcept :
-    flush_unused(src.flush_unused), share(src.share), error(src.error)
+    flush_unused(src.flush_unused), share(src.share), error(src.error),
+    mdl_context(src.mdl_context), mdl_ticket(src.mdl_ticket)
   {
     src.share= NULL;
+    src.mdl_ticket= NULL;
   }
   template <class TABLE_NAME>
   Share_acquire(THD *thd, TABLE_NAME &tn, uint flags,
@@ -150,25 +160,30 @@ public:
   Share_acquire(thd, tn, flags, use_check_foreign ? INEXISTENT_RESPECT : INEXISTENT_IGNORE)
   {}
   ~Share_acquire();
+  /*
+    @param resolve    resolve the reference hints of the share
+                      (TABLE_SHARE::fk_resolve_hints()). A caller that does
+                      not read referenced_keys passes false.
+    @param keep_lock  keep the shared metadata lock acquire() takes to the
+                      end of the statement. With false it is released with
+                      the share (release()).
+  */
   void acquire(THD *thd, TABLE_LIST &tl, uint flags= 0,
-               inexistent_t inexistent_check= INEXISTENT_RESPECT);
+               inexistent_t inexistent_check= INEXISTENT_RESPECT,
+               bool resolve= true, bool keep_lock= true);
   void acquire(THD *thd, Table_name &tn, uint flags= 0,
-               inexistent_t inexistent_check= INEXISTENT_RESPECT)
+               inexistent_t inexistent_check= INEXISTENT_RESPECT,
+               bool resolve= true, bool keep_lock= true)
   {
     TABLE_LIST tl;
     tl.init_one_table(&tn.db, &tn.name, NULL, TL_IGNORE);
-    return acquire(thd, tl, flags, inexistent_check);
+    return acquire(thd, tl, flags, inexistent_check, resolve, keep_lock);
   }
-  void release()
-  {
-    if (share)
-    {
-      if (flush_unused)
-        share->tdc->flush_unused(true);
-      tdc_release_share(share);
-      share= NULL;
-    }
-  }
+private:
+  void acquire_share(THD *thd, TABLE_LIST &tl, uint flags,
+                     inexistent_t inexistent_check, bool resolve);
+public:
+  void release();
 };
 
 

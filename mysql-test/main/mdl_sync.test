@@ -4069,3 +4069,561 @@ set debug_sync='now SIGNAL go';
 reap;
 drop table t;
 set debug_sync= 'reset';
+
+--echo #
+--echo # MDEV-20865 The tables of reference hints are accessed under their
+--echo #            metadata locks
+--echo #
+
+create table p (id int primary key) engine innodb;
+create table c (id int primary key, pid int,
+                foreign key (pid) references p (id)) engine innodb;
+insert into p values (1), (2);
+insert into c values (1, 1);
+
+--echo # A statement that does not use the referenced keys does not touch
+--echo # the foreign table
+flush tables;
+begin;
+select * from p;
+select lock_mode, table_name from information_schema.metadata_lock_info
+  where table_schema = 'test' order by table_name;
+commit;
+
+--echo # A statement that uses them locks the foreign table first
+flush tables;
+begin;
+--error ER_ROW_IS_REFERENCED_2
+delete from p where id = 1;
+select lock_mode, table_name from information_schema.metadata_lock_info
+  where table_schema = 'test' order by table_name;
+commit;
+
+--echo # While the foreign table is locked exclusively, the referenced table
+--echo # can be read, and a statement that needs the foreign table waits
+create table c4 (id int primary key, pid int,
+                 foreign key (pid) references p (id)) engine innodb;
+flush tables;
+connect con1, localhost, root;
+set debug_sync= 'alter_table_inplace_after_lock_upgrade signal locked wait_for go';
+send alter table c add x int, algorithm=inplace;
+connection default;
+set debug_sync= 'now wait_for locked';
+select * from p;
+set lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+delete from p where id = 2;
+check table p;
+--echo # ... DROP TABLE and CREATE OR REPLACE of the referenced table do not drop
+--echo # it: ALTER TABLE of the foreign table has resolved its hints, so they
+--echo # are refused without waiting
+--error ER_ROW_IS_REFERENCED_2
+drop table p;
+--error ER_DDL_ILLEGAL_FK
+create or replace table p (id int primary key) engine innodb;
+--echo # ... information_schema needs only the referenced table
+select constraint_name, unique_constraint_name, referenced_table_name
+  from information_schema.referential_constraints
+  where constraint_schema = 'test' and table_name = 'c4';
+set lock_wait_timeout= default;
+set debug_sync= 'now signal go';
+connection con1;
+reap;
+disconnect con1;
+connection default;
+show tables;
+drop table c4;
+delete from p where id = 2;
+check table p, c;
+set debug_sync= 'reset';
+
+--echo # DELETE locks the referenced table and then the foreign one; DROP of
+--echo # the foreign table locks them in the opposite order. The DELETE backs
+--echo # off and both statements succeed
+create table c3 (id int primary key, pid int,
+                 foreign key (pid) references p (id)) engine innodb;
+insert into p values (5);
+flush tables;
+connect con1, localhost, root;
+set debug_sync= 'open_tables_after_open_and_process_table signal p_opened wait_for go';
+send delete from p where id = 5;
+connect con2, localhost, root;
+set debug_sync= 'now wait_for p_opened';
+send drop table c3;
+connection default;
+let $wait_condition= select count(*) = 1 from information_schema.processlist
+  where state = 'Waiting for table metadata lock' and info = 'drop table c3';
+--source include/wait_condition.inc
+set debug_sync= 'now signal go';
+connection con1;
+reap;
+connection con2;
+reap;
+disconnect con1;
+disconnect con2;
+connection default;
+set debug_sync= 'reset';
+select * from p;
+check table p, c;
+
+let $datadir= `select @@datadir`;
+--echo # CHECK TABLE reads only the foreign keys of the foreign tables: a table
+--echo # that references a foreign table does not matter, even with an
+--echo # unreadable frm
+create table pg (id int primary key) engine innodb;
+create table cg (id int primary key, pid int,
+                 foreign key (pid) references pg (id)) engine innodb;
+create table gg (id int primary key, cid int,
+                 foreign key (cid) references cg (id)) engine innodb;
+flush tables;
+--copy_file $datadir/test/gg.frm $datadir/test/gg.bak
+--remove_file $datadir/test/gg.frm
+--write_file $datadir/test/gg.frm
+garbage
+EOF
+check table pg;
+--echo # ... while CHECK TABLE of a foreign table of pg reads the referenced
+--echo # keys of pg, so it fails on that frm and says why
+--replace_result $datadir ./
+check table cg;
+--remove_file $datadir/test/gg.frm
+--move_file $datadir/test/gg.bak $datadir/test/gg.frm
+flush tables;
+--echo # A multi-table DROP TABLE says why each table failed: the second one
+--echo # fails on an unreadable frm found by the resolution of its referenced
+--echo # table, not with the error of the first one
+create table p1 (id int primary key) engine innodb;
+create table c1 (id int primary key, pid int,
+                 foreign key (pid) references p1 (id)) engine innodb;
+create table p3 (id int primary key) engine innodb;
+create table c3 (id int primary key, pid int,
+                 foreign key (pid) references p3 (id)) engine innodb;
+create table g3 (id int primary key, pid int,
+                 foreign key (pid) references p3 (id)) engine innodb;
+flush tables;
+--copy_file $datadir/test/g3.frm $datadir/test/g3.bak
+--remove_file $datadir/test/g3.frm
+--write_file $datadir/test/g3.frm
+garbage
+EOF
+--error ER_ROW_IS_REFERENCED_2
+drop table p1, c3;
+--replace_result $datadir ./
+show warnings;
+--echo # ... also when the frm has a valid header, and loading it raises nothing
+--echo # after the error of the first table
+--remove_file $datadir/test/g3.frm
+--exec head -c 100 $datadir/test/g3.bak > $datadir/test/g3.frm
+flush tables;
+--error ER_ROW_IS_REFERENCED_2
+drop table p1, c3;
+--replace_result $datadir ./
+show warnings;
+--echo # RENAME TABLE shows the error once
+--replace_result $datadir ./
+--error ER_NOT_FORM_FILE
+rename table p3 to p4;
+--replace_result $datadir ./
+show warnings;
+--remove_file $datadir/test/g3.frm
+--move_file $datadir/test/g3.bak $datadir/test/g3.frm
+flush tables;
+--echo # The error of DROP DATABASE does not come after the warnings of the
+--echo # statement before it
+create database d;
+create table d.a (id int primary key) engine innodb;
+create table zo (id int primary key, pid int,
+                 foreign key (pid) references d.a (id)) engine innodb;
+flush tables;
+--copy_file $datadir/test/zo.frm $datadir/test/zo.bak
+--remove_file $datadir/test/zo.frm
+--write_file $datadir/test/zo.frm
+garbage
+EOF
+select 1/0;
+--replace_result $datadir ./
+--error ER_NOT_FORM_FILE
+drop database d;
+--replace_result $datadir ./
+show warnings;
+--remove_file $datadir/test/zo.frm
+--move_file $datadir/test/zo.bak $datadir/test/zo.frm
+flush tables;
+drop table zo;
+drop database d;
+drop table c1, p1, c3, g3, p3;
+--echo # information_schema of a foreign table whose referenced table is locked
+--echo # returns the row with a warning
+connect con1, localhost, root;
+set debug_sync= 'alter_table_inplace_after_lock_upgrade signal locked wait_for go';
+send alter table pg add x int, algorithm=inplace;
+connection default;
+set debug_sync= 'now wait_for locked';
+set lock_wait_timeout= 1;
+select constraint_name, unique_constraint_name, referenced_table_name
+  from information_schema.referential_constraints
+  where constraint_schema = 'test' and table_name = 'cg';
+set lock_wait_timeout= default;
+--echo # ... but KILL QUERY while it waits for the lock fails the statement
+connect con2, localhost, root;
+let $con2_id= `select connection_id()`;
+send select constraint_name, unique_constraint_name, referenced_table_name
+  from information_schema.referential_constraints
+  where constraint_schema = 'test' and table_name = 'cg';
+connection default;
+let $wait_condition= select count(*) = 1 from information_schema.processlist
+  where state = 'Waiting for table metadata lock'
+  and info like '%referential_constraints%';
+--source include/wait_condition.inc
+--replace_result $con2_id CON2_ID
+eval kill query $con2_id;
+connection con2;
+--error ER_QUERY_INTERRUPTED
+reap;
+disconnect con2;
+connection default;
+set debug_sync= 'now signal go';
+connection con1;
+reap;
+disconnect con1;
+connection default;
+set debug_sync= 'reset';
+drop table gg, cg, pg;
+
+--echo # ALTER TABLE that adds a foreign key and ALTER TABLE of the referenced
+--echo # table do not deadlock: only one of them holds the lock on the
+--echo # referenced table that it upgrades
+create table p7 (id int primary key) engine innodb;
+create table c7 (id int, pid int, key (pid)) engine innodb;
+connect con1, localhost, root;
+--echo # In place, as mariadb-import adds the foreign keys
+set foreign_key_checks= 0;
+set debug_sync= 'alter_table_inplace_after_lock_upgrade signal locked wait_for go';
+send alter table c7 add foreign key (pid) references p7 (id);
+connection default;
+set debug_sync= 'now wait_for locked';
+select lock_mode, table_name from information_schema.metadata_lock_info
+  where table_schema = 'test' and table_name in ('p7', 'c7')
+  order by table_name, lock_mode;
+send alter table p7 add x int;
+connect con2, localhost, root;
+let $wait_condition= select count(*) = 1 from information_schema.processlist
+  where state = 'Waiting for table metadata lock'
+  and info = 'alter table p7 add x int';
+--source include/wait_condition.inc
+set debug_sync= 'now signal go';
+disconnect con2;
+connection con1;
+reap;
+disconnect con1;
+connection default;
+reap;
+set debug_sync= 'reset';
+show create table c7;
+check table p7, c7;
+--echo # ... and when the referenced table is locked by another connection,
+--echo # ALTER TABLE waits for it, fails on a timeout and can be repeated
+alter table c7 drop foreign key `1`;
+connect con1, localhost, root;
+lock tables p7 write;
+connection default;
+set lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+alter table c7 add foreign key (pid) references p7 (id);
+show warnings;
+set lock_wait_timeout= default;
+connection con1;
+unlock tables;
+disconnect con1;
+connection default;
+alter table c7 add foreign key (pid) references p7 (id);
+check table p7, c7;
+drop table c7, p7;
+
+--echo # ALTER TABLE that fails under LOCK TABLES after it has locked the
+--echo # related table exclusively keeps the locks of LOCK TABLES on both
+--echo # (only the locks of this connection are shown: a background thread of
+--echo # InnoDB may hold a shared one for a moment)
+create table p8 (id int, unique key (id)) engine innodb;
+create table c8 (pid int, x int, check (x > 0 and x < 10),
+                 foreign key (pid) references p8 (id) on update cascade)
+  engine innodb;
+lock tables c8 write, p8 write;
+--error ER_FK_COLUMN_NOT_NULL
+alter table c8 modify pid int not null, algorithm=copy;
+select lock_mode, lock_duration, table_name
+  from information_schema.metadata_lock_info
+  where table_schema = 'test' and table_name in ('p8', 'c8')
+  and thread_id = connection_id()
+  order by table_name, lock_mode;
+insert into p8 values (1);
+insert into c8 values (1, 1);
+unlock tables;
+check table p8, c8;
+--echo # ... also when it is done in place and fails on the lock of the related
+--echo # table
+connect con1, localhost, root;
+begin;
+select * from p8;
+connection default;
+lock tables c8 write;
+set lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+alter table c8 drop foreign key `1`, algorithm=inplace;
+show warnings;
+set lock_wait_timeout= default;
+select lock_mode, lock_duration, table_name
+  from information_schema.metadata_lock_info
+  where table_schema = 'test' and table_name = 'c8'
+  and thread_id = connection_id();
+insert into c8 values (1, 2);
+unlock tables;
+connection con1;
+commit;
+disconnect con1;
+connection default;
+check table p8, c8;
+--echo # ... and when the statement is killed while it waits for the lock of
+--echo # the related table, the altered table cannot be reopened: it is not
+--echo # locked anymore, and a warning says so
+connect con1, localhost, root;
+begin;
+select * from p8;
+connection default;
+let $default_id= `select connection_id()`;
+lock tables c8 write;
+send alter table c8 drop foreign key `1`, algorithm=copy;
+connect con2, localhost, root;
+let $wait_condition= select count(*) = 1 from information_schema.processlist
+  where state = 'Waiting for table metadata lock'
+  and info like 'alter table c8 drop foreign key%';
+--source include/wait_condition.inc
+--replace_result $default_id DEFAULT_ID
+eval kill query $default_id;
+disconnect con2;
+connection default;
+--error ER_QUERY_INTERRUPTED
+reap;
+show warnings;
+--echo # It was the only locked table: the connection has left LOCK TABLES
+select lock_mode, lock_duration, table_name
+  from information_schema.metadata_lock_info
+  where table_schema = 'test' and table_name in ('p8', 'c8')
+  and thread_id = connection_id()
+  order by table_name, lock_mode;
+select * from c8;
+connection con1;
+commit;
+disconnect con1;
+connection default;
+check table p8, c8;
+drop table c8, p8;
+
+--echo # DROP TABLE and a failed CREATE OR REPLACE of the only locked table,
+--echo # which make the connection leave LOCK TABLES while they hold the lock
+--echo # of the related table
+create table p9 (id int, unique key (id)) engine innodb;
+create table c9 (pid int, foreign key (pid) references p9 (id)) engine innodb;
+lock tables c9 write;
+drop table c9;
+select lock_mode, lock_duration, table_name
+  from information_schema.metadata_lock_info
+  where table_schema = 'test' and table_name in ('p9', 'c9')
+  and thread_id = connection_id();
+check table p9;
+create table c9 (pid int, foreign key (pid) references p9 (id)) engine innodb;
+set @@drop_before_create_or_replace= 1;
+lock tables c9 write;
+--error ER_DUP_ENTRY
+create or replace table c9 (a int primary key) engine innodb
+  select 1 as a union all select 1;
+set @@drop_before_create_or_replace= default;
+select lock_mode, lock_duration, table_name
+  from information_schema.metadata_lock_info
+  where table_schema = 'test' and table_name in ('p9', 'c9')
+  and thread_id = connection_id();
+check table p9;
+--echo # ... while a successful CREATE OR REPLACE keeps the new table locked
+create table c9 (pid int, foreign key (pid) references p9 (id)) engine innodb;
+lock tables c9 write;
+create or replace table c9 (pid int) engine innodb;
+select lock_mode, lock_duration, table_name
+  from information_schema.metadata_lock_info
+  where table_schema = 'test' and table_name in ('p9', 'c9')
+  and thread_id = connection_id();
+unlock tables;
+check table p9, c9;
+drop table c9, p9;
+
+--echo # The hints written by RENAME TABLE keep the cascade: the foreign table
+--echo # is locked for write
+create table p5 (id int primary key) engine innodb;
+create table c5 (id int primary key, pid int,
+                 foreign key (pid) references p5 (id) on delete cascade)
+  engine innodb;
+insert into p5 values (1);
+insert into c5 values (1, 1);
+rename table p5 to p6, c5 to c6;
+flush tables;
+begin;
+delete from p6 where id = 1;
+select lock_mode, table_name from information_schema.metadata_lock_info
+  where table_schema = 'test' and table_name in ('p6', 'c6')
+  order by table_name;
+commit;
+select * from c6;
+drop table c6, p6;
+
+--echo # DROP DATABASE does not need the tables of hints inside of it: an
+--echo # unreadable one does not fail the drop. The tables are dropped in the
+--echo # order of their names, so the referenced one comes first.
+let $datadir= `select @@datadir`;
+create database d;
+create table d.a (id int primary key) engine innodb;
+create table d.z (id int primary key, pid int,
+                  foreign key (pid) references d.a (id)) engine innodb;
+flush tables;
+--remove_file $datadir/d/z.frm
+--write_file $datadir/d/z.frm
+garbage
+EOF
+--disable_warnings
+drop database d;
+--enable_warnings
+--error ER_BAD_DB_ERROR
+use d;
+
+--echo # A hint to a table that does not exist: the table is skipped when the
+--echo # hints are resolved, whether it would be locked for read or for write
+create table c2 (id int primary key, pid int,
+                 foreign key (pid) references p (id) on delete cascade)
+  engine innodb;
+insert into p values (3), (4);
+let $datadir= `select @@datadir`;
+flush tables;
+--move_file $datadir/test/c.frm $datadir/test/c.bak
+--move_file $datadir/test/c2.frm $datadir/test/c2.bak
+select * from p;
+# The prepared statement protocol would give the warnings to the prepare
+--disable_ps_protocol
+delete from p where id = 3;
+--enable_ps_protocol
+flush tables;
+check table p;
+--echo # The tables are back
+--move_file $datadir/test/c.bak $datadir/test/c.frm
+--move_file $datadir/test/c2.bak $datadir/test/c2.frm
+flush tables;
+delete from p where id = 4;
+check table p, c, c2;
+--error ER_ROW_IS_REFERENCED_2
+drop table p;
+drop table c, c2, p;
+
+--echo # A shared lock taken to read a related table is not held to the end of
+--echo # the statement: ALTER TABLE of the referenced table holds no lock on the
+--echo # foreign table after resolving its hints, and CREATE TABLE of another
+--echo # foreign table holds no lock on the referenced table while it waits for
+--echo # its exclusive lock (a granted shared lock there made the two statements
+--echo # deadlock when the ALTER upgraded its lock)
+create table p (id int primary key) engine innodb;
+create table c (id int primary key, pid int,
+                foreign key (pid) references p (id)) engine innodb;
+flush tables;
+connect con1, localhost, root;
+let $con1_id= `select connection_id()`;
+set debug_sync= 'alter_table_after_open_tables signal paused wait_for go';
+send alter table p add z int, algorithm=copy;
+connection default;
+set debug_sync= 'now wait_for paused';
+--replace_result $con1_id CON1_ID
+eval select lock_mode, table_name from information_schema.metadata_lock_info
+  where thread_id = $con1_id and table_schema = 'test' and table_name != ''
+  order by table_name;
+connect con2, localhost, root;
+let $con2_id= `select connection_id()`;
+set lock_wait_timeout= 3;
+send create table c3 (id int, foreign key (id) references p (id)) engine innodb;
+connection default;
+let $wait_condition= select count(*) = 1 from information_schema.processlist
+  where state = 'Waiting for table metadata lock' and info like 'create table c3%';
+--source include/wait_condition.inc
+--replace_result $con2_id CON2_ID
+eval select lock_mode, table_name from information_schema.metadata_lock_info
+  where thread_id = $con2_id and table_schema = 'test' and table_name != ''
+  order by table_name;
+connection con2;
+--error ER_LOCK_WAIT_TIMEOUT
+reap;
+disconnect con2;
+connection default;
+set debug_sync= 'now signal go';
+connection con1;
+reap;
+disconnect con1;
+connection default;
+set debug_sync= 'reset';
+check table p, c;
+drop table c, p;
+
+--echo # ALTER TABLE that adds a foreign key keeps the referenced table locked
+--echo # while it holds its share: DROP TABLE of it waits for the lock and times
+--echo # out, it does not get the table and then wait for the share forever
+create table p (id int primary key) engine innodb;
+create table c (id int primary key, pid int) engine innodb;
+flush tables;
+connect con1, localhost, root;
+set debug_sync= 'alter_table_before_create_table_no_lock signal paused wait_for go';
+send alter table c add foreign key (pid) references p (id), algorithm=copy;
+connection default;
+set debug_sync= 'now wait_for paused';
+set lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+drop table p;
+set lock_wait_timeout= default;
+set debug_sync= 'now signal go';
+connection con1;
+reap;
+disconnect con1;
+connection default;
+set debug_sync= 'reset';
+check table p, c;
+drop table c, p;
+
+--echo # CREATE TABLE with foreign keys to two tables locks them before it
+--echo # acquires their shares: while it waits for the lock of one of them it
+--echo # holds the lock of the other, so DROP TABLE of that one waits for the
+--echo # lock (and times out), not for the share forever
+create table p1 (id int primary key) engine innodb;
+create table p2 (id int primary key) engine innodb;
+flush tables;
+connect con1, localhost, root;
+set debug_sync= 'alter_table_inplace_after_lock_upgrade signal locked wait_for go';
+send alter table p2 add z int, algorithm=inplace;
+connection default;
+set debug_sync= 'now wait_for locked';
+connect con2, localhost, root;
+set lock_wait_timeout= 30;
+send create table c (a int, b int, foreign key (a) references p1 (id),
+                     foreign key (b) references p2 (id)) engine innodb;
+connection default;
+let $wait_condition= select count(*) = 1 from information_schema.processlist
+  where state = 'Waiting for table metadata lock' and info like 'create table c %';
+--source include/wait_condition.inc
+connect con3, localhost, root;
+set lock_wait_timeout= 1;
+--error ER_LOCK_WAIT_TIMEOUT
+drop table p1;
+disconnect con3;
+connection default;
+set debug_sync= 'now signal go';
+connection con1;
+reap;
+disconnect con1;
+connection con2;
+reap;
+disconnect con2;
+connection default;
+set debug_sync= 'reset';
+check table p1, p2, c;
+drop table c, p1, p2;

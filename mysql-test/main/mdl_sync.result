@@ -3064,3 +3064,626 @@ column_name
 c
 drop table t;
 set debug_sync= 'reset';
+#
+# MDEV-20865 The tables of reference hints are accessed under their
+#            metadata locks
+#
+create table p (id int primary key) engine innodb;
+create table c (id int primary key, pid int,
+foreign key (pid) references p (id)) engine innodb;
+insert into p values (1), (2);
+insert into c values (1, 1);
+# A statement that does not use the referenced keys does not touch
+# the foreign table
+flush tables;
+begin;
+select * from p;
+id
+1
+2
+select lock_mode, table_name from information_schema.metadata_lock_info
+where table_schema = 'test' order by table_name;
+lock_mode	table_name
+MDL_SHARED_READ	p
+commit;
+# A statement that uses them locks the foreign table first
+flush tables;
+begin;
+delete from p where id = 1;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+select lock_mode, table_name from information_schema.metadata_lock_info
+where table_schema = 'test' order by table_name;
+lock_mode	table_name
+MDL_SHARED_READ	c
+MDL_SHARED_WRITE	p
+commit;
+# While the foreign table is locked exclusively, the referenced table
+# can be read, and a statement that needs the foreign table waits
+create table c4 (id int primary key, pid int,
+foreign key (pid) references p (id)) engine innodb;
+flush tables;
+connect con1, localhost, root;
+set debug_sync= 'alter_table_inplace_after_lock_upgrade signal locked wait_for go';
+alter table c add x int, algorithm=inplace;
+connection default;
+set debug_sync= 'now wait_for locked';
+select * from p;
+id
+1
+2
+set lock_wait_timeout= 1;
+delete from p where id = 2;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+check table p;
+Table	Op	Msg_type	Msg_text
+test.p	check	Error	Lock wait timeout exceeded; try restarting transaction
+test.p	check	status	Operation failed
+# ... DROP TABLE and CREATE OR REPLACE of the referenced table do not drop
+# it: ALTER TABLE of the foreign table has resolved its hints, so they
+# are refused without waiting
+drop table p;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+create or replace table p (id int primary key) engine innodb;
+ERROR 42000: Cannot CREATE OR REPLACE a table referenced in a foreign key constraint (`test`.`c`, CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `test`.`p` (`id`))
+# ... information_schema needs only the referenced table
+select constraint_name, unique_constraint_name, referenced_table_name
+from information_schema.referential_constraints
+where constraint_schema = 'test' and table_name = 'c4';
+constraint_name	unique_constraint_name	referenced_table_name
+1	PRIMARY	p
+set lock_wait_timeout= default;
+set debug_sync= 'now signal go';
+connection con1;
+disconnect con1;
+connection default;
+show tables;
+Tables_in_test
+c
+c4
+p
+drop table c4;
+delete from p where id = 2;
+check table p, c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+set debug_sync= 'reset';
+# DELETE locks the referenced table and then the foreign one; DROP of
+# the foreign table locks them in the opposite order. The DELETE backs
+# off and both statements succeed
+create table c3 (id int primary key, pid int,
+foreign key (pid) references p (id)) engine innodb;
+insert into p values (5);
+flush tables;
+connect con1, localhost, root;
+set debug_sync= 'open_tables_after_open_and_process_table signal p_opened wait_for go';
+delete from p where id = 5;
+connect con2, localhost, root;
+set debug_sync= 'now wait_for p_opened';
+drop table c3;
+connection default;
+set debug_sync= 'now signal go';
+connection con1;
+connection con2;
+disconnect con1;
+disconnect con2;
+connection default;
+set debug_sync= 'reset';
+select * from p;
+id
+1
+check table p, c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+# CHECK TABLE reads only the foreign keys of the foreign tables: a table
+# that references a foreign table does not matter, even with an
+# unreadable frm
+create table pg (id int primary key) engine innodb;
+create table cg (id int primary key, pid int,
+foreign key (pid) references pg (id)) engine innodb;
+create table gg (id int primary key, cid int,
+foreign key (cid) references cg (id)) engine innodb;
+flush tables;
+check table pg;
+Table	Op	Msg_type	Msg_text
+test.pg	check	Note	Found 1 referenced keys
+test.pg	check	status	OK
+# ... while CHECK TABLE of a foreign table of pg reads the referenced
+# keys of pg, so it fails on that frm and says why
+check table cg;
+Table	Op	Msg_type	Msg_text
+test.cg	check	Error	Incorrect information in file: './test/gg.frm'
+test.cg	check	status	Operation failed
+flush tables;
+# A multi-table DROP TABLE says why each table failed: the second one
+# fails on an unreadable frm found by the resolution of its referenced
+# table, not with the error of the first one
+create table p1 (id int primary key) engine innodb;
+create table c1 (id int primary key, pid int,
+foreign key (pid) references p1 (id)) engine innodb;
+create table p3 (id int primary key) engine innodb;
+create table c3 (id int primary key, pid int,
+foreign key (pid) references p3 (id)) engine innodb;
+create table g3 (id int primary key, pid int,
+foreign key (pid) references p3 (id)) engine innodb;
+flush tables;
+drop table p1, c3;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+show warnings;
+Level	Code	Message
+Error	1451	Cannot delete or update a parent row: a foreign key constraint fails (1)
+Error	1033	Incorrect information in file: './test/g3.frm'
+# ... also when the frm has a valid header, and loading it raises nothing
+# after the error of the first table
+flush tables;
+drop table p1, c3;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+show warnings;
+Level	Code	Message
+Error	1451	Cannot delete or update a parent row: a foreign key constraint fails (1)
+Error	1033	Incorrect information in file: './test/g3.frm'
+# RENAME TABLE shows the error once
+rename table p3 to p4;
+ERROR HY000: Incorrect information in file: './test/g3.frm'
+show warnings;
+Level	Code	Message
+Error	1033	Incorrect information in file: './test/g3.frm'
+flush tables;
+# The error of DROP DATABASE does not come after the warnings of the
+# statement before it
+create database d;
+create table d.a (id int primary key) engine innodb;
+create table zo (id int primary key, pid int,
+foreign key (pid) references d.a (id)) engine innodb;
+flush tables;
+select 1/0;
+1/0
+NULL
+Warnings:
+Warning	1365	Division by 0
+drop database d;
+ERROR HY000: Incorrect information in file: './test/zo.frm'
+show warnings;
+Level	Code	Message
+Error	1033	Incorrect information in file: './test/zo.frm'
+flush tables;
+drop table zo;
+drop database d;
+drop table c1, p1, c3, g3, p3;
+# information_schema of a foreign table whose referenced table is locked
+# returns the row with a warning
+connect con1, localhost, root;
+set debug_sync= 'alter_table_inplace_after_lock_upgrade signal locked wait_for go';
+alter table pg add x int, algorithm=inplace;
+connection default;
+set debug_sync= 'now wait_for locked';
+set lock_wait_timeout= 1;
+select constraint_name, unique_constraint_name, referenced_table_name
+from information_schema.referential_constraints
+where constraint_schema = 'test' and table_name = 'cg';
+constraint_name	unique_constraint_name	referenced_table_name
+1	NULL	pg
+Warnings:
+Warning	1205	Lock wait timeout exceeded; try restarting transaction
+Warning	1239	Incorrect foreign key definition for 'pg': referenced table failed
+set lock_wait_timeout= default;
+# ... but KILL QUERY while it waits for the lock fails the statement
+connect con2, localhost, root;
+select constraint_name, unique_constraint_name, referenced_table_name
+from information_schema.referential_constraints
+where constraint_schema = 'test' and table_name = 'cg';
+connection default;
+kill query CON2_ID;
+connection con2;
+ERROR 70100: Query execution was interrupted
+disconnect con2;
+connection default;
+set debug_sync= 'now signal go';
+connection con1;
+disconnect con1;
+connection default;
+set debug_sync= 'reset';
+drop table gg, cg, pg;
+# ALTER TABLE that adds a foreign key and ALTER TABLE of the referenced
+# table do not deadlock: only one of them holds the lock on the
+# referenced table that it upgrades
+create table p7 (id int primary key) engine innodb;
+create table c7 (id int, pid int, key (pid)) engine innodb;
+connect con1, localhost, root;
+# In place, as mariadb-import adds the foreign keys
+set foreign_key_checks= 0;
+set debug_sync= 'alter_table_inplace_after_lock_upgrade signal locked wait_for go';
+alter table c7 add foreign key (pid) references p7 (id);
+connection default;
+set debug_sync= 'now wait_for locked';
+select lock_mode, table_name from information_schema.metadata_lock_info
+where table_schema = 'test' and table_name in ('p7', 'c7')
+order by table_name, lock_mode;
+lock_mode	table_name
+MDL_EXCLUSIVE	c7
+MDL_SHARED_UPGRADABLE	p7
+alter table p7 add x int;
+connect con2, localhost, root;
+set debug_sync= 'now signal go';
+disconnect con2;
+connection con1;
+disconnect con1;
+connection default;
+set debug_sync= 'reset';
+show create table c7;
+Table	Create Table
+c7	CREATE TABLE `c7` (
+  `id` int(11) DEFAULT NULL,
+  `pid` int(11) DEFAULT NULL,
+  KEY `pid` (`pid`),
+  CONSTRAINT `1` FOREIGN KEY (`pid`) REFERENCES `p7` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+check table p7, c7;
+Table	Op	Msg_type	Msg_text
+test.p7	check	Note	Found 1 referenced keys
+test.p7	check	status	OK
+test.c7	check	Note	Found 1 foreign keys
+test.c7	check	status	OK
+# ... and when the referenced table is locked by another connection,
+# ALTER TABLE waits for it, fails on a timeout and can be repeated
+alter table c7 drop foreign key `1`;
+connect con1, localhost, root;
+lock tables p7 write;
+connection default;
+set lock_wait_timeout= 1;
+alter table c7 add foreign key (pid) references p7 (id);
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+show warnings;
+Level	Code	Message
+Error	1205	Lock wait timeout exceeded; try restarting transaction
+Note	1105	Could not lock referenced tables
+set lock_wait_timeout= default;
+connection con1;
+unlock tables;
+disconnect con1;
+connection default;
+alter table c7 add foreign key (pid) references p7 (id);
+check table p7, c7;
+Table	Op	Msg_type	Msg_text
+test.p7	check	Note	Found 1 referenced keys
+test.p7	check	status	OK
+test.c7	check	Note	Found 1 foreign keys
+test.c7	check	status	OK
+drop table c7, p7;
+# ALTER TABLE that fails under LOCK TABLES after it has locked the
+# related table exclusively keeps the locks of LOCK TABLES on both
+# (only the locks of this connection are shown: a background thread of
+# InnoDB may hold a shared one for a moment)
+create table p8 (id int, unique key (id)) engine innodb;
+create table c8 (pid int, x int, check (x > 0 and x < 10),
+foreign key (pid) references p8 (id) on update cascade)
+engine innodb;
+lock tables c8 write, p8 write;
+alter table c8 modify pid int not null, algorithm=copy;
+ERROR HY000: Column 'pid' cannot be NOT NULL: needed in a foreign key constraint '1' SET NULL
+select lock_mode, lock_duration, table_name
+from information_schema.metadata_lock_info
+where table_schema = 'test' and table_name in ('p8', 'c8')
+and thread_id = connection_id()
+order by table_name, lock_mode;
+lock_mode	lock_duration	table_name
+MDL_SHARED_NO_READ_WRITE	explicit	c8
+MDL_SHARED_NO_READ_WRITE	explicit	p8
+insert into p8 values (1);
+insert into c8 values (1, 1);
+unlock tables;
+check table p8, c8;
+Table	Op	Msg_type	Msg_text
+test.p8	check	Note	Found 1 referenced keys
+test.p8	check	status	OK
+test.c8	check	Note	Found 1 foreign keys
+test.c8	check	status	OK
+# ... also when it is done in place and fails on the lock of the related
+# table
+connect con1, localhost, root;
+begin;
+select * from p8;
+id
+1
+connection default;
+lock tables c8 write;
+set lock_wait_timeout= 1;
+alter table c8 drop foreign key `1`, algorithm=inplace;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+show warnings;
+Level	Code	Message
+Error	1205	Lock wait timeout exceeded; try restarting transaction
+Note	1105	Could not lock referenced tables
+set lock_wait_timeout= default;
+select lock_mode, lock_duration, table_name
+from information_schema.metadata_lock_info
+where table_schema = 'test' and table_name = 'c8'
+  and thread_id = connection_id();
+lock_mode	lock_duration	table_name
+MDL_SHARED_NO_READ_WRITE	explicit	c8
+insert into c8 values (1, 2);
+unlock tables;
+connection con1;
+commit;
+disconnect con1;
+connection default;
+check table p8, c8;
+Table	Op	Msg_type	Msg_text
+test.p8	check	Note	Found 1 referenced keys
+test.p8	check	status	OK
+test.c8	check	Note	Found 1 foreign keys
+test.c8	check	status	OK
+# ... and when the statement is killed while it waits for the lock of
+# the related table, the altered table cannot be reopened: it is not
+# locked anymore, and a warning says so
+connect con1, localhost, root;
+begin;
+select * from p8;
+id
+1
+connection default;
+lock tables c8 write;
+alter table c8 drop foreign key `1`, algorithm=copy;
+connect con2, localhost, root;
+kill query DEFAULT_ID;
+disconnect con2;
+connection default;
+ERROR 70100: Query execution was interrupted
+show warnings;
+Level	Code	Message
+Error	1317	Query execution was interrupted
+Note	1105	Could not lock referenced tables
+Warning	1317	Table `test`.`c8` could not be reopened and is not locked anymore: Query execution was interrupted
+# It was the only locked table: the connection has left LOCK TABLES
+select lock_mode, lock_duration, table_name
+from information_schema.metadata_lock_info
+where table_schema = 'test' and table_name in ('p8', 'c8')
+and thread_id = connection_id()
+order by table_name, lock_mode;
+lock_mode	lock_duration	table_name
+select * from c8;
+pid	x
+1	1
+1	2
+connection con1;
+commit;
+disconnect con1;
+connection default;
+check table p8, c8;
+Table	Op	Msg_type	Msg_text
+test.p8	check	Note	Found 1 referenced keys
+test.p8	check	status	OK
+test.c8	check	Note	Found 1 foreign keys
+test.c8	check	status	OK
+drop table c8, p8;
+# DROP TABLE and a failed CREATE OR REPLACE of the only locked table,
+# which make the connection leave LOCK TABLES while they hold the lock
+# of the related table
+create table p9 (id int, unique key (id)) engine innodb;
+create table c9 (pid int, foreign key (pid) references p9 (id)) engine innodb;
+lock tables c9 write;
+drop table c9;
+select lock_mode, lock_duration, table_name
+from information_schema.metadata_lock_info
+where table_schema = 'test' and table_name in ('p9', 'c9')
+and thread_id = connection_id();
+lock_mode	lock_duration	table_name
+check table p9;
+Table	Op	Msg_type	Msg_text
+test.p9	check	status	OK
+create table c9 (pid int, foreign key (pid) references p9 (id)) engine innodb;
+set @@drop_before_create_or_replace= 1;
+lock tables c9 write;
+create or replace table c9 (a int primary key) engine innodb
+select 1 as a union all select 1;
+ERROR 23000: Duplicate entry '1' for key 'PRIMARY'
+set @@drop_before_create_or_replace= default;
+select lock_mode, lock_duration, table_name
+from information_schema.metadata_lock_info
+where table_schema = 'test' and table_name in ('p9', 'c9')
+and thread_id = connection_id();
+lock_mode	lock_duration	table_name
+check table p9;
+Table	Op	Msg_type	Msg_text
+test.p9	check	status	OK
+# ... while a successful CREATE OR REPLACE keeps the new table locked
+create table c9 (pid int, foreign key (pid) references p9 (id)) engine innodb;
+lock tables c9 write;
+create or replace table c9 (pid int) engine innodb;
+select lock_mode, lock_duration, table_name
+from information_schema.metadata_lock_info
+where table_schema = 'test' and table_name in ('p9', 'c9')
+and thread_id = connection_id();
+lock_mode	lock_duration	table_name
+MDL_SHARED_NO_READ_WRITE	explicit	c9
+unlock tables;
+check table p9, c9;
+Table	Op	Msg_type	Msg_text
+test.p9	check	status	OK
+test.c9	check	status	OK
+drop table c9, p9;
+# The hints written by RENAME TABLE keep the cascade: the foreign table
+# is locked for write
+create table p5 (id int primary key) engine innodb;
+create table c5 (id int primary key, pid int,
+foreign key (pid) references p5 (id) on delete cascade)
+engine innodb;
+insert into p5 values (1);
+insert into c5 values (1, 1);
+rename table p5 to p6, c5 to c6;
+flush tables;
+begin;
+delete from p6 where id = 1;
+select lock_mode, table_name from information_schema.metadata_lock_info
+where table_schema = 'test' and table_name in ('p6', 'c6')
+order by table_name;
+lock_mode	table_name
+MDL_SHARED_WRITE	c6
+MDL_SHARED_WRITE	p6
+commit;
+select * from c6;
+id	pid
+drop table c6, p6;
+# DROP DATABASE does not need the tables of hints inside of it: an
+# unreadable one does not fail the drop. The tables are dropped in the
+# order of their names, so the referenced one comes first.
+create database d;
+create table d.a (id int primary key) engine innodb;
+create table d.z (id int primary key, pid int,
+foreign key (pid) references d.a (id)) engine innodb;
+flush tables;
+drop database d;
+use d;
+ERROR 42000: Unknown database 'd'
+# A hint to a table that does not exist: the table is skipped when the
+# hints are resolved, whether it would be locked for read or for write
+create table c2 (id int primary key, pid int,
+foreign key (pid) references p (id) on delete cascade)
+engine innodb;
+insert into p values (3), (4);
+flush tables;
+select * from p;
+id
+1
+3
+4
+delete from p where id = 3;
+Warnings:
+Warning	1215	Reference hint to non-existent table `test.c` skipped
+Warning	1215	Reference hint to non-existent table `test.c2` skipped
+flush tables;
+check table p;
+Table	Op	Msg_type	Msg_text
+test.p	check	Warning	Reference hint to non-existent table `test.c` skipped
+test.p	check	Warning	Reference hint to non-existent table `test.c2` skipped
+test.p	check	status	OK
+# The tables are back
+flush tables;
+delete from p where id = 4;
+check table p, c, c2;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 2 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+test.c2	check	Note	Found 1 foreign keys
+test.c2	check	status	OK
+drop table p;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+drop table c, c2, p;
+# A shared lock taken to read a related table is not held to the end of
+# the statement: ALTER TABLE of the referenced table holds no lock on the
+# foreign table after resolving its hints, and CREATE TABLE of another
+# foreign table holds no lock on the referenced table while it waits for
+# its exclusive lock (a granted shared lock there made the two statements
+# deadlock when the ALTER upgraded its lock)
+create table p (id int primary key) engine innodb;
+create table c (id int primary key, pid int,
+foreign key (pid) references p (id)) engine innodb;
+flush tables;
+connect con1, localhost, root;
+set debug_sync= 'alter_table_after_open_tables signal paused wait_for go';
+alter table p add z int, algorithm=copy;
+connection default;
+set debug_sync= 'now wait_for paused';
+select lock_mode, table_name from information_schema.metadata_lock_info
+where thread_id = CON1_ID and table_schema = 'test' and table_name != ''
+  order by table_name;
+lock_mode	table_name
+MDL_SHARED_UPGRADABLE	p
+connect con2, localhost, root;
+set lock_wait_timeout= 3;
+create table c3 (id int, foreign key (id) references p (id)) engine innodb;
+connection default;
+select lock_mode, table_name from information_schema.metadata_lock_info
+where thread_id = CON2_ID and table_schema = 'test' and table_name != ''
+  order by table_name;
+lock_mode	table_name
+MDL_EXCLUSIVE	c3
+connection con2;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+disconnect con2;
+connection default;
+set debug_sync= 'now signal go';
+connection con1;
+disconnect con1;
+connection default;
+set debug_sync= 'reset';
+check table p, c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+drop table c, p;
+# ALTER TABLE that adds a foreign key keeps the referenced table locked
+# while it holds its share: DROP TABLE of it waits for the lock and times
+# out, it does not get the table and then wait for the share forever
+create table p (id int primary key) engine innodb;
+create table c (id int primary key, pid int) engine innodb;
+flush tables;
+connect con1, localhost, root;
+set debug_sync= 'alter_table_before_create_table_no_lock signal paused wait_for go';
+alter table c add foreign key (pid) references p (id), algorithm=copy;
+connection default;
+set debug_sync= 'now wait_for paused';
+set lock_wait_timeout= 1;
+drop table p;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+set lock_wait_timeout= default;
+set debug_sync= 'now signal go';
+connection con1;
+disconnect con1;
+connection default;
+set debug_sync= 'reset';
+check table p, c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+drop table c, p;
+# CREATE TABLE with foreign keys to two tables locks them before it
+# acquires their shares: while it waits for the lock of one of them it
+# holds the lock of the other, so DROP TABLE of that one waits for the
+# lock (and times out), not for the share forever
+create table p1 (id int primary key) engine innodb;
+create table p2 (id int primary key) engine innodb;
+flush tables;
+connect con1, localhost, root;
+set debug_sync= 'alter_table_inplace_after_lock_upgrade signal locked wait_for go';
+alter table p2 add z int, algorithm=inplace;
+connection default;
+set debug_sync= 'now wait_for locked';
+connect con2, localhost, root;
+set lock_wait_timeout= 30;
+create table c (a int, b int, foreign key (a) references p1 (id),
+foreign key (b) references p2 (id)) engine innodb;
+connection default;
+connect con3, localhost, root;
+set lock_wait_timeout= 1;
+drop table p1;
+ERROR HY000: Lock wait timeout exceeded; try restarting transaction
+disconnect con3;
+connection default;
+set debug_sync= 'now signal go';
+connection con1;
+disconnect con1;
+connection con2;
+disconnect con2;
+connection default;
+set debug_sync= 'reset';
+check table p1, p2, c;
+Table	Op	Msg_type	Msg_text
+test.p1	check	Note	Found 1 referenced keys
+test.p1	check	status	OK
+test.p2	check	Note	Found 1 referenced keys
+test.p2	check	status	OK
+test.c	check	Note	Found 2 foreign keys
+test.c	check	status	OK
+drop table c, p1, p2;

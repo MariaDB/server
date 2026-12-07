@@ -1320,6 +1320,7 @@ ulonglong Foreign_key_io::hint_size(FK_info &rk)
   DBUG_ASSERT(rk.foreign_table.str);
   store_size+= string_size(rk.foreign_db);
   store_size+= string_size(rk.foreign_table);
+  store_size+= 1; // flags
   return store_size;
 }
 
@@ -1346,6 +1347,31 @@ void Foreign_key_io::store_fk(FK_info &fk, uchar *&pos)
   }
   DBUG_ASSERT(pos - old_pos == (long int)fk_size(fk));
 }
+
+/*
+  The flags of the reference hint to the table: whether a referential action
+  of one of its foreign keys changes its rows. A table that has no
+  referenced key here is a missing one: nothing is known about its foreign
+  keys, so every action is assumed to change it.
+*/
+static uint8 fk_hint_flags(FK_list &referenced_keys, const Table_name &hint)
+{
+  uint8 flags= 0;
+  bool found= false;
+  for (const FK_info &rk: referenced_keys)
+  {
+    if (0 != cmp_table(rk.foreign_db, hint.db) ||
+        0 != cmp_table(rk.foreign_table, hint.name))
+      continue;
+    found= true;
+    if (fk_modifies_child(rk.delete_method))
+      flags|= FK_HINT_DELETE_MODIFIES;
+    if (fk_modifies_child(rk.update_method))
+      flags|= FK_HINT_UPDATE_MODIFIES;
+  }
+  return found ? flags : (uint8) FK_HINT_ALL;
+}
+
 
 bool Foreign_key_io::store(THD *thd, FK_list &foreign_keys,
                            FK_list &referenced_keys,
@@ -1404,7 +1430,7 @@ bool Foreign_key_io::store(THD *thd, FK_list &foreign_keys,
       if (!inserted)
         continue;
 
-      store_size+= string_size(hint.db) + string_size(hint.name);
+      store_size+= string_size(hint.db) + string_size(hint.name) + 1;
       rk_count++;
     }
   }
@@ -1431,6 +1457,7 @@ bool Foreign_key_io::store(THD *thd, FK_list &foreign_keys,
   {
     pos= store_string(pos, hint.db);
     pos= store_string(pos, hint.name);
+    *pos++= fk_hint_flags(referenced_keys, hint);
   }
 
   size_t new_length= (char *) pos - ptr();
@@ -1560,10 +1587,17 @@ bool Foreign_key_io::parse(THD *thd, LEX_CUSTRING& image)
 
   for (uint i= 0; i < hint_count; ++i)
   {
+    uint8 hint_flags= FK_HINT_ALL;
     if (read_string(hint_db, &s->mem_root, p))
       return true;
     if (read_string(hint_table, &s->mem_root, p))
       return true;
+    if (version >= 1)
+    {
+      if (p.pos >= p.end)
+        return true;
+      hint_flags= *p.pos++;
+    }
     /*
       We do not store self-references into referenced hints. This is a hint
       to a missing table, and this table was renamed to the name of that
@@ -1600,73 +1634,292 @@ bool Foreign_key_io::parse(THD *thd, LEX_CUSTRING& image)
       }
       continue;
     }
-    TABLE_SHARE *fs= NULL;
-    for (TABLE_SHARE &c: thd->fk_circular_check)
+    /*
+      The table of the hint is not touched here: that needs its metadata
+      lock, and a share is loaded without the locks of other tables. The
+      hint is resolved later by fk_resolve_hints().
+    */
+    FK_hint *hint= (FK_hint *) alloc_root(&s->mem_root, sizeof(FK_hint));
+    if (!hint || s->fk_hints.push_back(hint, &s->mem_root))
     {
-      if (!cmp_table(c.db, hint_db) && !cmp_table(c.table_name, hint_table))
-      {
-        fs= &c;
-        break;
-      }
-    }
-    TABLE_LIST tl;
-    Share_acquire sa;
-    tl.init_one_table(&hint_db, &hint_table, &hint_table, TL_IGNORE);
-    if (!fs)
-    {
-      if (thd->fk_circular_check.push_front(s))
-      {
-        my_error(ER_OUT_OF_RESOURCES, MYF(0));
-        return true;
-      }
-      /*
-        A hint to a missing table is skipped whatever foreign_key_checks is:
-        this table must stay usable.
-      */
-      sa.acquire(thd, tl, 0, Share_acquire::INEXISTENT_IGNORE);
-      thd->fk_circular_check.pop();
-      if (sa.error)
-        return true;
-      if (!sa.share)
-      {
-        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
-                            "Reference hint to non-existent table `%s.%s` skipped",
-                            hint_db.str, hint_table.str);
-        /* The hint is kept: the next write of the frm stores it again. */
-        Table_name *missing= (Table_name *) alloc_root(&s->mem_root,
-                                                       sizeof(Table_name));
-        if (!missing || s->fk_missing_hints.push_back(missing, &s->mem_root))
-        {
-          my_error(ER_OUT_OF_RESOURCES, MYF(0));
-          return true;
-        }
-        new (missing) Table_name(hint_db, hint_table);
-        rk_count--;
-        continue;
-      }
-      fs= sa.share;
-    }
-    size_t refs_was= s->referenced_keys.elements;
-    if (s->fk_resolve_referenced_keys(thd, fs))
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
       return true;
-    if (s->referenced_keys.elements == refs_was)
-    {
-      push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
-                          "Table `%s.%s` has no foreign keys to `%s.%s`",
-                          hint_db.str, hint_table.str, s->db.str, s->table_name.str);
     }
+    new (hint) FK_hint(Table_name(hint_db, hint_table), hint_flags);
   } // for (hint_count)
-  if (!shallow_hints && (s->referenced_keys.elements != rk_count))
+  if (!s->fk_hints.is_empty())
   {
-    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
-                        "Expected %lu referenced keys but found %u",
-                        (ulong) rk_count, s->referenced_keys.elements);
+    s->fk_hint_rk_count= (uint) rk_count;
+    s->fk_unresolved.store(true, std::memory_order_relaxed);
   }
   return p.pos < p.end; // Error if some data is still left
 }
 
 
-bool TABLE_SHARE::fk_resolve_referenced_keys(THD *thd, TABLE_SHARE *from)
+/*
+  Fill referenced_keys from the foreign keys of the tables named by the
+  reference hints.
+
+  Every hint table is accessed under its metadata lock: a hint table this
+  connection has not locked gets a shared lock until its foreign keys are
+  copied, then the lock is released. The shares are acquired before
+  LOCK_share is taken, so nothing waits for a lock or reads a file under
+  the mutex. They are acquired unresolved: only their own foreign keys are
+  needed, so nothing nests.
+
+  @param if_locked  resolve only when this connection has metadata locks on
+                    all the hint tables already, and do nothing otherwise.
+                    A statement that prelocked them uses this: it must not
+                    wait for more locks after its tables are opened.
+
+  @return  true on error. The share stays unresolved then.
+*/
+/*
+  Takes the errors of the acquisition of a hint table and remembers the
+  first one: it is the cause, the frm loader adds its generic error after
+  it. Share_acquire::acquire() raises them under a temporary Warning_info
+  that drops their conditions, so the error is raised again after the
+  acquisition (raise()): once, through the handlers of the caller, into the
+  conditions of the statement.
+*/
+class First_error_handler: public Internal_error_handler
+{
+public:
+  uint sql_errno= 0;
+  char message[MYSQL_ERRMSG_SIZE];
+  bool handle_condition(THD *thd, uint errno_arg, const char *sqlstate_arg,
+                        Sql_condition::enum_warning_level *level,
+                        const char *msg, Sql_condition **cond_hdl) override
+  {
+    if (*level != Sql_condition::WARN_LEVEL_ERROR)
+      return false;
+    if (!sql_errno)
+    {
+      sql_errno= errno_arg;
+      strmake_buf(message, msg);
+    }
+    return true;
+  }
+  /*
+    @return  false when no error came here: the frm failed to load after
+             an earlier error of the statement, which suppresses its error,
+             or the error was fatal (out of memory), which skips the
+             handlers
+  */
+  bool raise(THD *thd)
+  {
+    if (!sql_errno)
+      return false;
+    my_message(sql_errno, message, MYF(0));
+    return true;
+  }
+};
+
+
+bool TABLE_SHARE::fk_resolve_hints(THD *thd, bool if_locked)
+{
+  if (!fk_is_unresolved())
+    return false;
+
+  if (if_locked)
+  {
+    for (const FK_hint &hint: fk_hints)
+    {
+      if (!thd->mdl_context.is_lock_owner(MDL_key::TABLE, hint.db.str,
+                                          hint.name.str, MDL_SHARED))
+        return false;
+    }
+  }
+
+  /*
+    The hint tables are locked from their acquisition to the end of the
+    copy of their foreign keys, then the locks are released: holding them to
+    the end of the statement would keep DDL on all of them waiting behind a
+    long statement on this table. A statement that has locked them already
+    (prelocking, DDL) keeps its locks.
+  */
+  MDL_savepoint mdl_sv= thd->mdl_context.mdl_savepoint();
+  MDL_request_list mdl_list;
+  for (const FK_hint &hint: fk_hints)
+  {
+    if (fk_add_lock_request(thd, &mdl_list, hint, MDL_SHARED_HIGH_PRIO))
+      return true;
+  }
+  if (!mdl_list.is_empty() &&
+      thd->mdl_context.acquire_locks(&mdl_list,
+                                     thd->variables.lock_wait_timeout))
+    return true;
+  bool error= fk_resolve_hints_locked(thd);
+  thd->mdl_context.rollback_to_savepoint(mdl_sv);
+  return error;
+}
+
+
+/* fk_resolve_hints() with the hint tables locked */
+bool TABLE_SHARE::fk_resolve_hints_locked(THD *thd)
+{
+  mbd::vector<Share_acquire> hint_shares;
+  if (hint_shares.reserve(fk_hints.elements))
+    return true;
+  for (const FK_hint &hint: fk_hints)
+  {
+    Table_name table(hint);
+    Share_acquire sa;
+    First_error_handler first_error;
+    /*
+      A hint to a missing table is skipped whatever foreign_key_checks is:
+      this table must stay usable.
+    */
+    thd->push_internal_handler(&first_error);
+    sa.acquire(thd, table, 0, Share_acquire::INEXISTENT_IGNORE, false);
+    thd->pop_internal_handler();
+    if (sa.error)
+    {
+      /* It says which table failed and why */
+      if (!first_error.raise(thd) && !thd->is_fatal_error)
+      {
+        char path[FN_REFLEN + 1];
+        build_table_filename(path, sizeof(path) - 1, hint.db.str,
+                             hint.name.str, reg_ext, 0);
+        my_error(ER_NOT_FORM_FILE, MYF(0), path);
+      }
+      return true;
+    }
+    /* A missing table gets an element without a share */
+    if (hint_shares.push_back(std::move(sa)))
+      return true;
+  }
+
+  bool error= false;
+  /*
+    The warnings below tell about the state of other tables. They must not
+    fail the statement that happens to resolve the hints.
+  */
+  Abort_on_warning_instant_set old_abort_on_warning(thd, 0);
+  mysql_mutex_lock(&LOCK_share);
+  /* Another connection may have resolved the hints meanwhile */
+  if (fk_unresolved.load(std::memory_order_relaxed))
+  {
+    /*
+      A foreign key that names a column this table does not have fails the
+      resolution every time. It is checked before anything is allocated on
+      the share, or every retry would take more memory of it.
+    */
+    for (Share_acquire &sa: hint_shares)
+    {
+      if (sa.share && fk_resolve_referenced_keys(thd, sa.share, true))
+      {
+        error= true;
+        break;
+      }
+    }
+  }
+  if (!error && fk_unresolved.load(std::memory_order_relaxed))
+  {
+    uint rk_count= fk_hint_rk_count;
+    auto sa_it= hint_shares.begin();
+    for (const FK_hint &hint: fk_hints)
+    {
+      TABLE_SHARE *fs= (sa_it++)->share;
+      if (!fs)
+      {
+        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                            ER_CANNOT_ADD_FOREIGN,
+                            "Reference hint to non-existent table `%s.%s` "
+                            "skipped", hint.db.str, hint.name.str);
+        /* The hint is kept: the next write of the frm stores it again. */
+        Table_name *missing= (Table_name *) alloc_root(&mem_root,
+                                                       sizeof(Table_name));
+        if (!missing || fk_missing_hints.push_back(missing, &mem_root))
+        {
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+          error= true;
+          break;
+        }
+        new (missing) Table_name(hint.db, hint.name);
+        rk_count--;
+        continue;
+      }
+      size_t refs_was= referenced_keys.elements;
+      if (fk_resolve_referenced_keys(thd, fs))
+      {
+        error= true;
+        break;
+      }
+      if (referenced_keys.elements == refs_was)
+      {
+        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                            ER_CANNOT_ADD_FOREIGN,
+                            "Table `%s.%s` has no foreign keys to `%s.%s`",
+                            hint.db.str, hint.name.str, db.str,
+                            table_name.str);
+      }
+    }
+    if (error)
+    {
+      /* Nothing half-resolved is left: the next user tries again */
+      referenced_keys.empty();
+      fk_missing_hints.empty();
+    }
+    else
+    {
+      if (referenced_keys.elements != rk_count)
+      {
+        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                            ER_CANNOT_ADD_FOREIGN,
+                            "Expected %u referenced keys but found %u",
+                            rk_count, referenced_keys.elements);
+      }
+      fk_unresolved.store(false, std::memory_order_release);
+    }
+  }
+  mysql_mutex_unlock(&LOCK_share);
+  return error;
+}
+
+
+/*
+  Check that this table has the columns a foreign key of the table from
+  refers to.
+
+  @return  true with an error that names the column when one is missing
+*/
+bool TABLE_SHARE::fk_check_referenced_fields(THD *thd, TABLE_SHARE *from,
+                                             const FK_info &fk)
+{
+  for (const Lex_ident_column &fld: fk.referenced_fields)
+  {
+    uint i;
+    for (i= 0; i < fields ; i++)
+    {
+      if (0 == cmp_ident(field[i]->field_name, fld))
+        break;
+    }
+    if (i == fields)
+    {
+      char reason[MYSQL_ERRMSG_SIZE];
+      my_snprintf(reason, sizeof(reason),
+                  "`%s.%s` refers to column `%s` that `%s.%s` does not have",
+                  from->db.str, from->table_name.str, fld.str, db.str,
+                  table_name.str);
+      my_error(ER_WRONG_FK_DEF, MYF(0), fk.name.str, reason);
+      return true;
+    }
+  }
+  return false;
+}
+
+
+/*
+  Add the foreign keys of the table from that refer to this one to
+  referenced_keys.
+
+  @param check_only  only check that they can be added: allocate nothing
+                     and raise nothing except the error of a missing
+                     column
+*/
+bool TABLE_SHARE::fk_resolve_referenced_keys(THD *thd, TABLE_SHARE *from,
+                                             bool check_only)
 {
   UUID_set ids;
   bool inserted;
@@ -1691,26 +1944,17 @@ bool TABLE_SHARE::fk_resolve_referenced_keys(THD *thd, TABLE_SHARE *from)
 
     if (!inserted)
     {
-      push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_DUP_CONSTRAINT_NAME,
-                          "Foreign UUID already exists for `%s`", fk.name.str);
+      if (!check_only)
+        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_DUP_CONSTRAINT_NAME,
+                            "Foreign UUID already exists for `%s`", fk.name.str);
       continue;
     }
 
-    for (auto &fld: fk.referenced_fields)
+    if (check_only)
     {
-      uint i;
-      for (i= 0; i < fields ; i++)
-      {
-        if (0 == cmp_ident(field[i]->field_name, fld))
-          break;
-      }
-      if (i == fields)
-      {
-        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
-                            "Missing field `%s` hint table `%s.%s` refers to",
-                            fld.str, from->db.str, from->table_name.str);
+      if (fk_check_referenced_fields(thd, from, fk))
         return true;
-      }
+      continue;
     }
     FK_info *dst= fk.clone(&mem_root);
     if (!dst || referenced_keys.push_back(dst, &mem_root))

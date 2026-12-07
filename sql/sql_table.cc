@@ -149,6 +149,32 @@ static
 bool fk_prepare_create_table(THD *thd, Alter_info *alter_info,
                              Alter_table_ctx *alter_ctx);
 
+/*
+  Take shared metadata locks for the statement on the tables the foreign
+  keys refer to, all in one request, except the ones the statement holds a
+  lock on already
+*/
+static bool fk_lock_referenced_shared(THD *thd, const FK_list &foreign_keys)
+{
+  MDL_request_list mdl_list;
+  for (const FK_info &fk: foreign_keys)
+  {
+    if (fk.self_ref())
+      continue;
+    Table_name ref(fk.ref_db(), fk.referenced_table);
+    if (lower_case_table_names && ref.lowercase(thd->mem_root))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      return true;
+    }
+    if (fk_add_lock_request(thd, &mdl_list, ref, MDL_SHARED_HIGH_PRIO))
+      return true;
+  }
+  return !mdl_list.is_empty() &&
+         thd->mdl_context.acquire_locks(&mdl_list,
+                                        thd->variables.lock_wait_timeout);
+}
+
 
 static bool append_table_to_dir(THD *thd, const char **filename_ptr,
                                 const LEX_CSTRING *table_name)
@@ -1758,7 +1784,14 @@ int mysql_rm_table_no_locks(THD *thd, TABLE_LIST *tables,
 
     Dummy_error_handler err_handler;
     thd->push_internal_handler(&err_handler);
-    Share_acquire sa(thd, *table, GTS_TABLE, Share_acquire::INEXISTENT_ALWAYS);
+    /*
+      The hints are resolved outside of the error handler (in
+      fk_handle_drop()): a lock wait on a table that references this one
+      must fail the statement, not be taken for an unreadable frm.
+    */
+    Share_acquire sa;
+    sa.acquire(thd, *table, GTS_TABLE, Share_acquire::INEXISTENT_ALWAYS,
+               false);
     TABLE_SHARE *share= sa.share;
     if (share)
     {
@@ -4554,9 +4587,23 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
   alter_ctx->key_info= *key_info_buffer;
   alter_ctx->keys= *key_count;
 
-  /* Check foreign keys */ // TODO: put alter_info into alter_ctx
-  if (fk_prepare_create_table(thd, alter_info, alter_ctx))
-    DBUG_RETURN(true);
+  /*
+    Check foreign keys. The referenced tables are locked all at once before
+    their shares are acquired, so no share is held while the statement
+    waits for a lock (DROP TABLE of a referenced table would wait for the
+    share, unseen by the deadlock detector). The locks are released after
+    the checks with the shares: CREATE TABLE locks the referenced tables
+    exclusively later (fk_handle_create()), and a shared lock kept until
+    then would deadlock with ALTER TABLE of a referenced table.
+  */
+  {
+    MDL_savepoint mdl_sv= thd->mdl_context.mdl_savepoint();
+    bool fk_error= fk_lock_referenced_shared(thd, alter_ctx->foreign_keys) ||
+                   fk_prepare_create_table(thd, alter_info, alter_ctx);
+    thd->mdl_context.rollback_to_savepoint(mdl_sv);
+    if (fk_error)
+      DBUG_RETURN(true);
+  }
 
   /* Give warnings for not supported table options */
   if (create_info->used_fields & HA_CREATE_USED_TRANSACTIONAL &&
@@ -5644,8 +5691,10 @@ int create_table_impl(THD *thd,
             /* An unreadable share is left for the engine to report. */
             Dummy_error_handler err_handler;
             thd->push_internal_handler(&err_handler);
-            Share_acquire sa(thd, table_list, GTS_TABLE,
-                             Share_acquire::INEXISTENT_ALWAYS);
+            Share_acquire sa;
+            /* The hints are resolved in fk_handle_drop() */
+            sa.acquire(thd, table_list, GTS_TABLE,
+                       Share_acquire::INEXISTENT_ALWAYS, false);
             thd->pop_internal_handler();
             if (sa.share &&
                 fk_handle_drop(thd, &table_list, sa.share,
@@ -10828,15 +10877,9 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
     */
     for (const FK_table_to_lock &t: fk_tables_to_lock)
     {
-      MDL_request *req= new (thd->mem_root) MDL_request;
-      if (!req)
-      {
-        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      if (fk_add_lock_request(thd, &alter_ctx->fk_mdl_reqs, t.table,
+                              MDL_SHARED_UPGRADABLE))
         goto err;
-      }
-      MDL_REQUEST_INIT(req, MDL_key::TABLE, t.table.db.str, t.table.name.str,
-                       MDL_SHARED_UPGRADABLE, MDL_STATEMENT);
-      alter_ctx->fk_mdl_reqs.push_front(req);
     }
     if (thd->mdl_context.acquire_locks(&alter_ctx->fk_mdl_reqs,
                                        thd->variables.lock_wait_timeout))
@@ -12160,6 +12203,15 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
 
   table= table_list->table;
   bool is_reg_table= table->s->tmp_table == NO_TMP_TABLE;
+
+  /*
+    ALTER TABLE works with the referenced keys of the table. The tables
+    that reference it are locked while their foreign keys are read, and the
+    locks are released then; the ones the statement changes are locked
+    exclusively later.
+  */
+  if (table->s->fk_resolve_hints(thd))
+    DBUG_RETURN(true);
   
 #ifdef WITH_WSREP
   /*
@@ -15258,15 +15310,8 @@ static bool fk_lock_tables(THD *thd, const mbd::set<Table_name> &tables)
   MDL_request_list mdl_list;
   for (const Table_name &t: tables)
   {
-    MDL_request *req= new (thd->mem_root) MDL_request;
-    if (!req)
-    {
-      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+    if (fk_add_lock_request(thd, &mdl_list, t, MDL_EXCLUSIVE))
       return true;
-    }
-    MDL_REQUEST_INIT(req, MDL_key::TABLE, t.db.str, t.name.str, MDL_EXCLUSIVE,
-                     MDL_STATEMENT);
-    mdl_list.push_front(req);
   }
   return thd->mdl_context.acquire_locks(&mdl_list,
                                         thd->variables.lock_wait_timeout);
@@ -15379,6 +15424,7 @@ static
 bool fk_prepare_create_table(THD *thd, Alter_info *alter_info,
                              Alter_table_ctx *alter_ctx)
 {
+  /* The referenced tables are locked by the caller */
   List_iterator_fast<Create_field> create_list_it(alter_info->create_list);
   FK_list &foreign_keys= alter_ctx->foreign_keys;
   Share_map ref_shares;
@@ -15386,7 +15432,7 @@ bool fk_prepare_create_table(THD *thd, Alter_info *alter_info,
 
   /** Preacquire shares */
   for (const FK_info &fk: foreign_keys)
-    if (fk.get_referenced_share(thd, &ref_shares, MYF(0)))
+    if (fk.get_referenced_share(thd, &ref_shares))
       return true;
 
   for (FK_info &fk: foreign_keys)
@@ -16027,8 +16073,28 @@ bool fk_handle_drop(THD *thd, TABLE_LIST *table, TABLE_SHARE *share,
                                              table->table_name.str,
                                              MDL_INTENTION_EXCLUSIVE));
   DBUG_ASSERT(!table->view);
-  if (thd->variables.check_foreign())
+  /*
+    DROP DATABASE fails only for a table outside of the dropped database.
+    When all the hints name tables inside of it, the hint tables are not
+    needed: one of them with an unreadable frm must not fail the drop.
+  */
+  bool skip_check= false;
+  if (drop_db && share->fk_is_unresolved())
   {
+    skip_check= true;
+    for (const FK_hint &hint: share->fk_hints)
+    {
+      if (0 != cmp_table(hint.db, table->db))
+      {
+        skip_check= false;
+        break;
+      }
+    }
+  }
+  if (thd->variables.check_foreign() && !skip_check)
+  {
+    if (share->fk_resolve_hints(thd))
+      return true;
     for (const FK_info &rk: share->referenced_keys)
     {
       // fail DROP TABLE if other tables reference it
@@ -16533,14 +16599,14 @@ FK_rename_backup::save(THD *thd)
   }
   for (const FK_info &rk: sa.share->referenced_keys)
   {
-    Table_name *dst= (Table_name *) thd->alloc(sizeof(Table_name));
-    if (!dst)
-      goto mem_error;
-    new (dst) Table_name();
-    if (dst->db.strdup(thd->mem_root, rk.foreign_db) ||
-        dst->name.strdup(thd->mem_root, rk.foreign_table) ||
+    FK_info *dst= new (thd->mem_root) FK_info;
+    if (!dst ||
+        dst->foreign_db.strdup(thd->mem_root, rk.foreign_db) ||
+        dst->foreign_table.strdup(thd->mem_root, rk.foreign_table) ||
         saved_referenced_keys.push_back(dst, thd->mem_root))
       goto mem_error;
+    dst->update_method= rk.update_method;
+    dst->delete_method= rk.delete_method;
   }
   return false;
 
@@ -16552,9 +16618,10 @@ mem_error:
 
 /*
   Put what save() remembered into the share that was acquired again from
-  the frm. The referenced keys get only the names of the foreign tables:
-  the frm of a foreign table that this statement renamed still has the old
-  names, so the keys cannot be found there.
+  the frm. The referenced keys get only the names of the foreign tables
+  and the referential actions: the frm of a foreign table that this
+  statement renamed still has the old names, so the keys cannot be found
+  there.
 */
 bool
 FK_rename_backup::restore(THD *thd, TABLE_SHARE *share)
@@ -16573,16 +16640,18 @@ FK_rename_backup::restore(THD *thd, TABLE_SHARE *share)
   }
   share->referenced_keys.empty();
   share->fk_missing_hints.empty();
-  for (const Table_name &foreign_table: saved_referenced_keys)
+  for (const FK_info &saved: saved_referenced_keys)
   {
     FK_info *rk= new (&share->mem_root) FK_info;
     if (!rk ||
-        rk->foreign_db.strdup(&share->mem_root, foreign_table.db) ||
-        rk->foreign_table.strdup(&share->mem_root, foreign_table.name) ||
+        rk->foreign_db.strdup(&share->mem_root, saved.foreign_db) ||
+        rk->foreign_table.strdup(&share->mem_root, saved.foreign_table) ||
         share->referenced_keys.push_back(rk, &share->mem_root))
       goto mem_error;
     rk->referenced_db= share->db;
     rk->referenced_table= share->table_name;
+    rk->update_method= saved.update_method;
+    rk->delete_method= saved.delete_method;
   }
   return false;
 

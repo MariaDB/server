@@ -679,6 +679,41 @@ public:
   }
 };
 
+/*
+  A reference hint: the name of a table that references the table whose frm
+  has the hint. The flags tell whether a referential action of its foreign
+  keys changes its rows. Prelocking needs that to choose the lock of the
+  table before its foreign keys are known.
+*/
+enum
+{
+  /*
+    The foreign table named by the hint has a foreign key to the referenced
+    table (the one whose frm has the hint) with an ON DELETE action that
+    changes rows of the foreign table (CASCADE, SET NULL, SET DEFAULT).
+    DELETE from the referenced table then locks the foreign table for write.
+  */
+  FK_HINT_DELETE_MODIFIES= 1,
+  /*
+    The same for ON UPDATE: UPDATE of the referenced table then locks the
+    foreign table for write
+  */
+  FK_HINT_UPDATE_MODIFIES= 2,
+  /*
+    Nothing is known about the foreign keys of the foreign table (it is
+    missing, or the frm of the referenced table was written before the flags
+    existed): both actions are assumed to change rows of the foreign table
+  */
+  FK_HINT_ALL= FK_HINT_DELETE_MODIFIES | FK_HINT_UPDATE_MODIFIES
+};
+
+struct FK_hint: public Table_name
+{
+  uint8 flags;
+  FK_hint(const Table_name &table, uint8 _flags) :
+    Table_name(table), flags(_flags) {}
+};
+
 /* Comparator for the maps keyed by Table_name */
 struct Table_name_lt
 {
@@ -7051,7 +7086,6 @@ public:
   bool need_report_unit_results();
   bool report_collected_unit_results();
   bool init_collecting_unit_results();
-  List<TABLE_SHARE> fk_circular_check;
   void push_final_warnings();
 };
 

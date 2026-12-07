@@ -16,6 +16,7 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
+#include "my_atomic_wrapper.h"
 #include "sql_plist.h"
 #include "sql_list.h"                           /* Sql_alloc */
 #include "mdl.h"
@@ -71,6 +72,7 @@ class Field;
 class Copy_field;
 class FK_create_vector;
 class Table_name;
+struct FK_hint;
 class Table_statistics;
 class With_element;
 struct TDC_element;
@@ -875,17 +877,53 @@ struct TABLE_SHARE
     fk_install_shadow_frm() removes a table that has a referenced key again.
   */
   List<Table_name> fk_missing_hints;
+  /*
+    The reference hints of the frm: the tables that reference this one.
+    Loading the share does not touch those tables, so referenced_keys is
+    empty while fk_unresolved is set. fk_resolve_hints() fills it from the
+    foreign keys of the hint tables, under their metadata locks. The hints
+    are not maintained after that.
+  */
+  List<FK_hint> fk_hints;
+  /* The number of referenced keys the frm had when it was written */
+  uint fk_hint_rk_count;
+  /*
+    Set when the share is loaded, cleared once under LOCK_share after
+    referenced_keys is filled. Read it with fk_is_unresolved(): a connection
+    that sees it cleared reads referenced_keys without the mutex, so the
+    load must not be reordered with the reads after it.
+  */
+  Atomic_relaxed<bool> fk_unresolved;
+  bool fk_is_unresolved() const
+  {
+    return fk_unresolved.load(std::memory_order_acquire);
+  }
+  bool fk_resolve_hints(THD *thd, bool if_locked= false);
+  bool fk_resolve_hints_locked(THD *thd);
   Field *find_field_by_name(const Lex_ident_column n) const;
   bool fk_handle_create(THD *thd, FK_create_vector &shares);
   bool fk_check_consistency(THD *thd);
+  /*
+    While the hints are not resolved, a hint to a table that does not exist
+    also counts.
+  */
   bool referenced_by_foreign_key() const
   {
-    return !referenced_keys.is_empty();
+    return fk_is_unresolved() ? !fk_hints.is_empty() :
+                                !referenced_keys.is_empty();
   }
+  /*
+    A self-reference is kept only in foreign_keys, so
+    referenced_by_foreign_key() does not count it
+  */
+  bool fk_self_referenced() const;
   int fk_write_shadow_frm(THD *thd);
   bool fk_install_shadow_frm(THD *thd);
   void fk_drop_shadow_frm(THD *thd);
-  bool fk_resolve_referenced_keys(THD *thd, TABLE_SHARE *from);
+  bool fk_resolve_referenced_keys(THD *thd, TABLE_SHARE *from,
+                                  bool check_only= false);
+  bool fk_check_referenced_fields(THD *thd, TABLE_SHARE *from,
+                                  const FK_info &fk);
 
   Virtual_column_info **check_constraints;
   uint	*blob_field;			/* Index to blobs in Field arrray*/
@@ -2357,7 +2395,8 @@ public:
   Table_name ref_table(MEM_ROOT *mem_root) const;
   void print(String &out);
 
-  bool get_referenced_share(THD *thd, Share_map *ref_shares, myf MyFlags) const;
+  bool get_referenced_share(THD *thd, Share_map *ref_shares,
+                            bool resolve= true) const;
   KEY * find_referenced_idx(KEY *key_info, uint keys, myf MyFlags) const;
   KEY * find_referenced_idx(TABLE_SHARE *ref_share, myf MyFlags) const
   {

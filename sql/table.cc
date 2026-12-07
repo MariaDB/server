@@ -368,6 +368,7 @@ TABLE_SHARE *alloc_table_share(const char *db, const char *table_name,
     share->foreign_keys.empty();
     share->referenced_keys.empty();
     share->fk_missing_hints.empty();
+    share->fk_hints.empty();
     /* The following will be updated in open_table_from_share */
     share->can_do_row_logging= 1;
     if (share->table_category == TABLE_CATEGORY_LOG)
@@ -456,6 +457,7 @@ void init_tmp_table_share(THD *thd, TABLE_SHARE *share, const char *key,
   share->foreign_keys.empty();
   share->referenced_keys.empty();
   share->fk_missing_hints.empty();
+  share->fk_hints.empty();
 
   /*
     table_map_id is also used for MERGE tables to suppress repeated
@@ -11049,7 +11051,8 @@ void FK_info::print(String& out)
 */
 
 bool
-FK_info::get_referenced_share(THD *thd, Share_map *ref_shares, myf MyFlags) const
+FK_info::get_referenced_share(THD *thd, Share_map *ref_shares,
+                              bool resolve) const
 {
   if (self_ref())
     return false;
@@ -11064,11 +11067,17 @@ FK_info::get_referenced_share(THD *thd, Share_map *ref_shares, myf MyFlags) cons
   if (ref_shares->find(ref) != ref_shares->end())
     return false;
 
-  Share_acquire sa(thd, ref, 0, false);
+  /*
+    CREATE TABLE has locked the referenced tables (see
+    fk_lock_referenced_shared()); a share kept in ref_shares must not be
+    left without a lock while the caller waits for the next one
+  */
+  Share_acquire sa;
+  sa.acquire(thd, ref, 0, Share_acquire::INEXISTENT_IGNORE, resolve);
   if (sa.error)
   {
-    my_error(ER_WRONG_FK_DEF, MyFlags, ref.name.str, "referenced table failed");
-    return MyFlags & (ME_WARNING | ME_NOTE) ? false : true;
+    my_error(ER_WRONG_FK_DEF, MYF(0), ref.name.str, "referenced table failed");
+    return true;
   }
   if (!sa.share)
   {
@@ -11357,6 +11366,17 @@ KEY * FK_info::find_idx(KEY *key_info, uint keys, bool foreign_idx)
 }
 
 
+bool TABLE_SHARE::fk_self_referenced() const
+{
+  for (const FK_info &fk: foreign_keys)
+  {
+    if (fk.self_ref())
+      return true;
+  }
+  return false;
+}
+
+
 bool TABLE_SHARE::fk_check_consistency(THD *thd)
 {
   mbd::set<Table_name> warned;
@@ -11364,6 +11384,8 @@ bool TABLE_SHARE::fk_check_consistency(THD *thd)
   bool error= false;
   uint rk_self_refs= 0;
   uint fk_self_refs= 0;
+  if (fk_resolve_hints(thd))
+    return true;
   for (FK_info &rk: referenced_keys)
   {
     if (rk.self_ref())
@@ -11374,7 +11396,9 @@ bool TABLE_SHARE::fk_check_consistency(THD *thd)
 
     TABLE_LIST tl;
     tl.init_one_table(&rk.foreign_db, &rk.foreign_table, NULL, TL_IGNORE);
-    Share_acquire sa(thd, tl);
+    /* Only the foreign keys of the foreign table are read */
+    Share_acquire sa;
+    sa.acquire(thd, tl, 0, Share_acquire::INEXISTENT_RESPECT, false, false);
     if (!sa.share)
     {
       if (!ha_table_exists(thd, &rk.foreign_db, &rk.foreign_table,
@@ -11451,13 +11475,20 @@ bool TABLE_SHARE::fk_check_consistency(THD *thd)
       fk_self_refs++;
       continue;
     }
+    /* The name as the other lookups of a referenced table make it */
+    Table_name ref(fk.ref_db(), fk.referenced_table);
+    if (lower_case_table_names && ref.lowercase(thd->mem_root))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      return true;
+    }
     TABLE_LIST tl;
-    tl.init_one_table(fk.ref_db_ptr(), &fk.referenced_table, NULL, TL_IGNORE);
-    Share_acquire sa(thd, tl);
+    tl.init_one_table(&ref.db, &ref.name, NULL, TL_IGNORE);
+    Share_acquire sa;
+    sa.acquire(thd, tl, 0, Share_acquire::INEXISTENT_RESPECT, true, false);
     if (!sa.share)
     {
-      if (!ha_table_exists(thd, fk.ref_db_ptr(), &fk.referenced_table,
-                           NULL, NULL, NULL, 0))
+      if (!ha_table_exists(thd, &ref.db, &ref.name, NULL, NULL, NULL, 0))
       {
         my_printf_error(ER_UNKNOWN_ERROR, "Referenced table %s.%s not exists",
                         MYF(0), fk.ref_db().str, fk.referenced_table.str);

@@ -1494,3 +1494,246 @@ set foreign_key_checks= 1;
 rename table c to d, t2 to t3;
 show create table d;
 drop table d, t3;
+
+--echo #
+--echo # Two connections that load tables of a foreign key cycle at the same
+--echo # time do not wait for each other
+--echo #
+# A ring of tables: t1 references t2, t2 references t3, ..., the last one
+# references t1. Loading a table read the tables that reference it, so two
+# connections that started at opposite sides of the ring met in the middle.
+let $n= 10;
+--disable_query_log
+let $i= 1;
+while ($i <= $n)
+{
+  eval create table t$i (id int primary key, r int) engine innodb;
+  inc $i;
+}
+let $i= 1;
+while ($i <= $n)
+{
+  let $next= `select $i % $n + 1`;
+  eval alter table t$i add foreign key (r) references t$next (id);
+  inc $i;
+}
+--enable_query_log
+let $half= `select $n div 2 + 1`;
+connect con1, localhost, root;
+connect con2, localhost, root;
+--disable_query_log
+--disable_result_log
+let $iter= 200;
+while ($iter)
+{
+  connection default;
+  flush tables;
+  connection con1;
+  send select * from t1;
+  connection con2;
+  send_eval select * from t$half;
+  connection con1;
+  reap;
+  connection con2;
+  reap;
+  dec $iter;
+}
+--enable_result_log
+--enable_query_log
+disconnect con1;
+disconnect con2;
+connection default;
+check table t1;
+--disable_query_log
+set foreign_key_checks= 0;
+let $i= 1;
+while ($i <= $n)
+{
+  eval drop table t$i;
+  inc $i;
+}
+set foreign_key_checks= 1;
+--enable_query_log
+
+--echo #
+--echo # Loading the last table of a long chain of foreign keys does not
+--echo # overrun the stack
+--echo #
+# t1 references t2, t2 references t3, and so on. Loading a table loaded the
+# table that references it from inside its own load, one level per table.
+let $n= 120;
+--disable_query_log
+eval create table t$n (id int primary key, r int) engine innodb;
+let $i= $n;
+dec $i;
+while ($i)
+{
+  let $next= `select $i + 1`;
+  eval create table t$i (id int primary key, r int,
+                         foreign key (r) references t$next (id)) engine innodb;
+  dec $i;
+}
+--enable_query_log
+flush tables;
+eval select * from t$n;
+eval delete from t$n;
+--disable_query_log
+set foreign_key_checks= 0;
+let $i= 1;
+while ($i <= $n)
+{
+  eval drop table t$i;
+  inc $i;
+}
+set foreign_key_checks= 1;
+--enable_query_log
+
+--echo #
+--echo # REPLACE of a row of a self-referencing table deletes it, so that
+--echo # ON DELETE CASCADE deletes the rows referencing it
+--echo #
+create table t (id int primary key, pid int, v int,
+                foreign key (pid) references t (id) on delete cascade)
+  engine innodb;
+insert into t values (1, null, 0), (2, 1, 0);
+replace into t values (1, null, 5);
+select * from t order by id;
+drop table t;
+
+--echo #
+--echo # A prepared statement keeps its prelocking list from one execution to
+--echo # the next: the names of the foreign tables in it outlive the share
+--echo # of the referenced table that FLUSH TABLES frees
+--echo #
+create table p (id int primary key) engine innodb;
+create table c (id int primary key, pid int,
+                foreign key (pid) references p (id) on delete cascade)
+  engine innodb;
+insert into p values (1), (2), (3);
+insert into c values (1, 1), (2, 2), (3, 3);
+flush tables;
+prepare s from 'delete from p where id = ?';
+execute s using 1;
+flush tables;
+execute s using 2;
+flush tables;
+select * from c;
+deallocate prepare s;
+drop table c, p;
+
+--echo #
+--echo # A referenced column is matched by its name in any letter case, also
+--echo # in a multibyte character
+--echo #
+set names utf8mb4;
+create table p (`Ä` int primary key) engine innodb;
+create table c (id int primary key, pid int,
+                foreign key (pid) references p (`ä`) on delete cascade)
+  engine innodb;
+insert into p values (1);
+insert into c values (1, 1);
+alter table p change `Ä` `ä` int;
+flush tables;
+delete from p;
+select * from c;
+check table p, c;
+drop table c, p;
+set names default;
+
+--echo #
+--echo # A name in the foreign key section of the frm that is not well formed
+--echo # utf8mb3 fails the open
+--echo #
+create table zqzqzq (id int primary key) engine innodb;
+create table c (id int primary key, pid int,
+                foreign key (pid) references zqzqzq (id)) engine innodb;
+flush tables;
+perl;
+my $f= "$ENV{MARIADB_DATADIR}/test/c.frm";
+open(my $fh, '+<:raw', $f) or die "open $f: $!";
+sysread($fh, my $img, -s $f) == -s $f or die "read $f: $!";
+my $pos= index($img, "zqzqzq");
+die "no referenced table name in $f" if $pos < 0;
+sysseek($fh, $pos, 0) or die "seek $f: $!";
+syswrite($fh, "\xff") == 1 or die "write $f: $!";
+close($fh);
+EOF
+--replace_result $MARIADB_DATADIR .
+--error ER_NOT_FORM_FILE
+select * from c;
+--echo # ... and the table can be dropped
+drop table c;
+drop table zqzqzq;
+
+--echo #
+--echo # A constraint name or a referenced column name longer than a name can be,
+--echo # or an empty column name, is refused: the frm would not open
+--echo #
+create table p (id int primary key) engine innodb;
+set names utf8mb4;
+let $n= `select repeat('ㅎ', 70)`;
+--replace_result $n LONG
+--error ER_TOO_LONG_IDENT
+eval create table c (a int, constraint $n foreign key k (a) references p (id))
+  engine innodb;
+--replace_result $n LONG
+--error ER_TOO_LONG_IDENT
+eval create table c (a int, constraint $n foreign key (a) references p (id))
+  engine innodb;
+--replace_result $n LONG
+--error ER_TOO_LONG_IDENT
+eval create table c (a int, constraint c foreign key $n (a) references p (id))
+  engine innodb;
+--replace_result $n LONG
+--error ER_WRONG_COLUMN_NAME
+eval create table c (a int, foreign key (a) references p ($n)) engine innodb;
+set foreign_key_checks= 0;
+--replace_result $n LONG
+--error ER_WRONG_COLUMN_NAME
+eval create table c (a int, foreign key (a) references nx ($n)) engine innodb;
+--error ER_WRONG_COLUMN_NAME
+create table c (a int, foreign key (a) references nx (``)) engine innodb;
+set foreign_key_checks= 1;
+set names default;
+--echo # ... while an empty constraint name is no name
+create table c (a int, constraint `` foreign key k (a) references p (id))
+  engine innodb;
+show create table c;
+create table c2 (a int, constraint `` foreign key (a) references p (id))
+  engine innodb;
+show create table c2;
+create table c3 (a int constraint `` references p (id)) engine innodb;
+show create table c3;
+--echo # ... it matches an existing foreign key by its definition
+alter table c2 add constraint `` foreign key if not exists (a)
+  references p (id);
+show create table c2;
+flush tables;
+select * from c;
+select * from c2;
+select * from c3;
+--echo # ... while an empty key name is an error, as for other keys
+--error ER_WRONG_NAME_FOR_INDEX
+create table c4 (a int, foreign key `` (a) references p (id)) engine innodb;
+--error ER_WRONG_NAME_FOR_INDEX
+create table c4 (a int, key `` (a)) engine innodb;
+--echo # ... also when another index covers the foreign key
+--error ER_WRONG_NAME_FOR_INDEX
+create table c4 (a int, key (a), foreign key `` (a) references p (id))
+  engine innodb;
+--error ER_WRONG_NAME_FOR_INDEX
+create table c4 (a int primary key, foreign key `` (a) references p (id))
+  engine innodb;
+--error ER_WRONG_NAME_FOR_INDEX
+alter table c add foreign key `` (a) references p (id);
+--error ER_WRONG_NAME_FOR_INDEX
+create table c4 (a int, key (a), foreign key `k ` (a) references p (id))
+  engine innodb;
+--echo # ... and the constraint name, which ALTER TABLE makes the key name
+--error ER_WRONG_NAME_FOR_INDEX
+create table c4 (a int, constraint `c ` foreign key k (a) references p (id))
+  engine innodb;
+--error ER_WRONG_NAME_FOR_INDEX
+alter table c add constraint `c ` foreign key k2 (a) references p (id);
+alter table c add b int;
+drop table c, c2, c3, p;

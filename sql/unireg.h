@@ -172,7 +172,11 @@ class Foreign_key_io: public BinaryStringBuffer<512>
   KEY *key_info;
 
 public:
-  static const ulonglong fk_io_version= 0;
+  /*
+    Version 1 added a byte of flags after each reference hint
+    (see FK_hint).
+  */
+  static const ulonglong fk_io_version= 1;
 
   struct Pos
   {

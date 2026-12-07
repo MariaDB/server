@@ -67,11 +67,12 @@ public:
     The table was renamed by this statement and its share is released.
     Its frm does not have the changes of the statement yet, so they are kept
     here for a later pair of the statement that needs the table again: the
-    tables its foreign keys refer to and the foreign table of each of its
-    referenced keys.
+    tables its foreign keys refer to and, for each of its referenced keys,
+    the foreign table and the referential actions (the hints written to the
+    frm need them).
   */
   FK_list saved_foreign_keys;
-  List<Table_name> saved_referenced_keys;
+  FK_list saved_referenced_keys;
   /*
     The record has nothing to install and nothing to roll back: a later pair
     acquired the table again and the new record has the shadow frm, or the

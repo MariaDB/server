@@ -1965,12 +1965,27 @@ bool wsrep_append_fk_parent_table(THD *thd, TABLE_LIST *tables,
 
       /* find FK children */
       {
-        for (FOREIGN_KEY_INFO &f_key_info: table->table->s->referenced_keys)
+        TABLE_SHARE *share= table->table->s;
+        if (share->fk_is_unresolved())
         {
-          WSREP_DEBUG("appended child FK key %s", f_key_info.foreign_table.str);
-          keys->push_back(wsrep_prepare_key_for_toi(
-            f_key_info.foreign_db.str, f_key_info.foreign_table.str,
-            wsrep::key::shared));
+          /* The names of the tables are enough, and the hints have them */
+          for (const FK_hint &hint: share->fk_hints)
+          {
+            WSREP_DEBUG("appended child FK key %s", hint.name.str);
+            keys->push_back(wsrep_prepare_key_for_toi(
+              hint.db.str, hint.name.str, wsrep::key::shared));
+          }
+        }
+        else
+        {
+          for (FOREIGN_KEY_INFO &f_key_info: share->referenced_keys)
+          {
+            WSREP_DEBUG("appended child FK key %s",
+                        f_key_info.foreign_table.str);
+            keys->push_back(wsrep_prepare_key_for_toi(
+              f_key_info.foreign_db.str, f_key_info.foreign_table.str,
+              wsrep::key::shared));
+          }
         }
       }
     }

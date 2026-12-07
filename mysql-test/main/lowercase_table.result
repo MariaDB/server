@@ -235,3 +235,77 @@ DROP TABLE t1;
 #
 # End of 11.7 tests
 #
+#
+# MDEV-20865 CHECK TABLE finds a referenced table named in another
+#            letter case
+#
+create table p (id int primary key) engine innodb;
+create table c (a int, foreign key (a) references P (id)) engine innodb;
+check table c, p;
+Table	Op	Msg_type	Msg_text
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+# ... and does not call it missing when it cannot be read
+create table g (a int, foreign key (a) references p (id)) engine innodb;
+flush tables;
+check table c;
+Table	Op	Msg_type	Msg_text
+test.c	check	Error	Incorrect information in file: './test/g.frm'
+test.c	check	status	Operation failed
+flush tables;
+drop table g, c, p;
+# ... also in a multibyte character
+set names utf8mb4;
+create table `Ö` (id int primary key) engine innodb;
+create table c (id int primary key, pid int,
+foreign key (pid) references `ö` (id)) engine innodb;
+create table `Ä` (id int primary key, pid int,
+foreign key (pid) references `ä` (id)) engine innodb;
+flush tables;
+check table c, `Ö`, `Ä`;
+Table	Op	Msg_type	Msg_text
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+test.ö	check	Note	Found 1 referenced keys
+test.ö	check	status	OK
+test.ä	check	Note	Found 1 self-references
+test.ä	check	status	OK
+drop table `ö`;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+drop table `ä`, c, `Ö`;
+# ... while names that differ in lowercase are different tables, even
+# when the collation compares them equal
+create table s (id int primary key) engine innodb;
+create table `ſ` (id int primary key, pid int,
+foreign key (pid) references s (id)) engine innodb;
+check table `ſ`;
+Table	Op	Msg_type	Msg_text
+test.ſ	check	Note	Found 1 foreign keys
+test.ſ	check	status	OK
+check table s;
+Table	Op	Msg_type	Msg_text
+test.s	check	Note	Found 1 referenced keys
+test.s	check	status	OK
+drop table s;
+ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fails (1)
+truncate table s;
+ERROR 42000: Cannot TRUNCATE a table referenced in a foreign key constraint ("test"."ſ", CONSTRAINT "1" FOREIGN KEY ("pid") REFERENCES "test"."s" ("id"))
+# ... and ALTER TABLE s DROP FOREIGN KEY of its own key keeps the key
+# of `ſ` with the same name: the referenced column cannot change
+alter table s add sid int, add foreign key (sid) references s (id);
+alter table s drop foreign key `1`, modify id bigint, algorithm=copy;
+ERROR HY000: Cannot change column 'id': used in a foreign key constraint '1' of table 'test.ſ'
+alter table s drop foreign key `1`, algorithm=copy;
+check table s;
+Table	Op	Msg_type	Msg_text
+test.s	check	Note	Found 1 referenced keys
+test.s	check	status	OK
+check table `ſ`;
+Table	Op	Msg_type	Msg_text
+test.ſ	check	Note	Found 1 foreign keys
+test.ſ	check	status	OK
+drop table `ſ`;
+drop table s;
+set names default;

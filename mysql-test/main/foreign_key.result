@@ -2082,14 +2082,10 @@ flush tables;
 set foreign_key_checks= 0;
 select * from p;
 id
-Warnings:
-Warning	1215	Reference hint to non-existent table `test.c2` skipped
 set foreign_key_checks= 1;
 flush tables;
 select * from p;
 id
-Warnings:
-Warning	1215	Reference hint to non-existent table `test.c2` skipped
 flush tables;
 # ... also after the error of another table
 drop table t1, c1;
@@ -2115,8 +2111,6 @@ Warning	1215	Reference hint to non-existent table `test.c2` skipped
 flush tables;
 select * from p;
 id	x	y
-Warnings:
-Warning	1215	Reference hint to non-existent table `test.c2` skipped
 # The table is back
 flush tables;
 check table p, c2;
@@ -2131,8 +2125,6 @@ ERROR 23000: Cannot delete or update a parent row: a foreign key constraint fail
 flush tables;
 select * from p;
 id	x	y
-Warnings:
-Warning	1215	Reference hint to non-existent table `test.c2` skipped
 create table c2 (id int, foreign key (id) references p (id)) engine innodb;
 ERROR 42S01: Table '`test`.`c2`' already exists
 create table c3 (id int, foreign key (id) references p (id)) engine innodb;
@@ -2140,8 +2132,6 @@ drop table c3;
 flush tables;
 select * from p;
 id	x	y
-Warnings:
-Warning	1215	Reference hint to non-existent table `test.c2` skipped
 # The hint of a table that was missing is removed with the table
 set foreign_key_checks= 0;
 drop table c2;
@@ -2164,8 +2154,6 @@ create table c3 (id int, foreign key (id) references p (id)) engine innodb;
 flush tables;
 select * from p;
 id	x	y
-Warnings:
-Warning	1215	Reference hint to non-existent table `test.c2` skipped
 set foreign_key_checks= 0;
 drop table c2;
 set foreign_key_checks= 1;
@@ -2187,8 +2175,6 @@ create table c3 (id int, foreign key (id) references p (id)) engine innodb;
 flush tables;
 select * from p;
 id	x	y
-Warnings:
-Warning	1215	Reference hint to non-existent table `test.c2` skipped
 set foreign_key_checks= 0;
 drop table c2;
 set foreign_key_checks= 1;
@@ -2211,9 +2197,6 @@ create table c4 (id int, foreign key (id) references p (id)) engine innodb;
 flush tables;
 select * from p;
 id	x	y
-Warnings:
-Warning	1215	Reference hint to non-existent table `test.c2` skipped
-Warning	1215	Reference hint to non-existent table `test.c4` skipped
 set foreign_key_checks= 0;
 drop table c2, c4;
 set foreign_key_checks= 1;
@@ -2226,13 +2209,13 @@ create table c4 (id int, foreign key (id) references c2 (id)) engine innodb;
 flush tables;
 select * from c2;
 id	x	y
-Warnings:
-Warning	1215	Reference hint to non-existent table `test.c3` skipped
-Warning	1215	Reference hint to non-existent table `test.c4` skipped
 set foreign_key_checks= 0;
 drop table c3, c4;
 set foreign_key_checks= 1;
 alter table c2 rename to c3, algorithm=copy;
+Warnings:
+Warning	1215	Reference hint to non-existent table `test.c3` skipped
+Warning	1215	Reference hint to non-existent table `test.c4` skipped
 flush tables;
 select * from c3;
 id	x	y
@@ -2335,3 +2318,194 @@ d	CREATE TABLE `d` (
   CONSTRAINT `1` FOREIGN KEY (`id`) REFERENCES `p` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 drop table d, t3;
+#
+# Two connections that load tables of a foreign key cycle at the same
+# time do not wait for each other
+#
+connect con1, localhost, root;
+connect con2, localhost, root;
+disconnect con1;
+disconnect con2;
+connection default;
+check table t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	Note	Found 1 referenced keys
+test.t1	check	Note	Found 1 foreign keys
+test.t1	check	status	OK
+#
+# Loading the last table of a long chain of foreign keys does not
+# overrun the stack
+#
+flush tables;
+select * from t120;
+id	r
+delete from t120;
+#
+# REPLACE of a row of a self-referencing table deletes it, so that
+# ON DELETE CASCADE deletes the rows referencing it
+#
+create table t (id int primary key, pid int, v int,
+foreign key (pid) references t (id) on delete cascade)
+engine innodb;
+insert into t values (1, null, 0), (2, 1, 0);
+replace into t values (1, null, 5);
+select * from t order by id;
+id	pid	v
+1	NULL	5
+drop table t;
+#
+# A prepared statement keeps its prelocking list from one execution to
+# the next: the names of the foreign tables in it outlive the share
+# of the referenced table that FLUSH TABLES frees
+#
+create table p (id int primary key) engine innodb;
+create table c (id int primary key, pid int,
+foreign key (pid) references p (id) on delete cascade)
+engine innodb;
+insert into p values (1), (2), (3);
+insert into c values (1, 1), (2, 2), (3, 3);
+flush tables;
+prepare s from 'delete from p where id = ?';
+execute s using 1;
+flush tables;
+execute s using 2;
+flush tables;
+select * from c;
+id	pid
+3	3
+deallocate prepare s;
+drop table c, p;
+#
+# A referenced column is matched by its name in any letter case, also
+# in a multibyte character
+#
+set names utf8mb4;
+create table p (`Ä` int primary key) engine innodb;
+create table c (id int primary key, pid int,
+foreign key (pid) references p (`ä`) on delete cascade)
+engine innodb;
+insert into p values (1);
+insert into c values (1, 1);
+alter table p change `Ä` `ä` int;
+flush tables;
+delete from p;
+select * from c;
+id	pid
+check table p, c;
+Table	Op	Msg_type	Msg_text
+test.p	check	Note	Found 1 referenced keys
+test.p	check	status	OK
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+drop table c, p;
+set names default;
+#
+# A name in the foreign key section of the frm that is not well formed
+# utf8mb3 fails the open
+#
+create table zqzqzq (id int primary key) engine innodb;
+create table c (id int primary key, pid int,
+foreign key (pid) references zqzqzq (id)) engine innodb;
+flush tables;
+select * from c;
+ERROR HY000: Incorrect information in file: './test/c.frm'
+# ... and the table can be dropped
+drop table c;
+drop table zqzqzq;
+Warnings:
+Warning	1215	Reference hint to non-existent table `test.c` skipped
+#
+# A constraint name or a referenced column name longer than a name can be,
+# or an empty column name, is refused: the frm would not open
+#
+create table p (id int primary key) engine innodb;
+set names utf8mb4;
+create table c (a int, constraint LONG foreign key k (a) references p (id))
+engine innodb;
+ERROR 42000: Identifier name 'ㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎ...' is too long
+create table c (a int, constraint LONG foreign key (a) references p (id))
+engine innodb;
+ERROR 42000: Identifier name 'ㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎ...' is too long
+create table c (a int, constraint c foreign key LONG (a) references p (id))
+engine innodb;
+ERROR 42000: Identifier name 'ㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎ...' is too long
+create table c (a int, foreign key (a) references p (LONG)) engine innodb;
+ERROR 42000: Incorrect column name 'ㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎ'
+set foreign_key_checks= 0;
+create table c (a int, foreign key (a) references nx (LONG)) engine innodb;
+ERROR 42000: Incorrect column name 'ㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎㅎ'
+create table c (a int, foreign key (a) references nx (``)) engine innodb;
+ERROR 42000: Incorrect column name ''
+set foreign_key_checks= 1;
+set names default;
+# ... while an empty constraint name is no name
+create table c (a int, constraint `` foreign key k (a) references p (id))
+engine innodb;
+show create table c;
+Table	Create Table
+c	CREATE TABLE `c` (
+  `a` int(11) DEFAULT NULL,
+  KEY `k` (`a`),
+  CONSTRAINT `k` FOREIGN KEY (`a`) REFERENCES `p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+create table c2 (a int, constraint `` foreign key (a) references p (id))
+engine innodb;
+show create table c2;
+Table	Create Table
+c2	CREATE TABLE `c2` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`),
+  CONSTRAINT `1` FOREIGN KEY (`a`) REFERENCES `p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+create table c3 (a int constraint `` references p (id)) engine innodb;
+show create table c3;
+Table	Create Table
+c3	CREATE TABLE `c3` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`),
+  CONSTRAINT `1` FOREIGN KEY (`a`) REFERENCES `p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+# ... it matches an existing foreign key by its definition
+alter table c2 add constraint `` foreign key if not exists (a)
+references p (id);
+Warnings:
+Note	1061	Duplicate key name 'a'
+show create table c2;
+Table	Create Table
+c2	CREATE TABLE `c2` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`),
+  CONSTRAINT `1` FOREIGN KEY (`a`) REFERENCES `p` (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+flush tables;
+select * from c;
+a
+select * from c2;
+a
+select * from c3;
+a
+# ... while an empty key name is an error, as for other keys
+create table c4 (a int, foreign key `` (a) references p (id)) engine innodb;
+ERROR 42000: Incorrect index name ''
+create table c4 (a int, key `` (a)) engine innodb;
+ERROR 42000: Incorrect index name ''
+# ... also when another index covers the foreign key
+create table c4 (a int, key (a), foreign key `` (a) references p (id))
+engine innodb;
+ERROR 42000: Incorrect index name ''
+create table c4 (a int primary key, foreign key `` (a) references p (id))
+engine innodb;
+ERROR 42000: Incorrect index name ''
+alter table c add foreign key `` (a) references p (id);
+ERROR 42000: Incorrect index name ''
+create table c4 (a int, key (a), foreign key `k ` (a) references p (id))
+engine innodb;
+ERROR 42000: Incorrect index name 'k '
+# ... and the constraint name, which ALTER TABLE makes the key name
+create table c4 (a int, constraint `c ` foreign key k (a) references p (id))
+engine innodb;
+ERROR 42000: Incorrect index name 'c '
+alter table c add constraint `c ` foreign key k2 (a) references p (id);
+ERROR 42000: Incorrect index name 'c '
+alter table c add b int;
+drop table c, c2, c3, p;
