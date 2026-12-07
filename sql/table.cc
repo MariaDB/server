@@ -9866,6 +9866,14 @@ int TABLE::period_make_insert(Item *src, Field *dst)
     return false;
   }
 
+  /*
+    Re-calculate virtual fields to cater for cases when base columns are
+    updated by the trigger, like fill_record_n_invoke_before_triggers()
+    does for a plain INSERT.
+  */
+  if (likely(!res) && triggers && vfield)
+    res= update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
+
   if (likely(!res))
     res = file->ha_write_row(record[0]);
 

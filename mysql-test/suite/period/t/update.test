@@ -252,6 +252,35 @@ select * from log;
 select x, a, s, e, sv from t1 order by s;
 drop table t1, log;
 
+--echo #
+--echo # MDEV-42920 Stale STORED generated column in rows inserted by
+--echo #            UPDATE/DELETE ... FOR PORTION OF when a BEFORE INSERT
+--echo #            trigger changes the base column
+--echo #
+create table t1 (id int, b blob, gs blob as (concat('S', b)) stored,
+  s date, e date, period for p (s, e));
+insert into t1 (id, b, s, e) values (1, 'nn', '2020-01-01', '2020-12-31');
+create trigger tr1 before insert on t1 for each row set new.b= 'xx';
+update t1 for portion of p from '2020-03-01' to '2020-06-01' set b= 'mm';
+select id, b, gs, s, e from t1 order by s;
+drop table t1;
+
+--echo #
+--echo # MDEV-42114 UPDATE FOR PORTION OF leaves stale stored generated values
+--echo #            after BEFORE INSERT trigger changes
+--echo #
+CREATE TABLE t1 (id INT, a VARCHAR(20), s DATE, e DATE,
+PERIOD FOR app_time(s,e),
+g TEXT AS (CONCAT('g-',a)) STORED);
+INSERT INTO t1 (id,a,s,e) VALUES (1,'old','2000-01-01','2020-01-01');
+CREATE TRIGGER bi BEFORE INSERT ON t1 FOR EACH ROW SET NEW.a='trigger';
+INSERT INTO t1 (id,a,s,e) VALUES (2,'control','2000-01-01','2020-01-01');
+SELECT 'control',a,g,g=CONCAT('g-',a) AS ok FROM t1 WHERE id=2;
+UPDATE t1 FOR PORTION OF app_time FROM '2005-01-01' TO '2010-01-01' SET a='new' WHERE id=1;
+SELECT id,a,s,e,g,g=CONCAT('g-',a) AS ok FROM t1 ORDER BY id,s;
+SELECT 'oracle',COUNT(*) AS rows_seen,SUM(NOT(g <=> CONCAT('g-',a))) AS mismatches FROM t1;
+DROP TABLE t1;
+
 --echo # End of 10.11 tests
 
 --echo #
