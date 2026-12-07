@@ -181,6 +181,14 @@ SHOW STATUS LIKE 'Partial_result_cache_bypass';
 SET rds_partial_result_cache_min_hit_ratio=default;
 SET rds_partial_result_cache_hit_ratio_frequency=default;
 
+--echo # PTRC should not cache ref rows filtered by a pushed index condition
+--echo # that reads columns of an earlier table.
+CREATE TABLE t3 (k INT, c INT, d INT, KEY (k, c));
+INSERT INTO t3 VALUES (1,1,0), (1,2,0);
+EXPLAIN SELECT * FROM t3 a, t3 b WHERE b.k = a.k AND b.c > a.c;
+SELECT * FROM t3 a, t3 b WHERE b.k = a.k AND b.c > a.c;
+DROP TABLE t3;
+
 SET optimizer_switch=default;
 SET rds_partial_result_cache_cost_threshold=default;
 DROP TABLE t_low_inner,t_low_outer,t_neg_inner,t_neg_outer,t_blob,t1,t2;

@@ -310,6 +310,18 @@ Variable_name	Value
 Partial_result_cache_bypass	2
 SET rds_partial_result_cache_min_hit_ratio=default;
 SET rds_partial_result_cache_hit_ratio_frequency=default;
+# PTRC should not cache ref rows filtered by a pushed index condition
+# that reads columns of an earlier table.
+CREATE TABLE t3 (k INT, c INT, d INT, KEY (k, c));
+INSERT INTO t3 VALUES (1,1,0), (1,2,0);
+EXPLAIN SELECT * FROM t3 a, t3 b WHERE b.k = a.k AND b.c > a.c;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	a	ALL	k	NULL	NULL	NULL	2	Using where
+1	SIMPLE	b	ref	k	k	5	test.a.k	1	Using index condition
+SELECT * FROM t3 a, t3 b WHERE b.k = a.k AND b.c > a.c;
+k	c	d	k	c	d
+1	1	0	1	2	0
+DROP TABLE t3;
 SET optimizer_switch=default;
 SET rds_partial_result_cache_cost_threshold=default;
 DROP TABLE t_low_inner,t_low_outer,t_neg_inner,t_neg_outer,t_blob,t1,t2;

@@ -16692,8 +16692,6 @@ make_join_readinfo(JOIN *join, ulonglong options, uint no_jbuf_after)
     }
     table->status=STATUS_NO_RECORD;
     pick_table_access_method (tab);
-    if (setup_partial_result_cache(tab, first_tab, jcl))
-      return TRUE;
 
     if (jcl)
        tab[-1].next_select=sub_select_cache;
@@ -16851,6 +16849,15 @@ make_join_readinfo(JOIN *join, ulonglong options, uint no_jbuf_after)
       abort();
       /* purecov: end */
     }
+
+    /*
+      Decide on the partial result cache after index condition pushdown.
+      A pushed condition can reference columns of earlier tables, and rows
+      cached under one ref key for one row of those tables need not satisfy
+      it for another row with the same key.
+    */
+    if (setup_partial_result_cache(tab, first_tab, jcl))
+      return TRUE;
     tab->cached_pfs_batch_update= tab->pfs_batch_update();
 
     DBUG_EXECUTE("where",
