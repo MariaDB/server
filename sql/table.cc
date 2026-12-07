@@ -9628,8 +9628,20 @@ int TABLE::period_make_insert(Item *src, Field *dst)
   }
 
   if (likely(!res) && triggers)
+  {
     res= triggers->process_triggers(thd, TRG_EVENT_INSERT,
                                     TRG_ACTION_BEFORE, true);
+    /*
+      Re-calculate virtual fields to cater for cases when base columns are
+      updated by the trigger, like fill_record_n_invoke_before_triggers()
+      does for a plain INSERT.
+
+      Merge note: in newer versions, do this after the trg_skip_row
+      early return.
+    */
+    if (likely(!res) && vfield)
+      res= update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
+  }
 
   if (likely(!res))
     res = file->ha_write_row(record[0]);
