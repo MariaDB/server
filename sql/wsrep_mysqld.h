@@ -307,6 +307,14 @@ extern rpl_sidno     wsrep_sidno;
 #endif /* GTID_SUPPORT */
 extern my_bool       wsrep_preordered_opt;
 
+/*
+  Galera replicates ALTER TABLE as one TOI write set with one GTID, so it
+  can not log START ALTER and COMMIT ALTER. A request for
+  binlog_alter_two_phase=ON is ignored and the value stays OFF.
+*/
+#define WSREP_BINLOG_ALTER_TWO_PHASE_IGNORED \
+  "binlog_alter_two_phase=ON has no effect when Galera is used"
+
 #ifdef HAVE_PSI_INTERFACE
 
 extern PSI_cond_key  key_COND_wsrep_thd;
