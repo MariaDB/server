@@ -9798,7 +9798,8 @@ Item_bool_func::get_mm_leaf(RANGE_OPT_PARAM *param,
 }
 
 /*
-  Helper to build a tree for a JSON_CONTAINS / JSON_OVERLAPS `field'.
+  Helper to build a tree for a MEMBER OF / JSON_CONTAINS /
+  JSON_OVERLAPS `field'.
 
   Parse the json array `value', and for each array element, call
   get_mm_parts on `field' and the element, then join them with
@@ -9844,6 +9845,16 @@ static SEL_TREE *json_get_func_mm_tree(RANGE_OPT_PARAM *param, Field *field,
       DBUG_RETURN(NULL);
   }
   DBUG_RETURN(tree);
+}
+
+SEL_TREE *Item_func_member_of::get_func_mm_tree(RANGE_OPT_PARAM *param,
+                                                Field *field, Item *value)
+{
+  DBUG_ENTER("Item_func_member_of::get_func_mm_tree");
+  Item *json_value= json_quote_item ? (Item *) json_quote_item : value;
+  DBUG_RETURN(json_get_func_mm_tree(param, field, json_value, true,
+                [&](Item *elem)
+                { return get_mm_parts(param, field, functype(), elem); }));
 }
 
 SEL_TREE *Item_func_json_overlaps::get_func_mm_tree(RANGE_OPT_PARAM *param,
