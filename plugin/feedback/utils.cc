@@ -1,4 +1,5 @@
 /* Copyright (C) 2010 Sergei Golubchik and Monty Program Ab
+   Copyright (c) 2011, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -238,20 +239,6 @@ static ulonglong my_getphysmem()
 #else
   return pages * my_getpagesize();
 #endif
-#endif
-}
-
-/* get the number of (online) CPUs */
-int my_getncpus()
-{
-#ifdef _SC_NPROCESSORS_ONLN
-  return sysconf(_SC_NPROCESSORS_ONLN);
-#elif defined(_WIN32)
-  SYSTEM_INFO sysinfo;
-  GetSystemInfo(&sysinfo);
-  return sysinfo.dwNumberOfProcessors;
-#else
-  return 0;
 #endif
 }
 
