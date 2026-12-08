@@ -32,42 +32,48 @@
   operator++(), operator--(), operator+=(), operator-=(), or similar,
   to make the overhead stand out in the users of this code.
 */
-template <typename Type> class Atomic_relaxed
+template <typename Type, std::memory_order oload, std::memory_order ostore,
+         std::memory_order oloadstore>
+class Atomic_ordered
 {
   std::atomic<Type> m;
 public:
-  Atomic_relaxed(const Atomic_relaxed<Type> &rhs)
-  { m.store(rhs, std::memory_order_relaxed); }
-  Atomic_relaxed(Type val) : m(val) {}
-  Atomic_relaxed() = default;
+  Atomic_ordered(const Atomic_ordered<Type,oload,ostore,oloadstore> &rhs)
+  { m.store(rhs, ostore); }
+  Atomic_ordered(Type val) : m(val) {}
+  Atomic_ordered() = default;
 
-  Type load(std::memory_order o= std::memory_order_relaxed) const
-  { return m.load(o); }
-  void store(Type i, std::memory_order o= std::memory_order_relaxed)
-  { m.store(i, o); }
+  Type load(std::memory_order o= oload) const { return m.load(o); }
+  void store(Type i, std::memory_order o= ostore) { m.store(i, o); }
   operator Type() const { return m.load(); }
   Type operator=(const Type i) { store(i); return i; }
-  Type operator=(const Atomic_relaxed<Type> &rhs) { return *this= Type{rhs}; }
+  Type operator=(const Atomic_ordered<Type,oload,ostore,oloadstore> &rhs)
+  { return *this= Type{rhs}; }
   Type operator+=(const Type i) { return fetch_add(i); }
-  Type fetch_add(const Type i, std::memory_order o= std::memory_order_relaxed)
+  Type fetch_add(const Type i, std::memory_order o= oloadstore)
   { return m.fetch_add(i, o); }
-  Type fetch_sub(const Type i, std::memory_order o= std::memory_order_relaxed)
+  Type fetch_sub(const Type i, std::memory_order o= oloadstore)
   { return m.fetch_sub(i, o); }
-  Type fetch_xor(const Type i, std::memory_order o= std::memory_order_relaxed)
+  Type fetch_xor(const Type i, std::memory_order o= oloadstore)
   { return m.fetch_xor(i, o); }
-  Type fetch_and(const Type i, std::memory_order o= std::memory_order_relaxed)
+  Type fetch_and(const Type i, std::memory_order o= oloadstore)
   { return m.fetch_and(i, o); }
-  Type fetch_or(const Type i, std::memory_order o= std::memory_order_relaxed)
+  Type fetch_or(const Type i, std::memory_order o= oloadstore)
   { return m.fetch_or(i, o); }
   bool compare_exchange_strong(Type& i1, const Type i2,
-                               std::memory_order o1= std::memory_order_relaxed,
-                               std::memory_order o2= std::memory_order_relaxed)
+                               std::memory_order o1= oloadstore,
+                               std::memory_order o2= oload)
   { return m.compare_exchange_strong(i1, i2, o1, o2); }
   bool compare_exchange_weak(Type& i1, const Type i2,
-                             std::memory_order o1= std::memory_order_relaxed,
-                             std::memory_order o2= std::memory_order_relaxed)
+                             std::memory_order o1= oloadstore,
+                             std::memory_order o2= oload)
   { return m.compare_exchange_weak(i1, i2, o1, o2); }
-  Type exchange(const Type i, std::memory_order o= std::memory_order_relaxed)
+  Type exchange(const Type i, std::memory_order o= oloadstore)
   { return m.exchange(i, o); }
 };
+
+template <typename Type>
+using Atomic_relaxed = Atomic_ordered<Type, std::memory_order_relaxed,
+      std::memory_order_relaxed, std::memory_order_relaxed>;
+
 #endif /* __cplusplus */
