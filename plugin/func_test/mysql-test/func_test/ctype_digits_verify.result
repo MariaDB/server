@@ -81,7 +81,7 @@ CALL check_digits();
 SELECT claim, COUNT(*) AS checked FROM tmp_collations GROUP BY claim;
 claim	checked
 digits	4
-mdd	1283
+mdd	1328
 # Violations (must be empty)
 SELECT cl, SUM(violations) AS violations FROM tmp_violations
 GROUP BY cl HAVING violations > 0 ORDER BY cl;

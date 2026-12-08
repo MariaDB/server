@@ -7678,6 +7678,38 @@ Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is
 def				COLLATION_NAME	rec.COLLATION_NAME	253	256	28	Y	0	0	608
 rec.COLLATION_NAME
 uca1400_croatian_nopad_as_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	256	21	Y	0	0	612
+rec.COLLATION_NAME
+uca1400_chuvash_ai_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	256	21	Y	0	0	612
+rec.COLLATION_NAME
+uca1400_chuvash_ai_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	256	21	Y	0	0	612
+rec.COLLATION_NAME
+uca1400_chuvash_as_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	256	21	Y	0	0	612
+rec.COLLATION_NAME
+uca1400_chuvash_as_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	256	27	Y	0	0	612
+rec.COLLATION_NAME
+uca1400_chuvash_nopad_ai_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	256	27	Y	0	0	612
+rec.COLLATION_NAME
+uca1400_chuvash_nopad_ai_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	256	27	Y	0	0	612
+rec.COLLATION_NAME
+uca1400_chuvash_nopad_as_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	256	27	Y	0	0	612
+rec.COLLATION_NAME
+uca1400_chuvash_nopad_as_cs
 #
 # MDEV-27009 Add UCA-14.0.0 collations
 # SET NAMES CHARACTER SET cs [COLLATE cl]

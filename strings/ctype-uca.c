@@ -30478,6 +30478,12 @@ static const char sinhala[]=
   http://unicode.org/cldr/trac/browser/trunk/common/collation/hr.xml?rev=9244
   (the latest hr.xml revision as of 2013-11-06).
 */
+static const char chuvash[]=
+"&\\u0410 < \\u04D1 <<< \\u04D0 "
+"&\\u0415 < \\u0451 <<< \\u0401 < \\u04D7 <<< \\u04D6 "
+"&\\u0421 < \\u04AB <<< \\u04AA "
+"&\\u0423 < \\u04F3 <<< \\u04F2";
+
 static const char croatian_mariadb[]=
 "&C <  \\u010D <<< \\u010C < \\u0107 <<< \\u0106 "
 "&D <  d\\u017E <<< \\u01C6 <<< D\\u017E <<< \\u01C5 <<< D\\u017D <<< \\u01C4 "
@@ -31219,7 +31225,8 @@ my_uca1400_collation_definitions[MY_UCA1400_COLLATION_DEFINITION_COUNT]=
   /* Block N2 */
   COLDEF(croatian_mariadb,  "croatian",          576, 608, 640, 672, 736),
   /* Don't add myanmar yet. It causes too long weights on the tertiary level.*/
-  COLDEF(NULL,/*myanmar*/    NULL,               577, 609, 641, 673, 737)
+  COLDEF(NULL,/*myanmar*/    NULL,               577, 609, 641, 673, 737),
+  COLDEF(chuvash,          "chuvash",           580, 612, 644, 676, 740)
 
 #undef COLDEF
 };
@@ -35576,6 +35583,37 @@ struct charset_info_st my_charset_ucs2_croatian_uca_ci=
 };
 
 
+struct charset_info_st my_charset_ucs2_chuvash_uca_ci=
+{
+    MY_PAGE2_COLLATION_ID_UCS2+4,0,0, /* number */
+    MY_CS_UCS2_UCA_FLAGS,/* state        */
+    { charset_name_ucs2, charset_name_ucs2_length }, /* cs name      */
+    { STRING_WITH_LEN("ucs2_chuvash_ci") },  /* name         */
+    "",                  /* comment      */
+    chuvash,    /* tailoring    */
+    NULL,                /* ctype        */
+    NULL,                /* to_lower     */
+    NULL,                /* to_upper     */
+    NULL,                /* sort_order   */
+    NULL,                /* uca          */
+    NULL,                /* tab_to_uni   */
+    NULL,                /* tab_from_uni */
+    &my_casefold_default,/* casefold     */
+    NULL,                /* state_map    */
+    NULL,                /* ident_map    */
+    8,                   /* strxfrm_multiply */
+    2,                   /* mbminlen     */
+    2,                   /* mbmaxlen     */
+    9,                   /* min_sort_char */
+    0xFFFF,              /* max_sort_char */
+    ' ',                 /* pad char      */
+    0,                   /* escape_with_backslash_is_dangerous */
+    MY_CS_COLL_LEVELS_S1,
+    &my_charset_ucs2_handler,
+    &my_uca_collation_handler_ucs2
+};
+
+
 struct charset_info_st my_charset_ucs2_myanmar_uca_ci=
 {
     MY_PAGE2_COLLATION_ID_UCS2+1,0,0, /* number */
@@ -36525,6 +36563,37 @@ struct charset_info_st my_charset_utf8mb3_croatian_uca_ci=
 };
 
 
+struct charset_info_st my_charset_utf8mb3_chuvash_uca_ci=
+{
+    MY_PAGE2_COLLATION_ID_UTF8+4,0,0, /* number */
+    MY_CS_UTF8MB3_UCA_FLAGS,/* flags     */
+    { charset_name_utf8mb3, charset_name_utf8mb3_length }, /* cs name */
+    { STRING_WITH_LEN(MY_UTF8MB3 "_chuvash_ci") },  /* name    */
+    "",                  /* comment      */
+    chuvash,    /* tailoring    */
+    ctype_utf8mb3,       /* ctype        */
+    NULL,                /* to_lower     */
+    NULL,                /* to_upper     */
+    NULL,                /* sort_order   */
+    NULL,                /* uca          */
+    NULL,                /* tab_to_uni   */
+    NULL,                /* tab_from_uni */
+    &my_casefold_default,/* casefold     */
+    NULL,                /* state_map    */
+    NULL,                /* ident_map    */
+    8,                   /* strxfrm_multiply */
+    1,                   /* mbminlen     */
+    3,                   /* mbmaxlen     */
+    9,                   /* min_sort_char */
+    0xFFFF,              /* max_sort_char */
+    ' ',                 /* pad char      */
+    0,                   /* escape_with_backslash_is_dangerous */
+    MY_CS_COLL_LEVELS_S1,
+    &my_charset_utf8mb3_handler,
+    &my_uca_collation_handler_utf8mb3
+};
+
+
 struct charset_info_st my_charset_utf8mb3_myanmar_uca_ci=
 {
     MY_PAGE2_COLLATION_ID_UTF8+1,0,0, /* number */
@@ -37445,6 +37514,37 @@ struct charset_info_st my_charset_utf8mb4_croatian_uca_ci=
 };
 
 
+struct charset_info_st my_charset_utf8mb4_chuvash_uca_ci=
+{
+    MY_PAGE2_COLLATION_ID_UTF8MB4+4,0,0, /* number */
+    MY_CS_UTF8MB4_UCA_FLAGS,/* state    */
+    { charset_name_utf8mb4, charset_name_utf8mb4_length }, /* csname       */
+    { STRING_WITH_LEN(MY_UTF8MB4 "_chuvash_ci") },/* name   */
+    "",                 /* comment      */
+    chuvash,   /* tailoring    */
+    ctype_utf8mb3,      /* ctype        */
+    NULL,               /* to_lower     */
+    NULL,               /* to_upper     */
+    NULL,               /* sort_order   */
+    NULL,               /* uca          */
+    NULL,               /* tab_to_uni   */
+    NULL,               /* tab_from_uni */
+    &my_casefold_default,/* casefold    */
+    NULL,               /* state_map    */
+    NULL,               /* ident_map    */
+    8,                  /* strxfrm_multiply */
+    1,                  /* mbminlen     */
+    4,                  /* mbmaxlen     */
+    9,                  /* min_sort_char */
+    0xFFFF,             /* max_sort_char */
+    ' ',                /* pad char      */
+    0,                  /* escape_with_backslash_is_dangerous */
+    MY_CS_COLL_LEVELS_S1,
+    &my_charset_utf8mb4_handler,
+    &my_uca_collation_handler_utf8mb4
+};
+
+
 struct charset_info_st my_charset_utf8mb4_myanmar_uca_ci=
 {
     MY_PAGE2_COLLATION_ID_UTF8MB4+1,0,0, /* number */
@@ -38318,6 +38418,37 @@ struct charset_info_st my_charset_utf32_croatian_uca_ci=
     { STRING_WITH_LEN("utf32_croatian_ci") }, /* name        */
     "",                 /* comment      */
     croatian_mariadb,   /* tailoring    */
+    NULL,               /* ctype        */
+    NULL,               /* to_lower     */
+    NULL,               /* to_upper     */
+    NULL,               /* sort_order   */
+    NULL,               /* uca          */
+    NULL,               /* tab_to_uni   */
+    NULL,               /* tab_from_uni */
+    &my_casefold_default,/* casefold    */
+    NULL,               /* state_map    */
+    NULL,               /* ident_map    */
+    8,                  /* strxfrm_multiply */
+    4,                  /* mbminlen     */
+    4,                  /* mbmaxlen     */
+    9,                  /* min_sort_char */
+    0xFFFF,             /* max_sort_char */
+    ' ',                /* pad char      */
+    0,                  /* escape_with_backslash_is_dangerous */
+    MY_CS_COLL_LEVELS_S1,
+    &my_charset_utf32_handler,
+    &my_uca_collation_handler_utf32
+};
+
+
+struct charset_info_st my_charset_utf32_chuvash_uca_ci=
+{
+    MY_PAGE2_COLLATION_ID_UTF32+4,0,0, /* number */
+    MY_CS_UTF32_UCA_FLAGS,/* state      */
+    { charset_name_utf32, charset_name_utf32_length }, /* csname       */
+    { STRING_WITH_LEN("utf32_chuvash_ci") }, /* name        */
+    "",                 /* comment      */
+    chuvash,   /* tailoring    */
     NULL,               /* ctype        */
     NULL,               /* to_lower     */
     NULL,               /* to_upper     */
@@ -39219,6 +39350,37 @@ struct charset_info_st my_charset_utf16_croatian_uca_ci=
     { STRING_WITH_LEN("utf16_croatian_ci") },/* name        */
     "",                /* comment      */
     croatian_mariadb,  /* tailoring    */
+    NULL,              /* ctype        */
+    NULL,              /* to_lower     */
+    NULL,              /* to_upper     */
+    NULL,              /* sort_order   */
+    NULL,              /* uca          */
+    NULL,              /* tab_to_uni   */
+    NULL,              /* tab_from_uni */
+    &my_casefold_default,/* casefold   */
+    NULL,              /* state_map    */
+    NULL,              /* ident_map    */
+    8,                 /* strxfrm_multiply */
+    2,                 /* mbminlen     */
+    4,                 /* mbmaxlen     */
+    9,                 /* min_sort_char */
+    0xFFFF,            /* max_sort_char */
+    ' ',               /* pad char      */
+    0,                 /* escape_with_backslash_is_dangerous */
+    MY_CS_COLL_LEVELS_S1,
+    &my_charset_utf16_handler,
+    &my_uca_collation_handler_utf16
+};
+
+
+struct charset_info_st my_charset_utf16_chuvash_uca_ci=
+{
+    MY_PAGE2_COLLATION_ID_UTF16+4,0,0, /* number */
+    MY_CS_UTF16_UCA_FLAGS,/* state     */
+    { charset_name_utf16, charset_name_utf16_length }, /* csname       */
+    { STRING_WITH_LEN("utf16_chuvash_ci") },/* name        */
+    "",                /* comment      */
+    chuvash,  /* tailoring    */
     NULL,              /* ctype        */
     NULL,              /* to_lower     */
     NULL,              /* to_upper     */
