@@ -59,3 +59,5 @@ ROLLBACK;
 
 --source include/galera_mdev38999_cleanup.inc
 DROP TABLE t2;
+
+--source include/galera_end.inc

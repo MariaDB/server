@@ -49,3 +49,5 @@ SELECT COUNT(*) FROM t1;
 --source include/wait_condition.inc
 
 --source include/galera_mdev38999_cleanup.inc
+
+--source include/galera_end.inc
