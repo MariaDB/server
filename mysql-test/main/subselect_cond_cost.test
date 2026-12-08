@@ -1,0 +1,486 @@
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+# The checks read information_schema.optimizer_trace
+--source include/not_embedded.inc
+
+# Handler_read_key is checked after single executions
+--disable_ps2_protocol
+
+--echo #
+--echo # MDEV-41654 Account cost of subqueries in conditions attached to tables
+--echo #
+
+--echo # t_big is joined to 2 of 5 t_state rows. Each execution of a subquery over
+--echo # t_attr does one index lookup, so Handler_read_key counts its executions.
+CREATE TABLE t_state (id INT PRIMARY KEY, name VARCHAR(10), KEY(name));
+INSERT INTO t_state VALUES (1,'a'),(2,'b'),(3,'c'),(4,'d'),(5,'e');
+CREATE TABLE t_big (id INT PRIMARY KEY, state_id INT, pad CHAR(50), KEY(state_id));
+INSERT INTO t_big SELECT seq, 1 + seq % 5, 'x' FROM seq_1_to_20000;
+CREATE TABLE t_attr (obj_id INT, val VARCHAR(10), KEY(obj_id));
+INSERT INTO t_attr SELECT seq, IF(seq % 5000 = 0, 'X', 'Y') FROM seq_1_to_20000;
+--disable_result_log
+ANALYZE TABLE t_state, t_big, t_attr PERSISTENT FOR ALL;
+--enable_result_log
+
+SET @save_optimizer_switch= @@optimizer_switch;
+SET optimizer_switch='subquery_cache=off';
+SET @save_new_mode= @@new_mode;
+SET @new_mode_off= '';
+SET @new_mode_on= 'FIX_SUBQUERY_COND_COST';
+
+let $q_subq= SELECT COUNT(b.pad) FROM t_state s JOIN t_big b ON b.state_id = s.id
+  WHERE s.name IN ('a','b')
+    AND (SELECT val FROM t_attr WHERE t_attr.obj_id = b.id LIMIT 1) = 'X';
+
+let $q_cheap= SELECT COUNT(b.pad) FROM t_state s JOIN t_big b ON b.state_id = s.id
+  WHERE s.name IN ('a','b') AND b.pad = 'X';
+
+--echo # Without the subquery cost, the scan with join buffer runs the subquery
+--echo # for all 20000 rows of t_big. With it, ref runs the subquery for the
+--echo # 8000 matching rows only (+ 2 ref lookups + 2 range on t_state).
+let $query= $q_subq;
+--source subselect_cond_cost.inc
+
+--echo # A cheap condition keeps the scan with join buffer
+--replace_column 9 #
+eval EXPLAIN $q_cheap;
+
+--echo # Optimizer trace shows the cost of the subquery
+SET @save_optimizer_trace= @@optimizer_trace;
+SET optimizer_trace='enabled=on';
+--replace_column 9 #
+eval EXPLAIN $q_subq;
+SELECT JSON_EXTRACT(trace, '$**.subquery_cond_cost') IS NOT NULL AS has_cost
+FROM information_schema.optimizer_trace;
+
+--echo # No cost for an uncorrelated subquery
+--replace_column 9 #
+EXPLAIN SELECT COUNT(b.pad) FROM t_state s JOIN t_big b ON b.state_id = s.id
+  WHERE s.name IN ('a','b')
+    AND (SELECT MAX(val) FROM t_attr) = 'X';
+SELECT JSON_EXTRACT(trace, '$**.subquery_cond_cost') IS NOT NULL AS has_cost
+FROM information_schema.optimizer_trace;
+
+--echo # No cost for an uncorrelated EXISTS
+--replace_column 9 #
+EXPLAIN SELECT COUNT(b.pad) FROM t_state s JOIN t_big b ON b.state_id = s.id
+  WHERE s.name IN ('a','b')
+    AND EXISTS (SELECT 1 FROM t_attr WHERE val = 'X');
+SELECT JSON_EXTRACT(trace, '$**.subquery_cond_cost') IS NOT NULL AS has_cost
+FROM information_schema.optimizer_trace;
+
+--echo # No cost for an uncorrelated IN. The OR keeps it from becoming
+--echo # a semi-join, and IN=>EXISTS makes it correlated only after the
+--echo # join order of the outer query has been chosen
+--replace_column 9 #
+EXPLAIN SELECT COUNT(b.pad) FROM t_state s JOIN t_big b ON b.state_id = s.id
+  WHERE s.name IN ('a','b')
+    AND (b.id IN (SELECT obj_id FROM t_attr WHERE val = 'X') OR b.pad = 'z');
+SELECT JSON_EXTRACT(trace, '$**.subquery_cond_cost') IS NOT NULL AS has_cost
+FROM information_schema.optimizer_trace;
+
+--echo # A subquery correlated with s and b is charged at whichever of them
+--echo # comes second in the join order
+let $w_two= WHERE s.name IN ('a','b')
+    AND (SELECT val FROM t_attr WHERE t_attr.obj_id = b.id + s.id LIMIT 1) = 'X';
+--replace_column 9 #
+eval EXPLAIN SELECT STRAIGHT_JOIN COUNT(b.pad)
+  FROM t_state s JOIN t_big b ON b.state_id = s.id $w_two;
+SELECT jt.* FROM information_schema.optimizer_trace,
+  JSON_TABLE(JSON_EXTRACT(trace, '$**.best_access_path'), '$[*]'
+    COLUMNS (tbl VARCHAR(64) PATH '$.table',
+             has_cost INT EXISTS PATH '$.subquery_cond_cost')) AS jt;
+--replace_column 9 #
+eval EXPLAIN SELECT STRAIGHT_JOIN COUNT(b.pad)
+  FROM t_big b JOIN t_state s ON b.state_id = s.id $w_two;
+SELECT jt.* FROM information_schema.optimizer_trace,
+  JSON_TABLE(JSON_EXTRACT(trace, '$**.best_access_path'), '$[*]'
+    COLUMNS (tbl VARCHAR(64) PATH '$.table',
+             has_cost INT EXISTS PATH '$.subquery_cond_cost')) AS jt;
+
+--echo # A subquery correlated only with o, in a conjunct on s of the join of s:
+--echo # without the subquery cache it runs for every row of s
+let $q_outer= SELECT o.id,
+  (SELECT COUNT(*) FROM t_state s
+   WHERE s.name < (SELECT MAX(val) FROM t_attr WHERE t_attr.obj_id = o.id)) AS c
+FROM t_state o;
+--replace_column 9 #
+eval EXPLAIN $q_outer;
+SELECT JSON_EXTRACT(trace, '$**.subquery_cond_cost') IS NOT NULL AS has_cost
+FROM information_schema.optimizer_trace;
+FLUSH STATUS;
+eval $q_outer;
+--echo # 25 executions: 5 rows of o x 5 rows of s
+SHOW STATUS LIKE 'Handler_read_key';
+
+--echo # With the subquery cache it runs once per execution of the join of s
+SET optimizer_switch='subquery_cache=on';
+--replace_column 9 #
+eval EXPLAIN $q_outer;
+SELECT JSON_EXTRACT(trace, '$**.subquery_cond_cost') IS NOT NULL AS has_cost
+FROM information_schema.optimizer_trace;
+FLUSH STATUS;
+--disable_cursor_protocol
+eval $q_outer;
+--enable_cursor_protocol
+--echo # 5 executions + 10 lookups into the caches of the two subqueries
+SHOW STATUS LIKE 'Handler_read_key';
+SET optimizer_switch='subquery_cache=off';
+
+--echo # A non-deterministic subquery without fields of the join is checked
+--echo # once per execution of the join
+--replace_column 9 #
+EXPLAIN SELECT COUNT(b.pad) FROM t_state s JOIN t_big b ON b.state_id = s.id
+  WHERE s.name IN ('a','b')
+    AND (SELECT MAX(val) FROM t_attr WHERE RAND() >= 0) = 'X';
+SELECT JSON_EXTRACT(trace, '$**.subquery_cond_cost') IS NOT NULL AS has_cost
+FROM information_schema.optimizer_trace;
+
+--echo # A non-deterministic conjunct without fields of the join is checked
+--echo # for every row of the last table
+--replace_column 9 #
+EXPLAIN SELECT o.id,
+  (SELECT COUNT(*) FROM t_state s
+   WHERE (SELECT MAX(obj_id) FROM t_attr WHERE t_attr.obj_id = o.id) > RAND()) AS c
+FROM t_state o;
+SELECT JSON_EXTRACT(trace, '$**.subquery_cond_cost') IS NOT NULL AS has_cost
+FROM information_schema.optimizer_trace;
+
+--echo # No cost for a correlated subquery without tables
+--replace_column 9 #
+EXPLAIN SELECT COUNT(b.pad) FROM t_state s JOIN t_big b ON b.state_id = s.id
+  WHERE s.name IN ('a','b')
+    AND (SELECT b.pad UNION SELECT 'z' LIMIT 1) = 'X';
+SELECT JSON_EXTRACT(trace, '$**.subquery_cond_cost') IS NOT NULL AS has_cost
+FROM information_schema.optimizer_trace;
+
+--echo # A UNION is costed by every SELECT that reads a table
+--replace_column 9 #
+EXPLAIN SELECT COUNT(b.pad) FROM t_state s JOIN t_big b ON b.state_id = s.id
+  WHERE s.name IN ('a','b')
+    AND (SELECT 'z' UNION
+         SELECT val FROM t_attr WHERE t_attr.obj_id = b.id LIMIT 1) = 'X';
+SELECT JSON_EXTRACT(trace, '$**.subquery_cond_cost') IS NOT NULL AS has_cost
+FROM information_schema.optimizer_trace;
+
+--echo # Two SELECTs that read a table cost twice as much as one
+let $q_union= SELECT STRAIGHT_JOIN COUNT(b.pad)
+  FROM t_state s JOIN t_big b IGNORE INDEX (state_id) ON b.state_id = s.id
+  WHERE s.name IN ('a','b');
+--replace_column 9 #
+eval EXPLAIN $q_union
+  AND (SELECT val FROM t_attr WHERE t_attr.obj_id = b.id LIMIT 1) = 'X';
+SELECT JSON_VALUE(JSON_EXTRACT(trace,
+         '$**.best_access_path.subquery_cond_cost'), '$[last]')
+INTO @cost_one_select FROM information_schema.optimizer_trace;
+--replace_column 9 #
+eval EXPLAIN $q_union
+  AND (SELECT val FROM t_attr WHERE t_attr.obj_id = b.id UNION ALL
+       SELECT val FROM t_attr WHERE t_attr.obj_id = b.id + 1 LIMIT 1) = 'X';
+SELECT JSON_VALUE(JSON_EXTRACT(trace,
+         '$**.best_access_path.subquery_cond_cost'), '$[last]')
+INTO @cost_two_selects FROM information_schema.optimizer_trace;
+SELECT ROUND(@cost_two_selects / @cost_one_select, 2) AS cost_ratio;
+SET optimizer_trace= @save_optimizer_trace;
+
+--echo # The scan with join buffer runs the subquery less often than ref:
+--echo # for the 2000 rows of t_in, while each of the 1000 rows of t_out
+--echo # matches 100 rows
+CREATE TABLE t_out (k INT);
+INSERT INTO t_out SELECT 1 + seq % 20 FROM seq_1_to_1000;
+CREATE TABLE t_in (id INT PRIMARY KEY, k INT, KEY(k));
+INSERT INTO t_in SELECT seq, 1 + seq % 20 FROM seq_1_to_2000;
+--disable_result_log
+ANALYZE TABLE t_out, t_in PERSISTENT FOR ALL;
+--enable_result_log
+let $query= SELECT STRAIGHT_JOIN COUNT(*) FROM t_out JOIN t_in ON t_in.k = t_out.k
+  WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = t_in.id LIMIT 1) = 'Y';
+--source subselect_cond_cost.inc
+DROP TABLE t_out, t_in;
+
+--echo # Subquery executions charged and measured. t_big2 is t_big with a
+--echo # cheap conjunct b.c < 25 that passes 25% of its rows. The cheap
+--echo # conjunct is evaluated before the subquery when it comes first.
+CREATE TABLE t_big2 (id INT PRIMARY KEY, state_id INT, c INT, pad CHAR(50),
+                     KEY(state_id));
+INSERT INTO t_big2 SELECT seq, 1 + seq % 5, seq % 100, 'x' FROM seq_1_to_20000;
+--disable_result_log
+ANALYZE TABLE t_big2 PERSISTENT FOR ALL;
+--enable_result_log
+
+--echo # Cost of one subquery execution (see subquery_eval_cost())
+SELECT (OPTIMIZER_KEY_LOOKUP_COST + OPTIMIZER_ROW_LOOKUP_COST +
+        OPTIMIZER_ROW_COPY_COST) / 1000 INTO @exec_cost
+FROM information_schema.OPTIMIZER_COSTS WHERE ENGINE = 'MyISAM';
+
+let $sq= (SELECT val FROM t_attr WHERE t_attr.obj_id = b.id LIMIT 1) = 'X';
+let $bnl= SELECT STRAIGHT_JOIN COUNT(*)
+  FROM t_state s JOIN t_big2 b IGNORE INDEX (state_id) ON b.state_id = s.id
+  WHERE s.name IN ('a','b');
+let $ref= SELECT STRAIGHT_JOIN COUNT(*)
+  FROM t_state s JOIN t_big2 b FORCE INDEX (state_id) ON b.state_id = s.id
+  WHERE s.name IN ('a','b');
+
+--echo # BNL, cheap conjunct first: the scan filter runs the subquery for the
+--echo # 5000 rows of t_big2 that pass b.c < 25
+let $query= $bnl AND b.c < 25 AND $sq;
+let $other_lookups= 2;
+--source subselect_cond_cost_execs.inc
+
+--echo # BNL, subquery first: it runs for all 20000 rows of t_big2
+let $query= $bnl AND $sq AND b.c < 25;
+--source subselect_cond_cost_execs.inc
+
+--echo # ref, cheap conjunct first: it runs for the 2000 of the 8000 rows
+--echo # read by ref that pass b.c < 25
+let $query= $ref AND b.c < 25 AND $sq;
+let $other_lookups= 4;
+--source subselect_cond_cost_execs.inc
+
+--echo # ref, subquery first: it runs for all 8000 rows read by ref
+let $query= $ref AND $sq AND b.c < 25;
+--source subselect_cond_cost_execs.inc
+DROP TABLE t_big2;
+
+--echo # Outer join: subquery on the inner table in ON
+let $q_on= SELECT COUNT(b.pad) FROM t_state s
+  LEFT JOIN t_big b ON b.state_id = s.id
+    AND (SELECT val FROM t_attr WHERE t_attr.obj_id = b.id LIMIT 1) = 'X'
+  WHERE s.name IN ('a','b');
+let $query= $q_on;
+--source subselect_cond_cost.inc
+
+--echo # Outer join: subquery on the outer table in ON, checked once per row of s
+--echo # and again for every row of b
+let $q_precond= SELECT COUNT(b.pad) FROM t_state s
+  LEFT JOIN t_big b ON b.state_id = s.id
+    AND (SELECT val FROM t_attr WHERE t_attr.obj_id = s.id LIMIT 1) = 'Y'
+  WHERE s.name IN ('a','b');
+let $query= $q_precond;
+--source subselect_cond_cost.inc
+
+--echo # With a join buffer, the subquery is checked once per row of s when the
+--echo # row is written to the buffer, and twice for every match: in the
+--echo # condition of b and again when the match is rechecked
+let $q_precond_bnl= SELECT COUNT(b.pad) FROM t_state s
+  LEFT JOIN t_big b IGNORE INDEX (state_id) ON b.state_id = s.id
+    AND (SELECT val FROM t_attr WHERE t_attr.obj_id = s.id LIMIT 1) = 'Y'
+  WHERE s.name IN ('a','b');
+--replace_column 9 #
+eval EXPLAIN $q_precond_bnl;
+FLUSH STATUS;
+eval $q_precond_bnl;
+SHOW STATUS LIKE 'Handler_read_key';
+
+--echo # With a join buffer on an inner table of an outer join, the scan filter
+--echo # is checked on every refill of the buffer
+let $q_outer_refills= SELECT COUNT(s.name) FROM t_big b
+  LEFT JOIN t_state s IGNORE INDEX (PRIMARY) ON s.id = b.state_id
+    AND (SELECT val FROM t_attr WHERE t_attr.obj_id = s.id LIMIT 1) = 'Y';
+SET @save_join_buffer_size= @@join_buffer_size;
+SET optimizer_trace='enabled=on';
+SET join_buffer_size= 1048576;
+--replace_column 9 #
+eval EXPLAIN $q_outer_refills;
+SELECT JSON_VALUE(JSON_EXTRACT(trace,
+         '$**.considered_access_paths[*].subquery_cond_cost'), '$[0]')
+INTO @cost_one_refill FROM information_schema.optimizer_trace;
+SET join_buffer_size= 8192;
+--replace_column 9 #
+eval EXPLAIN $q_outer_refills;
+SELECT JSON_VALUE(JSON_EXTRACT(trace,
+         '$**.considered_access_paths[*].subquery_cond_cost'), '$[0]')
+INTO @cost_many_refills FROM information_schema.optimizer_trace;
+SELECT @cost_many_refills + 0 > @cost_one_refill + 0 AS cost_grows_with_refills;
+SET join_buffer_size= @save_join_buffer_size;
+SET optimizer_trace= @save_optimizer_trace;
+
+--echo # Outer join with several inner tables: subquery on an inner table in ON
+let $q_nest= SELECT COUNT(b.pad) FROM t_state s
+  LEFT JOIN (t_big b JOIN t_state s2 ON s2.id = b.state_id)
+    ON b.state_id = s.id
+    AND (SELECT val FROM t_attr WHERE t_attr.obj_id = b.id LIMIT 1) = 'X'
+  WHERE s.name IN ('a','b');
+SET optimizer_trace='enabled=on';
+--replace_column 9 #
+eval EXPLAIN $q_nest;
+--echo # Charged to b in every join order, never to s2 of the same nest
+SELECT jt.* FROM information_schema.optimizer_trace,
+  JSON_TABLE(JSON_EXTRACT(trace, '$**.best_access_path'), '$[*]'
+    COLUMNS (tbl VARCHAR(64) PATH '$.table',
+             has_cost INT EXISTS PATH '$.subquery_cond_cost')) AS jt;
+SET optimizer_trace= @save_optimizer_trace;
+FLUSH STATUS;
+eval $q_nest;
+SHOW STATUS LIKE 'Handler_read_key';
+
+--echo # A derived column with a subquery used in two conjuncts: without the
+--echo # subquery cache, each of them runs the subquery
+let $q_dt= SELECT COUNT(*) FROM
+  (SELECT b.id,
+          (SELECT obj_id FROM t_attr WHERE t_attr.obj_id = b.id LIMIT 1) AS c
+   FROM t_big b) dt
+  WHERE dt.c > 10;
+SET optimizer_trace='enabled=on';
+--replace_column 9 #
+eval EXPLAIN $q_dt;
+SELECT JSON_VALUE(JSON_EXTRACT(trace,
+         '$**.best_access_path.subquery_cond_cost'), '$[0]')
+INTO @cost_one_conjunct FROM information_schema.optimizer_trace;
+--replace_column 9 #
+eval EXPLAIN $q_dt AND dt.c < 100;
+SELECT JSON_VALUE(JSON_EXTRACT(trace,
+         '$**.best_access_path.subquery_cond_cost'), '$[0]')
+INTO @cost_two_conjuncts FROM information_schema.optimizer_trace;
+SELECT @cost_two_conjuncts + 0 > @cost_one_conjunct + 0
+  AS cost_grows_with_conjuncts;
+SET optimizer_trace= @save_optimizer_trace;
+FLUSH STATUS;
+eval $q_dt AND dt.c < 100;
+SHOW STATUS LIKE 'Handler_read_key';
+
+--echo # Semi-join: subquery on the inner table of the semi-join
+let $q_sj= SELECT COUNT(*) FROM t_state s
+  WHERE s.name IN ('a','b') AND s.id IN
+    (SELECT b.state_id FROM t_big b
+     WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = b.id LIMIT 1) = 'X');
+
+SET optimizer_switch='materialization=off,firstmatch=on,loosescan=off';
+--replace_column 9 #
+eval EXPLAIN $q_sj;
+FLUSH STATUS;
+eval $q_sj;
+SHOW STATUS LIKE 'Handler_read_key';
+
+SET optimizer_switch='materialization=off,firstmatch=off,loosescan=off';
+--replace_column 9 #
+eval EXPLAIN $q_sj;
+FLUSH STATUS;
+eval $q_sj;
+SHOW STATUS LIKE 'Handler_read_key';
+
+SET optimizer_switch=@save_optimizer_switch;
+SET optimizer_switch='subquery_cache=off';
+
+--echo # Semi-join strategy: SJ-Materialization runs the subquery for all 20000
+--echo # rows of t_sj_in. For each of the 24 rows of t_sj_out, FirstMatch runs
+--echo # it for 100 rows of t_sj_in (up to the first match), DuplicateWeedout
+--echo # for all 400 matching rows.
+CREATE TABLE t_sj_out (k INT);
+INSERT INTO t_sj_out SELECT 1 FROM seq_1_to_24;
+CREATE TABLE t_sj_in (id INT PRIMARY KEY, k INT, pad CHAR(50), KEY(k));
+INSERT INTO t_sj_in SELECT seq, 1 + seq % 50, 'x' FROM seq_1_to_20000;
+--disable_result_log
+ANALYZE TABLE t_sj_out, t_sj_in PERSISTENT FOR ALL;
+--enable_result_log
+let $query= SELECT COUNT(*) FROM t_sj_out o WHERE o.k IN
+  (SELECT i.k FROM t_sj_in i
+   WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+--source subselect_cond_cost.inc
+SET optimizer_switch='firstmatch=off,loosescan=off';
+--source subselect_cond_cost.inc
+SET optimizer_switch=@save_optimizer_switch;
+SET optimizer_switch='subquery_cache=off';
+DROP TABLE t_sj_out, t_sj_in;
+
+--echo # Semi-join strategy: FirstMatch from t_ls_out reads the 2000 rows of
+--echo # a group of t_ls_in for every one of the 100 rows of t_ls_out, and runs
+--echo # the subquery for them. LooseScan reads each group of t_ls_in once.
+CREATE TABLE t_ls_in (id INT PRIMARY KEY, k INT, pad CHAR(50), KEY(k, id));
+INSERT INTO t_ls_in SELECT seq, 1 + seq % 10, 'x' FROM seq_1_to_20000;
+CREATE TABLE t_ls_out (k INT, KEY(k));
+INSERT INTO t_ls_out SELECT 1 + seq % 10 FROM seq_1_to_100;
+--disable_result_log
+ANALYZE TABLE t_ls_in, t_ls_out PERSISTENT FOR ALL;
+--enable_result_log
+SET optimizer_switch='materialization=off';
+let $query= SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+  (SELECT i.k FROM t_ls_in i
+   WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+--source subselect_cond_cost.inc
+
+--echo # The LooseScan full index scan is charged for the 20000 rows it reads
+--source subselect_cond_cost_loosescan.inc
+
+--echo # LooseScan over a range of t_ls_in is charged for the rows of the range
+let $query= SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+  (SELECT i.k FROM t_ls_in i
+   WHERE i.k < 6 AND
+         (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+--source subselect_cond_cost_loosescan.inc
+
+CREATE TABLE t_ls_c (id INT PRIMARY KEY, c INT, k INT, d INT, KEY(c, k, id));
+INSERT INTO t_ls_c SELECT seq, seq % 4, 1 + (seq DIV 4) % 10, seq % 100
+FROM seq_1_to_20000;
+CREATE TABLE t_ls_c1 (c INT);
+INSERT INTO t_ls_c1 VALUES (2),(3);
+--disable_result_log
+ANALYZE TABLE t_ls_c, t_ls_c1 PERSISTENT FOR ALL;
+--enable_result_log
+
+--echo # LooseScan over ref on c = 2 is charged for the rows that ref estimates
+--echo # for c = 2. The estimate includes c = 2, so it is not scaled by the
+--echo # selectivity of the conditions on constants (c = 2 and d < 25)
+let $query= SELECT COUNT(*) FROM t_ls_out o WHERE o.k IN
+  (SELECT i.k FROM t_ls_c i
+   WHERE i.c = 2 AND i.d < 25 AND
+         (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+--source subselect_cond_cost_loosescan.inc
+
+--echo # LooseScan over ref on c = o1.c is charged for the 5000 rows read for
+--echo # each of the 2 rows of t_ls_c1, scaled by the selectivity of d < 25
+let $query= SELECT COUNT(*) FROM t_ls_c1 o1, t_ls_out o WHERE (o1.c, o.k) IN
+  (SELECT i.c, i.k FROM t_ls_c i
+   WHERE i.d < 25 AND
+         (SELECT val FROM t_attr WHERE t_attr.obj_id = i.id LIMIT 1) = 'X');
+--source subselect_cond_cost_loosescan.inc
+SET optimizer_switch=@save_optimizer_switch;
+SET optimizer_switch='subquery_cache=off';
+DROP TABLE t_ls_in, t_ls_out, t_ls_c, t_ls_c1;
+
+--echo # ORDER BY ... LIMIT: the index read stops after 10 rows
+let $q_limit= SELECT b.id FROM t_big b
+  WHERE (SELECT val FROM t_attr WHERE t_attr.obj_id = b.id LIMIT 1) = 'Y'
+  ORDER BY b.id LIMIT 10;
+SET optimizer_trace='enabled=on';
+--replace_column 9 #
+eval EXPLAIN $q_limit;
+SELECT JSON_EXTRACT(trace, '$**.possible_keys[*].subquery_cond_cost')
+  IS NOT NULL AS has_cost
+FROM information_schema.optimizer_trace;
+SET optimizer_trace= @save_optimizer_trace;
+FLUSH STATUS;
+eval $q_limit;
+SHOW STATUS LIKE 'Handler_read_key';
+
+--echo # Prepared statement: the same plan in every execution, until the
+--echo # subquery cost is switched off
+eval PREPARE st FROM "$q_subq";
+FLUSH STATUS;
+EXECUTE st;
+SHOW STATUS LIKE 'Handler_read_key';
+FLUSH STATUS;
+EXECUTE st;
+SHOW STATUS LIKE 'Handler_read_key';
+SET new_mode= @new_mode_off;
+FLUSH STATUS;
+EXECUTE st;
+SHOW STATUS LIKE 'Handler_read_key';
+DEALLOCATE PREPARE st;
+
+--echo # The same with InnoDB
+ALTER TABLE t_state ENGINE=InnoDB;
+ALTER TABLE t_big ENGINE=InnoDB;
+ALTER TABLE t_attr ENGINE=InnoDB;
+--disable_result_log
+ANALYZE TABLE t_state, t_big, t_attr PERSISTENT FOR ALL;
+--enable_result_log
+let $query= $q_subq;
+--source subselect_cond_cost.inc
+
+SET new_mode= @save_new_mode;
+SET optimizer_switch= @save_optimizer_switch;
+DROP TABLE t_state, t_big, t_attr;
+--enable_ps2_protocol
+
+--echo # End of 11.8 tests

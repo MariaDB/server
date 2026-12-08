@@ -109,6 +109,7 @@ SET (SQL_SOURCE
                opt_rewrite_date_cmp.cc
                opt_rewrite_remove_casefold.cc
                opt_sargable_left.cc
+               opt_subquery_cond_cost.cc
                opt_sum.cc
                opt_vcol_substitution.cc
                ../sql-common/pack.c parse_file.cc password.c procedure.cc

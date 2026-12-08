@@ -46,6 +46,7 @@
 #include "filesort_utils.h"      // get_qsort_sort_cost
 #include "sql_union.h"           // mysql_union
 #include "opt_subselect.h"
+#include "opt_subquery_cond_cost.h"
 #include "sql_derived.h"
 #include "sql_statistics.h"
 #include "sql_cte.h"
@@ -545,6 +546,8 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
   explain= NULL;
   tmp_table_keep_current_rowid= 0;
   allowed_top_level_tables= 0;
+  subquery_cond_costs= NULL;
+  subquery_cond_cost_count= 0;
 
   all_fields= fields_arg;
   if (&fields_list != &fields_arg)      /* Avoid valgrind-warning */
@@ -6403,6 +6406,11 @@ make_join_statistics(JOIN *join, List<TABLE_LIST> &tables_list,
   if (join->const_tables != join->table_count)
     optimize_keyuse(join, keyuse_array);
    
+  if (collect_subquery_cond_costs(join, all_table_map &
+                                  ~join->const_table_map &
+                                  ~join->eliminated_tables))
+    DBUG_RETURN(TRUE);
+
   DBUG_ASSERT(!join->conds || !join->cond_equal ||
               !join->cond_equal->current_level.elements ||
               (join->conds->type() == Item::COND_ITEM &&
@@ -8234,8 +8242,8 @@ void set_position(JOIN *join,uint idx,JOIN_TAB *table,KEYUSE *key)
     checked after joining rows from this table to rows from preceding tables.
 */
 
-static double apply_selectivity_for_table(JOIN_TAB *s,
-                                          uint use_cond_selectivity)
+double apply_selectivity_for_table(JOIN_TAB *s,
+                                   uint use_cond_selectivity)
 {
   double dbl_records;
 
@@ -8936,6 +8944,16 @@ struct best_plan
 };
 
 
+/* Number of times the join buffer is filled for a join prefix */
+
+static double join_buffer_refills(JOIN *join, uint idx, double record_count)
+{
+  return ceil(1.0 + floor((double) cache_record_length(join, idx) *
+                          (record_count /
+                           (double) join->thd->variables.join_buff_size)));
+}
+
+
 void
 best_access_path(JOIN      *join,
                  JOIN_TAB  *s,
@@ -9000,11 +9018,25 @@ best_access_path(JOIN      *join,
 
   disable_jbuf= disable_jbuf || idx == join->const_tables;
 
+  Subquery_cond_penalty subq_penalty;
+  bool with_subq_penalty= subq_penalty.init(join, s, remaining_tables,
+                                            record_count,
+                                            use_cond_selectivity);
+  double best_subq_cost= 0.0, scan_subq_cost= 0.0;
+  /*
+    Rows per row combination of the prefix that pass the cheap conditions
+    and reach the subqueries. best.records_out is the smallest of the
+    estimates. A ref estimate does not include the conditions on constants,
+    unless the ref uses them.
+  */
+  double subq_fanout= DBL_MAX;
+
   trace_wrapper.add_table_name(s);
 
   bitmap_clear_all(eq_join_set);
 
-  loose_scan_opt.init(join, s, remaining_tables);
+  loose_scan_opt.init(join, s, remaining_tables,
+                      with_subq_penalty ? &subq_penalty : NULL);
 
   if (table->is_splittable())
     best.spl_plan= s->choose_best_splitting(idx,
@@ -9586,7 +9618,7 @@ best_access_path(JOIN      *join,
     got_cost2:
         loose_scan_opt.check_ref_access_part2(key, start_key, records,
                                               file->cost(&tmp) + startup_cost,
-                                              found_ref);
+                                              found_ref, const_part);
       } /* not ft_key */
 
       if (records == DBL_MAX)                   // Key not usable
@@ -9734,6 +9766,8 @@ best_access_path(JOIN      *join,
           add("cause", cause ? cause : "cost");
       }
       set_if_smaller(best.records_out, records);
+      if (with_subq_penalty && !const_part)
+        set_if_smaller(subq_fanout, subq_penalty.filtered(records));
     } /* for each key */
   }
   else
@@ -9920,8 +9954,30 @@ best_access_path(JOIN      *join,
         be used for cases with small datasets, which is annoying.
   */
   Json_writer_object trace_access_scan(thd);
+  bool scan_use_join_buffer= MY_TEST(!disable_jbuf &&
+                                     (join->allowed_outer_join_with_cache ||
+                                      !(s->table->map & join->outer_join)));
+  /*
+    The scan below keeps refills= 1 for an inner table of an outer join,
+    though it can use a join buffer
+  */
+  double scan_refills= 1.0, best_refills= (double) best.refills;
+  if (with_subq_penalty && scan_use_join_buffer)
+    scan_refills= join_buffer_refills(join, idx, record_count);
+  if (with_subq_penalty && best.cost != DBL_MAX)
+  {
+    /*
+      For (1): the subqueries can be evaluated a different number of times
+      with join buffering
+    */
+    double fanout= MY_MIN(best.records_out, subq_fanout);
+    best_subq_cost= subq_penalty.cost(best.use_join_buffer, best_refills,
+                                      fanout);
+    scan_subq_cost= subq_penalty.cost(scan_use_join_buffer, scan_refills,
+                                      fanout);
+  }
   if ((best.records_read >= s->found_records ||
-       best.cost > s->read_time) &&                                      // (1)
+       best.cost + best_subq_cost > s->read_time + scan_subq_cost) &&    // (1)
       !(best.key && best.key->key == MAX_KEY) &&                         // (2)
       !(s->quick &&
         s->quick->get_type() != QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX && // (2)
@@ -10215,7 +10271,19 @@ best_access_path(JOIN      *join,
       }
     }
 
-    if (cur_cost + COST_EPS < best.cost || force_plan)
+    if (with_subq_penalty)
+    {
+      /* The scan is the last access method, best.records_out is final */
+      double fanout= MY_MIN(best.records_out, subq_fanout);
+      best_subq_cost= subq_penalty.cost(best.use_join_buffer, best_refills,
+                                        fanout);
+      scan_subq_cost= subq_penalty.cost(scan_use_join_buffer, scan_refills,
+                                        fanout);
+      trace_access_scan.add("subquery_cond_cost", scan_subq_cost);
+    }
+
+    if (cur_cost + scan_subq_cost + COST_EPS < best.cost + best_subq_cost ||
+        force_plan)
     {
       /*
         If the table has a range (s->quick is set) make_join_select()
@@ -10245,11 +10313,9 @@ best_access_path(JOIN      *join,
       best.filter= filter;
       /* range/index_merge/ALL/index access method are "independent", so: */
       best.ref_depends_map= 0;
-      best.use_join_buffer= use_join_buffer ||
-                            MY_TEST(!disable_jbuf &&
-                                (join->allowed_outer_join_with_cache ||
-                                 !(s->table->map & join->outer_join)));
+      best.use_join_buffer= use_join_buffer || scan_use_join_buffer;
       best.refills= refills;
+      best_refills= scan_refills;
       best.spl_plan= 0;
       best.type= type;
       trace_access_scan.add("chosen", true);
@@ -10268,6 +10334,13 @@ best_access_path(JOIN      *join,
 
   crash_if_first_double_is_bigger(best.records_out, best.records);
   crash_if_first_double_is_bigger(best.records_out, best.records_read);
+
+  if (with_subq_penalty)
+  {
+    best_subq_cost= subq_penalty.cost(best.use_join_buffer, best_refills,
+                                      MY_MIN(best.records_out, subq_fanout));
+    best.cost= COST_ADD(best.cost, best_subq_cost);
+  }
 
   /* Update the cost information for the current partial plan */
   pos->loops=        record_count;
@@ -10307,6 +10380,8 @@ best_access_path(JOIN      *join,
   trace_access_scan.end();
   trace_paths.end();
 
+  if (with_subq_penalty)
+    trace_wrapper.add("subquery_cond_cost", best_subq_cost);
   if (unlikely(thd->trace_started()))
     print_best_access_for_table(thd, pos);
 
@@ -33329,6 +33404,22 @@ test_if_cheaper_ordering(bool in_join_optimizer,
     set_if_smaller(select_limit_arg, table_records);
   }
 
+  /*
+    read_time includes the cost of the subqueries in the table's condition
+    for all its rows. An index read that stops at LIMIT evaluates them only
+    for the rows it returns.
+  */
+  double subq_cost_per_row= 0.0;
+  if (join)
+  {
+    Subquery_cond_penalty subq_penalty;
+    if (subq_penalty.init(join, const_cast<JOIN_TAB *>(tab),
+                          join->all_tables_map() & ~join->const_table_map,
+                          1.0,
+                          thd->variables.optimizer_use_condition_selectivity))
+      subq_cost_per_row= subq_penalty.cost(false, 1.0, 1.0);
+  }
+
   filesort_cost= cost_of_filesort(table, order, rows_estimate,
                                   select_limit_arg, &filesort_type);
   read_time+= filesort_cost;
@@ -33530,12 +33621,21 @@ test_if_cheaper_ordering(bool in_join_optimizer,
                                                    estimated_rows_to_scan,
                                                    &range_cost,
                                                    &range_rows);
+        double subq_cost= 0.0;
+        if (subq_cost_per_row > 0.0)
+        {
+          subq_cost= subq_cost_per_row * MY_MIN(rows2double(select_limit),
+                                                position->records_out);
+          range_cost+= subq_cost;
+        }
         if (unlikely(possible_key.trace_started()))
         {
           possible_key
             .add("rows_to_examine", range_rows)
             .add("range_scan", range_scan)
             .add("scan_cost",  range_cost);
+          if (subq_cost > 0.0)
+            possible_key.add("subquery_cond_cost", subq_cost);
         }
 
         /*
