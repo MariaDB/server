@@ -429,6 +429,8 @@ int federatedx_io_mysql::actual_query(const char *buffer, size_t length)
   if (!mysql.net.vio)
   {
     my_bool my_true= 1;
+    /* mysql_init() zeroes mysql, which clears the THD set by set_thd(). */
+    void *thd= mysql.net.thd;
 
     if (!(mysql_init(&mysql)))
       DBUG_RETURN(-1);
@@ -442,6 +444,17 @@ int federatedx_io_mysql::actual_query(const char *buffer, size_t length)
     mysql_options(&mysql, MYSQL_SET_CHARSET_NAME, get_charsetname());
     mysql_options(&mysql, MYSQL_OPT_USE_THREAD_SPECIFIC_MEMORY,
                   (char*) &my_true);
+
+    /*
+      mysql_real_connect() cannot be interrupted. If the query was killed
+      before the attempt, stop here instead of blocking until it finishes.
+    */
+    if (thd && thd_killed((THD*) thd))
+    {
+      mysql.net.last_errno= ER_QUERY_INTERRUPTED;
+      strmake_buf(mysql.net.last_error, "Query execution was interrupted");
+      DBUG_RETURN(ER_QUERY_INTERRUPTED);
+    }
 
     if (!mysql_real_connect(&mysql,
                             get_hostname(),
