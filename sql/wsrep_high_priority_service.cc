@@ -547,8 +547,10 @@ void Wsrep_high_priority_service::debug_crash(const char* crash_point)
                            Applier service
 *****************************************************************************/
 
-Wsrep_applier_service::Wsrep_applier_service(THD* thd)
+Wsrep_applier_service::Wsrep_applier_service(THD* thd,
+                                             bool is_slave_applier_thread)
   : Wsrep_high_priority_service(thd)
+  , m_is_slave_applier_thread(is_slave_applier_thread)
 {
   thd->wsrep_applier_service= this;
   thd->wsrep_cs().open(wsrep::client_id(thd->thread_id));
@@ -632,14 +634,57 @@ void Wsrep_applier_service::after_apply()
 
 bool Wsrep_applier_service::check_exit_status() const
 {
+  /* This object is not one of the threads wsrep_running_applier_threads
+     counts (see m_is_slave_applier_thread), so it must never decide to
+     exit on the pool's behalf: it has no corresponding OS thread whose
+     actual exit would make such a decrement correct. */
+  if (!m_is_slave_applier_thread)
+  {
+    mysql_mutex_lock(&LOCK_wsrep_slave_threads);
+    if (wsrep_slave_count_change < 0)
+      WSREP_DEBUG("check_exit_status(): streaming-applier bookkeeping "
+                  "thread %llu leaves a pending wsrep_slave_threads "
+                  "reduction unconsumed; a real applier thread still "
+                  "has to exit for it", m_thd->thread_id);
+    mysql_mutex_unlock(&LOCK_wsrep_slave_threads);
+    return false;
+  }
+
   bool ret= false;
   mysql_mutex_lock(&LOCK_wsrep_slave_threads);
   if (wsrep_slave_count_change < 0)
   {
     ++wsrep_slave_count_change;
+    /* This thread will not reach the end of the applier thread exit
+       path in wsrep_mysqld.cc, where wsrep_running_applier_threads is
+       normally decremented, until well after this point. Decrement it
+       here instead, in the same critical section, so a
+       wsrep_slave_threads increase that lands before this thread has
+       actually finished exiting still sees the post-exit count and
+       creates the right number of new appliers. wsrep_applier_is_exiting
+       tells that later code this thread's share of the count is
+       already accounted for, so it must not decrement it again. */
+    DBUG_ASSERT(wsrep_running_applier_threads > 0);
+    --wsrep_running_applier_threads;
+    m_thd->wsrep_applier_is_exiting= true;
     ret= true;
   }
   mysql_mutex_unlock(&LOCK_wsrep_slave_threads);
+#ifdef ENABLED_DEBUG_SYNC
+  /* An applier thread is not a client connection: a test cannot arm a
+     sync point on it via its own SET DEBUG_SYNC. Set the action here,
+     on the thread's own behalf, gated by a global debug keyword a test
+     can set from any session. Must run here, right after committing to
+     exit: by the time this thread unwinds back through its generic
+     wsrep_mysqld.cc wrapper, thd->killed is already set, and
+     DEBUG_SYNC's wait loop will not block an already-killed thread. */
+  if (ret)
+    DBUG_EXECUTE_IF("wsrep_applier_thread_exiting_notify_and_wait",
+       debug_sync_set_action(m_thd,
+       STRING_WITH_LEN("now SIGNAL wsrep_applier_thread_exiting"
+                       " WAIT_FOR wsrep_applier_thread_exiting_continue"));
+    );
+#endif /* ENABLED_DEBUG_SYNC */
   return ret;
 }
 
