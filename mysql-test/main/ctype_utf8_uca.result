@@ -1948,6 +1948,38 @@ Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is
 def				COLLATION_NAME	rec.COLLATION_NAME	253	192	28	Y	0	0	576
 rec.COLLATION_NAME
 uca1400_croatian_nopad_as_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	192	21	Y	0	0	580
+rec.COLLATION_NAME
+uca1400_chuvash_ai_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	192	21	Y	0	0	580
+rec.COLLATION_NAME
+uca1400_chuvash_ai_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	192	21	Y	0	0	580
+rec.COLLATION_NAME
+uca1400_chuvash_as_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	192	21	Y	0	0	580
+rec.COLLATION_NAME
+uca1400_chuvash_as_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	192	27	Y	0	0	580
+rec.COLLATION_NAME
+uca1400_chuvash_nopad_ai_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	192	27	Y	0	0	580
+rec.COLLATION_NAME
+uca1400_chuvash_nopad_ai_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	192	27	Y	0	0	580
+rec.COLLATION_NAME
+uca1400_chuvash_nopad_as_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def				COLLATION_NAME	rec.COLLATION_NAME	253	192	27	Y	0	0	580
+rec.COLLATION_NAME
+uca1400_chuvash_nopad_as_cs
 #
 # MDEV-29776 collation_connection and db_collation are too short in mysql.proc and mysql.event
 #

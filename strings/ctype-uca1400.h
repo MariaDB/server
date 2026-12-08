@@ -308,7 +308,7 @@ my_bool my_uca1400_collation_definitions_add(MY_CHARSET_LOADER *loader);
 
 
 /* Exported data */
-#define MY_UCA1400_COLLATION_DEFINITION_COUNT 26
+#define MY_UCA1400_COLLATION_DEFINITION_COUNT 27
 
 extern MY_UCA1400_COLLATION_DEFINITION
 my_uca1400_collation_definitions[MY_UCA1400_COLLATION_DEFINITION_COUNT];

@@ -8551,6 +8551,30 @@ uca1400_croatian_nopad_as_ci
 Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
 def					uca1400_croatian_nopad_as_cs	253	0	0	Y	0	39	736
 uca1400_croatian_nopad_as_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def					uca1400_chuvash_ai_ci	253	0	0	Y	0	39	740
+uca1400_chuvash_ai_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def					uca1400_chuvash_ai_cs	253	0	0	Y	0	39	740
+uca1400_chuvash_ai_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def					uca1400_chuvash_as_ci	253	0	0	Y	0	39	740
+uca1400_chuvash_as_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def					uca1400_chuvash_as_cs	253	0	0	Y	0	39	740
+uca1400_chuvash_as_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def					uca1400_chuvash_nopad_ai_ci	253	0	0	Y	0	39	740
+uca1400_chuvash_nopad_ai_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def					uca1400_chuvash_nopad_ai_cs	253	0	0	Y	0	39	740
+uca1400_chuvash_nopad_ai_cs
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def					uca1400_chuvash_nopad_as_ci	253	0	0	Y	0	39	740
+uca1400_chuvash_nopad_as_ci
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def					uca1400_chuvash_nopad_as_cs	253	0	0	Y	0	39	740
+uca1400_chuvash_nopad_as_cs
 SET NAMES utf8;
 #
 # End of 10.9 tests
