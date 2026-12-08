@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"  xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"  xmlns:util="http://schemas.microsoft.com/wix/UtilExtension" xmlns:fire="http://schemas.microsoft.com/wix/FirewallExtension">
   <Fragment>
     <!--
       Check, if upgrade wizard was built 
@@ -423,6 +423,26 @@
       </Directory>
     </DirectoryRef>
 
+
+    <!-- Optional firewall exception for the server. FIREWALL_EXCEPTION= (empty) skips it. -->
+    <Property Id="FIREWALL_EXCEPTION" Secure="yes" Value="1"/>
+    <FeatureRef Id='MYSQLSERVER'>
+      <Feature Id='FirewallException'
+           Title='Firewall exception'
+           Description='Add a Windows firewall exception for the server. Not needed if only local connections are used.'
+           AllowAdvertise='no'
+           Display='200'
+           Level='1'>
+        <Condition Level='0'><![CDATA[NOT FIREWALL_EXCEPTION]]></Condition>
+        <Component Id="C.firewall" Guid="*" Directory="INSTALLDIR">
+          <RegistryValue Root='HKLM'
+             Key='SOFTWARE\@CPACK_WIX_PACKAGE_NAME@'
+             Name='FIREWALL_EXCEPTION' Value='1' Type='string' KeyPath='yes'/>
+          <fire:FirewallException Id='firewallexception.mysqld.exe' Name='[ProductName]'
+             Program='[#F.bin.mysqld.exe]' Scope='any' IgnoreFailure='yes'/>
+        </Component>
+      </Feature>
+    </FeatureRef>
 
     <!-- Extra feature (database instance). This could be split to several subfeatures if desired (e.g firewall exception)-->
     <Feature Id='DBInstance'

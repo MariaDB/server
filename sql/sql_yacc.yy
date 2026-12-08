@@ -11661,6 +11661,7 @@ cast_type:
           }
         | cast_type_numeric  { $$= $1; }
         | cast_type_temporal { $$= $1; }
+        | JSON_SYM { $$.set(&type_handler_long_blob_json); }
         | udt_name
           {
             if (Lex->set_cast_type_udt(&$$, $1))
@@ -15020,7 +15021,10 @@ flush_option:
             lex->reset_slave_info.all= false;
           }
         | MASTER_SYM
-          { Lex->type|= REFRESH_MASTER; }
+          {
+            Lex->type|= REFRESH_MASTER;
+            Lex->next_binlog_file_number= 0;
+          }
         | DES_KEY_FILE
           { Lex->type|= REFRESH_DES_KEY_FILE; }
         | RESOURCES

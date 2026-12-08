@@ -172,3 +172,42 @@ drop table t1, t2, t3;
 --echo #
 --echo # End of 10.11 tests
 --echo #
+
+--echo #
+--echo # MDEV-42486 Prepared statement returns incorrect result after subquery data changes
+--echo #
+
+create table t1 (a int);
+insert into t1 values (1),(2);
+
+prepare stmt from 'select null in (select a from t1)';
+execute stmt;
+delete from t1;
+execute stmt;
+insert into t1 values (1);
+execute stmt;
+deallocate prepare stmt;
+
+create procedure p() select null in (select a from t1);
+call p();
+delete from t1;
+call p();
+drop procedure p;
+
+create table t2 (a int);
+insert into t2 values (null);
+insert into t1 values (1),(2);
+set @save_optimizer_switch= @@optimizer_switch;
+set optimizer_switch='materialization=on,in_to_exists=off';
+prepare stmt from 'select a in (select a from t1) from t2';
+execute stmt;
+delete from t1;
+execute stmt;
+deallocate prepare stmt;
+set optimizer_switch= @save_optimizer_switch;
+
+drop table t1, t2;
+
+--echo #
+--echo # End of 11.4 tests
+--echo #

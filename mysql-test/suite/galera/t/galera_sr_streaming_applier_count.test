@@ -1,0 +1,85 @@
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-42776 Assertion failure on wsrep_running_applier_threads > 0
+--echo #
+
+--let $node_1=node_1
+--let $node_2=node_2
+--source include/auto_increment_offset_save.inc
+
+--connection node_1
+SET GLOBAL wsrep_debug=1;
+
+--connection node_2
+SET GLOBAL wsrep_debug=1;
+SET GLOBAL wsrep_slave_threads=3;
+--let $wait_condition = SELECT VARIABLE_VALUE = 3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_applier_thread_count'
+--source include/wait_condition.inc
+
+--connection node_1
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't1'
+--source include/wait_condition.inc
+
+--echo # Ask for one fewer applier. The reduction is only consumed the
+--echo # next time a real applier thread's own commit()/apply_toi() runs
+--echo # check_exit_status(); nothing drives that here, so it stays
+--echo # pending.
+SET GLOBAL wsrep_slave_threads=2;
+
+--connection node_1
+SET SESSION wsrep_trx_fragment_size=1;
+START TRANSACTION;
+INSERT INTO t1 VALUES (1);
+INSERT INTO t1 VALUES (2);
+COMMIT;
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 2 FROM t1
+--source include/wait_condition.inc
+
+--echo # The streaming transaction's final fragment commits through the
+--echo # bookkeeping object wsrep_create_streaming_applier() made for
+--echo # it, not through either real applier thread's own
+--echo # high_priority_service. Check the real OS-thread count from the
+--echo # process list against the status counter, not the status counter
+--echo # alone: COUNT(*) = 2 above can turn true before
+--echo # check_exit_status() has run, so right after that the status
+--echo # counter can still read 3 on a buggy build too. Comparing it
+--echo # with the real thread count is what a buggy build fails.
+--let $wait_condition = SELECT (SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_applier_thread_count') = 3 AND (SELECT COUNT(*) FROM INFORMATION_SCHEMA.PROCESSLIST WHERE USER = 'system user' AND STATE NOT LIKE 'wsrep aborter%') = 3
+--source include/wait_condition.inc
+
+--connection node_1
+DROP TABLE t1;
+
+--connection node_2
+--echo # DROP TABLE replicates through TOI and is applied by a real
+--echo # applier thread, which consumes the wsrep_slave_threads
+--echo # reduction set above. With the fix this leaves two real applier
+--echo # threads and a status counter of 2, matching. With the bug, the
+--echo # earlier streaming commit already stole the reduction, so three
+--echo # real threads remain while the status counter still reads 2:
+--echo # this wait condition times out.
+--let $wait_condition = SELECT (SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_applier_thread_count') = 2 AND (SELECT COUNT(*) FROM INFORMATION_SCHEMA.PROCESSLIST WHERE USER = 'system user' AND STATE NOT LIKE 'wsrep aborter%') = 2
+--source include/wait_condition.inc
+
+--echo # Confirm the node shuts down cleanly through a real cluster
+--echo # view change, with the two real applier threads left above to
+--echo # unwind. The wait above already proved the status counter
+--echo # matches the real thread count, so there is nothing left for a
+--echo # stray decrement to desync.
+--source include/shutdown_mysqld.inc
+--source include/start_mysqld.inc
+
+--source include/auto_increment_offset_restore.inc
+
+--connection node_1
+SET GLOBAL wsrep_debug=DEFAULT;
+
+--echo # End of 10.11 tests
+--source include/galera_end.inc

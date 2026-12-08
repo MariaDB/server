@@ -2959,7 +2959,10 @@ struct thd_async_state
 
   ~thd_async_state()
   {
-    wait_for_pending_ops();
+    mysql_mutex_lock(&m_mtx);
+    while (m_pending_ops)
+      mysql_cond_wait(&m_cond, &m_mtx);
+    mysql_mutex_unlock(&m_mtx);
     mysql_mutex_destroy(&m_mtx);
     mysql_cond_destroy(&m_cond);
   }
@@ -6064,6 +6067,11 @@ public:
      be able to delete applier service object in case of background
      rollback. */
   Wsrep_applier_service* wsrep_applier_service;
+  /* Set by Wsrep_applier_service::check_exit_status() once it has
+     decremented wsrep_running_applier_threads for this applier thread,
+     so that the thread's own exit (wsrep_mysqld.cc) does not decrement
+     it again. */
+  bool wsrep_applier_is_exiting= false;
   /* wait_for_commit struct for binlog group commit */
   wait_for_commit wsrep_wfc;
 #endif /* WITH_WSREP */
