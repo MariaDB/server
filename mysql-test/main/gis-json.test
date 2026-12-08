@@ -204,4 +204,30 @@ SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[]}',4)) as a
 SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1]}',4)) as a;
 SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"LineString","coordinates":[[1,2],[]]}')) as a;
 
+--echo #
+--echo # MDEV-42323 ST_AsGeoJSON() takes max_decimals modulo 2^32
+--echo #
+
+SET @g= ST_GeomFromText('POINT(1.123456789 2.5)');
+--echo # 0..30 limit the number of decimals
+SELECT ST_AsGeoJSON(@g, 0) AS d0, ST_AsGeoJSON(@g, 3) AS d3,
+       ST_AsGeoJSON(@g, 30) AS d30;
+--echo # 31 .. 2^32-1 and NULL do not limit
+SELECT ST_AsGeoJSON(@g, 31) AS a, ST_AsGeoJSON(@g, 4294967295) AS b,
+       ST_AsGeoJSON(@g, NULL) AS c;
+--echo # negative values and values above 2^32-1 do not limit, with a warning
+SELECT ST_AsGeoJSON(@g, 4294967296) AS a, ST_AsGeoJSON(@g, 4294967299) AS b,
+       ST_AsGeoJSON(@g, 8589934595) AS c;
+SELECT ST_AsGeoJSON(@g, -1) AS a, ST_AsGeoJSON(@g, -4294967293) AS b,
+       ST_AsGeoJSON(@g, 18446744073709551615) AS c;
+--echo # in strict mode the warning is an error when storing the result
+CREATE TABLE t1 (j TEXT);
+SET sql_mode=STRICT_ALL_TABLES;
+--error ER_WRONG_VALUE_FOR_TYPE
+INSERT INTO t1 VALUES (ST_AsGeoJSON(@g, -1));
+INSERT INTO t1 VALUES (ST_AsGeoJSON(@g, 3));
+SELECT * FROM t1;
+SET sql_mode=DEFAULT;
+DROP TABLE t1;
+
 --echo # End of 10.11 tests
