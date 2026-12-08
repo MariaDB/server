@@ -292,3 +292,40 @@ SELECT GROUP_CONCAT(
 ) AS gc FROM t;
 
 DROP TABLE t;
+
+--echo #
+--echo # A CHECK (json_valid(...)) whose argument is not the column itself
+--echo # does not make the column JSON: JSON_ARRAY() quotes its value
+--echo # as a string instead of nesting it
+--echo #
+CREATE TABLE t1 (
+  j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+    CHECK (json_valid('[]'))
+);
+INSERT INTO t1 VALUES ('[1]'), ('not json');
+SELECT JSON_ARRAY(j) FROM t1;
+
+--echo # dump and reload through SHOW CREATE TABLE
+let $create= query_get_value(SHOW CREATE TABLE t1, Create Table, 1);
+DROP TABLE t1;
+eval $create;
+INSERT INTO t1 VALUES ('[1]'), ('not json');
+SELECT JSON_ARRAY(j) FROM t1;
+DROP TABLE t1;
+
+CREATE TABLE t1 (
+  j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+    CHECK (json_valid(json_extract(j, '$.a')))
+);
+INSERT INTO t1 VALUES ('{"a":[1]}');
+SELECT JSON_ARRAY(j) FROM t1;
+DROP TABLE t1;
+
+--echo # CHECK (json_valid(<the column itself>)) makes the column JSON
+CREATE TABLE t1 (
+  j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+    CHECK (json_valid(j))
+);
+INSERT INTO t1 VALUES ('[1]');
+SELECT JSON_ARRAY(j) FROM t1;
+DROP TABLE t1;

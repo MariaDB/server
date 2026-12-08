@@ -343,3 +343,47 @@ COALESCE(j, CAST(NULL AS JSON)) ORDER BY 1
 gc
 NULL
 DROP TABLE t;
+#
+# A CHECK (json_valid(...)) whose argument is not the column itself
+# does not make the column JSON: JSON_ARRAY() quotes its value
+# as a string instead of nesting it
+#
+CREATE TABLE t1 (
+j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+CHECK (json_valid('[]'))
+);
+INSERT INTO t1 VALUES ('[1]'), ('not json');
+SELECT JSON_ARRAY(j) FROM t1;
+JSON_ARRAY(j)
+["[1]"]
+["not json"]
+# dump and reload through SHOW CREATE TABLE
+DROP TABLE t1;
+CREATE TABLE `t1` (
+  `j` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid('[]'))
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+INSERT INTO t1 VALUES ('[1]'), ('not json');
+SELECT JSON_ARRAY(j) FROM t1;
+JSON_ARRAY(j)
+["[1]"]
+["not json"]
+DROP TABLE t1;
+CREATE TABLE t1 (
+j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+CHECK (json_valid(json_extract(j, '$.a')))
+);
+INSERT INTO t1 VALUES ('{"a":[1]}');
+SELECT JSON_ARRAY(j) FROM t1;
+JSON_ARRAY(j)
+["{\"a\":[1]}"]
+DROP TABLE t1;
+# CHECK (json_valid(<the column itself>)) makes the column JSON
+CREATE TABLE t1 (
+j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+CHECK (json_valid(j))
+);
+INSERT INTO t1 VALUES ('[1]');
+SELECT JSON_ARRAY(j) FROM t1;
+JSON_ARRAY(j)
+[[1]]
+DROP TABLE t1;
