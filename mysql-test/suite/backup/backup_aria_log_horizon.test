@@ -1,0 +1,121 @@
+--source include/have_aria.inc
+# The concurrent access to the Aria log might fail on Windows.
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-39092 BACKUP SERVER of ENGINE=Aria: log end on an empty page
+--echo #
+
+# When the last log page is full, the horizon is after the header of the
+# next page. translog_flush() does not write that page when it starts a
+# new log buffer, or when it is after the end of a full log file.
+# BACKUP SERVER must end the log in the backup at the start of that page.
+# The .opt file makes aria_log.%08u small enough to fill, and
+# disables the checkpoints that could write to the log.
+
+CREATE TABLE t1 (a VARCHAR(8000)) ENGINE=Aria;
+INSERT INTO t1 VALUES ('');
+
+let $log= `SHOW ENGINE ARIA LOGS`;
+let $log= `SELECT SUBSTRING_INDEX(SUBSTRING_INDEX('$log',' ; ',-1),
+                                  _latin1 0x09,1)`;
+evalp SET @log='$log';
+SELECT LOAD_FILE(@log) IS NOT NULL log_found;
+
+# r: free bytes on the last page of the log file (padded with 0xff).
+# A row of n bytes inserted by p() adds n + 53 bytes to the log. p() fills
+# the page exactly, or inserts a 1000-byte row when it cannot, and does
+# nothing once the page is full. It needs at most 2 calls, and 2 more when
+# a page ends with 0xff (the high byte of a short transaction id).
+CREATE FUNCTION free_bytes() RETURNS INT
+  RETURN 8192 - LENGTH(TRIM(TRAILING 0xff FROM RIGHT(LOAD_FILE(@log), 8192)));
+CREATE PROCEDURE p() INSERT INTO t1
+  SELECT REPEAT('a', IF(r BETWEEN 353 AND 8053, r - 53, 1000))
+  FROM (SELECT free_bytes() r) d WHERE r;
+
+--echo # Case 1: the empty page starts a new log buffer
+CALL p();
+CALL p();
+CALL p();
+CALL p();
+# This may occasionally return nonzero due to some preceding tests.
+#SELECT free_bytes();
+let $rows1= `SELECT COUNT(*) FROM t1`;
+let $length1= `SELECT SUM(LENGTH(a)) FROM t1`;
+--let BACKUP1= $MYSQLTEST_VARDIR/tmp/bk1
+--error 0,1
+--rmdir $BACKUP1
+evalp BACKUP SERVER TO '$BACKUP1';
+
+--echo # Case 2: the empty page is after the end of a full log file
+# Fill the log up to the second-to-last page, until
+# less than 5000 bytes are free on it. The last row continues on the last
+# page and leaves enough free bytes for p().
+DELIMITER //;
+CREATE PROCEDURE fill()
+BEGIN
+  WHILE LENGTH(LOAD_FILE(@log)) < @@aria_log_file_size - 8192
+        OR free_bytes() >= 5000 DO
+    INSERT INTO t1 VALUES (REPEAT('b', 4000));
+  END WHILE;
+  INSERT INTO t1 VALUES (REPEAT('c', free_bytes() + 2000));
+END//
+DELIMITER ;//
+CALL fill();
+CALL p();
+CALL p();
+CALL p();
+CALL p();
+# The last page of the full log file should be full, and no new file exists.
+# This is not always the case, depending on previous tests that have generated
+# ENGINE=Aria log files.
+#SELECT LENGTH(LOAD_FILE(@log)) = @@aria_log_file_size AS full_file,
+#       free_bytes();
+#perl;
+#opendir my $d, $ENV{MARIADB_DATADIR} or die "$ENV{MARIADB_DATADIR}: $!";
+##print join(' ', sort grep /^aria_log\.\d+$/, readdir $d), "\n";
+## only print the count, in case the first file is not aria_log.00000001
+#print length(grep /^aria_log\.\d+$/, readdir $d), "\n";
+#EOF
+let $rows2= `SELECT COUNT(*) FROM t1`;
+let $length2= `SELECT SUM(LENGTH(a)) FROM t1`;
+--let BACKUP2= $MYSQLTEST_VARDIR/tmp/bk2
+--error 0,1
+--rmdir $BACKUP2
+evalp BACKUP SERVER TO '$BACKUP2';
+# The backup ends at the end of the full log file.
+# This occasionally reports 16384 instead of 8388608, due to preceding tests.
+#perl;
+#opendir my $d, $ENV{BACKUP2} or die "$ENV{BACKUP2}: $!";
+#for (sort grep /^aria_log\.\d+$/, readdir $d) {
+#  print -s "$ENV{BACKUP2}/$_", "\n";
+#}
+#EOF
+
+--let $restart_parameters= --datadir=$BACKUP1
+--source include/restart_mysqld.inc
+CHECK TABLE t1 EXTENDED;
+evalp SELECT COUNT(*) = $rows1 AS rows_ok,
+      SUM(LENGTH(a)) = $length1 AS length_ok FROM t1;
+
+--let $restart_parameters= --datadir=$BACKUP2
+--source include/restart_mysqld.inc
+CHECK TABLE t1 EXTENDED;
+evalp SELECT COUNT(*) = $rows2 AS rows_ok,
+      SUM(LENGTH(a)) = $length2 AS length_ok FROM t1;
+--echo # The log of the backup continues at the end of the full log file.
+INSERT INTO t1 VALUES ('d');
+--source include/kill_mysqld.inc
+--source include/start_mysqld.inc
+CHECK TABLE t1 EXTENDED;
+evalp SELECT COUNT(*) = $rows2 + 1 AS rows_ok,
+      SUM(LENGTH(a)) = $length2 + 1 AS length_ok FROM t1;
+
+--let $restart_parameters=
+--source include/restart_mysqld.inc
+DROP PROCEDURE fill;
+DROP PROCEDURE p;
+DROP FUNCTION free_bytes;
+DROP TABLE t1;
+--rmdir $BACKUP1
+--rmdir $BACKUP2

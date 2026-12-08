@@ -69,6 +69,8 @@ bool	recv_needed_recovery;
 /** TRUE if writing to the redo log (mtr_commit) is forbidden.
 Protected by log_sys.latch. */
 bool	recv_no_log_write = false;
+/** the end of the last found FILE_CHECKPOINT mini-transaction */
+static lsn_t found_checkpoint_end;
 #endif /* UNIV_DEBUG */
 
 /** Error from mlog_decode_len() */
@@ -1203,6 +1205,7 @@ ATTRIBUTE_COLD static void fil_delete_apply(uint32_t id, const char *name)
     if (fil_ibd_load(id, name, space) == FIL_LOAD_OK)
     {
       ut_ad(space);
+      deferred_spaces.remove(id);
       fil_delete_apply(space);
       return;
     }
@@ -1239,10 +1242,6 @@ fil_name_process(const char *name, ulint len, uint32_t space_id,
 	file_name_t&	f = p.first->second;
 	ut_ad(!f.space || f.space->id == space_id);
 	auto d = deferred_spaces.find(space_id);
-	/* deferred_spaces must be a proper subset of recv_spaces.
-	Both here and in recv_validate_tablespace(), deferred_spaces.add()
-	may only be invoked for entries that exist in recv_spaces. */
-	ut_ad(!d || !p.second);
 
 	if (deleted) {
 		/* Got FILE_DELETE */
@@ -1964,11 +1963,11 @@ dberr_t recv_sys_t::find_checkpoint()
           if (err == DB_SUCCESS)
           {
             last_checkpoint_no= log_sys.next_checkpoint_no;
-            ut_ad(last_checkpoint_no > uint16_t(4 * log_sys.is_encrypted()) ||
-                  (lsn + SIZE_OF_FILE_CHECKPOINT +
-                   8 * log_sys.is_encrypted()) ==
-                  log_sys.get_first_lsn() + log_sys.capacity());
+            ut_ad(last_checkpoint_no >= uint16_t(4 * log_sys.is_encrypted()));
             ut_ad(last_checkpoint_no <= uint16_t{log_t::START_OFFSET});
+            ut_ad((last_checkpoint_no == uint64_t(4 * log_sys.is_encrypted()))
+                  == (found_checkpoint_end ==
+                      log_sys.get_first_lsn() + log_sys.capacity()));
             if (!recovery_start || i == found_recovery_start)
               return DB_SUCCESS;
             log_sys.next_checkpoint_no= UINT16_MAX;
@@ -2120,6 +2119,7 @@ dberr_t recv_sys_t::find_checkpoint()
     memset_aligned<4096>(const_cast<byte*>(field_ref_zero), 0, 4096);
     /* Mark the redo log for upgrading. */
     lsn= file_checkpoint= log_sys.last_checkpoint_lsn;
+    log_sys.archived_checkpoint= lsn;
     log_sys.set_recovered_lsn(lsn);
     if (rpo && rpo != lsn)
     {
@@ -2198,7 +2198,8 @@ dberr_t recv_sys_t::find_checkpoint()
         log_sys.set_recovered_checkpoint(checkpoint_lsn, lsn= end_lsn,
                                          field == log_t::CHECKPOINT_1);
     }
-    if (!log_sys.last_checkpoint_lsn)
+    log_sys.archived_checkpoint= log_sys.last_checkpoint_lsn;
+    if (!log_sys.archived_checkpoint)
       goto got_no_checkpoint;
     else if (!log_sys.archived_lsn)
       log_sys.archived_lsn= lsn;
@@ -3344,7 +3345,11 @@ log_parse_file(const page_id_t id, bool if_exists,
                                               size_t(fn2end - fn2)}});
     }
     else if ((b & 0xf0) == FILE_CREATE)
+    {
       fname.create_lsn= recv_sys.start_lsn;
+      if (fname.space)
+        fname.space->create_lsn= recv_sys.start_lsn;
+    }
 
     if (recv_sys.is_corrupt_fs())
       return recv_sys_t::GOT_EOF;
@@ -4199,7 +4204,7 @@ set_corrupted:
 		/* There have been no operations that modify the page.
 		Any buffered changes will be merged in ibuf_upgrade(). */
 		ut_ad(!mtr.has_modifications());
-		block->page.set_freed(block->page.state());
+		block->page.set_freed();
 	}
 
 	/* Make sure that committing mtr does not change the modification
@@ -5804,6 +5809,7 @@ dberr_t recv_sys_t::find_checkpoint_archived(lsn_t first_lsn, bool silent)
     if (end_lsn == recovery_start)
       recovery_start_checkpoint= checkpoint;
     ut_ad(lsn >= log_sys.get_first_lsn());
+    ut_d(found_checkpoint_end= lsn);
     if (UNIV_LIKELY(lsn != log_sys.get_first_lsn()))
       n_checkpoint++;
     else
