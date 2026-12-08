@@ -1,0 +1,51 @@
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug.inc
+
+--echo #
+--echo # MDEV-42954 wsrep_running_applier_threads underflow assertion
+--echo # survives MDEV-42776/MDEV-42396
+--echo #
+--echo # check_exit_status() can run more than once for the same applier
+--echo # thread before that thread's OS-level exit actually happens:
+--echo # Galera checks exit_loop only between batches of write sets, not
+--echo # before every single one, so a thread already committed to
+--echo # exiting can still apply one more write set first. Each such
+--echo # extra call used to see wsrep_slave_count_change still negative
+--echo # and decrement wsrep_running_applier_threads again, for what is
+--echo # still only one thread's one eventual exit.
+--echo #
+
+--connection node_1
+SET GLOBAL wsrep_slave_threads=3;
+--let $wait_condition = SELECT VARIABLE_VALUE = 3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_applier_thread_count'
+--source include/wait_condition.inc
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+
+SET GLOBAL debug_dbug = '+d,wsrep_applier_recheck_exit_status';
+
+--echo # Ask for two fewer appliers. Only one write set is applied below,
+--echo # so only one real applier thread ever gets a chance to consume
+--echo # part of this reduction; with the bug, the debug hook makes that
+--echo # single thread consume both shares in one commit.
+SET GLOBAL wsrep_slave_threads=1;
+
+--connection node_2
+INSERT INTO t1 VALUES (1);
+
+--connection node_1
+--echo # With the fix: one commit consumes exactly one share, leaving 2.
+--let $wait_timeout = 10
+--let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_applier_thread_count'
+--source include/wait_condition.inc
+
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1
+--source include/wait_condition.inc
+
+--disable_query_log
+SET GLOBAL debug_dbug = '';
+--enable_query_log
+DROP TABLE t1;
+SET GLOBAL wsrep_slave_threads=DEFAULT;
+--source include/galera_end.inc

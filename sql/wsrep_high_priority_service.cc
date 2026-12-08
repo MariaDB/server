@@ -366,6 +366,12 @@ int Wsrep_high_priority_service::commit(const wsrep::ws_handle& ws_handle,
   free_root(thd->mem_root, MYF(MY_KEEP_PREALLOC));
 
   must_exit_= check_exit_status();
+  /* Test-only: simulate Galera routing this thread one more write set
+     to apply before it honors an exit already decided on, by calling
+     check_exit_status() again right here instead of waiting for a
+     second real commit. */
+  DBUG_EXECUTE_IF("wsrep_applier_recheck_exit_status",
+                  if (must_exit_) check_exit_status(););
   DBUG_RETURN(ret);
 }
 
@@ -663,8 +669,22 @@ bool Wsrep_applier_service::check_exit_status() const
   }
 
   bool ret= false;
+  bool newly_decided= false;
   mysql_mutex_lock(&LOCK_wsrep_slave_threads);
-  if (wsrep_slave_count_change < 0)
+  if (m_thd->wsrep_applier_is_exiting)
+  {
+    /* A previous call already consumed a pending reduction for this
+       thread and decremented wsrep_running_applier_threads. Galera can
+       still route this thread one more write-set to apply (exit_loop
+       is only checked between batches, not before each one), reaching
+       this function again before the thread's own OS-level exit runs.
+       Without this guard, a second call here would see
+       wsrep_slave_count_change still negative (e.g. several reductions
+       pending at once) and decrement the counter a second time for a
+       single thread's single eventual exit, underflowing it later. */
+    ret= true;
+  }
+  else if (wsrep_slave_count_change < 0)
   {
     ++wsrep_slave_count_change;
     /* This thread will not reach the end of the applier thread exit
@@ -680,6 +700,7 @@ bool Wsrep_applier_service::check_exit_status() const
     --wsrep_running_applier_threads;
     m_thd->wsrep_applier_is_exiting= true;
     ret= true;
+    newly_decided= true;
   }
   mysql_mutex_unlock(&LOCK_wsrep_slave_threads);
 #ifdef ENABLED_DEBUG_SYNC
@@ -689,8 +710,12 @@ bool Wsrep_applier_service::check_exit_status() const
      can set from any session. Must run here, right after committing to
      exit: by the time this thread unwinds back through its generic
      wsrep_mysqld.cc wrapper, thd->killed is already set, and
-     DEBUG_SYNC's wait loop will not block an already-killed thread. */
-  if (ret)
+     DEBUG_SYNC's wait loop will not block an already-killed thread.
+     Only the call that makes the exit decision arms this: a later,
+     already-exiting call that only confirms the decision (above) must
+     not re-arm it, or a test that signals the wait only once would
+     leave this thread blocked here a second time. */
+  if (newly_decided)
     DBUG_EXECUTE_IF("wsrep_applier_thread_exiting_notify_and_wait",
        debug_sync_set_action(m_thd,
        STRING_WITH_LEN("now SIGNAL wsrep_applier_thread_exiting"
