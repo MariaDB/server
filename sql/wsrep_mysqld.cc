@@ -3497,7 +3497,7 @@ static void wsrep_log_state(const char *msg, const THD *thd, bool granted)
 /** This function handles MDL-conflict when thread holding MDL-lock
     (granted_thd) is TOI or applying i.e BF.
 
-    If granted_thd is aborting
+    If granted_thd is aborting, or already aborted
       wait for MDL-locks to be released
     else if granted_thd is SR and requestor is DDL
       abort granted_thd
@@ -3524,9 +3524,17 @@ static void wsrep_handle_granted_bf(
     wsrep_log_state("wsrep_handle_granted_bf(): ", granted_thd, true);
   }
 
-  if (wsrep_thd_is_aborting(granted_thd))
+  if (wsrep_thd_is_aborting(granted_thd) ||
+      granted_thd->wsrep_trx().state() == wsrep::transaction::s_aborted)
   {
-    // Granted thread is aborting, we wait it to release MDL-locs
+    /*
+      Granted thread is aborting, or has already reached s_aborted: either
+      way we wait for it to release its MDL-locks. wsrep-lib's
+      transaction::after_rollback() moves a BF-aborted TOI/applier straight
+      to s_aborted without waiting for the victim THD to actually release
+      its locks (its own comment says this cannot be enforced), so
+      s_aborted here does not mean the MDL-lock is already free.
+    */
   }
   else if (wsrep_thd_is_SR(granted_thd) && wsrep_thd_is_toi(request_thd))
   {
