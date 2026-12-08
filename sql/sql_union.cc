@@ -1941,20 +1941,19 @@ err:
     outer select.
 
     Variable "union_distinct" will be updated in the end.
-    Not compatible with Oracle Mode.
+    Units parsed in Oracle mode hold one operator type each, and for such
+    units Oracle and default semantics agree.
 */
 
 void st_select_lex_unit::optimize_bag_operation(bool is_outer_distinct)
 {
   /*
     skip run optimize for:
-      ORACLE MODE
       CREATE VIEW
       PREPARE ... FROM
       recursive
   */
-  if ((thd->variables.sql_mode & IS_OR_WAS_ORACLE) ||
-    (thd->lex->context_analysis_only & CONTEXT_ANALYSIS_ONLY_VIEW) ||
+  if ((thd->lex->context_analysis_only & CONTEXT_ANALYSIS_ONLY_VIEW) ||
     (fake_select_lex != NULL && thd->stmt_arena->is_stmt_prepare()) ||
     (with_element && with_element->is_recursive ))
     return;

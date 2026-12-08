@@ -127,4 +127,24 @@ with recursive c(n) as
 select * from c;
 set sql_mode=default;
 
+--echo # MDEV-42110 Oracle mode INTERSECT followed by INTERSECT ALL returns a row absent from the middle operand
+create table t1 (x int);
+create table t2 (x int);
+insert into t1 values (1),(2),(2);
+insert into t2 values (1);
+create view v1 as select x from t1 intersect select x from t2 intersect all select x from t1;
+prepare s from 'select x from t1 intersect select x from t2 intersect all select x from t1 order by 1';
+set sql_mode=oracle;
+select x from t1 intersect select x from t2 intersect all select x from t1 order by 1;
+select x from t1 intersect all select x from t1 intersect select x from t1 order by 1;
+select x from t1 intersect select x from t2 intersect all select x from t1 union all select 9 from dual order by 1;
+select x from t2 intersect (select x from t1 intersect all select x from t1 intersect select x from t1) order by 1;
+select x from t1 where exists (select 1 from dual where t1.x=1 intersect select 1 from dual intersect all select 1 from dual);
+select * from v1 order by 1;
+execute s;
+set sql_mode=default;
+deallocate prepare s;
+drop view v1;
+drop table t1, t2;
+
 --echo # End of 10.11 tests
