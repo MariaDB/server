@@ -46,6 +46,7 @@ class json_index : public hlindex
   int parse_array_first(TABLE *tbl, const uchar *rec, json_engine_t *je,
                         String *str);
   int parse_array_next(json_engine_t *je);
+  int parse_value(json_engine_t *je);
   uchar match_key[JSON_INDEX_KEY_MAX_LEN];
   uint match_key_len;
   bool match_started;
@@ -82,12 +83,10 @@ int json_index::parse_array_first(TABLE *tbl, const uchar *rec,
                               JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
 
   if (json_scan_start(je, str->charset(), (const uchar*)str->ptr(),
-                      (const uchar*)str->end()) ||
-      json_read_value(je) || je->value_type != JSON_VALUE_ARRAY ||
-      je->state != JST_ARRAY_START)
+                      (const uchar*)str->end()))
     return HA_ERR_BAD_FIELD_VALUE;
 
-  return parse_array_next(je);
+  return parse_value(je);
 }
 
 /*
@@ -168,20 +167,50 @@ static int json_index_encode_token(json_engine_t *je, uchar *tag_out,
   return 0;
 }
 
+/*
+  Advance to the next array element at any depth, leaving finished
+  arrays and skipped objects. Returns EOF at the end of the document
+  and HA_ERR_BAD_FIELD_VALUE on malformed JSON.
+*/
+static int json_index_next_value(json_engine_t *je)
+{
+  do
+  {
+    if (json_scan_next(je))
+      return je->s.error ? HA_ERR_BAD_FIELD_VALUE : EOF;
+  } while (je->state != JST_VALUE);
+  return 0;
+}
+
 int json_index::parse_array_next(json_engine_t *je)
 {
-  if (json_scan_next(je))
-    return HA_ERR_BAD_FIELD_VALUE;
+  int err;
+  if ((err= json_index_next_value(je)))
+    return err;
+  return parse_value(je);
+}
 
-  if (je->state == JST_ARRAY_END)
-    return EOF;
-  if (je->state != JST_VALUE)
-    return HA_ERR_BAD_FIELD_VALUE;
-  if (json_read_value(je))
-    return HA_ERR_BAD_FIELD_VALUE;
+/*
+  Find the next scalar value in the array, encode it and store it in
+  the hlindex table field. Skip any objects
+*/
+int json_index::parse_value(json_engine_t *je)
+{
+  int err;
+  for (;;)
+  {
+    if (json_read_value(je))
+      return HA_ERR_BAD_FIELD_VALUE;
+    if (json_value_scalar(je))
+      break;
+    if (je->value_type == JSON_VALUE_OBJECT && json_skip_level(je))
+      return HA_ERR_BAD_FIELD_VALUE;
+    if ((err= json_index_next_value(je)))
+      return err;
+  }
 
   uchar tag, buf[JSON_INDEX_VALUE_MAX_LEN];
-  int len, err;
+  int len;
   if ((err= json_index_encode_token(je, &tag, buf, sizeof(buf), &len)))
     return err;
   table->field[FIELD_TYP]->store((longlong) tag, true);
@@ -326,8 +355,8 @@ int json_index::insert_row(TABLE *tbl, KEY *keyinfo)
   MY_BITMAP *old_map= dbug_tmp_use_all_columns(tbl, &tbl->read_set);
   Field *json_field= keyinfo->key_part->field;
   StringBuffer<1024> buf;
-  String *res= json_field->val_str(&buf);
-  int err= HA_ERR_BAD_FIELD_VALUE;
+  String *res= json_field->is_null() ? NULL : json_field->val_str(&buf);
+  int err= 0;
   json_engine_t je;
 
   DBUG_ASSERT(keyinfo->algorithm == HA_KEY_ALG_ARRAY);
@@ -338,8 +367,7 @@ int json_index::insert_row(TABLE *tbl, KEY *keyinfo)
     NULL (e.g. a generated column whose path didn't match, the main use
     case for indexing an array nested inside a larger JSON document --
     generated columns can never be declared NOT NULL) has no array to
-    index: leave err at its HA_ERR_BAD_FIELD_VALUE default, same as any
-    other value json_index can't index.
+    index
   */
   if (res)
     for (err= parse_array_first(tbl, tbl->record[0], &je, res); !err;
@@ -371,7 +399,7 @@ int json_index::delete_row(TABLE *tbl, const uchar *rec, KEY *keyinfo)
   handler *h;
 
   json_field->move_field_offset(ptrdiff);
-  res= json_field->val_str(&buf);
+  res= json_field->is_null() ? NULL : json_field->val_str(&buf);
   json_field->move_field_offset(-ptrdiff);
 
   DBUG_ASSERT(keyinfo->algorithm == HA_KEY_ALG_ARRAY);
