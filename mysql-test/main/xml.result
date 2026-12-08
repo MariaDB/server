@@ -1453,4 +1453,40 @@ SELECT ExtractValue('<x>1</x>', 'number()');
 ERROR HY000: XPATH syntax error: ''
 SELECT EXTRACTVALUE('<a/', '/a[number()');
 ERROR HY000: XPATH syntax error: ''
+#
+# MDEV-42343 XPath positional predicate is taken modulo 2^32
+#
+SET @doc= '<a><b>x</b><b>y</b><b>z</b></a>';
+SELECT ExtractValue(@doc, '/a/b[2]') AS b2,
+ExtractValue(@doc, '/a/b[4294967298]') AS b4294967298,
+ExtractValue(@doc, '/a/b[position()=4294967298]') AS pos_eq;
+b2	b4294967298	pos_eq
+y		
+SELECT ExtractValue(@doc, '/a/b[4294967297]') AS b4294967297,
+ExtractValue(@doc, '/a/b[8589934595]') AS b8589934595,
+ExtractValue(@doc, '/a/b[2147483649]') AS b2147483649,
+ExtractValue(@doc, '/a/b[1+4294967297]') AS b_expr;
+b4294967297	b8589934595	b2147483649	b_expr
+			
+SET @i= 4294967298;
+SELECT ExtractValue(@doc, '/a/b[$@i]') AS b_var;
+b_var
+
+SET @i= -4294967294;
+SELECT ExtractValue(@doc, '/a/b[$@i]') AS b_neg_var;
+b_neg_var
+
+SET @i= 18446744073709551615;
+SELECT ExtractValue(@doc, '/a/b[$@i]') AS b_unsigned_var;
+b_unsigned_var
+
+SELECT ExtractValue(@doc, '/a/b[0]') AS b0, ExtractValue(@doc, '/a/b[-1]') AS bm1,
+ExtractValue(@doc, '/a/b[3]') AS b3, ExtractValue(@doc, '/a/b[4]') AS b4,
+ExtractValue(@doc, '/a/b[1=1]') AS b_true, ExtractValue(@doc, '/a/b[1=0]') AS b_false;
+b0	bm1	b3	b4	b_true	b_false
+		z		x y z	
+SELECT UpdateXML(@doc, '/a/b[4294967298]', '<b>Q</b>') AS upd_4294967298,
+UpdateXML(@doc, '/a/b[2]', '<b>Q</b>') AS upd_2;
+upd_4294967298	upd_2
+<a><b>x</b><b>y</b><b>z</b></a>	<a><b>x</b><b>Q</b><b>z</b></a>
 # End of 10.11 test
