@@ -378,5 +378,58 @@ t13	CREATE TABLE `t13` (
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 DROP TABLE t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13;
 #
+# A CHECK (json_valid(...)) whose argument is not the column itself
+# does not make the column JSON
+#
+CREATE TABLE t1 (
+j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+CHECK (json_valid('[]'))
+);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `j` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid('[]'))
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+INSERT INTO t1 VALUES ('not json');
+SELECT j FROM t1;
+j
+not json
+# dump and reload through SHOW CREATE TABLE
+DROP TABLE t1;
+CREATE TABLE `t1` (
+  `j` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid('[]'))
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `j` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid('[]'))
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+INSERT INTO t1 VALUES ('not json');
+SELECT j FROM t1;
+j
+not json
+DROP TABLE t1;
+CREATE TABLE t1 (
+j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+CHECK (json_valid(json_extract(j, '$.a')))
+);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `j` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL CHECK (json_valid(json_extract(`j`,'$.a')))
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP TABLE t1;
+# CHECK of json_valid(<the column itsef>) results in json type
+CREATE TABLE t1 (
+j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+CHECK (json_valid(j))
+);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `j` json DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP TABLE t1;
+#
 # End of SHOW CREATE TABLE / JSON tests
 #

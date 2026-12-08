@@ -269,5 +269,41 @@ SHOW CREATE TABLE t13;
 DROP TABLE t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13;
 
 --echo #
+--echo # A CHECK (json_valid(...)) whose argument is not the column itself
+--echo # does not make the column JSON
+--echo #
+CREATE TABLE t1 (
+  j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+    CHECK (json_valid('[]'))
+);
+SHOW CREATE TABLE t1;
+INSERT INTO t1 VALUES ('not json');
+SELECT j FROM t1;
+
+--echo # dump and reload through SHOW CREATE TABLE
+let $create= query_get_value(SHOW CREATE TABLE t1, Create Table, 1);
+DROP TABLE t1;
+eval $create;
+SHOW CREATE TABLE t1;
+INSERT INTO t1 VALUES ('not json');
+SELECT j FROM t1;
+DROP TABLE t1;
+
+CREATE TABLE t1 (
+  j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+    CHECK (json_valid(json_extract(j, '$.a')))
+);
+SHOW CREATE TABLE t1;
+DROP TABLE t1;
+
+--echo # CHECK of json_valid(<the column itsef>) results in json type
+CREATE TABLE t1 (
+  j LONGTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+    CHECK (json_valid(j))
+);
+SHOW CREATE TABLE t1;
+DROP TABLE t1;
+
+--echo #
 --echo # End of SHOW CREATE TABLE / JSON tests
 --echo #
