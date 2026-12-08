@@ -11016,8 +11016,15 @@ bool ha_partition::inplace_alter_table(TABLE *altered_table,
   part_inplace_ctx=
     static_cast<class ha_partition_inplace_ctx*>(ha_alter_info->handler_ctx);
 
+  /* Per-partition engine options, see check_if_supported_inplace_alter(). */
+  DBUG_ASSERT(altered_table->part_info);
+  DBUG_ASSERT(altered_table->part_info->get_tot_partitions() == m_tot_parts);
+
+  ha_table_option_struct *orig_opst= ha_alter_info->create_info->option_struct;
+  partition_element_iterator part_it(altered_table->part_info->partitions);
   for (index= 0; index < m_tot_parts && !error; index++)
   {
+    ha_alter_info->create_info->option_struct= (part_it++)->option_struct_part;
     if ((ha_alter_info->handler_ctx=
 	 part_inplace_ctx->handler_ctx_array[index]) != NULL
 	&& index != 0)
@@ -11029,6 +11036,7 @@ bool ha_partition::inplace_alter_table(TABLE *altered_table,
       error= true;
     part_inplace_ctx->handler_ctx_array[index]= ha_alter_info->handler_ctx;
   }
+  ha_alter_info->create_info->option_struct= orig_opst;
   ha_alter_info->handler_ctx= part_inplace_ctx;
 
   DBUG_RETURN(error);
