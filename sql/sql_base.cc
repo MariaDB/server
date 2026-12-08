@@ -10573,8 +10573,11 @@ int TABLE::open_hlindexes_for_write()
 {
   DBUG_ASSERT(s->hlindexes() <= 1);
   for (uint i= s->keys; i < s->total_keys; i++)
-    if (hlindex_open(i) || hlindex_lock(i))
-      return 1;
+  {
+    int err= hlindex_open(i);
+    if (err || ((err= hlindex_lock(i))))
+      return err;
+  }
   return 0;
 }
 
