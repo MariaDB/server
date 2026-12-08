@@ -3974,8 +3974,7 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
         /*
           Unlike SPATIAL/VECTOR, NULL is allowed here: json_index::
           insert_row() (sql/index/json.cc) treats a NULL value the same as
-          any other value it can't index (HA_ERR_BAD_FIELD_VALUE -- an
-          ignorable error, see handler::is_fatal_error()), not as something
+          any other value it can't index, not as something
           to reject at CREATE TABLE time. This matters because generated
           columns -- the main way to index an array nested inside a larger
           JSON document, e.g.
