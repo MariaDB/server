@@ -64,7 +64,7 @@ my $cmd;
 if ($opt_purge)
 {
   $cmd= "find . -name '*.da' -o -name '*.gcda*' -o -name '*.gcov' -o ".
-               "-name '*.dgcov' | xargs rm -f ''";
+               "-name '*.gcov.json.gz' -o -name '*.dgcov' | xargs rm -f ''";
   logv "Running: $cmd";
   system($cmd)==0 or die "system($cmd): $? $!";
   exit 0;
@@ -72,6 +72,12 @@ if ($opt_purge)
 
 my $gcc_version= `gcc -dumpversion`;
 $gcc_version=~ s/^(\d+).*$/$1/ or die "Cannot parse gcc -dumpversion: $gcc_version";
+# On macOS, gcc is Apple clang, and gcc -dumpversion prints the clang
+# version.  The gcov there is LLVM gcov, which writes the text format
+# written by GCC before version 9, while GCC 9 and later write JSON.
+# Ask gcov which implementation it is, and when its version string
+# contains LLVM, select the parser for the text format.
+my $gcov_json= $gcc_version >= 9 && `gcov --version` !~ /LLVM/;
 
 find(\&gcov_one_file, $root);
 find(\&write_coverage, $root) if $opt_generate;
@@ -164,16 +170,10 @@ sub gcov_one_file {
     system($cmd)==0 or die "system($cmd): $? $!";
   }
 
-  (my $filename = $_)=~ s/\.[^.]+$//; # remove extension
-  my $gcov_file_path= $File::Find::dir."/$filename.gcov";
-  if (! -f $gcov_file_path)
-  {
-    return;
-  }
   # now, read the generated file
-  if ($gcc_version <9){
+  if (!$gcov_json){
     for my $gcov_file (<$_*.gcov>) {
-      open FH, '<', "$gcov_file_path" or die "open(<$gcov_file_path): $!";
+      open FH, '<', "$gcov_file" or die "open(<$gcov_file): $!";
       my $fname;
       while (<FH>) {
         chomp;
@@ -186,7 +186,7 @@ sub gcov_one_file {
         }
         next if /^lcount:\d+,-\d+/; # whatever that means
         unless (/^lcount:(\d+),(\d+)/ and $fname) {
-          warn "unknown line '$_' in $gcov_file_path";
+          warn "unknown line '$_' in $gcov_file";
           next;
         }
         $cov{$fname}->{$1}+=$2;
@@ -199,6 +199,9 @@ sub gcov_one_file {
     no warnings 'once';
     my $gcov_file_json;
     s/\.gcda$// if $gcc_version >= 11;
+    # With -s, the JSON file exists only for .gcda files processed by
+    # gcov in an earlier run.
+    return if $opt_skip_gcov and not -f "$_.gcov.json.gz";
     IO::Uncompress::Gunzip::gunzip("$_.gcov.json.gz", \$gcov_file_json)
       or die "gunzip($_.gcov.json.gz): $IO::Uncompress::Gunzip::GunzipError";
     my $obj= JSON::PP::decode_json $gcov_file_json;
