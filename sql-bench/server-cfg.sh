@@ -37,7 +37,10 @@ sub get_server
 {
   my ($name,$host,$database,$odbc,$machine,$socket,$connect_options)=@_;
   my ($server);
-  if ($name =~ /mysql/i || $name =~ /mariadb/i)
+  if ($name =~ /mariadb/i)
+  { $server=new db_MariaDB($host, $database, $machine, $socket,
+                           $connect_options); }
+  elsif ($name =~ /mysql/i)
   { $server=new db_MySQL($host, $database, $machine, $socket,$connect_options); }
   elsif ($name =~ /pg/i)
   { $server= new db_Pg($host,$database); }
@@ -113,7 +116,7 @@ sub new
   my ($type,$host,$database,$machine,$socket,$connect_options)= @_;
   my $self= {};
   my %limits;
-  bless $self;
+  bless $self, $type;
 
   $self->{'cmp_name'}		= "mysql";
   $self->{'data_source'}	= "DBI:MariaDB:database=$database;host=$host";
@@ -126,6 +129,15 @@ sub new
   $self->{'vacuum'}		= 1; # When using with --fast
   $self->{'drop_attr'}		= "";
   $self->{'transactions'}	= 0; # Transactions disabled by default
+  # JSON support, used by test-json
+  $self->{'json_type'}          = "json";
+  $self->{'json_cast'}          = "cast(%s as json)";
+  # How to index a JSON value: 'generated' (indexed generated column)
+  # or 'functional' (index on an expression)
+  $self->{'json_index'}         = "generated";
+  # 1 if JSON is stored as text that every JSON function has to parse and
+  # validate (MariaDB). MySQL uses a binary format. Set in version().
+  $self->{'json_read_requires_validation'}= 0;
 
   $limits{'NEG'}		= 1; # Supports -id
   $limits{'alter_add_multi_col'}= 1; #Have ALTER TABLE t add a int,add b int;
@@ -175,6 +187,9 @@ sub new
   $limits{'working_all_fields'} = 1;
   $limits{'working_blobs'}	= 1; # If big varchar/blobs works
   $limits{'multi_distinct'}     = 1; # allows select count(distinct a),count(distinct b).. 
+  $limits{'json_partial_update'}= 0; # JSON_SET() rewrites only changed bytes
+  # JSON functions that not all servers have (see test-json)
+  $limits{'json_func_json_schema_valid'}= 1;
 
   # Some fixes that depends on the environment
   if (defined($main::opt_create_options) &&
@@ -228,6 +243,7 @@ sub version
     $version="$row[0]";
   }
   $sth->finish;
+  $self->{'json_read_requires_validation'}= ($version =~ /MariaDB/i) ? 1 : 0;
 
   $sth = $dbh->prepare("show status like 'ssl_version'") or die $DBI::errstr;
   if ($sth->execute && (@row = $sth->fetchrow_array) && $row[1])
@@ -376,6 +392,32 @@ sub vacuum
     print "Time for book-keeping (1): " .
       Benchmark::timestr(Benchmark::timediff($end_time, $loop_time),"all") . "\n\n";
   }
+}
+
+#############################################################################
+#	     MariaDB: as MySQL, with the functions that only MariaDB has
+#############################################################################
+
+package db_MariaDB;
+
+@ISA= qw(db_MySQL);
+
+sub new
+{
+  my ($type, @args)= @_;
+  my $self= db_MySQL::new($type, @args);
+
+  $self->{'cmp_name'}= "mariadb";
+  # JSON functions that not all servers have (see test-json)
+  foreach my $name (qw(json_array_intersect json_compact json_detailed
+                       json_equals json_exists json_key_value json_loose
+                       json_normalize json_object_filter_keys
+                       json_object_to_array json_query
+                       json_schema_valid))
+  {
+    $self->{'limits'}->{"json_func_$name"}= 1;
+  }
+  return $self;
 }
 
 #############################################################################
@@ -603,6 +645,12 @@ sub new
   $self->{'drop_attr'}		= "";
   $self->{'transactions'}	= 1; # Transactions enabled
   $self->{"vacuum"}		= 1;
+  # JSON support, used by test-json (not yet tested with PostgreSQL)
+  $self->{'json_type'}          = "jsonb";
+  $self->{'json_cast'}          = "%s::jsonb";
+  $self->{'json_index'}         = "functional";
+  $self->{'json_read_requires_validation'}= 0;
+  $limits{'json_partial_update'}= 0;
   $limits{'join_optimizer'}	= 1;		# Can optimize FROM tables
   # load_data_infile could use function 'insert_file', but I could not get it to
   # work because of permissions problems. Disabling for now.

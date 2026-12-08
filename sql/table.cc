@@ -8600,8 +8600,8 @@ static inline bool is_remembered_blob(const Field *field, bool with_stored)
   overwrite the buffers that a saved record points to.
 
   Used by InnoDB when it computes virtual fields for its internal records,
-  by handler::check_duplicate_long_entry_key(), TABLE::delete_row(),
-  vers_insert_history_row() and TABLE::period_make_insert().
+  by handler::check_duplicate_long_entry_key(), TABLE::delete_row() and
+  vers_insert_history_row().
 
   @param with_stored  Also move the values of stored generated blob fields.
                       blob_storage must hold s->virtual_fields values, else
@@ -8643,6 +8643,47 @@ void TABLE::restore_blob_values(String *blob_storage, bool with_stored)
       memcpy((void*) &blob->value, (void*) blob_storage, sizeof(blob->value));
       blob_storage++;
     }
+  }
+}
+
+
+/*
+  Move Field_blob::value of all blob fields, normal and generated (virtual
+  and stored), into blob_storage, leaving value empty. Unlike
+  remember_blob_values(), this also covers normal blob fields.
+
+  Used by TABLE::period_make_insert(): a row saved with store_record()
+  points to the blob buffers of Field_blob::value, and a BEFORE INSERT
+  trigger that assigns a blob frees the buffer that the saved row uses.
+
+  @param blob_storage  must hold s->blob_fields values
+*/
+
+void TABLE::remember_all_blob_values(String *blob_storage)
+{
+  for (uint i= 0; i < s->blob_fields; i++)
+  {
+    Field_blob *blob= (Field_blob*) field[s->blob_field[i]];
+    memcpy((void*) &blob_storage[i], (void*) &blob->value,
+           sizeof(blob->value));
+    blob->value.release();
+  }
+}
+
+
+/*
+  Free what was put into Field_blob::value since remember_all_blob_values()
+  and move the stored values back
+*/
+
+void TABLE::restore_all_blob_values(String *blob_storage)
+{
+  for (uint i= 0; i < s->blob_fields; i++)
+  {
+    Field_blob *blob= (Field_blob*) field[s->blob_field[i]];
+    blob->value.free();
+    memcpy((void*) &blob->value, (void*) &blob_storage[i],
+           sizeof(blob->value));
   }
 }
 
@@ -9734,14 +9775,15 @@ int TABLE::period_make_insert(Item *src, Field *dst)
   store_record(this, record[1]);
   /*
     update_generated_fields() computes generated blobs into
-    Field_blob::value, which may hold the generated blobs of the row saved by
-    the caller (the new row of UPDATE FOR PORTION OF in record[2]). Keep them
-    while the inserted row is in record[0].
+    Field_blob::value, and a BEFORE INSERT trigger may assign any blob. Both
+    can overwrite the buffers that the row saved by the caller (the new row
+    of UPDATE FOR PORTION OF in record[2]) points to. Keep the values of all
+    blobs while the inserted row is in record[0].
   */
-  if (vfield)
+  if (s->blob_fields)
   {
-    blob_storage= (String *) alloca(sizeof(String) * s->virtual_fields);
-    remember_blob_values(blob_storage, true);
+    blob_storage= (String *) alloca(sizeof(String) * s->blob_fields);
+    remember_all_blob_values(blob_storage);
   }
   int res= src->save_in_field(dst, true);
 
@@ -9752,8 +9794,20 @@ int TABLE::period_make_insert(Item *src, Field *dst)
   }
 
   if (likely(!res) && triggers)
+  {
     res= triggers->process_triggers(thd, TRG_EVENT_INSERT,
                                     TRG_ACTION_BEFORE, true);
+    /*
+      Re-calculate virtual fields to cater for cases when base columns are
+      updated by the trigger, like fill_record_n_invoke_before_triggers()
+      does for a plain INSERT.
+
+      Merge note: in newer versions, do this after the trg_skip_row
+      early return.
+    */
+    if (likely(!res) && vfield)
+      res= update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
+  }
 
   if (likely(!res))
     res = file->ha_write_row(record[0]);
@@ -9762,8 +9816,13 @@ int TABLE::period_make_insert(Item *src, Field *dst)
     res= triggers->process_triggers(thd, TRG_EVENT_INSERT,
                                     TRG_ACTION_AFTER, true);
 
+  /*
+    Merge note: newer versions have a trg_skip_row early return before this
+    point. It must call restore_all_blob_values() too, else the moved
+    Field_blob::value buffers leak when a BEFORE INSERT trigger skips the row.
+  */
   if (blob_storage)
-    restore_blob_values(blob_storage, true);
+    restore_all_blob_values(blob_storage);
   restore_record(this, record[1]);
   if (res)
     file->restore_auto_increment(prev_insert_id);
