@@ -2074,15 +2074,15 @@ struct All_tmp_tables_list: I_P_List <TMP_TABLE_SHARE, All_tmp_table_shares,
                                       I_P_List_fast_push_back<TMP_TABLE_SHARE>>
 {
   bool committed;
-  uint global_temporary_tables_count= 0;
+  uint gtt_instance_count= 0;
   /* Number of GTT instances with ON COMMIT DELETE ROWS */
-  uint on_commit_delete_count= 0;
+  uint gtt_on_commit_delete_count= 0;
   inline void empty()
   {
     I_P_List::empty();
     committed= false;
-    global_temporary_tables_count= 0;
-    on_commit_delete_count= 0;
+    gtt_instance_count= 0;
+    gtt_on_commit_delete_count= 0;
   }
 };
 
@@ -5992,7 +5992,7 @@ public:
                                         enum_tmp_table_type find_kind,
                                         bool use_base_name = 0);
 
-  bool use_real_global_temporary_share(const TABLE_LIST *table) const;
+  bool use_gtt_definition(const TABLE_LIST *table) const;
 
   bool open_temporary_table_impl(TABLE_LIST *tl, TABLE **table,
                                  enum_tmp_table_type find_kind);
@@ -6006,8 +6006,7 @@ public:
     transaction participant is registered later by open_tables() or
     the caller, see register_gtt_participant_if_needed().
   */
-  bool open_global_temporary_table(TABLE_SHARE *source,
-                                   TABLE_LIST *out_table);
+  bool open_gtt_instance(TABLE_SHARE *source, TABLE_LIST *out_table);
 
   bool close_temporary_tables();
   bool rename_temporary_table(TABLE *table, const LEX_CSTRING *db,
@@ -6030,37 +6029,37 @@ public:
   TMP_TABLE_SHARE* save_tmp_table_share(TABLE *table);
   void restore_tmp_table_share(TMP_TABLE_SHARE *share);
   void close_unused_temporary_table_instances(const TABLE_LIST *tl);
-  int commit_global_tmp_tables();
+  int mark_gtt_committed();
 
   /*
     Drop the ON COMMIT DELETE ROWS GTT instances if the transaction was
     committed. A replica has no GTT instances.
   */
-  inline int drop_on_commit_delete_tables_if_committed()
+  inline int drop_committed_gtt_instances()
   {
     if (temporary_tables && temporary_tables->committed)
-      return drop_on_commit_delete_tables();
+      return drop_gtt_delete_rows_instances();
     return 0;
   }
 
-  void global_tmp_drop_database(const Lex_ident_db &db);
+  void drop_gtt_instances_in_db(const Lex_ident_db &db);
   /*
     The replica applier never has GTT instances. Its temporary_tables
     is only set while the relay log's list of temporary tables is
     locked, and that list has no GTT instances.
   */
-  inline bool has_open_global_temporary_tables() const
+  inline bool has_gtt_instances() const
   {
     DBUG_ASSERT(!(rgi_slave && temporary_tables &&
-                  temporary_tables->global_temporary_tables_count));
+                  temporary_tables->gtt_instance_count));
     return temporary_tables &&
-           temporary_tables->global_temporary_tables_count;
+           temporary_tables->gtt_instance_count;
   }
 
   /* True if the connection has an ON COMMIT DELETE ROWS GTT instance */
-  inline bool has_on_commit_delete_instances() const
+  inline bool has_gtt_on_commit_delete_instances() const
   {
-    return temporary_tables && temporary_tables->on_commit_delete_count;
+    return temporary_tables && temporary_tables->gtt_on_commit_delete_count;
   }
 
   void register_gtt_participant_if_needed();
@@ -6089,7 +6088,7 @@ private:
   void free_temporary_table(TABLE *table);
   bool lock_temporary_tables();
   void unlock_temporary_tables();
-  int drop_on_commit_delete_tables();
+  int drop_gtt_delete_rows_instances();
 
   inline uint tmpkeyval(TMP_TABLE_SHARE *share)
   {

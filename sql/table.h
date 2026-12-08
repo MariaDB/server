@@ -3315,18 +3315,6 @@ private:
   ulonglong m_table_ref_version;
 };
 
-
-/*
-  True if the table is opened as a GTT instance. A GTT definition
-  opened from the table definition cache is not an instance.
-*/
-
-static inline bool is_gtt_instance(const TABLE_LIST *tl)
-{
-  return tl->table && tl->table->s->is_gtt_instance();
-}
-
-
 #define ERROR_TABLE  ((TABLE_LIST*) 0x1)
 
 class Item;

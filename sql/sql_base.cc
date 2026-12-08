@@ -57,6 +57,7 @@
 #include "rpl_filter.h"
 #include "sql_table.h"                          // build_table_filename
 #include "datadict.h"   // dd_frm_is_view()
+#include "temporary_tables.h"   // release_gtt_mdl_locks()
 #include "rpl_rli.h"   // rpl_group_info
 #include "vector_mhnsw.h"
 #ifdef  _WIN32
@@ -2042,7 +2043,7 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
       GTT instance, which is opened below.
     */
     bool skip_gtt_definition=
-      !thd->use_real_global_temporary_share(table_list);
+      !thd->use_gtt_definition(table_list);
 
     for (table=thd->open_tables; table ; table=table->next)
     {
@@ -2103,7 +2104,7 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
 #endif
       /* A GTT definition is only used if the statement asks for it */
       DBUG_ASSERT(!best_table->s->is_gtt() ||
-                  thd->use_real_global_temporary_share(table_list));
+                  thd->use_gtt_definition(table_list));
       goto reset;
     }
 
@@ -2122,7 +2123,7 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
       TABLES list, in the same way as a local temporary table.
     */
     if (thd->locked_tables_mode != LTM_PRELOCKED &&
-        !thd->use_real_global_temporary_share(table_list))
+        !thd->use_gtt_definition(table_list))
     {
       int res= open_gtt_in_locked_tables_mode(thd, table_list, true);
       if (res < 0)
@@ -2342,9 +2343,9 @@ retry_share:
 
     if (share->table_type == TABLE_TYPE_GLOBAL_TEMPORARY)
     {
-      if (!thd->use_real_global_temporary_share(table_list))
+      if (!thd->use_gtt_definition(table_list))
       {
-        if (unlikely(thd->open_global_temporary_table(share, table_list)))
+        if (unlikely(thd->open_gtt_instance(share, table_list)))
           goto err_lock;
         /* The MDL lock is released by open_tables() */
         table= table_list->table;
@@ -4299,8 +4300,8 @@ open_and_process_table(THD *thd, TABLE_LIST *tables, uint *counter, uint flags,
         error= thd->open_temporary_table(tables);
     }
     else if (!tables->table &&      // Not opened in mysql_execute_command
-             thd->has_open_global_temporary_tables() &&
-             !thd->use_real_global_temporary_share(tables))
+             thd->has_gtt_instances() &&
+             !thd->use_gtt_definition(tables))
     {
       /*
         Reuse an existing global temporary table instance, for example
@@ -5966,7 +5967,7 @@ bool open_tables_for_query(THD *thd, TABLE_LIST *tables,
       open_and_lock_tables().
     */
     if (unlikely(!thd->in_sub_stmt &&
-                 thd->has_on_commit_delete_instances()))
+                 thd->has_gtt_on_commit_delete_instances()))
       trans_rollback_stmt(thd);
     close_thread_tables(thd);
     /* Don't keep locks for a failed statement. */

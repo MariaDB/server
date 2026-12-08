@@ -1575,7 +1575,8 @@ end:
 
 static inline TC_LOG *get_tc_log_implementation()
 {
-  if (total_ha_2pc <= 3) // online_alter_tp, MHNSW_Trx::tp, global_temporary_tp
+  /* online_alter_tp, MHNSW_Trx::tp and gtt_transaction_participant */
+  if (total_ha_2pc <= 3)
     return &tc_log_dummy;
   if (opt_bin_log)
     return &mysql_bin_log;

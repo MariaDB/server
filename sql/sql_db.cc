@@ -1134,7 +1134,7 @@ mysql_rm_db_internal(THD *thd, const Lex_ident_db &db, bool if_exists,
   if (tables)
     mysql_ha_rm_tables(thd, tables);
 
-  thd->global_tmp_drop_database(db);
+  thd->drop_gtt_instances_in_db(db);
 
   for (table= tables; table; table= table->next_local)
     deleted_tables++;

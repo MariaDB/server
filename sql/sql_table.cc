@@ -1256,7 +1256,7 @@ bool mysql_rm_table(THD *thd,TABLE_LIST *tables, bool if_exists,
       (it was dropped by another connection), only the instance is
       dropped and the table is removed from the list.
     */
-    if (thd->has_open_global_temporary_tables())
+    if (thd->has_gtt_instances())
     {
       for (prev= &tables; (table= *prev); )
       {
@@ -4791,7 +4791,7 @@ int create_table_impl(THD *thd,
     {
       tmp_table= thd->find_temporary_table(db, table_name, THD::TMP_TABLE_ANY,
                                            TMP_TABLE_LOCAL);
-      if (!tmp_table && thd->has_open_global_temporary_tables())
+      if (!tmp_table && thd->has_gtt_instances())
         tmp_table= thd->find_temporary_table(db, table_name,
                                              THD::TMP_TABLE_ANY,
                                              TMP_TABLE_GLOBAL);
@@ -5965,7 +5965,7 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
     local_create_info.max_rows= 0;
   /* Replace type of source table with one specified in the statement. */
   local_create_info.options&= ~(HA_LEX_CREATE_TMP_TABLE |
-                                HA_LEX_CREATE_GLOBAL_TMP_TABLE);
+                                HA_LEX_CREATE_GTT);
   local_create_info.options|= create_info->options;
   local_create_info.gtt_options= create_info->gtt_options;
 

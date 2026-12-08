@@ -2569,7 +2569,7 @@ create:
             if (lex->main_select_push())
               MYSQL_YYABORT;
             lex->current_select->parsing_place= BEFORE_OPT_LIST;
-            if ($2 == HA_LEX_CREATE_GLOBAL_TMP_TABLE)
+            if ($2 == HA_LEX_CREATE_GTT)
             {
                Lex->create_info.gtt_options=
                (gtt_table_options) ((uint) GTT_TABLE |
@@ -5973,7 +5973,7 @@ create_table_option:
         | ON
           {
             if (unlikely(!(Lex->create_info.options
-                           & HA_LEX_CREATE_GLOBAL_TMP_TABLE)))
+                           & HA_LEX_CREATE_GTT)))
             {
               thd->parse_error();
               MYSQL_YYABORT;
@@ -13793,7 +13793,7 @@ opt_if_exists:
 
 opt_global_or_temporary:
         GLOBAL_SYM TEMPORARY
-        { $$= HA_LEX_CREATE_GLOBAL_TMP_TABLE; }
+        { $$= HA_LEX_CREATE_GTT; }
       | opt_temporary;
 
 opt_temporary:

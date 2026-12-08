@@ -22,6 +22,7 @@
 #include "mariadb.h"
 #include "sql_acl.h"                            /* TMP_TABLE_ACLS */
 #include "sql_base.h"                           /* tdc_create_key */
+#include "temporary_tables.h"
 #include "lock.h"                               /* mysql_lock_remove */
 #include "log_event.h"                          /* Query_log_event */
 #include "sql_show.h"                           /* append_identifier */
@@ -31,7 +32,7 @@
 #include "rpl_rli.h"                            /* rpl_group_info */
 
 
-bool is_user_tmp_table(TMP_TABLE_SHARE *share)
+static bool is_user_tmp_table(TMP_TABLE_SHARE *share)
 {
   if (share->is_gtt())
   {
@@ -870,7 +871,7 @@ void THD::mark_tmp_tables_as_free_for_reuse()
     }
   }
 
-  drop_on_commit_delete_tables_if_committed();
+  drop_committed_gtt_instances();
 
   if (locked)
   {
@@ -1170,9 +1171,9 @@ TMP_TABLE_SHARE *THD::create_temporary_table(LEX_CUSTRING *frm,
   if (share->is_gtt())
   {
     temporary_tables->push_back(share);
-    temporary_tables->global_temporary_tables_count++;
+    temporary_tables->gtt_instance_count++;
     if (share->on_commit_delete())
-      temporary_tables->on_commit_delete_count++;
+      temporary_tables->gtt_on_commit_delete_count++;
   }
   else
     temporary_tables->push_front(share);
@@ -1698,12 +1699,12 @@ bool THD::free_tmp_table_share(TMP_TABLE_SHARE *share, bool delete_table)
   if (share->is_gtt())
   {
     /* Counted in create_temporary_table() */
-    DBUG_ASSERT(temporary_tables->global_temporary_tables_count > 0);
-    temporary_tables->global_temporary_tables_count--;
+    DBUG_ASSERT(temporary_tables->gtt_instance_count > 0);
+    temporary_tables->gtt_instance_count--;
     if (share->on_commit_delete())
     {
-      DBUG_ASSERT(temporary_tables->on_commit_delete_count > 0);
-      temporary_tables->on_commit_delete_count--;
+      DBUG_ASSERT(temporary_tables->gtt_on_commit_delete_count > 0);
+      temporary_tables->gtt_on_commit_delete_count--;
     }
   }
   free_table_share(share);
@@ -1856,7 +1857,7 @@ void THD::close_unused_temporary_table_instances(const TABLE_LIST *tl)
   @return false  Use or create the GTT instance
 */
 
-bool THD::use_real_global_temporary_share(const TABLE_LIST *table) const
+bool THD::use_gtt_definition(const TABLE_LIST *table) const
 {
   return (table->open_strategy == TABLE_LIST::OPEN_STUB ||
           sql_command_flags() & CF_USE_PARENT_GTT_SHARE ||
@@ -1877,8 +1878,7 @@ bool THD::use_real_global_temporary_share(const TABLE_LIST *table) const
   @return true   error
 */
 
-bool THD::open_global_temporary_table(TABLE_SHARE *source,
-                                      TABLE_LIST *out_table)
+bool THD::open_gtt_instance(TABLE_SHARE *source, TABLE_LIST *out_table)
 {
   // Replica shouldn't use global temporary tables.
   if (rgi_slave)
@@ -1894,7 +1894,7 @@ bool THD::open_global_temporary_table(TABLE_SHARE *source,
     This also could happen if tl->open_type is OT_BASE_ONLY
   */
   TABLE *table= NULL;
-  if (has_open_global_temporary_tables())
+  if (has_gtt_instances())
   {
     if (open_temporary_table_impl(out_table, &table, TMP_TABLE_GLOBAL))
       return true;
@@ -2102,7 +2102,7 @@ int open_gtt_in_locked_tables_mode(THD *thd, TABLE_LIST *table_list,
     tdc_release_share(share);
     res= 1;                                     // GTT table found
   }
-  else if (thd->open_global_temporary_table(share, table_list))
+  else if (thd->open_gtt_instance(share, table_list))
   {
     tdc_release_share(share);                   // Error (OOM?)
   }
@@ -2114,36 +2114,36 @@ int open_gtt_in_locked_tables_mode(THD *thd, TABLE_LIST *table_list,
 }
 
 
-static int commit_global_tmp_table(THD *thd, bool all)
+static int commit_gtt(THD *thd, bool all)
 {
   if (ending_trans(thd, all))
-    return thd->commit_global_tmp_tables();
+    return thd->mark_gtt_committed();
   return 0;
 }
 
-static int xa_commit_global_tmp_table(XID *xid)
+static int xa_commit_gtt(XID *xid)
 {
 
   THD *thd= current_thd;
   if (thd->transaction->xid_state.get_xid() != xid)
     return 0; // Recovery, nothing to do.
 
-  return commit_global_tmp_table(thd, true);
+  return commit_gtt(thd, true);
 }
 
-static transaction_participant global_temporary_tp=
+static transaction_participant gtt_transaction_participant=
 {
   0, 0,  HTON_NO_ROLLBACK,
   [](THD *) { return 0; },
   [](THD *, void *){ return 0; },
   [](THD *, void *){ return 0; },
   NULL, NULL,
-  commit_global_tmp_table,       // commit
-  commit_global_tmp_table,       // rollback
+  commit_gtt,       // commit
+  commit_gtt,       // rollback
   [](THD *, bool){ return 0; },  // prepare
   NULL, // recover
-  xa_commit_global_tmp_table,   // xa_commit
-  xa_commit_global_tmp_table,   // xa_rollback
+  xa_commit_gtt,   // xa_commit
+  xa_commit_gtt,   // xa_rollback
   NULL, NULL, NULL, NULL, NULL, NULL, NULL
 };
 
@@ -2162,23 +2162,23 @@ static transaction_participant global_temporary_tp=
 
 void THD::register_gtt_participant_if_needed()
 {
-  if (has_on_commit_delete_instances() &&
+  if (has_gtt_on_commit_delete_instances() &&
       !(sql_command_flags() & CF_STATUS_COMMAND))
     trans_register_ha(this, in_multi_stmt_transaction_mode(),
-                      &global_temporary_tp, 0);
+                      &gtt_transaction_participant, 0);
 }
 
 
-int THD::commit_global_tmp_tables()
+int THD::mark_gtt_committed()
 {
   DBUG_ASSERT(!rgi_slave);
-  if (has_open_global_temporary_tables())
+  if (has_gtt_instances())
     temporary_tables->committed= true;
   return 0;
 }
 
 
-int THD::drop_on_commit_delete_tables()
+int THD::drop_gtt_delete_rows_instances()
 {
   temporary_tables->committed= false;
 
@@ -2263,21 +2263,21 @@ int THD::drop_gtt_instance(const Lex_ident_db &db,
 {
   TMP_TABLE_SHARE *share;
 
-  if (!has_open_global_temporary_tables() ||
+  if (!has_gtt_instances() ||
       !(share= find_tmp_table_share(db, table_name, TMP_TABLE_GLOBAL)))
     return 0;
   return drop_gtt_instance(share);
 }
 
 
-void THD::global_tmp_drop_database(const Lex_ident_db &db)
+void THD::drop_gtt_instances_in_db(const Lex_ident_db &db)
 {
   if (!temporary_tables)
     return;
 
   if (rgi_slave)
   {
-    DBUG_ASSERT(temporary_tables->global_temporary_tables_count == 0);
+    DBUG_ASSERT(temporary_tables->gtt_instance_count == 0);
     return;
   }
 
@@ -2290,10 +2290,10 @@ void THD::global_tmp_drop_database(const Lex_ident_db &db)
 }
 
 
-static int init_global_tmp_table(void *p)
+static int init_gtt_plugin(void *p)
 {
   st_plugin_int *plugin= (st_plugin_int *)p;
-  plugin->data= &global_temporary_tp;
+  plugin->data= &gtt_transaction_participant;
   return setup_transaction_participant(plugin);
 }
 
@@ -2308,7 +2308,7 @@ maria_declare_plugin(global_temporary_tables)
   "MariaDB Corp.",
   "This is a plugin to represent the global temporary tables in a transaction",
   PLUGIN_LICENSE_GPL,
-  init_global_tmp_table, // Plugin Init
+  init_gtt_plugin, // Plugin Init
   NULL,   // Plugin Deinit
   0x0200, // 2.0
   NULL,   // no status vars

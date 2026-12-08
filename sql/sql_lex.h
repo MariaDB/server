@@ -4628,7 +4628,7 @@ public:
   }
 
   /*
-    Scope can be 0, HA_LEX_CREATE_TMP_TABLE or HA_LEX_CREATE_GLOBAL_TMP_TABLE
+    Scope can be 0, HA_LEX_CREATE_TMP_TABLE or HA_LEX_CREATE_GTT
   */
   void set_command(enum_sql_command command,
                    uint scope,

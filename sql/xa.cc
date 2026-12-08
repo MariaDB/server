@@ -1167,7 +1167,7 @@ static bool slave_applier_reset_xa_trans(THD *thd)
     without being committed.
   */
   if (!thd->rgi_slave)
-    thd->commit_global_tmp_tables();
+    thd->mark_gtt_committed();
 
   for (Ha_trx_info *ha_info= thd->transaction->all.ha_list, *ha_info_next;
        ha_info; ha_info= ha_info_next)

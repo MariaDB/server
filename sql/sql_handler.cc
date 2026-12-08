@@ -482,7 +482,7 @@ err:
     sub-statement.
   */
   DBUG_ASSERT(!thd->in_sub_stmt);
-  if (unlikely(thd->has_on_commit_delete_instances()))
+  if (unlikely(thd->has_gtt_on_commit_delete_instances()))
     trans_rollback_stmt(thd);
   DBUG_ASSERT(thd->transaction->stmt.is_empty());
   close_thread_tables(thd);

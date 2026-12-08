@@ -162,7 +162,7 @@ bool mysql_rename_tables(THD *thd, TABLE_LIST *table_list, bool silent,
     the operation. This is done after the table names are locked, so
     that a RENAME that fails because of locking keeps the instances.
   */
-  if (thd->has_open_global_temporary_tables())
+  if (thd->has_gtt_instances())
   {
     for (TABLE_LIST *tl= table_list; tl; tl= tl->next_local)
     {

@@ -148,8 +148,6 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx);
 bool get_key_map_from_key_list(key_map *map, TABLE *table,
                                List<String> *index_list);
 TABLE *find_locked_table(TABLE *list, const char *db, const char *table_name);
-int open_gtt_in_locked_tables_mode(THD *thd, TABLE_LIST *table_list,
-                                   bool open_instance);
 TABLE *find_write_locked_table(TABLE *list, const char *db,
                                const char *table_name);
 thr_lock_type read_lock_type_for_table(THD *thd,
@@ -705,7 +703,5 @@ bool setup_oracle_join(THD *thd, Item **conds,
                        SQL_I_List<TABLE_LIST> &select_table_list,
                        List<TABLE_LIST> *select_join_list,
                        List<Item> *all_fields);
-
-void release_gtt_mdl_locks(THD *thd, TABLE_LIST *tables, bool release);
 
 #endif /* SQL_BASE_INCLUDED */

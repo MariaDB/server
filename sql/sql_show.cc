@@ -63,6 +63,7 @@
 #include "debug_sync.h"
 #include "keycaches.h"
 #include "ha_sequence.h"
+#include "temporary_tables.h"   // open_gtt_in_locked_tables_mode()
 #ifdef WITH_PARTITION_STORAGE_ENGINE
 #include "ha_partition.h"
 #endif

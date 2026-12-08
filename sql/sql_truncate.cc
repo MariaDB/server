@@ -298,7 +298,7 @@ Sql_cmd_truncate_table::handler_truncate(THD *thd, TABLE_LIST *table_ref,
 
 bool Sql_cmd_truncate_table::lock_table(THD *thd, TABLE_LIST *table_ref,
                                         bool *hton_can_recreate,
-                                        bool *global_tmp_table)
+                                        bool *is_gtt)
 {
   const handlerton *hton;
   bool versioned;
@@ -345,7 +345,7 @@ bool Sql_cmd_truncate_table::lock_table(THD *thd, TABLE_LIST *table_ref,
       DBUG_RETURN(TRUE);
 #endif
 
-    *global_tmp_table= table->s->is_gtt();
+    *is_gtt= table->s->is_gtt();
     table_ref->mdl_request.ticket= table->mdl_ticket;
   }
   else
@@ -386,7 +386,7 @@ bool Sql_cmd_truncate_table::lock_table(THD *thd, TABLE_LIST *table_ref,
       }
     }
 #endif
-    *global_tmp_table= share->is_gtt();
+    *is_gtt= share->is_gtt();
 
     if (!versioned)
       tdc_remove_referenced_share(thd, share);
@@ -401,7 +401,7 @@ bool Sql_cmd_truncate_table::lock_table(THD *thd, TABLE_LIST *table_ref,
     }
   }
 
-  *hton_can_recreate= (!sequence && !*global_tmp_table &&
+  *hton_can_recreate= (!sequence && !*is_gtt &&
                        ha_check_storage_engine_flag(hton, HTON_CAN_RECREATE));
 
   if (versioned)
@@ -511,9 +511,9 @@ bool Sql_cmd_truncate_table::truncate_table(THD *thd, TABLE_LIST *table_ref)
     }
 #endif /* WITH_WSREP */
 
-    bool global_tmp_table;
+    bool is_gtt;
 
-    if (lock_table(thd, table_ref, &hton_can_recreate, &global_tmp_table))
+    if (lock_table(thd, table_ref, &hton_can_recreate, &is_gtt))
       DBUG_RETURN(TRUE);
 
     /*
@@ -570,7 +570,7 @@ bool Sql_cmd_truncate_table::truncate_table(THD *thd, TABLE_LIST *table_ref)
         binlog_stmt= false;
     }
 
-    binlog_stmt&= !global_tmp_table;
+    binlog_stmt&= !is_gtt;
 
     /*
       If we tried to open a MERGE table and failed due to problems with the
