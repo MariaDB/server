@@ -1,0 +1,84 @@
+--source include/have_innodb.inc
+--source include/have_debug.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-42647 Non-core dictionary tables not loaded with
+--echo # innodb_force_recovery=6
+--echo #
+
+# The dictionary table SYS_VIRTUAL was introduced in MariaDB Server 10.2
+# and MySQL 5.7. In data files that were created before that it must be
+# created on upgrade, which is not possible if innodb_read_only or
+# innodb_force_recovery>2 was specified.
+
+--disable_query_log
+call mtr.add_suppression("InnoDB: Cannot create system tables in read-only mode");
+call mtr.add_suppression("InnoDB: Plugin initialization aborted");
+call mtr.add_suppression("Plugin 'InnoDB' (init function returned error|registration as a STORAGE ENGINE failed)");
+call mtr.add_suppression("Plugin 'InnoDB' init function returned error");
+--enable_query_log
+
+let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err;
+let bugdir= $MYSQLTEST_VARDIR/tmp/sys_virtual_missing;
+--mkdir $bugdir
+let $dirs= --innodb-data-home-dir=$bugdir --innodb-log-group-home-dir=$bugdir --innodb_undo_directory=$bugdir;
+
+# Create data files in which SYS_VIRTUAL does not exist.
+
+# The data directory of the test server already contains SYS_VIRTUAL, so
+# a separate InnoDB system tablespace must be created for the debug
+# injection to have any effect.
+let $restart_parameters=$dirs --debug_dbug=+d,defer_sys_virtual;
+--source include/restart_mysqld.inc
+SELECT NAME FROM INFORMATION_SCHEMA.INNODB_SYS_TABLES
+WHERE SPACE=0 AND NAME='SYS_VIRTUAL';
+CREATE TABLE t1(a INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES(1);
+CREATE TABLE parent(a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE child(a INT, FOREIGN KEY(a) REFERENCES parent(a)) ENGINE=InnoDB;
+
+# With innodb_read_only, SYS_VIRTUAL cannot be created and the
+# startup must be refused.
+let $restart_parameters=$dirs --innodb-read-only;
+--source include/restart_mysqld.inc
+--error ER_UNKNOWN_STORAGE_ENGINE
+SELECT * FROM t1;
+let SEARCH_PATTERN= Cannot create system tables in read-only mode;
+--source include/search_pattern_in_file.inc
+
+# With innodb_force_recovery>2, SYS_VIRTUAL is not created, but the
+# startup must be allowed and the other tables must be loaded.
+
+# INFORMATION_SCHEMA.INNODB_SYS_TABLES scans SYS_TABLES, that is, it
+# reports what exists in the data files. SHOW CREATE TABLE reads
+# dict_sys.sys_foreign, which would be NULL if
+# dict_sys_t::load_sys_tables() had not been invoked.
+let $level= 3;
+while ($level < 7)
+{
+  let $restart_parameters=$dirs --innodb-force-recovery=$level;
+  --source include/restart_mysqld.inc
+  SELECT NAME FROM INFORMATION_SCHEMA.INNODB_SYS_TABLES
+  WHERE SPACE=0 AND NAME IN ('SYS_FOREIGN','SYS_FOREIGN_COLS','SYS_VIRTUAL')
+  ORDER BY NAME;
+  SHOW CREATE TABLE child;
+  SELECT * FROM t1;
+  inc $level;
+}
+
+# Without innodb_force_recovery, SYS_VIRTUAL is created, and virtual
+# columns can be used again.
+let $restart_parameters=$dirs;
+--source include/restart_mysqld.inc
+SELECT NAME FROM INFORMATION_SCHEMA.INNODB_SYS_TABLES
+WHERE SPACE=0 AND NAME IN ('SYS_FOREIGN','SYS_FOREIGN_COLS','SYS_VIRTUAL')
+ORDER BY NAME;
+CREATE TABLE t2(a INT, b INT AS (a) VIRTUAL) ENGINE=InnoDB;
+INSERT INTO t2(a) VALUES(1);
+SELECT * FROM t2;
+DROP TABLE t2, child, parent, t1;
+
+let $restart_parameters=;
+--source include/restart_mysqld.inc
+--rmdir $bugdir

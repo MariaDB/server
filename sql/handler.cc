@@ -9085,6 +9085,13 @@ int ha_abort_transaction(THD *bf_thd, THD *victim_thd, my_bool signal)
 
   DBUG_RETURN(0);
 }
+
+void wsrep_wait_until_innodb_initialized()
+{
+  handlerton *hton= installed_htons[DB_TYPE_INNODB];
+  if (hton && hton->wait_until_initialized)
+    hton->wait_until_initialized(hton);
+}
 #endif /* WITH_WSREP */
 
 

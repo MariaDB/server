@@ -18,6 +18,11 @@ create table t2(f1 int primary key, f2 int, index idx(f2))engine=innodb;
 insert into t1 values(1, 2);
 insert into t2 values(1, 2);
 
+# MDEV-42647: a table with a virtual column and a FOREIGN KEY constraint,
+# to cover the loading of SYS_VIRTUAL, SYS_FOREIGN and SYS_FOREIGN_COLS.
+create table parent(a int primary key, b int as (a) virtual)engine=innodb;
+create table child(a int, foreign key(a) references parent(a))engine=innodb;
+
 SET GLOBAL innodb_fast_shutdown = 0;
 
 --let $restart_parameters= --innodb-log-recovery-target=20480
@@ -107,6 +112,16 @@ show tables;
 --source include/restart_mysqld.inc
 let $status=`SHOW ENGINE INNODB STATUS`;
 
+--echo #
+--echo # MDEV-42647 Non-core dictionary tables not loaded with
+--echo # innodb_force_recovery=6
+--echo #
+# SYS_VIRTUAL must have been loaded; opening the table would crash without it.
+show create table parent;
+# SYS_FOREIGN and SYS_FOREIGN_COLS must have been loaded; the constraint
+# would silently be missing without them.
+show create table child;
+
 select * from t2;
 
 --error ER_OPEN_AS_READONLY
@@ -177,4 +192,5 @@ insert into t2 values(9,10);
 
 select * from t2;
 drop table t2;
+drop table child, parent;
 show tables;

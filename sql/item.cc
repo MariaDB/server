@@ -3466,6 +3466,13 @@ Item_sp::init_result_field(THD *thd, uint max_length, uint maybe_null,
       DBUG_RETURN(TRUE);
   }
 
+  /* On error, don't keep a half-built field: the next call would trust it */
+  auto sp_res_cleanup= make_scope_exit([this]() {
+    delete sp_result_field;
+    sp_result_field= NULL;
+    sp_result_field_items= Item_args();
+  });
+
   if (sp_result_field->pack_length() > sizeof(result_buf))
   {
     void *tmp;
@@ -3496,6 +3503,7 @@ Item_sp::init_result_field(THD *thd, uint max_length, uint maybe_null,
       DBUG_RETURN(true);
   }
 
+  sp_res_cleanup.release();
   DBUG_RETURN(FALSE);
 }
 
@@ -11415,6 +11423,16 @@ int stored_field_cmp_to_item(THD *thd, Field *field, Item *item)
     return 0;
   }
   return cmp.type_handler()->stored_field_cmp_to_item(thd, field, item);
+}
+
+
+int stored_field_cmp_to_item_no_warnings(THD *thd, Field *field, Item *item)
+{
+  Suppress_warnings_and_notes_error_handler warning_handler;
+  thd->push_internal_handler(&warning_handler);
+  int res= stored_field_cmp_to_item(thd, field, item);
+  thd->pop_internal_handler();
+  return res;
 }
 
 

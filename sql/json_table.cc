@@ -322,6 +322,7 @@ void Json_table_nested_path::scan_start(CHARSET_INFO *i_cs,
 int Json_table_nested_path::scan_next()
 {
   bool no_records_found= false;
+  bool negative_path= m_path.types_used & JSON_PATH_NEGATIVE_INDEX;
   if (m_cur_nested)
   {
     for (;;)
@@ -342,8 +343,20 @@ handle_new_nested:
 
   while (!json_get_path_next(&m_engine, &m_cur_path))
   {
+    /*
+      A negative index or 'last' needs the size of the array. It is
+      counted when the scan comes to the array, before its elements are
+      compared, in the same way as in JSON_EXTRACT(). On a syntax error
+      m_engine.s.error is set and check_error() reports it.
+    */
+    int size= 0;
+    if (negative_path && m_engine.value_type == JSON_VALUE_ARRAY &&
+        (json_skip_array_and_count(&m_engine, &size) ||
+         mem_root_dynamic_array_resize_and_set_val(&m_array_sizes, &size,
+                                                   m_cur_path.last_step_idx)))
+      break;
     if (json_path_compare(&m_path, &m_cur_path, m_engine.value_type,
-                          NULL))
+                          negative_path ? &m_array_sizes : NULL))
       continue;
     /* path found. */
     ++m_ordinality_counter;
@@ -389,7 +402,7 @@ int ha_json_table::rnd_init(bool scan)
      for JSON's null, true, false, and numeric values.
 */
 
-static void store_json_in_field(Field *f, const json_engine_t *je)
+static bool store_json_in_field(Field *f, const json_engine_t *je)
 {
   String res_tmp("", 0, je->s.cs);
 
@@ -397,7 +410,7 @@ static void store_json_in_field(Field *f, const json_engine_t *je)
   {
   case JSON_VALUE_NULL:
     f->set_null();
-    return;
+    return false;
 
   case JSON_VALUE_TRUE:
   case JSON_VALUE_FALSE:
@@ -405,8 +418,7 @@ static void store_json_in_field(Field *f, const json_engine_t *je)
     Item_result rt= f->result_type();
     if (rt == INT_RESULT || rt == DECIMAL_RESULT || rt == REAL_RESULT)
     {
-      f->store(je->value_type == JSON_VALUE_TRUE, false);
-      return;
+      return f->store(je->value_type == JSON_VALUE_TRUE, false) != 0;
     }
     break;
   }
@@ -415,9 +427,9 @@ static void store_json_in_field(Field *f, const json_engine_t *je)
   };
   st_append_json(&res_tmp, je->s.cs, je->value, je->value_len);
   if (je->value_type == JSON_VALUE_NUMBER)
-    f->store_numeric(res_tmp.ptr(), res_tmp.length(), je->s.cs);
-  else
-    f->store(res_tmp.ptr(), res_tmp.length(), je->s.cs);
+    return f->store_numeric(res_tmp.ptr(), res_tmp.length(), je->s.cs) != 0;
+
+  return f->store(res_tmp.ptr(), res_tmp.length(), je->s.cs) != 0;
 }
 
 
@@ -461,6 +473,9 @@ void Json_table_nested_path::init_json_engine()
                               JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
   mem_root_dynamic_array_init(current_thd->mem_root, PSI_INSTRUMENT_MEM,
                               &m_path.steps, sizeof(json_path_step_t), NULL,
+                              JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
+  mem_root_dynamic_array_init(current_thd->mem_root, PSI_INSTRUMENT_MEM,
+                              &m_array_sizes, sizeof(int), NULL,
                               JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
 }
 
@@ -511,7 +526,6 @@ int ha_json_table::fill_column_values(THD *thd, uchar * buf, uchar *pos)
 {
    MY_BITMAP *orig_map= dbug_tmp_use_all_columns(table, &table->write_set);
   int error= 0;
-  Counting_error_handler er_handler;
   Field **f= table->field;
   Json_table_column *jc;
   List_iterator_fast<Json_table_column> jc_i(m_jt->m_columns);
@@ -520,8 +534,6 @@ int ha_json_table::fill_column_values(THD *thd, uchar * buf, uchar *pos)
   enum_check_fields cf_orig= table->in_use->count_cuted_fields;
 
   table->in_use->count_cuted_fields= CHECK_FIELD_ERROR_FOR_NULL;
-
-  thd->push_internal_handler(&er_handler);
 
   while (!error && (jc= jc_i++))
   {
@@ -618,22 +630,25 @@ int ha_json_table::fill_column_values(THD *thd, uchar * buf, uchar *pos)
           }
           else
           {
+            Counting_error_handler error_handler;
+            uint error_num= ER_JSON_TABLE_SCALAR_EXPECTED;
+
+            thd->push_internal_handler(&error_handler);
             if (jc->m_format_json)
             {
-              if (!(error= store_json_in_field_as_json(*f, &je)))
-                error= er_handler.errors;
+              error= store_json_in_field_as_json(*f, &je);
             }
             else if (!(error= !json_value_scalar(&je)))
             {
-              store_json_in_field(*f, &je);
-              error= er_handler.errors;
+              error= store_json_in_field(*f, &je);
+              error_num= ER_JSON_TABLE_ERROR_ON_FIELD;
             }
+            thd->pop_internal_handler();
+            error= error || error_handler.errors;
 
             if (error)
             {
-              error= jc->m_on_error.respond(jc, *f,
-                                            ER_JSON_TABLE_SCALAR_EXPECTED);
-              er_handler.errors= 0;
+              error= jc->m_on_error.respond(jc, *f, error_num);
             }
             else
             {
@@ -667,7 +682,6 @@ cont_loop:
   }
 
   dbug_tmp_restore_column_map(&table->write_set, orig_map);
-  thd->pop_internal_handler();
   thd->count_cuted_fields= cf_orig;
   return error;
 }

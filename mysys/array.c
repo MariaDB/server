@@ -479,6 +479,9 @@ int mem_root_allocate_dynamic(MEM_ROOT *mem_root,
     size_t size;
     uchar *new_ptr;
 
+    if (mem_root_dynamic_array_resize_not_allowed(array))
+      DBUG_RETURN(TRUE);
+
     size= (idx + array->alloc_increment);
     if (array->malloc_flags & MY_INIT_BUFFER_USED)
     {
@@ -488,7 +491,7 @@ int mem_root_allocate_dynamic(MEM_ROOT *mem_root,
        */
        if (!(new_ptr= (uchar *) alloc_root(mem_root,
                                            size * array->size_of_element)))
-         DBUG_RETURN(0);
+         DBUG_RETURN(TRUE);
        array->malloc_flags&= ~MY_INIT_BUFFER_USED;
     }
     else if (!(new_ptr= (uchar*) alloc_root(mem_root, size*array->size_of_element)))
@@ -498,7 +501,7 @@ int mem_root_allocate_dynamic(MEM_ROOT *mem_root,
               array->max_element * array->size_of_element);
     /* set the remainging memory to 0. */
     memset(new_ptr+((array->max_element) * array->size_of_element), 0,
-           array->alloc_increment*array->size_of_element);
+           (size - array->max_element) * array->size_of_element);
     array->buffer= new_ptr;
     array->max_element= size;
   }

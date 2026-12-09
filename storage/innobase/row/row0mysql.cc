@@ -1226,6 +1226,29 @@ static dberr_t row_mysql_get_table_error(trx_t *trx, dict_table_t *table)
   return DB_TABLESPACE_NOT_FOUND;
 }
 
+/** Determine the savepoint for rolling back a failed row insert
+in bulk insert mode or in ALTER IGNORE...ALGORITHM=COPY.
+@param trx    transaction
+@param table  table being inserted into
+@return undo log number to roll back to */
+ATTRIBUTE_NOINLINE ATTRIBUTE_COLD
+static undo_no_t row_insert_bulk_error(const trx_t *trx,
+                                       const dict_table_t *table) noexcept
+{
+  if (!(trx->bulk_insert & 2) &&
+      table->skip_alter_undo == dict_table_t::IGNORE_UNDO &&
+      trx->error_info && trx->error_info->is_clust())
+    /* In ALTER IGNORE, a duplicate in the clustered index is detected
+    before any undo log record is written for the failed row. The
+    surviving record belongs to the previous row and must be kept. */
+    return trx->undo_no;
+  /* A duplicate in a secondary index is reported after the clustered
+  index record and its undo log record were written for this row.
+  In bulk insert mode we must roll back to the start of the
+  transaction. */
+  return 0;
+}
+
 /** Does an insert for MySQL.
 @param[in]	mysql_rec	row in the MySQL format
 @param[in,out]	prebuilt	prebuilt struct in MySQL handle
@@ -1332,8 +1355,9 @@ error_exit:
 		static_assert(TRX_DML_BULK & 2, "");
 		static_assert(TRX_DDL_BULK & 2, "");
 		static_assert(dict_table_t::IGNORE_UNDO == 2, "");
-		if ((trx->bulk_insert | table->skip_alter_undo) & 2) {
-			savept = 0;
+		if (UNIV_UNLIKELY((trx->bulk_insert | table->skip_alter_undo)
+				  & 2)) {
+			savept = row_insert_bulk_error(trx, table);
 		}
 
 		was_lock_wait = row_mysql_handle_errors(

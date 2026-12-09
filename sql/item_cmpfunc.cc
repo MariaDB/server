@@ -1851,6 +1851,7 @@ void Item_in_optimizer::cleanup()
   DBUG_ENTER("Item_in_optimizer::cleanup");
   Item_bool_func::cleanup();
   expr_cache= 0;
+  result_for_null_param= UNKNOWN;
   DBUG_VOID_RETURN;
 }
 

@@ -4850,6 +4850,11 @@ public:
     TABLE::free_blob_values()). With with_stored this also covers stored
     generated blobs.
 
+    TABLE::remember_all_blob_values() and TABLE::restore_all_blob_values()
+    do the same for all blob fields, normal and generated. They are used
+    when a BEFORE INSERT trigger can assign any blob while a saved record
+    points into 'value'.
+
     handler::check_duplicate_long_entry_key() reads rows in between, and
     each read swaps, so it swaps back after each read: 'read_value' keeps
     the buffer of the row read before the lookup (the one record[1] points
@@ -4903,6 +4908,8 @@ public:
                                            bool with_stored);
   friend void TABLE::restore_blob_values(String *blob_storage,
                                           bool with_stored);
+  friend void TABLE::remember_all_blob_values(String *blob_storage);
+  friend void TABLE::restore_all_blob_values(String *blob_storage);
 };
 
 

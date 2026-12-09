@@ -617,6 +617,11 @@ static bool wsrep_BF_has_to_wait(const lock_t *lock, const trx_t *trx,
   if (wsrep_thd_is_SR(granted_thd))
     return false;
 
+  /* Earlier-ordered requester must not wait for a later-ordered
+     holder: it is the holder that will be BF aborted/replayed. */
+  if (wsrep_thd_order_before(request_thd, granted_thd))
+    return false;
+
 #ifdef UNIV_DEBUG
   if (report_bf_bf_wait)
     wsrep_report_error(lock, trx);

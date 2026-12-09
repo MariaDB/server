@@ -1000,6 +1000,12 @@ void wsrep_thr_init()
   DBUG_VOID_RETURN;
 }
 
+/* A cluster address which makes the node to bootstrap a new cluster */
+static bool wsrep_cluster_address_is_bootstrap(const char *address)
+{
+  return !strcmp(address, "gcomm://");
+}
+
 void wsrep_init_startup (bool sst_first)
 {
   if (wsrep_init()) unireg_abort(1);
@@ -1023,9 +1029,20 @@ void wsrep_init_startup (bool sst_first)
   if (!wsrep_cluster_address_exists()) return;
 
   /*
-    Read value of wsrep_new_cluster before wsrep_start_replication(),
-    the value is reset to FALSE inside wsrep_start_replication.
+    If the --wsrep-new-cluster flag is not used, check wsrep_cluster_address:
+    it should match gcomm:// only to be considered as bootstrap node.
+    This logic is used in galera.
+
+    wsrep_new_cluster is a startup-only flag: the code initializing the
+    server state after replication has started (wsrep_init_globals()) reads
+    it, and the startup code resets it after that. Setting it here, and not
+    in wsrep_start_replication(), keeps runtime changes of
+    wsrep_cluster_address from leaving it set.
   */
+  if (!wsrep_new_cluster &&
+      wsrep_cluster_address_is_bootstrap(wsrep_cluster_address))
+    wsrep_new_cluster= true;
+
   if (!wsrep_start_replication(wsrep_cluster_address)) unireg_abort(1);
 
   wsrep_create_rollbacker();
@@ -1224,17 +1241,14 @@ bool wsrep_start_replication(const char *wsrep_cluster_address)
 
   DBUG_ASSERT(wsrep_cluster_address[0]);
 
-  // --wsrep-new-cluster flag is not used, checking wsrep_cluster_address
-  // it should match gcomm:// only to be considered as bootstrap node.
-  // This logic is used in galera.
-  if (!wsrep_new_cluster && 
-      (strlen(wsrep_cluster_address) == 8) &&
-      !strncmp(wsrep_cluster_address, "gcomm://", 8)) 
-  {
-    wsrep_new_cluster= true;
-  }
-
-  bool const bootstrap(TRUE == wsrep_new_cluster);
+  /*
+    Bootstrap if requested at startup (--wsrep-new-cluster) or if the address
+    is gcomm://. This must not modify wsrep_new_cluster: it is a startup-only
+    flag and a later runtime change of wsrep_cluster_address to a real
+    address must not bootstrap a new cluster (MDEV-41902).
+  */
+  bool const bootstrap(wsrep_new_cluster ||
+                       wsrep_cluster_address_is_bootstrap(wsrep_cluster_address));
 
   WSREP_INFO("Start replication");
 
@@ -2513,7 +2527,7 @@ static int wsrep_alter_event_query(THD *thd, uchar** buf, size_t* buf_len)
   if (wsrep_alter_query_string(thd, &log_query))
   {
     WSREP_WARN("events alter string failed: schema: %s, query: %s",
-               thd->get_db(), thd->query());
+               thd->get_db(), wsrep_thd_query(thd));
     return 1;
   }
   return wsrep_to_buf_helper(thd, log_query.ptr(), log_query.length(), buf, buf_len);
@@ -2901,7 +2915,7 @@ static int wsrep_create_sp(THD *thd, uchar** buf, size_t* buf_len)
                      saved_mode))
   {
     WSREP_WARN("SP create string failed: schema: %s, query: %s",
-               thd->get_db(), thd->query());
+               thd->get_db(), wsrep_thd_query(thd));
     return 1;
   }
 
@@ -2964,7 +2978,7 @@ static void wsrep_TOI_begin_failed(THD* thd, const wsrep_buf_t* /* const err */)
       WSREP_ERROR("Leaving critical section for failed TOI failed: thd: %lld, "
                   "schema: %s, SQL: %s, rcode: %d wsrep_error: %s",
                   (long long)thd->real_id, thd->db.str,
-                  thd->query(), ret, err.c_str());
+                  wsrep_thd_query(thd), ret, err.c_str());
       goto fail;
     }
   }
@@ -3257,7 +3271,7 @@ int wsrep_to_isolation_begin(THD *thd, const char *db_, const char *table_,
   if (thd->wsrep_trx().state() == wsrep::transaction::s_must_abort)
   {
     WSREP_INFO("thread: %lld  schema: %s  query: %s has been aborted due to multi-master conflict",
-               (longlong) thd->thread_id, thd->get_db(), thd->query());
+               (longlong) thd->thread_id, thd->get_db(), wsrep_thd_query(thd));
     mysql_mutex_unlock(&thd->LOCK_thd_data);
     return WSREP_TRX_FAIL;
   }
@@ -4005,7 +4019,7 @@ ignore_error:
              "Default database: '%s'. Query: '%s', Error_code: %d",
              thd->get_stmt_da()->message(),
              safe_str(thd->db.str),
-             thd->query(),
+             wsrep_thd_query(thd),
              error);
   return 1;
 }
@@ -4060,7 +4074,7 @@ bool wsrep_create_like_table(THD* thd, TABLE_LIST* table,
   {
     /* CREATE TEMPORARY TABLE LIKE must be skipped from replication */
     WSREP_DEBUG("CREATE TEMPORARY TABLE LIKE... skipped replication\n %s",
-                thd->query());
+                wsrep_thd_query(thd));
   }
   else if (!(thd->find_temporary_table(src_table)))
   {
@@ -4258,8 +4272,18 @@ void* start_wsrep_THD(void *arg)
 
   switch (thd_args->thread_type()) {
     case WSREP_APPLIER_THREAD:
-      DBUG_ASSERT(wsrep_running_applier_threads > 0);
-      wsrep_running_applier_threads--;
+      /* check_exit_status() (wsrep_high_priority_service.cc) already
+         decremented wsrep_running_applier_threads for this thread, in
+         the same critical section it decided this thread must exit in,
+         so a wsrep_slave_threads increase in the window between that
+         decision and this thread actually getting here sees the
+         post-exit count. Decrementing it again here would count this
+         thread twice. */
+      if (!thd->wsrep_applier_is_exiting)
+      {
+        DBUG_ASSERT(wsrep_running_applier_threads > 0);
+        wsrep_running_applier_threads--;
+      }
       break;
     case WSREP_ROLLBACKER_THREAD:
       DBUG_ASSERT(wsrep_running_rollbacker_threads > 0);
