@@ -90,12 +90,12 @@ SELECT name FROM t1 WHERE id > 0;
 SELECT CONTEXT LIKE '%`pw`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
 disconnect con4;
 
---echo # Function that is prelocked but not executed: its table is not covered
---echo # by the Optimizer Trace checks
+--echo # Function that is prelocked but not executed: its table must still be
+--echo # checked against the invoker's privileges
 connect (con5,localhost,u3,,test);
 SET optimizer_record_context=ON;
 SELECT IF(0, f1(), 1) AS if_cond;
---echo # (DDL of t3 including the hidden column)
+--echo # (no DDL of t3: the invoker cannot read it)
 SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
 disconnect con5;
 
@@ -109,9 +109,29 @@ GRANT INSERT, SELECT ON test.t4 TO u6@localhost;
 connect (con6,localhost,u6,,test);
 SET optimizer_record_context=ON;
 INSERT INTO t4(a) VALUES (1);
---echo # (DDL of t3 including the hidden column)
+--echo # (no DDL of t3: the invoker cannot read it)
 SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
 disconnect con6;
+
+--echo # MDEV-42691: same trigger, dormant: no row is inserted, so it never fires
+connect (con6,localhost,u6,,test);
+SET optimizer_record_context=ON;
+INSERT INTO t4(a) SELECT 1 FROM DUAL WHERE 0;
+--echo # (no DDL of t3: the invoker cannot read it)
+SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+disconnect con6;
+
+--echo # Once u6 can read t3, the dormant trigger's table is recorded
+connection default;
+GRANT SELECT ON test.t3 TO u6@localhost;
+connect (con6,localhost,u6,,test);
+SET optimizer_record_context=ON;
+INSERT INTO t4(a) SELECT 1 FROM DUAL WHERE 0;
+SELECT CONTEXT LIKE '%CREATE TABLE%`t3`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+disconnect con6;
+connection default;
+REVOKE SELECT ON test.t3 FROM u6@localhost;
 
 --echo # Same with optimizer_trace=on: the trace must not expose it either
 connect (con7,localhost,u3,,test);

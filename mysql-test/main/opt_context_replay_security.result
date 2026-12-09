@@ -118,17 +118,17 @@ SELECT CONTEXT LIKE '%`pw`%' AS has_perm FROM information_schema.OPTIMIZER_CONTE
 has_perm
 0
 disconnect con4;
-# Function that is prelocked but not executed: its table is not covered
-# by the Optimizer Trace checks
+# Function that is prelocked but not executed: its table must still be
+# checked against the invoker's privileges
 connect  con5,localhost,u3,,test;
 SET optimizer_record_context=ON;
 SELECT IF(0, f1(), 1) AS if_cond;
 if_cond
 1
-# (DDL of t3 including the hidden column)
+# (no DDL of t3: the invoker cannot read it)
 SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
 has_perm
-1
+0
 disconnect con5;
 connection default;
 # DEFINER trigger which reads a table the invoker cannot read
@@ -140,11 +140,35 @@ GRANT INSERT, SELECT ON test.t4 TO u6@localhost;
 connect  con6,localhost,u6,,test;
 SET optimizer_record_context=ON;
 INSERT INTO t4(a) VALUES (1);
-# (DDL of t3 including the hidden column)
+# (no DDL of t3: the invoker cannot read it)
 SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
 has_perm
 0
 disconnect con6;
+# MDEV-42691: same trigger, dormant: no row is inserted, so it never fires
+connect  con6,localhost,u6,,test;
+SET optimizer_record_context=ON;
+INSERT INTO t4(a) SELECT 1 FROM DUAL WHERE 0;
+# (no DDL of t3: the invoker cannot read it)
+SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+0
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
+1
+disconnect con6;
+# Once u6 can read t3, the dormant trigger's table is recorded
+connection default;
+GRANT SELECT ON test.t3 TO u6@localhost;
+connect  con6,localhost,u6,,test;
+SET optimizer_record_context=ON;
+INSERT INTO t4(a) SELECT 1 FROM DUAL WHERE 0;
+SELECT CONTEXT LIKE '%CREATE TABLE%`t3`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+1
+disconnect con6;
+connection default;
+REVOKE SELECT ON test.t3 FROM u6@localhost;
 # Same with optimizer_trace=on: the trace must not expose it either
 connect  con7,localhost,u3,,test;
 SET optimizer_record_context=ON;
@@ -154,7 +178,7 @@ if_cond
 1
 SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
 has_perm
-1
+0
 disconnect con7;
 connection default;
 # A fully privileged user gets the complete context for everything

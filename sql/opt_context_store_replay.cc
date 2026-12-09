@@ -690,6 +690,12 @@ bool store_optimizer_context(THD *thd)
   return res;
 }
 
+static void set_insufficient_privileges_script(String &sql_script)
+{
+  sql_script.set_charset(system_charset_info);
+  sql_script.append(STRING_WITH_LEN("select 'Insufficient privileges';"));
+}
+
 /*
   @brief
     Dump definitions, basic stats of all tables and views used by the
@@ -709,7 +715,9 @@ bool store_optimizer_context(THD *thd)
     then that is dumped into the IS table.
 
   @return
-    false when no error occurred during the computation
+    false when no error occurred during the computation. This includes the
+    case of missing privileges: sql_script is then a stub script and
+    missing_priv is set, rather than the full context.
 */
 
 bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
@@ -721,8 +729,7 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
 
   if (missing_priv)
   {
-    sql_script.set_charset(system_charset_info);
-    sql_script.append(STRING_WITH_LEN("select 'Insufficient privileges';"));
+    set_insufficient_privileges_script(sql_script);
     return false;
   }
 
@@ -742,6 +749,19 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
   {
     if (!tbl->is_view() && !is_base_table(tbl))
       continue;
+    /*
+      Check every table, including those added by prelocking (used by
+      triggers or stored functions): the invoker privilege check done before
+      opening tables does not cover them. Do not dump what the user could not
+      SHOW CREATE.
+    */
+    if (opt_trace_table_access_missing(thd, tbl))
+    {
+      /* Only the recorder is marked: the trace never sees dormant tables. */
+      missing_priv= true;
+      set_insufficient_privileges_script(sql_script);
+      return false;
+    }
     if (tables_list.push_front(tbl))
       return true;
   }

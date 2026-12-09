@@ -182,6 +182,13 @@ void opt_trace_disable_if_no_security_context_access(THD *thd);
 
 void opt_trace_disable_if_no_tables_access(THD *thd, TABLE_LIST *tbl);
 
+/*
+  @return true if the connected user lacks table-level SELECT (plus SHOW VIEW
+  for a view) on the table. Unlike the function above, it can be applied to
+  tables added by prelocking (used by triggers, stored functions).
+*/
+bool opt_trace_table_access_missing(THD *thd, TABLE_LIST *t);
+
 /**
    If tracing is on, checks additional privileges for a view, to make sure
    that the user has the right to do SHOW CREATE VIEW. For that:
