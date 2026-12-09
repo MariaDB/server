@@ -1,22 +1,4 @@
 source include/master-slave.inc;
-# MDEV-42844 reproduction: the con2 session of rpl.rpl_temporary must
-# still be ending after the RESET MASTER that master-slave.inc runs, or
-# its DROP TEMPORARY TABLE reached the binlog before the reset and this
-# test cannot show the failure. The session is held at its COM_QUIT, so
-# the processlist shows it as Quit at the
-# dispatch_command_before_set_time sync point.
---disable_query_log
-if (`SELECT COUNT(*) != 1 FROM information_schema.processlist WHERE command = 'Quit' AND state = 'debug sync point: dispatch_command_before_set_time'`)
-{
-  SHOW FULL PROCESSLIST;
-  --die The con2 session of rpl.rpl_temporary is not held at its COM_QUIT after RESET MASTER
-}
-# Wait for every session that is still ending. The DROP TEMPORARY TABLE
-# that the con2 session binlogs as it ends then lands in the binlog this
-# test dumps.
---let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.processlist WHERE command IN ('Quit', 'Killed')
---source include/wait_condition.inc
---enable_query_log
 
 set timestamp=1656940000;
 set explicit_defaults_for_timestamp=!@@explicit_defaults_for_timestamp;

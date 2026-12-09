@@ -1,5 +1,3 @@
---source include/have_debug_sync.inc
-
 # Test need anonymous user when connection are made as "zedjzlcsjhd"
 # But we only need it on the master, not the slave.
 SET sql_log_bin = 0;
@@ -238,17 +236,6 @@ drop table t1,t2;
 
 create temporary table t3 (f int);
 sync_slave_with_master;
-# MDEV-42844 reproduction: delay the end of the con2 session by 10
-# seconds. The COM_QUIT that mysqltest sends for con2 when it exits
-# stops at the start of dispatch_command(), where the processlist shows
-# the session as Quit, until the WAIT_FOR times out. con2 must run no
-# other statement after this one, or that statement takes the delay
-# instead.
---disable_query_log
---connection con2
-SET debug_sync= 'dispatch_command_before_set_time WAIT_FOR mdev42844_never TIMEOUT 10';
---connection slave
---enable_query_log
 
 # Disconnect con2 so it cleans up its temporary tables before
 # future tests run
