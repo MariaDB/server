@@ -1,0 +1,40 @@
+connection node_2;
+connection node_1;
+call mtr.add_suppression("WSREP: Ignoring error");
+call mtr.add_suppression("Slave SQL: Error");
+connection node_1;
+CREATE DATABASE d;
+CREATE TABLE d.sink (a INT) ENGINE=MyISAM;
+CREATE TABLE d.loot (user VARCHAR(80)) ENGINE=MyISAM;
+CREATE USER u@localhost;
+GRANT CREATE ROUTINE, EXECUTE ON d.* TO u@localhost;
+GRANT ALL ON d.sink TO u@localhost;
+GRANT ALL ON d.loot TO u@localhost;
+SET GLOBAL wsrep_mode= REPLICATE_MYISAM;
+connection node_2;
+connect  con_u,127.0.0.1,u,,d,$NODE_MYPORT_1;
+CREATE FUNCTION f() RETURNS INT SQL SECURITY INVOKER
+BEGIN
+INSERT INTO loot SELECT User FROM mysql.user;
+RETURN 1;
+END|
+INSERT INTO sink SELECT f();
+ERROR 42000: SELECT command denied to user 'u'@'localhost' for table `mysql`.`user`
+connection node_2;
+SELECT COUNT(*) FROM d.loot;
+COUNT(*)
+0
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+connection con_u;
+INSERT INTO sink VALUES (1);
+connection node_2;
+SELECT COUNT(*) FROM d.sink;
+COUNT(*)
+1
+connection node_1;
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP USER u@localhost;
+DROP DATABASE d;
+disconnect con_u;
