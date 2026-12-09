@@ -786,6 +786,12 @@ private:
   }
 
 public:
+#ifdef WITH_WSREP
+  /* Galera: call fn for each persistent table the routine uses; stop on true */
+  typedef bool (*wsrep_table_fn)(void *arg, const LEX_CSTRING *db,
+                                 const LEX_CSTRING *table, bool write);
+  bool wsrep_for_each_table(wsrep_table_fn fn, void *arg) const;
+#endif
   bool spvar_fill_row(THD *thd, sp_variable *spvar, Row_definition_list *def);
   bool spvar_fill_type_reference(THD *thd, sp_variable *spvar,
                                  const LEX_CSTRING &table,

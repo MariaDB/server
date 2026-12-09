@@ -1,0 +1,73 @@
+connection node_2;
+connection node_1;
+connection node_1;
+CREATE DATABASE d;
+CREATE TABLE d.t1 (id INT PRIMARY KEY, name VARCHAR(20), pw VARCHAR(20))
+ENGINE=InnoDB;
+INSERT INTO d.t1 VALUES (1,'alice','p1'),(2,'bob','p2');
+CREATE TABLE d.i (id INT PRIMARY KEY, v VARCHAR(20)) ENGINE=InnoDB;
+CREATE FUNCTION d.cnt() RETURNS INT SQL SECURITY INVOKER READS SQL DATA
+RETURN (SELECT COUNT(*) FROM d.t1);
+CREATE USER c@localhost;
+GRANT SELECT (id, name) ON d.t1 TO c@localhost;
+GRANT ALL ON d.i TO c@localhost;
+GRANT EXECUTE ON d.* TO c@localhost;
+GRANT SUPER ON *.* TO c@localhost;
+connection node_1;
+SET SESSION wsrep_on= OFF;
+CREATE TABLE d.m (id INT PRIMARY KEY, v INT) ENGINE=MyISAM;
+GRANT ALL ON d.m TO c@localhost;
+SET SESSION wsrep_on= ON;
+connection node_2;
+SET SESSION wsrep_on= OFF;
+CREATE TABLE d.m (id INT PRIMARY KEY, v INT) ENGINE=MyISAM;
+SET SESSION wsrep_on= ON;
+connection node_1;
+connect  con_c,127.0.0.1,c,,d,$NODE_MYPORT_1;
+connection con_c;
+INSERT INTO m VALUES (1, 1), (2, 2);
+INSERT INTO m SELECT id + 10, id FROM t1;
+UPDATE m SET v= (SELECT COUNT(*) FROM t1) WHERE id = 1;
+UPDATE m, t1 SET m.v= t1.id WHERE m.id = t1.id;
+DELETE FROM m WHERE id IN (SELECT id FROM t1);
+INSERT INTO m VALUES (3, cnt());
+REPLACE INTO m SELECT id, id FROM t1;
+connection node_1;
+SET GLOBAL wsrep_mode= STRICT_DML_PRIVILEGES;
+connection con_c;
+INSERT INTO m SELECT id + 20, id FROM t1;
+INSERT INTO m VALUES (4, cnt());
+connection node_1;
+SET GLOBAL wsrep_mode= 'REPLICATE_MYISAM,STRICT_DML_PRIVILEGES';
+connection con_c;
+SET SESSION wsrep_on= OFF;
+INSERT INTO m SELECT id + 30, id FROM t1;
+INSERT INTO m VALUES (5, cnt());
+SET SESSION wsrep_on= ON;
+connection node_1;
+no_toi_started
+1
+connection node_2;
+SELECT COUNT(*) FROM d.m;
+COUNT(*)
+0
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+connection con_c;
+INSERT INTO i SELECT id, name FROM t1;
+UPDATE i SET v= 'x' WHERE id = 1;
+DELETE FROM i WHERE id = 2;
+INSERT INTO i VALUES (3, cnt());
+connection node_2;
+SELECT * FROM d.i ORDER BY id;
+id	v
+1	x
+3	2
+connection node_1;
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP USER c@localhost;
+DROP DATABASE d;
+disconnect con_c;
+disconnect node_2;
+disconnect node_1;
