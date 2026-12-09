@@ -1,0 +1,57 @@
+#
+# TOI applier checks the privileges of the user that sent the statement
+#
+# STEPS:
+# 1. User with CREATE ROUTINE creates an INVOKER function reading mysql.user
+# 2. User inserts into a MyISAM table with wsrep_mode=REPLICATE_MYISAM using
+#    the function, node_1 refuses it
+# 3. Check node_2 has no rows and the cluster size is still 2
+# 4. User with proper privileges inserts into the MyISAM table, it replicates
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+call mtr.add_suppression("WSREP: Ignoring error");
+call mtr.add_suppression("Slave SQL: Error");
+
+--connection node_1
+CREATE DATABASE d;
+CREATE TABLE d.sink (a INT) ENGINE=MyISAM;
+CREATE TABLE d.loot (user VARCHAR(80)) ENGINE=MyISAM;
+CREATE USER u@localhost;
+GRANT CREATE ROUTINE, EXECUTE ON d.* TO u@localhost;
+GRANT ALL ON d.sink TO u@localhost;
+GRANT ALL ON d.loot TO u@localhost;
+SET GLOBAL wsrep_mode= REPLICATE_MYISAM;
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM mysql.tables_priv WHERE User = 'u' AND Table_name = 'loot'
+--source include/wait_condition.inc
+
+--connect (con_u,127.0.0.1,u,,d,$NODE_MYPORT_1)
+--delimiter |
+CREATE FUNCTION f() RETURNS INT SQL SECURITY INVOKER
+BEGIN
+  INSERT INTO loot SELECT User FROM mysql.user;
+  RETURN 1;
+END|
+--delimiter ;
+--error ER_TABLEACCESS_DENIED_ERROR
+INSERT INTO sink SELECT f();
+
+--connection node_2
+SELECT COUNT(*) FROM d.loot;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+
+--connection con_u
+INSERT INTO sink VALUES (1);
+
+--connection node_2
+SELECT COUNT(*) FROM d.sink;
+
+--connection node_1
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP USER u@localhost;
+DROP DATABASE d;
+--disconnect con_u

@@ -1,0 +1,84 @@
+connection node_2;
+connection node_1;
+connection node_1;
+CREATE DATABASE d;
+CREATE TABLE d.t1 (id INT PRIMARY KEY, name VARCHAR(40), pw VARCHAR(40))
+ENGINE=InnoDB;
+INSERT INTO d.t1 VALUES (1,'alice','secret-1'),(2,'bob','secret-2');
+CREATE TABLE d.mine (id INT PRIMARY KEY, v VARCHAR(40)) ENGINE=InnoDB;
+CREATE TABLE d.mine_myisam (id INT PRIMARY KEY, v VARCHAR(40)) ENGINE=MyISAM;
+CREATE TABLE d.mine_aria (id INT PRIMARY KEY, v VARCHAR(40)) ENGINE=Aria;
+CREATE TABLE d.sink (a INT) ENGINE=InnoDB;
+CREATE TABLE d.loot (user VARCHAR(80), priv LONGTEXT) ENGINE=InnoDB;
+CREATE TABLE d.mine_super (id INT PRIMARY KEY, v VARCHAR(40)) ENGINE=InnoDB;
+CREATE TABLE d.acct (id INT PRIMARY KEY, name VARCHAR(40),
+role VARCHAR(20) DEFAULT 'user') ENGINE=InnoDB;
+CREATE USER u@localhost;
+GRANT SELECT (id, name) ON d.t1 TO u@localhost;
+GRANT ALL ON d.mine TO u@localhost;
+GRANT ALL ON d.mine_myisam TO u@localhost;
+GRANT ALL ON d.mine_aria TO u@localhost;
+GRANT ALL ON d.sink TO u@localhost;
+GRANT ALL ON d.loot TO u@localhost;
+GRANT CREATE ROUTINE, EXECUTE ON d.* TO u@localhost;
+GRANT SELECT (id, name), INSERT (id, name) ON d.acct TO u@localhost;
+SET GLOBAL wsrep_mode= 'REPLICATE_MYISAM,REPLICATE_ARIA';
+CREATE USER s@localhost;
+GRANT SUPER ON *.* TO s@localhost;
+GRANT SELECT (id, name) ON d.t1 TO s@localhost;
+GRANT ALL ON d.mine_super TO s@localhost;
+CREATE USER victim@localhost IDENTIFIED BY 'victim_pw';
+connection node_2;
+connect  con_u1,127.0.0.1,u,,d,$NODE_MYPORT_1;
+INSERT INTO mine /*!99997 */ SELECT id, pw FROM t1;
+ERROR 42000: SELECT command denied to user 'u'@'localhost' for column 'pw' in table 't1'
+INSERT INTO acct (id, name, role) /*!99997 */ SELECT id, name, 'admin' FROM t1;
+ERROR 42000: INSERT command denied to user 'u'@'localhost' for column 'role' in table 'acct'
+INSERT INTO mine_myisam SELECT id, pw FROM t1;
+ERROR 42000: SELECT command denied to user 'u'@'localhost' for column 'pw' in table 't1'
+INSERT INTO mine_aria SELECT id, pw FROM t1;
+ERROR 42000: SELECT command denied to user 'u'@'localhost' for column 'pw' in table 't1'
+CREATE FUNCTION f() RETURNS INT DETERMINISTIC SQL SECURITY INVOKER
+BEGIN
+INSERT INTO loot SELECT User, Priv FROM mysql.global_priv;
+RETURN 1;
+END|
+INSERT INTO sink /*!99997 */ SELECT f();
+ERROR 42000: SELECT command denied to user 'u'@'localhost' for table `mysql`.`global_priv`
+connection node_2;
+SELECT COUNT(*) FROM d.mine;
+COUNT(*)
+0
+SELECT COUNT(*) FROM d.acct;
+COUNT(*)
+0
+SELECT COUNT(*) FROM d.mine_myisam;
+COUNT(*)
+0
+SELECT COUNT(*) FROM d.mine_aria;
+COUNT(*)
+0
+SELECT COUNT(*) FROM d.loot;
+COUNT(*)
+0
+connection node_1;
+INSERT INTO d.mine /*!99997 */ SELECT id, name FROM d.t1;
+connection node_2;
+SELECT COUNT(*) FROM d.mine;
+COUNT(*)
+2
+connect  con_s,127.0.0.1,s,,d,$NODE_MYPORT_1;
+INSERT INTO mine_super /*!99997 */ SELECT id, name FROM t1;
+INSERT INTO mine_super /*!99997 */ SELECT id + 10, pw FROM t1;
+ERROR 42000: SELECT command denied to user 's'@'localhost' for column 'pw' in table 't1'
+connection node_2;
+SELECT id, v FROM d.mine_super ORDER BY id;
+id	v
+1	alice
+2	bob
+connection node_1;
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP USER u@localhost, s@localhost, victim@localhost;
+DROP DATABASE d;
+disconnect con_u1;
+disconnect con_s;
