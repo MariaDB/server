@@ -4397,11 +4397,6 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                       "key_parts": ["a"]
                     }
                   ],
-                  "best_covering_index_scan": {
-                    "index": "a",
-                    "cost": 0.007173242,
-                    "chosen": true
-                  },
                   "setup_range_conditions": [],
                   "analyzing_range_alternatives": {
                     "range_scan_alternatives": [
@@ -4410,9 +4405,9 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                         "ranges": ["(NULL) < (a) < (3)"],
                         "rowid_ordered": false,
                         "using_mrr": false,
-                        "index_only": true,
+                        "index_only": false,
                         "rows": 3,
-                        "cost": 0.001755494,
+                        "cost": 0.005042291,
                         "chosen": true
                       }
                     ],
@@ -4433,7 +4428,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                       "ranges": ["(NULL) < (a) < (3)"]
                     },
                     "rows_for_plan": 3,
-                    "cost_for_plan": 0.001755494,
+                    "cost_for_plan": 0.005042291,
                     "chosen": true
                   }
                 }
@@ -4472,11 +4467,6 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                       "key_parts": ["a"]
                     }
                   ],
-                  "best_covering_index_scan": {
-                    "index": "a",
-                    "cost": 0.007173242,
-                    "chosen": true
-                  },
                   "setup_range_conditions": [],
                   "analyzing_range_alternatives": {
                     "range_scan_alternatives": [
@@ -4485,9 +4475,9 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                         "ranges": ["(NULL) < (a) < (3)"],
                         "rowid_ordered": false,
                         "using_mrr": false,
-                        "index_only": true,
+                        "index_only": false,
                         "rows": 3,
-                        "cost": 0.001755494,
+                        "cost": 0.005042291,
                         "chosen": true
                       }
                     ],
@@ -4508,7 +4498,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                       "ranges": ["(NULL) < (a) < (3)"]
                     },
                     "rows_for_plan": 3,
-                    "cost_for_plan": 0.001755494,
+                    "cost_for_plan": 0.005042291,
                     "chosen": true
                   }
                 }
@@ -4553,7 +4543,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                           "rows": 3,
                           "rows_after_filter": 3,
                           "rows_out": 3,
-                          "cost": 0.001755494,
+                          "cost": 0.005042291,
                           "chosen": true
                         }
                       ],
@@ -4562,7 +4552,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                         "index": "a",
                         "rows_read": 3,
                         "rows_out": 3,
-                        "cost": 0.001755494,
+                        "cost": 0.005042291,
                         "uses_join_buffering": false
                       }
                     }
@@ -4580,7 +4570,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                           "rows": 3,
                           "rows_after_filter": 3,
                           "rows_out": 3,
-                          "cost": 0.001755494,
+                          "cost": 0.005042291,
                           "chosen": true
                         }
                       ],
@@ -4589,7 +4579,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                         "index": "a",
                         "rows_read": 3,
                         "rows_out": 3,
-                        "cost": 0.001755494,
+                        "cost": 0.005042291,
                         "uses_join_buffering": false
                       }
                     }
@@ -4600,7 +4590,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                 "plan_prefix": "",
                 "table": "t0",
                 "rows_for_plan": 3,
-                "cost_for_plan": 0.001755494,
+                "cost_for_plan": 0.005042291,
                 "rest_of_plan": [
                   {
                     "plan_prefix": "t0",
@@ -4618,7 +4608,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                               "used_range_estimates": false,
                               "reason": "not better than ref estimates",
                               "rows": 1,
-                              "cost": 0.002376836,
+                              "cost": 0.005663633,
                               "chosen": true
                             },
                             {
@@ -4632,7 +4622,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                             "index": "a",
                             "rows_read": 1,
                             "rows_out": 1,
-                            "cost": 0.002376836,
+                            "cost": 0.005663633,
                             "uses_join_buffering": false
                           }
                         }
@@ -4643,7 +4633,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                     "plan_prefix": "t0",
                     "table": "t1",
                     "rows_for_plan": 3,
-                    "cost_for_plan": 0.00413233
+                    "cost_for_plan": 0.010705924
                   }
                 ]
               },
@@ -4651,7 +4641,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                 "plan_prefix": "",
                 "table": "t1",
                 "rows_for_plan": 3,
-                "cost_for_plan": 0.001755494,
+                "cost_for_plan": 0.005042291,
                 "rest_of_plan": [
                   {
                     "plan_prefix": "t1",
@@ -4670,7 +4660,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                               "used_range_estimates": false,
                               "reason": "not better than ref estimates",
                               "rows": 1.166666667,
-                              "cost": 0.002392836,
+                              "cost": 0.005679633,
                               "chosen": true
                             },
                             {
@@ -4684,7 +4674,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                             "index": "a",
                             "rows_read": 1.166666667,
                             "rows_out": 1.166666667,
-                            "cost": 0.002392836,
+                            "cost": 0.005679633,
                             "uses_join_buffering": false
                           }
                         }
@@ -4695,10 +4685,10 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
                     "plan_prefix": "t1",
                     "table": "t0",
                     "rows_for_plan": 3.5,
-                    "cost_for_plan": 0.00414833,
+                    "cost_for_plan": 0.010721924,
                     "pruned_by_cost": true,
-                    "current_cost": 0.00414833,
-                    "best_cost": 0.00413233
+                    "current_cost": 0.010721924,
+                    "best_cost": 0.010705924
                   }
                 ]
               }
@@ -4707,7 +4697,7 @@ explain delete t0,t1 from t0, t1 where t0.a=t1.a and t1.a<3	{
           {
             "best_join_order": ["t0", "t1"],
             "rows": 3,
-            "cost": 0.00413233
+            "cost": 0.010705924
           },
           {
             "substitute_best_equal": {

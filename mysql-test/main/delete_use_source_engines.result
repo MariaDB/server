@@ -3171,13 +3171,13 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 explain delete from t1 where exists (select 'X' from t1 a where a.c2 = t1.c2)
 and c2 >= 3 order by c2;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	PRIMARY	a	index	t1_c2	t1_c2	10	NULL	#	Using where; Using index; LooseScan
-1	PRIMARY	t1	ref	t1_c2	t1_c2	5	test.a.c2	#	
+1	PRIMARY	t1	range	t1_c2	t1_c2	5	NULL	#	Using index condition
+1	PRIMARY	a	ref	t1_c2	t1_c2	5	test.t1.c2	#	Using index; FirstMatch(t1)
 analyze delete from t1 where exists (select 'X' from t1 a where a.c2 = t1.c2)
 and c2 >= 3 order by c2;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	r_rows	filtered	r_filtered	Extra
-1	PRIMARY	a	index	t1_c2	t1_c2	10	NULL	#	16.00	20.00	25.00	Using where; Using index; LooseScan
-1	PRIMARY	t1	ref	t1_c2	t1_c2	5	test.a.c2	#	5.00	4.76	100.00	
+1	PRIMARY	t1	range	t1_c2	t1_c2	5	NULL	#	20.00	100.00	100.00	Using index condition
+1	PRIMARY	a	ref	t1_c2	t1_c2	5	test.t1.c2	#	1.00	18.75	100.00	Using index; FirstMatch(t1)
 select * from t1;
 c1	c2	c3
 1	1	1
@@ -5576,13 +5576,13 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 explain delete from t1 where exists (select 'X' from t1 a where a.c2 = t1.c2)
 and c2 >= 3 order by c2;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
-1	PRIMARY	a	index	t1_c2	t1_c2	10	NULL	#	Using where; Using index; LooseScan
-1	PRIMARY	t1	ref	t1_c2	t1_c2	5	test.a.c2	#	
+1	PRIMARY	t1	ALL	t1_c2	NULL	NULL	NULL	#	Using where
+1	PRIMARY	a	ref	t1_c2	t1_c2	5	test.t1.c2	#	Using index; FirstMatch(t1)
 analyze delete from t1 where exists (select 'X' from t1 a where a.c2 = t1.c2)
 and c2 >= 3 order by c2;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	r_rows	filtered	r_filtered	Extra
-1	PRIMARY	a	index	t1_c2	t1_c2	10	NULL	#	16.00	20.00	25.00	Using where; Using index; LooseScan
-1	PRIMARY	t1	ref	t1_c2	t1_c2	5	test.a.c2	#	5.00	5.00	100.00	
+1	PRIMARY	t1	ALL	t1_c2	NULL	NULL	NULL	#	32.00	62.50	62.50	Using where
+1	PRIMARY	a	ref	t1_c2	t1_c2	5	test.t1.c2	#	1.00	18.75	100.00	Using index; FirstMatch(t1)
 select * from t1;
 c1	c2	c3
 1	1	1
