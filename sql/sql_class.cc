@@ -8265,10 +8265,6 @@ wait_for_commit::wakeup(int wakeup_error)
     Otherwise we would need to somehow ensure that they were done
     waking up before we could allow this THD to be destroyed, which would
     be annoying and unnecessary.
-
-    Note that wakeup_subsequent_commits2() depends on this function being a
-    full memory barrier (it is, because it takes a mutex lock).
-
   */
   mysql_mutex_lock(&LOCK_wait_commit);
   this->wakeup_error= wakeup_error;
@@ -8342,7 +8338,8 @@ wait_for_commit::register_wait_for_prior_commit(wait_for_commit *waitee)
   function will not return until the prior commit (if any) has called
   wakeup_subsequent_commits().
 
-  If thd->backup_commit_lock is set, release it while waiting for other threads
+  Note that MDL BLOCK_COMMIT must not be held during wait_for_prior_commit as
+  this can cause deadlock, there were multiple bugs around this in the past.
 */
 
 int
@@ -8350,20 +8347,6 @@ wait_for_commit::wait_for_prior_commit2(THD *thd, bool allow_kill)
 {
   PSI_stage_info old_stage;
   wait_for_commit *loc_waitee;
-  bool backup_lock_released= false;
-
-  /*
-    Release MDL_BACKUP_COMMIT LOCK while waiting for other threads to commit
-    This is needed to avoid deadlock between the other threads (which not
-    yet have the MDL_BACKUP_COMMIT_LOCK) and any threads using
-    BACKUP LOCK BLOCK_COMMIT.
-  */
-  if (thd->backup_commit_lock && thd->backup_commit_lock->ticket)
-  {
-    backup_lock_released= true;
-    thd->mdl_context.release_lock(thd->backup_commit_lock->ticket);
-    thd->backup_commit_lock->ticket= 0;
-  }
 
   mysql_mutex_lock(&LOCK_wait_commit);
   DEBUG_SYNC(thd, "wait_for_prior_commit_waiting");
@@ -8372,7 +8355,20 @@ wait_for_commit::wait_for_prior_commit2(THD *thd, bool allow_kill)
                   &old_stage);
   while ((loc_waitee= this->waitee.load(std::memory_order_relaxed)) &&
          (!allow_kill || likely(!thd->check_killed(1))))
+  {
+    /*
+      Assert that we do not try to wait_for_prior_commit() while holding the
+      backup commit lock (such wait must happen before taking the lock).
+
+      Note that if loc_waitee->commit_started is true, then we effectively
+      already did the wait_for_prior_commit earlier as part of binlog group
+      commit, so holding the backup commit lock is ok (see comments in
+      queue_for_group_commit()).
+    */
+    DBUG_ASSERT(!(thd->backup_commit_lock && thd->backup_commit_lock->ticket) ||
+                loc_waitee->commit_started);
     mysql_cond_wait(&COND_wait_commit, &LOCK_wait_commit);
+  }
   if (!loc_waitee)
   {
     if (wakeup_error)
@@ -8417,16 +8413,10 @@ wait_for_commit::wait_for_prior_commit2(THD *thd, bool allow_kill)
     use within enter_cond/exit_cond.
   */
   DEBUG_SYNC(thd, "wait_for_prior_commit_killed");
-  if (unlikely(backup_lock_released))
-    thd->mdl_context.acquire_lock(thd->backup_commit_lock,
-                                  thd->variables.lock_wait_timeout);
   return wakeup_error;
 
 end:
   thd->EXIT_COND(&old_stage);
-  if (unlikely(backup_lock_released))
-    thd->mdl_context.acquire_lock(thd->backup_commit_lock,
-                                  thd->variables.lock_wait_timeout);
   return wakeup_error;
 }
 

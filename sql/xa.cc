@@ -522,6 +522,9 @@ bool trans_xa_end(THD *thd)
 static bool trans_xa_get_backup_lock(THD *thd, MDL_request *mdl_request)
 {
   DBUG_ASSERT(thd->backup_commit_lock == 0);
+  if (int res= thd->wait_for_prior_commit())
+    return res;
+
   MDL_REQUEST_INIT(mdl_request, MDL_key::BACKUP, "", "", MDL_BACKUP_COMMIT,
                    MDL_EXPLICIT);
   if (thd->mdl_context.acquire_lock(mdl_request,

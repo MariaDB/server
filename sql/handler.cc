@@ -1803,28 +1803,20 @@ int ha_commit_trans(THD *thd, bool all)
   if ((rw_trans || no_rollback) && !thd->backup_commit_lock)
   {
     /*
-      Acquire a metadata lock which will ensure that COMMIT is blocked
+      Prepare a metadata lock which will ensure that COMMIT is blocked
       by an active FLUSH TABLES WITH READ LOCK (and vice versa:
       COMMIT in progress blocks FTWRL).
 
       We allow the owner of FTWRL to COMMIT; we assume that it knows
       what it does.
+
+      Note that the lock is not acquired here; it must be acquired only just
+      before the commit starts (in engines or writing to the binlog/TC_LOG);
+      and only after wait_for_prior_commit has been done.
     */
     MDL_REQUEST_INIT(&mdl_backup, MDL_key::BACKUP, "", "", MDL_BACKUP_COMMIT,
                      MDL_EXPLICIT);
-
-    if (!WSREP(thd))
-    {
-      if (thd->mdl_context.acquire_lock(&mdl_backup,
-                                        thd->variables.lock_wait_timeout))
-      {
-        my_error(ER_ERROR_DURING_COMMIT, MYF(0), 1);
-        ha_rollback_trans(thd, all);
-        DBUG_RETURN(1);
-      }
-      thd->backup_commit_lock= &mdl_backup;
-    }
-    DEBUG_SYNC(thd, "ha_commit_trans_after_acquire_commit_lock");
+    thd->backup_commit_lock= &mdl_backup;
   }
 
   if (rw_trans && thd->is_read_only_ctx())
@@ -2160,8 +2152,8 @@ inline Ha_trx_info* get_binlog_hton(Ha_trx_info *ha_info)
   return ha_info;
 }
 
-static int run_binlog_first(THD *thd, bool all, THD_TRANS *trans,
-                            bool is_real_trans, bool is_commit)
+static int run_binlog_commit_first(THD *thd, bool all, THD_TRANS *trans,
+                                   bool is_real_trans)
 {
   int rc= 0;
   Ha_trx_info *ha_info= trans->ha_list;
@@ -2169,13 +2161,29 @@ static int run_binlog_first(THD *thd, bool all, THD_TRANS *trans,
   if ((ha_info= get_binlog_hton(ha_info)))
   {
     int err;
-    if ((err= is_commit ? binlog_commit(thd, all,
-                                        is_ro_1pc_trans(thd, ha_info, all,
-                                                        is_real_trans))
-                        : binlog_rollback(ha_info->ht(), thd, all)))
+    if ((err= binlog_commit(thd, all, is_ro_1pc_trans(thd, ha_info, all,
+                                                      is_real_trans))))
     {
-      my_error(is_commit ? ER_ERROR_DURING_COMMIT : ER_ERROR_DURING_ROLLBACK,
-               MYF(0), err);
+      my_error(ER_ERROR_DURING_COMMIT, MYF(0), err);
+      rc= 1;
+    }
+  }
+
+  return rc;
+}
+
+static int run_binlog_rollback_first(THD *thd, bool all, THD_TRANS *trans,
+                                     bool is_real_trans)
+{
+  int rc= 0;
+  Ha_trx_info *ha_info= trans->ha_list;
+
+  if ((ha_info= get_binlog_hton(ha_info)))
+  {
+    int err;
+    if ((err= binlog_rollback(ha_info->ht(), thd, all)))
+    {
+      my_error(ER_ERROR_DURING_ROLLBACK, MYF(0), err);
       rc= 1;
     }
   }
@@ -2195,6 +2203,27 @@ commit_one_phase_2(THD *thd, bool all, THD_TRANS *trans, bool is_real_trans)
 
   if (ha_info)
   {
+    error= run_binlog_commit_first(thd, all, trans, is_real_trans);
+    if (unlikely(error))
+      goto err;
+
+    /*
+      Acquire the MDL_BACKUP_COMMIT now, if we did not already (ie. if we did
+      not go through the binlog or TC log_and_order()).
+    */
+    if (thd->backup_commit_lock && !thd->backup_commit_lock->ticket)
+    {
+      DBUG_ASSERT(thd->backup_commit_lock->type == MDL_BACKUP_COMMIT);
+      if (thd->mdl_context.acquire_lock(thd->backup_commit_lock,
+                                        thd->variables.lock_wait_timeout))
+      {
+        my_error(ER_ERROR_DURING_COMMIT, MYF(0), 1);
+        ha_rollback_trans(thd, all);
+        DBUG_RETURN(1);
+      }
+      DEBUG_SYNC(thd, "ha_commit_trans_after_acquire_commit_lock");
+    }
+
     int err= 0;
     /*
       Binlog hton must be called first regardless of its position
@@ -2202,12 +2231,8 @@ commit_one_phase_2(THD *thd, bool all, THD_TRANS *trans, bool is_real_trans)
       branches when afterward a duplicate GTID error out of binlog_commit()
       is generated.
     */
-    for (int binlog_err= error=
-           run_binlog_first(thd, all, trans, is_real_trans, true);
-         ha_info; ha_info= ha_info_next)
+    for (; ha_info; ha_info= ha_info_next)
     {
-      if (binlog_err)
-        goto err;
 
       handlerton *ht= ha_info->ht();
       if ((err= ht->commit(ht, thd, all)))
@@ -2335,12 +2360,24 @@ int ha_rollback_trans(THD *thd, bool all)
       thd->stmt_map.close_transient_cursors();
 
     /*
+      Allocate an MDL request for BLOCK COMMIT. This is used in case binlogging
+      of the rollback is done.
+    */
+    MDL_request mdl_backup;
+    if (!thd->backup_commit_lock)
+    {
+      MDL_REQUEST_INIT(&mdl_backup, MDL_key::BACKUP, "", "", MDL_BACKUP_COMMIT,
+                       MDL_EXPLICIT);
+      thd->backup_commit_lock= &mdl_backup;
+    }
+
+    /*
       Binlog hton must be called first regardless of its position
       in trans->ha_list in order to avoid race to binlog between the current
       rollbacker and any transaction that depends on it. This guarantees
       the execution time dependency identifies binlog ordering.
     */
-    for (error= run_binlog_first(thd, all, trans, is_real_trans, false);
+    for (error= run_binlog_rollback_first(thd, all, trans, is_real_trans);
          ha_info; ha_info= ha_info_next)
     {
       int err;
@@ -2367,6 +2404,13 @@ int ha_rollback_trans(THD *thd, bool all)
     }
     trans->ha_list= 0;
     trans->no_2pc=0;
+
+    if (thd->backup_commit_lock == &mdl_backup)
+    {
+      if (mdl_backup.ticket)
+        thd->mdl_context.release_lock(mdl_backup.ticket);
+      thd->backup_commit_lock= 0;
+    }
   }
 
 #ifdef WITH_WSREP

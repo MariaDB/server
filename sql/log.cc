@@ -7071,10 +7071,13 @@ bool MYSQL_BIN_LOG::write(Log_event *event_info, my_bool *with_annotate)
       /* We come here only for incident events */
       int res;
       uint64 commit_id= 0;
-      MDL_request mdl_request;
       DBUG_PRINT("info", ("direct is set"));
       DBUG_ASSERT(!thd->backup_commit_lock);
 
+      if ((res= thd->wait_for_prior_commit()))
+        DBUG_RETURN(res);
+
+      MDL_request mdl_request;
       MDL_REQUEST_INIT(&mdl_request, MDL_key::BACKUP, "", "", MDL_BACKUP_COMMIT,
                      MDL_EXPLICIT);
       if (thd->mdl_context.acquire_lock(&mdl_request,
@@ -7082,13 +7085,6 @@ bool MYSQL_BIN_LOG::write(Log_event *event_info, my_bool *with_annotate)
         DBUG_RETURN(1);
       thd->backup_commit_lock= &mdl_request;
 
-      if ((res= thd->wait_for_prior_commit()))
-      {
-        if (mdl_request.ticket)
-          thd->mdl_context.release_lock(mdl_request.ticket);
-        thd->backup_commit_lock= 0;
-        DBUG_RETURN(res);
-      }
       file= &log_file;
       my_org_b_tell= my_b_tell(file);
       mysql_mutex_lock(&LOCK_log);
@@ -8214,7 +8210,6 @@ MYSQL_BIN_LOG::queue_for_group_commit(group_commit_entry *orig_entry)
   group_commit_entry *entry, *orig_queue, *last;
   wait_for_commit *cur;
   wait_for_commit *wfc;
-  bool backup_lock_released= 0;
   int result= 0;
   THD *thd= orig_entry->thd;
   DBUG_ENTER("MYSQL_BIN_LOG::queue_for_group_commit");
@@ -8249,21 +8244,6 @@ MYSQL_BIN_LOG::queue_for_group_commit(group_commit_entry *orig_entry)
         !loc_waitee->commit_started)
     {
       PSI_stage_info old_stage;
-
-        /*
-          Release MDL_BACKUP_COMMIT LOCK while waiting for other threads to
-          commit.
-          This is needed to avoid deadlock between the other threads (which not
-          yet have the MDL_BACKUP_COMMIT_LOCK) and any threads using
-          BACKUP LOCK BLOCK_COMMIT.
-        */
-      if (thd->backup_commit_lock && thd->backup_commit_lock->ticket &&
-          !backup_lock_released)
-      {
-        backup_lock_released= 1;
-        thd->mdl_context.release_lock(thd->backup_commit_lock->ticket);
-        thd->backup_commit_lock->ticket= 0;
-      }
 
       /*
         By setting wfc->opaque_pointer to our own entry, we mark that we are
@@ -8525,9 +8505,6 @@ MYSQL_BIN_LOG::queue_for_group_commit(group_commit_entry *orig_entry)
                       (orig_queue == NULL) ? "leader" : "participant"));
 
 end:
-  if (backup_lock_released)
-    thd->mdl_context.acquire_lock(thd->backup_commit_lock,
-                                  thd->variables.lock_wait_timeout);
   DBUG_RETURN(result);
 }
 
@@ -8673,6 +8650,123 @@ MYSQL_BIN_LOG::write_transaction_to_binlog_events(group_commit_entry *entry)
   return 1;
 }
 
+
+/*
+  Take MDL_BACKUP_COMMIT for a binlog group commit leader.
+
+  This MDL will block the BACKUP STAGE BLOCK_COMMIT, and be blocked by it,
+  which ensures that no transactions can be partially committed while the
+  COMMIT stage of backup runs.
+
+  Only the leader takes the MDL_BACKUP_COMMIT. The other group commit
+  participants instead have the MDL_BACKUP_COMMIT_HIGH_PRIO taken on their
+  behalf by the leader; this MDL request will not wait once the leader holds
+  MDL_BACKUP_COMMIT. This avoids a deadlock if some of the participants in the
+  group commit would hold the MDL blocking BACKUP STAGE BLOCK_COMMIT from
+  running, with that in turn blocking the remaining participants from
+  obtaining their MDL.
+
+  @param leader  the group commit leader
+
+  @retval false  the group can go on
+  @retval true   the lock could not be taken (killed, lock wait timeout or
+                 deadlock victim). Nothing has been binlogged. Every member of
+                 the group has been failed with the error the leader got (it is
+                 in the diagnostics area of the leader) and woken up; each one
+                 reports it and rolls back in its own thread. The caller must
+                 return at once.
+*/
+inline bool
+MYSQL_BIN_LOG::trx_group_commit_backup_lock(group_commit_entry *leader)
+{
+  group_commit_entry *current;
+  MDL_request *lock= leader->thd->backup_commit_lock;
+
+  /*
+    There are currently a number of cases where binlogging happens without
+    taking the MDL_BACKUP_COMMIT lock, including MyISAM insert, DROP TEMPORARY
+    TABLE.
+
+    If this changes to a guarantee that all binlogging will be protected by
+    MDL_BACKUP_COMMIT, then this condition could be changed to an assertion.
+  */
+  if (!lock) return false;
+  /*
+    Don't take the lock multiple times eg. when flushing both the stmt and the
+    trx cache.
+  */
+  if (unlikely(lock->ticket))
+    return false;
+
+  if (!leader->thd->mdl_context.acquire_lock(lock,
+                                  leader->thd->variables.lock_wait_timeout))
+  {
+    DEBUG_SYNC(leader->thd, "ha_commit_trans_after_acquire_commit_lock");
+    return false;
+  }
+
+  int lock_errno= leader->thd->get_stmt_da()->sql_errno();
+  mysql_mutex_lock(&LOCK_prepare_ordered);
+  current= group_commit_queue;
+  group_commit_queue= NULL;
+  mysql_mutex_unlock(&LOCK_prepare_ordered);
+  while (current)
+  {
+    group_commit_entry *next= current->next;
+    current->error= lock_errno;
+    current->thd->waiting_on_group_commit= false;
+    current->thd->wakeup_subsequent_commits(lock_errno);
+    if (current != leader)
+    {
+      if (current->queued_by_other)
+        current->thd->wait_for_commit_ptr->wakeup(lock_errno);
+      else
+        current->thd->signal_wakeup_ready();
+    }
+    current= next;
+  }
+  return true;
+}
+
+
+/**
+  Take MDL_BACKUP_COMMIT_HIGH_PRIO for all non-leader participants in the
+  binlog group commit. This is called from the leader thread on behalf of
+  each participant, it will be released later after each individual thread
+  completes its commit. This ensures that all participating commits have
+  completed before BACKUP STAGE BLOCK_COMMIT can run.
+
+  Note that the MDL_BACKUP_COMMIT_HIGH_PRIO will never need to wait, as the
+  leader is already holding an MDL_BACKUP_COMMIT at this point.
+*/
+void
+MYSQL_BIN_LOG::group_participants_backup_lock(group_commit_entry *queue)
+{
+  group_commit_entry *p= queue;
+  /* First is the leader. */
+
+  while ((p= p->next))
+  {
+    THD *thd= p->thd;
+    if (unlikely(!thd->backup_commit_lock ||
+                 thd->backup_commit_lock->ticket))
+      continue;
+    DBUG_ASSERT(thd->backup_commit_lock->type == MDL_BACKUP_COMMIT);
+    thd->backup_commit_lock->type= MDL_BACKUP_COMMIT_HIGH_PRIO;
+    if (unlikely(thd->mdl_context.acquire_lock(thd->backup_commit_lock,
+                                           thd->variables.lock_wait_timeout)))
+    {
+      /*
+        Should not be possbile.
+        The leader is already holding MDL_BACKUP_COMMIT, and no pending request
+        can block MDL_BACKUP_COMMIT_HIGH_PRIO.
+      */
+      DBUG_ASSERT(0);
+    }
+  }
+}
+
+
 /*
   Do binlog group commit as the lead thread.
 
@@ -8694,6 +8788,9 @@ MYSQL_BIN_LOG::trx_group_commit_leader(group_commit_entry *leader)
   ulong UNINIT_VAR(binlog_id);
   uint64 commit_id;
   DBUG_ENTER("MYSQL_BIN_LOG::trx_group_commit_leader");
+
+  if (trx_group_commit_backup_lock(leader))
+    DBUG_VOID_RETURN;                           // The group has been failed
 
   {
 #ifdef ENABLED_DEBUG_SYNC
@@ -8744,6 +8841,7 @@ MYSQL_BIN_LOG::trx_group_commit_leader(group_commit_entry *leader)
   DBUG_ASSERT(is_open());
   if (likely(is_open()))                       // Should always be true
   {
+    group_participants_backup_lock(queue);
     commit_id= (last_in_queue == leader ? 0 : (uint64)leader->thd->query_id);
     DBUG_EXECUTE_IF("binlog_force_commit_id",
       {
@@ -9857,6 +9955,13 @@ int TC_LOG_MMAP::log_and_order(THD *thd, my_xid xid, bool all,
   struct commit_entry entry;
   bool UNINIT_VAR(is_group_commit_leader);
 
+  if (thd->wait_for_prior_commit())
+    return 0;
+  MDL_request *mdl= thd->backup_commit_lock;
+  if (mdl && !mdl->ticket &&
+      thd->mdl_context.acquire_lock(mdl, thd->variables.lock_wait_timeout))
+    return 0;
+
   if (need_prepare_ordered)
   {
     mysql_mutex_lock(&LOCK_prepare_ordered);
@@ -9876,9 +9981,6 @@ int TC_LOG_MMAP::log_and_order(THD *thd, my_xid xid, bool all,
     }
     mysql_mutex_unlock(&LOCK_prepare_ordered);
   }
-
-  if (thd->wait_for_prior_commit())
-    return 0;
 
   cookie= 0;
   if (xid)
