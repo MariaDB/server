@@ -118,18 +118,41 @@ SELECT CONTEXT LIKE '%`pw`%' AS has_perm FROM information_schema.OPTIMIZER_CONTE
 has_perm
 0
 disconnect con4;
-# Function that is prelocked but not executed: its table is not covered
-# by the Optimizer Trace checks
+# Function that is prelocked but not executed: its table must still be
+# checked against the invoker's privileges
 connect  con5,localhost,u3,,test;
 SET optimizer_record_context=ON;
 SELECT IF(0, f1(), 1) AS if_cond;
 if_cond
 1
-# (DDL of t3 including the hidden column)
+# (no DDL of t3: the invoker cannot read it)
 SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
 has_perm
+0
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
 1
 disconnect con5;
+connection default;
+# View used only by a function that is prelocked but not executed
+CREATE VIEW v3 AS SELECT id, hidden FROM t3;
+CREATE FUNCTION f2() RETURNS INT SQL SECURITY DEFINER
+RETURN (SELECT COUNT(*) FROM v3);
+CREATE USER u7@localhost;
+GRANT EXECUTE ON FUNCTION test.f2 TO u7@localhost;
+connect  con8,localhost,u7,,test;
+SET optimizer_record_context=ON;
+SELECT IF(0, f2(), 1) AS if_cond;
+if_cond
+1
+# (no DDL of v3 or t3: the invoker cannot read them)
+SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+0
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
+1
+disconnect con8;
 connection default;
 # DEFINER trigger which reads a table the invoker cannot read
 CREATE TABLE t4 (a INT, b INT);
@@ -140,11 +163,162 @@ GRANT INSERT, SELECT ON test.t4 TO u6@localhost;
 connect  con6,localhost,u6,,test;
 SET optimizer_record_context=ON;
 INSERT INTO t4(a) VALUES (1);
-# (DDL of t3 including the hidden column)
+# (no DDL of t3: the invoker cannot read it)
 SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
 has_perm
 0
 disconnect con6;
+# MDEV-42691: same trigger, dormant: no row is inserted, so it never fires
+connect  con6,localhost,u6,,test;
+SET optimizer_record_context=ON;
+INSERT INTO t4(a) SELECT 1 FROM DUAL WHERE 0;
+# (no DDL of t3: the invoker cannot read it)
+SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+0
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
+1
+disconnect con6;
+# Once u6 can read t3, the dormant trigger's table is recorded
+connection default;
+GRANT SELECT ON test.t3 TO u6@localhost;
+connect  con6,localhost,u6,,test;
+SET optimizer_record_context=ON;
+INSERT INTO t4(a) SELECT 1 FROM DUAL WHERE 0;
+SELECT CONTEXT LIKE '%CREATE TABLE%`t3`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+1
+disconnect con6;
+connection default;
+REVOKE SELECT ON test.t3 FROM u6@localhost;
+# Prelocked sequence the invoker cannot read
+connection default;
+CREATE SEQUENCE s1;
+CREATE FUNCTION f4() RETURNS BIGINT SQL SECURITY DEFINER
+RETURN NEXTVAL(s1);
+CREATE USER u9@localhost;
+GRANT EXECUTE ON FUNCTION test.f4 TO u9@localhost;
+connect  con10,localhost,u9,,test;
+SET optimizer_record_context=ON;
+SELECT IF(0, f4(), 1) AS if_cond;
+if_cond
+1
+# (no DDL of s1)
+SELECT CONTEXT LIKE '%`s1`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+0
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
+1
+disconnect con10;
+connection default;
+GRANT SELECT ON test.s1 TO u9@localhost;
+connect  con10,localhost,u9,,test;
+SET optimizer_record_context=ON;
+SELECT IF(0, f4(), 1) AS if_cond;
+if_cond
+1
+# (with SELECT on the sequence it is recorded)
+SELECT CONTEXT LIKE '%`s1`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+1
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
+0
+disconnect con10;
+# NEXTVAL in the statement itself: check_table_access() skips sequences,
+# so a user who can read the sequence must still get it recorded
+connection default;
+CREATE USER u11@localhost;
+GRANT SELECT, INSERT ON test.* TO u11@localhost;
+connect  con13,localhost,u11,,test;
+SET optimizer_record_context=ON;
+SELECT NEXTVAL(s1) > 0 AS nv;
+nv
+1
+SELECT CONTEXT LIKE '%`s1`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+1
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
+0
+disconnect con13;
+# Derived table and table function have no grant of their own: they must
+# not be treated as missing privilege
+connect  con14,localhost,u4,,test;
+SET optimizer_record_context=ON;
+SELECT * FROM (SELECT id FROM t1 WHERE id > 0) d;
+id
+1
+2
+SELECT CONTEXT LIKE '%CREATE TABLE%`t1`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+1
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
+0
+SELECT jt.x FROM t1, JSON_TABLE('[1,2]', '$[*]' COLUMNS (x INT PATH '$')) AS jt WHERE t1.id > 0;
+x
+1
+1
+2
+2
+SELECT CONTEXT LIKE '%CREATE TABLE%`t1`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+1
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
+0
+disconnect con14;
+# Prepared statement using a prelocked function, executed twice
+connection default;
+connect  con11,localhost,u3,,test;
+SET optimizer_record_context=ON;
+PREPARE stmt FROM 'SELECT IF(0, f1(), 1) AS if_cond';
+EXECUTE stmt;
+if_cond
+1
+# (no DDL of t3)
+SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+0
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
+1
+EXECUTE stmt;
+if_cond
+1
+SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+0
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
+1
+DEALLOCATE PREPARE stmt;
+# A later statement is not affected by the stub
+SELECT 1 AS one;
+one
+1
+disconnect con11;
+# Prelocked function whose table the invoker can read: it is recorded
+connection default;
+CREATE USER u10@localhost;
+GRANT EXECUTE ON FUNCTION test.f1 TO u10@localhost;
+GRANT SELECT ON test.t3 TO u10@localhost;
+connect  con12,localhost,u10,,test;
+SET optimizer_record_context=ON;
+SELECT IF(0, f1(), 1) AS if_cond;
+if_cond
+1
+SELECT CONTEXT LIKE '%CREATE TABLE%`t3`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
+has_perm
+1
+SELECT CONTEXT LIKE '%Insufficient privileges%' AS stub FROM information_schema.OPTIMIZER_CONTEXT;
+stub
+0
+disconnect con12;
+connection default;
 # Same with optimizer_trace=on: the trace must not expose it either
 connect  con7,localhost,u3,,test;
 SET optimizer_record_context=ON;
@@ -154,7 +328,7 @@ if_cond
 1
 SELECT CONTEXT LIKE '%`hidden`%' AS has_perm FROM information_schema.OPTIMIZER_CONTEXT;
 has_perm
-1
+0
 disconnect con7;
 connection default;
 # A fully privileged user gets the complete context for everything
@@ -177,9 +351,12 @@ has_perm
 1
 SET optimizer_record_context=OFF;
 DROP USER u1@localhost, u2@localhost, u3@localhost, u4@localhost, u5@localhost,
-u6@localhost;
+u6@localhost, u7@localhost, u9@localhost, u10@localhost, u11@localhost;
 DROP FUNCTION f1;
-DROP VIEW v1;
+DROP FUNCTION f2;
+DROP FUNCTION f4;
+DROP SEQUENCE s1;
+DROP VIEW v1, v3;
 DROP TABLE t1, t3, t4;
 create table t1(a int, b int);
 insert into t1 values (1,1),(2,2),(3,3);
