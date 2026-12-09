@@ -162,6 +162,8 @@ SET (SQL_SOURCE
                sql_analyze_stmt.cc
                sql_backup.cc sql_backup_interface.h backup_stages.h
                sql_join_cache.cc
+               sql_multi_key.cc
+               sql_multi_key_batch.cc
                create_options.cc multi_range_read.cc
                opt_histogram_json.cc
                opt_index_cond_pushdown.cc opt_subselect.cc
