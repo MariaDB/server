@@ -4883,4 +4883,84 @@ deallocate prepare s;
 drop table t1;
 set names default;
 
+--echo #
+--echo # MDEV-30022 Lateral Derived optimization is not applied when it should
+--echo #
+
+create table t1 (user_id int primary key, user_name varchar(32));
+insert into t1 select seq, concat('user-', seq) from seq_1_to_1000;
+create table t2 (order_id int primary key, user_id int, amount int, key(user_id));
+insert into t2 select seq, seq/10, seq from seq_1_to_2000;
+analyze table t1, t2 persistent for all;
+
+create view v1 as
+select t1.user_id, user_name, total
+from t1 left join
+     (select user_id, sum(amount) as total from t2 group by user_id) dt
+     on dt.user_id=t1.user_id;
+
+--echo # The equality with a constant from WHERE is pushed into dt through ON:
+--echo # t2 must be read by ref on a constant
+let $q= select user_name, total from v1 where user_id=1;
+eval explain $q;
+eval $q;
+set statement optimizer_switch='condition_pushdown_for_derived=off' for
+select user_name, total from v1 where user_id=1;
+
+--echo # No row in dt for the constant
+select user_name, total from v1 where user_id=500;
+
+--echo # Conditions from ON that depend only on dt are pushed into dt:
+--echo # the condition on dt.user_id into WHERE, the one on total into HAVING
+let $q=
+select t1.user_id, total
+from t1 left join
+     (select user_id, sum(amount) as total from t2 group by user_id) dt
+     on dt.user_id=t1.user_id and dt.user_id < 3 and dt.total > 100
+where t1.user_id < 5;
+--source include/explain-no-costs.inc
+eval explain format=json $q;
+eval $q;
+eval set statement optimizer_switch='condition_pushdown_for_derived=off' for
+$q;
+
+--echo # A condition from ON that depends on the outer table is not pushed,
+--echo # and a condition from WHERE is still not pushed into the inner table
+let $q=
+select t1.user_id, total
+from t1 left join
+     (select user_id, sum(amount) as total from t2 group by user_id) dt
+     on dt.user_id=t1.user_id and dt.total > t1.user_id * 100
+where t1.user_id < 5 and (dt.total is null or dt.total < 300);
+eval $q;
+eval set statement optimizer_switch='condition_pushdown_for_derived=off' for
+$q;
+
+--echo # dt is the inner table of a nested outer join
+let $q=
+select t1.user_id, t3.user_id, total
+from t1 left join
+     (t1 as t3 left join
+      (select user_id, sum(amount) as total from t2 group by user_id) dt
+      on dt.user_id=t3.user_id and dt.user_id in (2,3))
+     on t3.user_id=t1.user_id + 1
+where t1.user_id < 4;
+eval $q;
+eval set statement optimizer_switch='condition_pushdown_for_derived=off' for
+$q;
+
+--echo # Prepared statement, executed twice
+prepare s from
+  'select t1.user_id, total
+   from t1 left join
+        (select user_id, sum(amount) as total from t2 group by user_id) dt
+        on dt.user_id=t1.user_id and dt.user_id < ?
+   where t1.user_id < 4';
+execute s using 3;
+execute s using 2;
+deallocate prepare s;
+
+drop view v1;
+drop table t1, t2;
+
 --echo # End of 11.4 tests
