@@ -62,12 +62,17 @@ SELECT * FROM t1;
 # Generate an large active transaction
 INSERT INTO t1 SELECT seq + 2, 1 FROM seq_1_to_1024;
 
+--connect(con2, localhost, root,,)
+# Prevent a rollback of this before as part of server shutdown.
+SET GLOBAL innodb_fast_shutdown=3;
 BEGIN;
 UPDATE t1 SET data = 10;
+--connection default
 
-# Make sure above update is persisted.
-SET GLOBAL innodb_log_checkpoint_now = 1;
+# Make sure the above update is persisted.
+SET GLOBAL innodb_fil_make_page_dirty_debug=0;
 --source include/kill_mysqld.inc
+--disconnect con2
 
 # tc-heuristic-recover triggers an error before innodb rollback task start
 # Rollback task will not be started at preshutdown of read only mode. Active

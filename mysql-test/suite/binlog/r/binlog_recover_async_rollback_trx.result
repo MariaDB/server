@@ -35,10 +35,14 @@ id	data
 #    deregister all recovered active transactions.
 #
 INSERT INTO t1 SELECT seq + 2, 1 FROM seq_1_to_1024;
+connect con2, localhost, root,,;
+SET GLOBAL innodb_fast_shutdown=3;
 BEGIN;
 UPDATE t1 SET data = 10;
-SET GLOBAL innodb_log_checkpoint_now = 1;
+connection default;
+SET GLOBAL innodb_fil_make_page_dirty_debug=0;
 # Kill the server
+disconnect con2;
 # restart: --innodb-read-only
 SELECT count(*) FROM information_schema.innodb_trx;
 count(*)
