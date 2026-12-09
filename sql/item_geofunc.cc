@@ -1111,6 +1111,8 @@ Item_func_spatial_rel::get_mm_leaf(RANGE_OPT_PARAM *param,
     tree->max_flag= NO_MAX_RANGE;
     break;
   case SP_DISJOINT_FUNC:
+    if (!mbr_range_is_exact())
+      DBUG_RETURN(0);
     tree->min_flag= GEOM_FLAG | HA_READ_MBR_DISJOINT;// NEAR_MIN;//512;
     tree->max_flag= NO_MAX_RANGE;
     break;
@@ -3987,7 +3989,6 @@ Create_func_geometry_from_text::create_native(THD *thd,
   {
     Item *param_1= item_list->pop();
     func= new (thd->mem_root) Item_func_geometry_from_text(thd, param_1);
-    thd->lex->uncacheable(UNCACHEABLE_RAND);
     break;
   }
   case 2:
@@ -4037,7 +4038,6 @@ Create_func_geometry_from_wkb::create_native(THD *thd, const LEX_CSTRING *name,
   {
     Item *param_1= item_list->pop();
     func= new (thd->mem_root) Item_func_geometry_from_wkb(thd, param_1);
-    thd->lex->uncacheable(UNCACHEABLE_RAND);
     break;
   }
   case 2:
@@ -4088,7 +4088,6 @@ Create_func_geometry_from_json::create_native(THD *thd,
   {
     Item *json= item_list->pop();
     func= new (thd->mem_root) Item_func_geometry_from_json(thd, json);
-    thd->lex->uncacheable(UNCACHEABLE_RAND);
     break;
   }
   case 2:
@@ -4147,7 +4146,6 @@ Create_func_as_geojson::create_native(THD *thd, const LEX_CSTRING *name,
   {
     Item *geom= item_list->pop();
     func= new (thd->mem_root) Item_func_as_geojson(thd, geom);
-    thd->lex->uncacheable(UNCACHEABLE_RAND);
     break;
   }
   case 2:

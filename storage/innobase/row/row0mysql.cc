@@ -1218,6 +1218,29 @@ static dberr_t row_mysql_get_table_error(trx_t *trx, dict_table_t *table)
   return DB_TABLESPACE_NOT_FOUND;
 }
 
+/** Determine the savepoint for rolling back a failed row insert
+in bulk insert mode or in ALTER IGNORE...ALGORITHM=COPY.
+@param trx    transaction
+@param table  table being inserted into
+@return undo log number to roll back to */
+ATTRIBUTE_NOINLINE ATTRIBUTE_COLD
+static undo_no_t row_insert_bulk_error(const trx_t *trx,
+                                       const dict_table_t *table) noexcept
+{
+  if (!(trx->bulk_insert & 2) &&
+      table->skip_alter_undo == dict_table_t::IGNORE_UNDO &&
+      trx->error_info && trx->error_info->is_clust())
+    /* In ALTER IGNORE, a duplicate in the clustered index is detected
+    before any undo log record is written for the failed row. The
+    surviving record belongs to the previous row and must be kept. */
+    return trx->undo_no;
+  /* A duplicate in a secondary index is reported after the clustered
+  index record and its undo log record were written for this row.
+  In bulk insert mode we must roll back to the start of the
+  transaction. */
+  return 0;
+}
+
 /** Does an insert for MySQL.
 @param[in]	mysql_rec	row in the MySQL format
 @param[in,out]	prebuilt	prebuilt struct in MySQL handle
@@ -1317,8 +1340,9 @@ error_exit:
 		static_assert(TRX_DML_BULK & 2, "");
 		static_assert(TRX_DDL_BULK & 2, "");
 		static_assert(dict_table_t::IGNORE_UNDO == 2, "");
-		if ((trx->bulk_insert | table->skip_alter_undo) & 2) {
-			savept = 0;
+		if (UNIV_UNLIKELY((trx->bulk_insert | table->skip_alter_undo)
+				  & 2)) {
+			savept = row_insert_bulk_error(trx, table);
 		}
 
 		was_lock_wait = row_mysql_handle_errors(
@@ -2481,6 +2505,15 @@ rollback:
   if (fts_exist)
     purge_sys.resume_FTS();
 
+  DBUG_EXECUTE_IF("ib_flush_discarded_space_wait",
+    buf_flush_discarded_space_id= space_id;);
+  DEBUG_SYNC_C("ib_discard_before_remove_pages");
+  DBUG_EXECUTE_IF("ib_flush_discarded_space_wait",
+    /* Wait for the page cleaner to latch a page of the discarded
+    tablespace, so that buf_flush_remove_pages() runs in its window. */
+    for (unsigned i= 6000; i-- && !buf_flush_discarded_space_held; )
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    buf_flush_discarded_space_id= 0;);
   buf_flush_remove_pages(space_id);
   trx->op_info= "";
   return err;

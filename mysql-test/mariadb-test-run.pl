@@ -620,6 +620,7 @@ my %running;
 my $result;
 my $exe_mysqld; # Used as hint to CoreDump
 my %names;
+my %bye; # Workers that were told to exit
 
 sub parse_protocol($$) {
   my $sock= shift;
@@ -682,6 +683,7 @@ sub parse_protocol($$) {
         {
           mtr_verbose2("${line}: saying BYE to ". $names{$sock});
           print $sock "BYE\n";
+          $bye{$sock}= 1;
           return 2;
         }
         return ["Failure", 1, $completed, $extra_warnings];
@@ -773,7 +775,9 @@ sub parse_protocol($$) {
       mtr_verbose2("Socket loop exiting 3");
       return ["Warnings in log", 1, $completed, $extra_warnings];
     }
-    return 1;
+    # A worker told to exit does not send anything after this, do not read
+    # from it again. Otherwise it goes on and sends TESTRESULT.
+    return $bye{$sock} ? 2 : 1;
   }
   elsif ($line =~ /^SPENT/) {
     main::add_total_times($line);
@@ -940,6 +944,7 @@ sub run ($$$) {
 	  # No more test, tell child to exit
 	  mtr_verbose2("Saying BYE to ". $names{$sock});
 	  print $sock "BYE\n";
+	  $bye{$sock}= 1;
 	} # else (!$next)
       } # else ($sock != $server)
     } # foreach my $sock (@ready)
@@ -4908,7 +4913,8 @@ sub check_expected_crash_and_restart {
       # sleep a little and try again, thus allowing the
       # test script to control when the server should start
       # up again. Keep trying for up to 5s at a time.
-      my $last_line= mtr_lastlinesfromfile($expect_file, 1);
+      my $last_line= My::SafeProcess::Base::read_last_line($expect_file);
+      next unless defined $last_line;
       if ($last_line =~ /^wait/ )
       {
         mtr_verbose("Test says wait before restart") if $waits == 0;

@@ -1920,6 +1920,8 @@ public:
   void move_fields(Field **ptr, const uchar *to, const uchar *from);
   void remember_blob_values(String *blob_storage, bool with_stored= false);
   void restore_blob_values(String *blob_storage, bool with_stored= false);
+  void remember_all_blob_values(String *blob_storage);
+  void restore_all_blob_values(String *blob_storage);
   void free_blob_values(String *blob_storage, bool with_stored);
 
   uint actual_n_key_parts(KEY *keyinfo);
@@ -2737,6 +2739,7 @@ struct TABLE_LIST
   /* link in a global list of all queries tables */
   TABLE_LIST *next_global, **prev_global;
   TABLE_LIST *linked_table;             // For sequence tables used in default
+  TABLE_LIST *linked_table_owner;       // Table whose default uses the above
   Lex_ident_db db;
   Lex_ident_table table_name;
   Lex_ident_i_s_table schema_table_name;

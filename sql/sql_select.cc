@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2024, MariaDB Corporation.
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -70,6 +70,7 @@
 #include "derived_handler.h"
 #include "opt_hints.h"
 #include "opt_group_by_cardinality.h"
+#include "opt_plan_refinement.h"
 
 /*
   A key part number that means we're using a fulltext scan.
@@ -12886,6 +12887,9 @@ int JOIN_TAB::make_scan_filter()
                                   join->const_table_map | table->map,
                                   table->map, -1, FALSE, TRUE)))
     {
+      move_expensive_args_last(join->thd, tmp);
+      if (join->thd->is_error())
+        DBUG_RETURN(1);
       DBUG_EXECUTE("where",print_where(tmp,"cache", QT_ORDINARY););
       if (!(cache_select=
             (SQL_SELECT*) join->thd->memdup((uchar*) select,
@@ -14760,12 +14764,13 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
           if (pseudo_cond)
           {
             add_cond_and_fix(thd, &pseudo_cond, join->outer_ref_cond);
+            move_expensive_args_last(thd, pseudo_cond);
             join->outer_ref_cond= pseudo_cond;
 
             Json_writer_object trace(thd);
             trace.add("outer_ref_cond", pseudo_cond);
           }
-          else if (thd->is_error())
+          if (thd->is_error())
             DBUG_RETURN(1);
         }
       }
@@ -15420,6 +15425,20 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
       if (!tab->bush_children)
         i++;
     }
+
+    for (tab= first_depth_first_tab(join); tab;
+         tab= next_depth_first_tab(join, tab))
+    {
+      if (tab->select_cond)
+        move_expensive_args_last(thd, tab->select_cond);
+      if (tab->select && tab->select->cond &&
+          tab->select->cond != tab->select_cond)
+        move_expensive_args_last(thd, tab->select->cond);
+      if (tab->on_precond)
+        move_expensive_args_last(thd, tab->on_precond);
+    }
+    if (thd->is_error())
+      DBUG_RETURN(1);
 
     if (unlikely(thd->trace_started()))
     {
@@ -21984,8 +22003,8 @@ Item_field::create_tmp_field_from_item_field(MEM_ROOT *root, TABLE *new_table,
     create_tmp_field_from_field() can't be used for tmp field creation.
   */
   if (((maybe_null() && in_rollup()) ||
-      (new_table->in_use->create_tmp_table_for_derived && /* for mat. view/dt */
-       orig_item && orig_item->maybe_null())) &&
+       (new_table->in_use->create_tmp_table_for_derived && /* for mat. view/dt */
+        orig_item && orig_item->maybe_null())) &&
       !field->maybe_null())
   {
     /*
@@ -22032,9 +22051,13 @@ Field *Item_field::create_tmp_field_ex(MEM_ROOT *root, TABLE *table,
   src->set_field(field);
   if (!(result= create_tmp_field_from_item_field(root, table, NULL, param)))
     return NULL;
+  /*
+    field can be a nullable trigger field, its null_ptr is not in record[0],
+    so the default value is taken from the table field
+  */
   if (!(field->flags & NO_DEFAULT_VALUE_FLAG) &&
       field->eq_def(result))
-    src->set_default_field(field);
+    src->set_default_field(field->table->field[field->field_index]);
   return result;
 }
 
@@ -26869,32 +26892,47 @@ bool test_if_ref(Item *root_cond, Item_field *left_item,Item *right_item)
 
     Item *ref_item=part_of_refkey(field->table,field);
     if (ref_item && (ref_item->eq(right_item,1) || 
-		     ref_item->real_item()->eq(right_item,1)))
+                     ref_item->real_item()->eq(right_item,1)))
     {
       right_item= right_item->real_item();
       if (right_item->type() == Item::FIELD_ITEM)
-	return (field->eq_def(((Item_field *) right_item)->field));
+        return (field->eq_def(((Item_field *) right_item)->field));
       /* remove equalities injected by IN->EXISTS transformation */
       else if (right_item->type() == Item::CACHE_ITEM)
         return ((Item_cache *)right_item)->eq_def (field);
       if (right_item->const_item() && !(right_item->is_null()))
       {
-	/*
-	  We can remove binary fields and numerical fields except float,
-	  as float comparison isn't 100 % safe
-	  We have to keep normal strings to be able to check for end spaces
-	*/
-	if (field->binary() &&
-	    field->real_type() != MYSQL_TYPE_STRING &&
-	    field->real_type() != MYSQL_TYPE_VARCHAR &&
-	    (field->type() != MYSQL_TYPE_FLOAT || field->decimals() == 0))
-	{
-	  return !right_item->save_in_field_no_warnings(field, 1);
-	}
+        /*
+          We can remove binary fields and numerical fields except float,
+          as float comparison isn't 100 % safe
+          We have to keep normal strings to be able to check for end spaces
+        */
+        if (field->binary() &&
+            field->real_type() != MYSQL_TYPE_STRING &&
+            field->real_type() != MYSQL_TYPE_VARCHAR &&
+            (field->type() != MYSQL_TYPE_FLOAT || field->decimals() == 0))
+        {
+          if (right_item->save_in_field_no_warnings(field, 1))
+            return 0;                           // keep test
+          /*
+            Some Field::store() methods round or truncate the value without
+            reporting it, e.g. 46.5 stored into an INT column becomes 47.
+            The ref access then finds rows that do not match the original
+            condition, so remove the test only if the stored value is equal
+            to the constant. An integer constant stored into an integer
+            field without an error is always exact.
+          */
+          if (field->cmp_type() == INT_RESULT &&
+              right_item->cmp_type() == INT_RESULT)
+            return 1;
+          THD *thd= field->table->in_use;
+          int cmp= stored_field_cmp_to_item_no_warnings(thd, field, right_item);
+          return !cmp;
+        }
       }
     }
   }
-  return 0;					// keep test
+  return 0;                                     // keep test
 }
 
 

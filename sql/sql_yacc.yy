@@ -2117,7 +2117,8 @@ rule: <-- starts at col 1
 query:
           END_OF_INPUT
           {
-            if (!thd->bootstrap &&
+            /* On kill the lexer reported the kill error */
+            if (!thd->bootstrap && !YYLIP->stopped_on_kill &&
               (!(thd->lex->lex_options & OPTION_LEX_FOUND_COMMENT)))
               my_yyabort_error((ER_EMPTY_QUERY, MYF(0)));
 
@@ -12050,6 +12051,7 @@ cast_type:
           }
         | cast_type_numeric  { $$= $1; }
         | cast_type_temporal { $$= $1; }
+        | JSON_SYM { $$.set(&type_handler_long_blob_json); }
         | udt_name opt_binary
           {
             if (Lex->set_cast_type_udt(&$$, $1, $2))
@@ -15454,7 +15456,10 @@ flush_option:
             lex->reset_slave_info.all= false;
           }
         | MASTER_SYM
-          { Lex->type|= REFRESH_MASTER; }
+          {
+            Lex->type|= REFRESH_MASTER;
+            Lex->next_binlog_file_number= 0;
+          }
         | DES_KEY_FILE
           { Lex->type|= REFRESH_DES_KEY_FILE; }
         | RESOURCES
@@ -16976,6 +16981,7 @@ keyword_func_sp_var_and_label:
         | MAX_ROWS
         | MASTER_SYM
         | MASTER_HEARTBEAT_PERIOD_SYM
+        | MASTER_DEMOTE_TO_SLAVE_SYM
         | MASTER_GTID_POS_SYM
         | MASTER_HOST_SYM
         | MASTER_PORT_SYM

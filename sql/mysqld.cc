@@ -2423,6 +2423,17 @@ static void set_root(const char *path)
 #endif
 }
 
+#ifdef _WIN32
+/* Windows clamps a plain backlog; SOMAXCONN_HINT honors it from 200 up. */
+#define WIN_MIN_BACKLOG_HINT 200
+static inline int adjust_backlog(int backlog)
+{
+  return backlog >= WIN_MIN_BACKLOG_HINT ? SOMAXCONN_HINT(backlog) : backlog;
+}
+#else
+static inline int adjust_backlog(int backlog) { return backlog; }
+#endif
+
 /**
    Activate usage of a tcp port
 */
@@ -2623,7 +2634,7 @@ static void activate_tcp_port(uint port,
                         "port: %u ?", port);
         unireg_abort(1);
       }
-      if (mysql_socket_listen(ip_sock,(int) back_log) < 0)
+      if (mysql_socket_listen(ip_sock, adjust_backlog((int) back_log)) < 0)
       {
         sql_perror("Can't start server: listen() on TCP/IP port");
         sql_print_error("listen() on TCP/IP failed with error %d",
@@ -5538,6 +5549,10 @@ static int init_server_components()
     us_to_ms(global_system_variables.optimizer_where_cost);
     us_to_ms(global_system_variables.optimizer_scan_setup_cost);
   }
+
+  /* ignore_db_dirs is read-only once plugins are initialized */
+  if (opt_bin_log)
+    ignore_db_dirs_append(BINLOG_CACHE_DIR);
 
   /*
     Plugins may not be completed because system table DDLs are only
