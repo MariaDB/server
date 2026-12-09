@@ -20,6 +20,11 @@ CREATE TABLE t1 (f1 INTEGER) ENGINE=InnoDB;
 
 --connection node_2
 --let $wsrep_cluster_address_node2 = `SELECT @@wsrep_cluster_address`
+# node_2 may not have applied the CREATE TABLE yet. With wsrep_on=OFF the
+# ALTER TABLE below does not run in TOI order and can fail with
+# ER_NO_SUCH_TABLE.
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1';
+--source include/wait_condition.inc
 SET SESSION wsrep_on=OFF;
 ALTER TABLE t1 ADD PRIMARY KEY (f1);
 SET SESSION wsrep_on=ON;
@@ -68,12 +73,15 @@ SELECT VARIABLE_VALUE AS expect_Primary FROM INFORMATION_SCHEMA.GLOBAL_STATUS WH
 
 --connection node_1
 SHOW CREATE TABLE t1;
+SELECT COUNT(*) AS expect_0 FROM t1;
 
 --connection node_2
 SHOW CREATE TABLE t1;
+SELECT COUNT(*) AS expect_0 FROM t1;
 
 --connection node_3
 SHOW CREATE TABLE t1;
+SELECT COUNT(*) AS expect_0 FROM t1;
 DROP TABLE t1;
 CALL mtr.add_suppression("Slave SQL: Error 'Can't DROP 'PRIMARY'; check that column/key exists'");
 
@@ -92,3 +100,6 @@ CALL mtr.add_suppression("WSREP: .+ is inconsistent with group");
 
 # Restore original auto_increment_offset values.
 --source ../galera/include/auto_increment_offset_restore.inc
+
+--let $galera_cluster_size=3
+--source include/galera_end.inc
