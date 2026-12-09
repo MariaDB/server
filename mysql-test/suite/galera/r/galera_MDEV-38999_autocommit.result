@@ -22,6 +22,7 @@ connection node_2;
 UPDATE t1 SET f1=f1+1 WHERE id=1;
 ERROR HY000: Lock wait timeout exceeded; try restarting transaction
 ROLLBACK;
+SET autocommit=1;
 connection node_2a;
 SET GLOBAL debug_dbug = "";
 SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
