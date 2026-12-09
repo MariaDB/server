@@ -41,6 +41,11 @@ st_plugin_int *json_index_plugin;
 
 enum Json_index_fields { FIELD_TYP, FIELD_VALUE, FIELD_TREF };
 
+/*
+  For maintaining a secondary table that stores type, encoded json
+  scalar value at any array depth and reference to the base table with
+  a json index.
+*/
 class json_index : public hlindex
 {
   int parse_array_first(TABLE *tbl, const uchar *rec, json_engine_t *je,
@@ -90,6 +95,12 @@ public:
 };
 
 
+/*
+  Start parsing a given json document and encode the first scalar
+  value in the array, if any. If the whole document is a scalar value,
+  encode that instead (boxing), otherwise scalars are found at any
+  array depth (flattening).
+*/
 int json_index::parse_array_first(TABLE *tbl, const uchar *rec,
                                   json_engine_t *je, String *str)
 {
@@ -200,6 +211,10 @@ static int json_index_next_value(json_engine_t *je)
   return 0;
 }
 
+/*
+  Continue parsing the given json document and encode the next scalar
+  value in the array
+*/
 int json_index::parse_array_next(json_engine_t *je)
 {
   int err;
@@ -286,6 +301,7 @@ static bool json_index_encode_value(THD *thd, Item *value, Field *typ_field,
   return false;
 }
 
+/* Encode value and make a key for table index access */
 bool json_index::make_key(THD *thd, Item *value, uchar *key_buf)
 {
   if (json_index_encode_value(thd, value, table->field[FIELD_TYP],
@@ -305,6 +321,7 @@ bool json_index::make_key(THD *thd, Item *value, uchar *key_buf)
   return false;
 }
 
+/* Print key into out for EXPLAIN and the optimizer trace */
 void json_index::print_key(String *out, const uchar *key, size_t key_len)
 {
   DBUG_ASSERT(key_len == JSON_INDEX_KEY_MAX_LEN);
@@ -341,6 +358,11 @@ void json_index::print_key(String *out, const uchar *key, size_t key_len)
   }
 }
 
+/*
+  Call records_in_range of table to get estimate of number of rows
+  matching a point (`value`), and compute costs of table index scan
+  and base table tbl access
+*/
 ha_rows json_index::records_in_range(TABLE *tbl, KEY *keyinfo,
                                      const uchar *value, size_t value_len,
                                      Cost_estimate *cost)
@@ -368,6 +390,10 @@ ha_rows json_index::records_in_range(TABLE *tbl, KEY *keyinfo,
   return rows;
 }
 
+/*
+  Parse a json document, encode scalar values and insert them into the
+  table. A NULL document inserts nothing.
+*/
 int json_index::insert_row(TABLE *tbl, KEY *keyinfo)
 {
   MY_BITMAP *old_map= dbug_tmp_use_all_columns(tbl, &tbl->read_set);
@@ -404,6 +430,11 @@ int json_index::insert_row(TABLE *tbl, KEY *keyinfo)
   return err;
 }
 
+/*
+  Delete all rows in table matching a base table tbl record rec.
+  Deletes through a clone handler (delete_handler) if an index scan is
+  in progress
+*/
 int json_index::delete_row(TABLE *tbl, const uchar *rec, KEY *keyinfo)
 {
   MY_BITMAP *old_map= dbug_tmp_use_all_columns(tbl, &tbl->read_set);
@@ -487,6 +518,7 @@ ret:
   return err;
 }
 
+/* Delete all rows in table */
 int json_index::delete_all(TABLE *tbl, KEY *keyinfo, bool truncate)
 {
   DBUG_ASSERT(keyinfo->algorithm == HA_KEY_ALG_ARRAY);
@@ -494,6 +526,10 @@ int json_index::delete_all(TABLE *tbl, KEY *keyinfo, bool truncate)
   return truncate ? table->file->truncate() : table->file->delete_all_rows();
 }
 
+/*
+  Start a read and read the first row in base table tbl matching a
+  point in `value`
+*/
 int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
                            size_t value_len, ulonglong limit)
 {
@@ -534,6 +570,10 @@ int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
   return read_next(tbl);
 }
 
+/*
+  Read the next row in base table tbl matching the current or a
+  subsequent point (key)
+*/
 int json_index::read_next(TABLE *tbl)
 {
   for (;;)
@@ -577,6 +617,10 @@ int json_index::read_next(TABLE *tbl)
   }
 }
 
+/*
+  Finish the read of both table and base table tbl, and clean up
+  delete_handler
+*/
 int json_index::read_end(TABLE *tbl)
 {
   free_seen();
