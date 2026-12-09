@@ -3420,3 +3420,66 @@ CALL pkg.p1();
 state
 replaced
 DROP PACKAGE pkg;
+#
+# MDEV-42704 Package variables are not shared between calls which spell the package name differently (ſ and s)
+#
+SET NAMES utf8mb4;
+CREATE PACKAGE sp AS
+PROCEDURE inc;
+FUNCTION val RETURN INT;
+END;
+$$
+CREATE PACKAGE BODY sp AS
+cnt INT:= 0;
+PROCEDURE inc AS BEGIN cnt:= cnt + 1; END;
+FUNCTION val RETURN INT AS BEGIN RETURN cnt; END;
+END;
+$$
+SELECT ſp.val() AS spelling_long_s, śp.val() AS spelling_s_acute;
+spelling_long_s	spelling_s_acute
+0	0
+CALL sp.inc;
+CALL ſp.inc;
+CALL śp.inc;
+CALL SP.inc;
+SELECT sp.val() AS spelling_s, ſp.val() AS spelling_long_s,
+śp.val() AS spelling_s_acute, SP.val() AS spelling_upper;
+spelling_s	spelling_long_s	spelling_s_acute	spelling_upper
+4	4	4	4
+DROP PACKAGE ſp;
+CALL sp.inc;
+ERROR 42000: PROCEDURE sp.inc does not exist
+SET NAMES DEFAULT;
+#
+# MDEV-42704 A recursive package routine called with another spelling
+# of the package name
+#
+SET NAMES utf8mb4;
+SET @save_max_sp_recursion_depth= @@max_sp_recursion_depth;
+SET max_sp_recursion_depth= 3;
+CREATE PACKAGE sp AS
+PROCEDURE r(n INT);
+FUNCTION val RETURN INT;
+END;
+$$
+CREATE PACKAGE BODY sp AS
+cnt INT:= 0;
+PROCEDURE r(n INT) AS
+BEGIN
+cnt:= cnt + 1;
+IF n > 0 THEN
+sp.r(n - 1);
+END IF;
+END;
+FUNCTION val RETURN INT AS BEGIN RETURN cnt; END;
+END;
+$$
+CALL ſp.r(2);
+CALL sp.r(2);
+SELECT sp.val() AS spelling_s, ſp.val() AS spelling_long_s;
+spelling_s	spelling_long_s
+6	6
+DROP PACKAGE sp;
+SET max_sp_recursion_depth= @save_max_sp_recursion_depth;
+SET NAMES DEFAULT;
+# End of 11.4 tests
