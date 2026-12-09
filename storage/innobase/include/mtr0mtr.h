@@ -456,6 +456,9 @@ public:
   /** Write an OPT_PAGE_CHECKSUM record. */
   inline void page_checksum(const buf_page_t &bpage);
 
+  /** Make the next log record write its page identifier. */
+  void reset_last_page() noexcept { m_last= nullptr; }
+
   /** Write request types */
   enum write_type
   {

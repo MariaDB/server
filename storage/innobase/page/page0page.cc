@@ -437,7 +437,11 @@ page_copy_rec_list_end_no_locks(
 	buf_block_t*	new_block,	/*!< in: index page to copy to */
 	const rec_t*	rec,		/*!< in: record to copy from onward */
 	dict_index_t*	index,		/*!< in: record descriptor */
-	mtr_t*		mtr)		/*!< in: mtr */
+	mtr_t*		mtr,		/*!< in: mtr */
+	uint16_t*	extra)		/*!< out: rec_offs_extra_size() of
+					each copied record, or nullptr; if
+					not nullptr, return DB_CORRUPTION
+					for a record outside the payload */
 {
 	page_t*		new_page	= buf_block_get_frame(new_block);
 	const page_t*	page		= page_align(rec);
@@ -463,6 +467,10 @@ page_copy_rec_list_end_no_locks(
 
 	const ulint n_core = page_is_leaf(page)
 		? index->n_core_fields : 0;
+	/* The payload of page is [start, heap_top). */
+	const ulint start = page_is_comp(page)
+		? PAGE_NEW_SUPREMUM_END : PAGE_OLD_SUPREMUM_END;
+	const ulint heap_top = page_header_get_field(page, PAGE_HEAP_TOP);
 
 	dberr_t err = DB_SUCCESS;
 	page_cur_set_before_first(new_block, &cur2);
@@ -473,6 +481,20 @@ page_copy_rec_list_end_no_locks(
 		rec_t*	ins_rec;
 		offsets = rec_get_offsets(rec, index, offsets, n_core,
 					  ULINT_UNDEFINED, &heap);
+		if (extra) {
+			/* btr_page_reorganize_low() logs MEMMOVE records
+			from the old page, which must be inside the page.
+			Other callers trust a page with a valid checksum. */
+			const ulint offs = page_offset(rec);
+			const ulint extra_size = rec_offs_extra_size(offsets);
+			if (UNIV_UNLIKELY(offs < start + extra_size
+					  || offs + rec_offs_data_size(offsets)
+					  > heap_top)) {
+				err = DB_CORRUPTION;
+				break;
+			}
+			*extra++ = uint16_t(extra_size);
+		}
 		ins_rec = page_cur_insert_rec_low(&cur2, rec, offsets,
 						  mtr);
 		if (UNIV_UNLIKELY(!ins_rec || !(rec = page_rec_get_next_const(rec)))) {
