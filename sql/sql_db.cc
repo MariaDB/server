@@ -1067,7 +1067,10 @@ void drop_database_objects(THD *thd, const LEX_CSTRING *path,
     (void) sp_drop_db_routines(thd, *db); /* @todo Do not ignore errors */
 #ifdef HAVE_EVENT_SCHEDULER
     Events::drop_schema_events(thd, *db);
+#else
+    Event_db_repository_common::drop_schema_events(thd, db);
 #endif
+
     reenable_binlog(thd);
   }
   debug_crash_here("ddl_log_drop_after_drop_db_routines");

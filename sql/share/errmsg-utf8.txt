@@ -12449,3 +12449,13 @@ ER_CANT_SET_IN_SUBSTATEMENT
         eng "Cannot set %s within a trigger or stored program"
 ER_REQUIRES_BINLOG_ENGINE
         eng "Using %s requires using binlog_storage_engine"
+ER_SYS_TRG_SEMANTIC_ERROR
+        eng "Incorrect definition of the trigger %s.%s: action '%s' is not compatible with event '%s'"
+ER_TRG_EVENT_CONFLICTS_NAME
+        eng "%s with the same name '%s' already exists"
+ER_SYSTEM_TRG_DISABLED
+        eng "The table mysql.event doesn't contain all mandatory columns required for support of system triggers. Operations with system triggers are disabled. Please use mariadb-upgrade to fix this error"
+ER_SYSTEM_TRG_INVALID_METADATA
+        eng "Wrong metadata for trigger '%s.%s': '%s'"
+ER_SYSTEM_TRG_INVALID_PREDICATE
+        eng "Invalid conditional predicate %s inside a system trigger body"

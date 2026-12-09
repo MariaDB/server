@@ -4,13 +4,15 @@
 --source include/default_charset.inc
 
 #
-# Ensure that we don't get warnings from mysql.proc (used by check_mysqld)
+# Ensure that we don't get warnings from mysql.proc and
+# mysql.event (used by check_mysqld)
 #
 
 --disable_query_log
 --disable_warnings
 --disable_result_log
 select count(*) from mysql.proc;
+select count(*) from mysql.event;
 --enable_result_log
 --enable_warnings
 --enable_query_log

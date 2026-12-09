@@ -40,6 +40,8 @@
 #include "wsrep_mysqld.h"
 #include <my_time.h>
 #include <mysql_time.h>
+#include "event_db_repository.h"
+#include "sql_sys_or_ddl_trigger.h"
 
 /*************************************************************************/
 
@@ -406,6 +408,10 @@ Trigger* Table_triggers_list::for_all_triggers(Triggers_processor func,
   @param thd     current thread context (including trigger definition in LEX)
   @param tables  table list containing one table for which trigger is created.
   @param create  whenever we create (TRUE) or drop (FALSE) trigger
+  @param wsrep_isolation_started  the value true in case
+                                  WSREP_TO_ISOLATION_BEGIN has been already
+                                  called from the function
+                                  mysql_drop_sys_or_ddl_trigger, else false
 
   @note
     This function is mainly responsible for opening and locking of table and
@@ -424,7 +430,8 @@ Trigger* Table_triggers_list::for_all_triggers(Triggers_processor func,
     TRUE  error
 */
 
-bool mysql_create_or_drop_trigger(THD *thd, TABLE_LIST *tables, bool create)
+bool mysql_create_or_drop_trigger(THD *thd, TABLE_LIST *tables, bool create,
+                                  bool wsrep_isolation_started)
 {
   /*
     FIXME: The code below takes too many different paths depending on the
@@ -573,7 +580,30 @@ bool mysql_create_or_drop_trigger(THD *thd, TABLE_LIST *tables, bool create)
   if (create && sp_process_definer(thd))
     goto end;
 
-  WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, tables);
+  if (create)
+  {
+    bool found;
+    if (find_sys_trigger_by_name(thd, thd->lex->spname, &found))
+    {
+      goto end;
+    }
+
+    if (found)
+    {
+      if (thd->lex->create_info.if_not_exists())
+      {
+        report_trg_already_exist_warning(thd, thd->lex->spname);
+        stmt_query.set(thd->query(), thd->query_length(), system_charset_info);
+        action_executed= 1;
+        result= false;
+      }
+      else
+        report_trg_already_exist_error(thd->lex->spname);
+      goto end;
+    }
+  }
+  if (!wsrep_isolation_started)
+    WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, tables);
 
   /* We should have only one table in table list. */
   DBUG_ASSERT(tables->next_global == 0);
@@ -911,6 +941,19 @@ bool iterate_trigger_fields_and_run_func(
   return false;
 }
 
+
+/**
+  Helper function to cast trigger events to dml trigger event
+*/
+
+static inline trg_event_set to_dml_event_mask(trg_all_events_set &events)
+{
+  DBUG_ASSERT(is_dml_trg_events(events));
+
+  return static_cast<uint8>(events & TRG_DML_EVENTS_MASK);
+}
+
+
 /**
   Create trigger for table.
 
@@ -1151,7 +1194,7 @@ bool Table_triggers_list::create_trigger(THD *thd, TABLE_LIST *tables,
 
 
   /* Add trigger in it's correct place */
-  add_trigger(lex->trg_chistics.events,
+  add_trigger(to_dml_event_mask(lex->trg_chistics.events),
               lex->trg_chistics.action_time,
               lex->trg_chistics.ordering_clause,
               Lex_ident_trigger(lex->trg_chistics.anchor_trigger_name),
@@ -1961,7 +2004,7 @@ bool Table_triggers_list::check_n_load(THD *thd, const LEX_CSTRING *db,
           const Lex_ident_trigger
             anchor_trg_name(lex.trg_chistics.anchor_trigger_name);
 
-          trigger_list->add_trigger(lex.trg_chistics.events,
+          trigger_list->add_trigger(to_dml_event_mask(lex.trg_chistics.events),
                                     lex.trg_chistics.action_time,
                                     TRG_ORDER_NONE, anchor_trg_name, trigger);
         }
@@ -2280,7 +2323,7 @@ static bool add_table_for_trigger_internal(THD *thd,
   LEX_CSTRING tbl_name= null_clex_str;
   DBUG_ENTER("add_table_for_trigger_internal");
 
-  build_trn_path(thd, trg_name, (LEX_STRING*) &trn_path);
+  build_trn_path(trg_name, (LEX_STRING*) &trn_path);
 
   if (check_trn_exists(&trn_path))
   {
@@ -3229,12 +3272,11 @@ process_unknown_string(const char *&unknown_key, uchar* base,
 /**
   Construct path to TRN-file.
 
-  @param thd[in]        Thread context.
   @param trg_name[in]   Trigger name.
   @param trn_path[out]  Variable to store constructed path
 */
 
-void build_trn_path(THD *thd, const sp_name *trg_name, LEX_STRING *trn_path)
+void build_trn_path(const sp_name *trg_name, LEX_STRING *trn_path)
 {
   /* Construct path to the TRN-file. */
 

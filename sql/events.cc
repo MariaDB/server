@@ -83,31 +83,7 @@ Event_queue *Events::event_queue;
 Event_scheduler *Events::scheduler;
 Event_db_repository *Events::db_repository;
 ulong Events::opt_event_scheduler= Events::EVENTS_OFF;
-ulong Events::startup_state= Events::EVENTS_OFF;
 ulong Events::inited;
-
-
-/*
-  Compares 2 LEX strings regarding case.
-
-  SYNOPSIS
-    sortcmp_lex_string()
-      s   First LEX_STRING
-      t   Second LEX_STRING
-      cs  Charset
-
-  RETURN VALUE
-   -1   s < t
-    0   s == t
-    1   s > t
-*/
-
-int sortcmp_lex_string(const LEX_CSTRING *s, const LEX_CSTRING *t,
-                       const CHARSET_INFO *cs)
-{
- return cs->strnncollsp(s->str, s->length,
-                        t->str, t->length);
-}
 
 
 /**
@@ -264,42 +240,6 @@ common_1_lev_code:
   buf->append(tmp_buff, (uint) (end- tmp_buff));
   if (close_quote)
     buf->append('\'');
-
-  return 0;
-}
-
-
-/**
-  Create a new query string for removing executable comments
-  for avoiding leak and keeping consistency of the execution
-  on master and slave.
-
-  @param[in] thd                 Thread handler
-  @param[in] buf                 Query string
-
-  @return
-             0           ok
-             1           error
-*/
-static int
-create_query_string(THD *thd, String *buf)
-{
-  buf->length(0);
-  /* Append the "CREATE" part of the query */
-  if (thd->lex->create_info.or_replace())
-  {
-    if (buf->append(STRING_WITH_LEN("CREATE OR REPLACE ")))
-      return 1;
-  }
-  else if (buf->append(STRING_WITH_LEN("CREATE ")))
-    return 1;
-  /* Append definer */
-  append_definer(thd, buf, &(thd->lex->definer->user), &(thd->lex->definer->host));
-  /* Append the left part of thd->query after "DEFINER" part */
-  if (buf->append(thd->lex->stmt_definition_begin,
-                  thd->lex->stmt_definition_end -
-                  thd->lex->stmt_definition_begin))
-    return 1;
 
   return 0;
 }
@@ -659,17 +599,9 @@ Events::drop_schema_events(THD *thd, const LEX_CSTRING &db_lex)
   */
   if (event_queue)
     event_queue->drop_schema_events(thd, &db_lex);
-  if (db_repository)
-    db_repository->drop_schema_events(thd, &db_lex);
-  else
-  {
-    if ((db_repository= new Event_db_repository))
-    {
-      db_repository->drop_schema_events(thd, &db_lex);
-      delete db_repository;
-      db_repository= 0;
-    }
-  }
+
+  Event_db_repository_common::drop_schema_events(thd, &db_lex);
+
   DBUG_VOID_RETURN;
 }
 
@@ -1178,7 +1110,9 @@ Events::load_events_from_db(THD *thd)
   bool save_tx_read_only= thd->tx_read_only;
   thd->tx_read_only= false;
 
-  ret= db_repository->open_event_table(thd, TL_WRITE, &table);
+  bool sys_triggers_enabled;
+  ret= db_repository->open_event_table(thd, TL_WRITE, &table,
+                                       &sys_triggers_enabled);
 
   thd->tx_read_only= save_tx_read_only;
   thd->security_ctx->master_access= saved_master_access;
@@ -1202,12 +1136,22 @@ Events::load_events_from_db(THD *thd)
     Event_queue_element *et;
     bool created, dropped;
 
+    if (sys_triggers_enabled &&
+        is_sys_trigger_row(table))
+    {
+      /*
+        Skip records of the table mysql.event for entries
+        representing triggers
+      */
+      continue;
+    }
+
     if (!(et= new Event_queue_element))
       goto end;
 
     DBUG_PRINT("info", ("Loading event from row."));
 
-    if (et->load_from_row(thd, table))
+    if (et->load_from_row(thd, table, sys_triggers_enabled))
     {
       my_message(ER_STARTUP,
                  "Event Scheduler: "

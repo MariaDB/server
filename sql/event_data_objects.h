@@ -79,7 +79,7 @@ public:
   virtual ~Event_basic();
 
   virtual bool
-  load_from_row(THD *thd, TABLE *table) = 0;
+  load_from_row(THD *thd, TABLE *table, bool sys_triggers_enabled) = 0;
 
 protected:
   bool
@@ -117,7 +117,7 @@ public:
   virtual ~Event_queue_element();
 
   virtual bool
-  load_from_row(THD *thd, TABLE *table) override;
+  load_from_row(THD *thd, TABLE *table, bool sys_triggers_enabled) override;
 
   bool
   compute_next_execution_time();
@@ -155,7 +155,7 @@ public:
   init();
 
   virtual bool
-  load_from_row(THD *thd, TABLE *table) override;
+  load_from_row(THD *thd, TABLE *table, bool sys_triggers_enabled) override;
 
   int
   get_create_event(THD *thd, String *buf);
@@ -187,7 +187,8 @@ public:
   Event_job_data();
 
   virtual bool
-  load_from_row(THD *thd, TABLE *table) override;
+  load_from_row(THD *thd, TABLE *table,
+                bool sys_triggers_enabled __attribute__((unused))) override;
 
   bool
   execute(THD *thd, bool drop);

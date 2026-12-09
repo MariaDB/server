@@ -47,12 +47,15 @@
 */
 #define FIRST_SEQUENCE_VERSION 100300
 
+#define FIRST_SYS_TRIGGER_VERSION 130300
+
 #include <my_global.h>
 #include <my_sys.h>
 #include <m_string.h>
 #include <m_ctype.h>
 #include <hash.h>
 #include <stdarg.h>
+#include <scope.h>
 
 #include "client_priv.h"
 #include "mysql.h"
@@ -132,7 +135,8 @@ static my_bool  verbose= 0, opt_no_create_info= 0, opt_no_data= 0, opt_no_data_m
                 opt_events= 0, opt_comments_used= 0,
                 opt_alltspcs=0, opt_notspcs= 0, opt_logging,
                 opt_header=0, opt_update_history= 0,
-                opt_drop_trigger= 0, opt_dump_history= 0, opt_wildcards= 0;
+                opt_drop_trigger= 0, opt_dump_history= 0, opt_wildcards= 0,
+                opt_dump_sys_triggers= 0;
 static my_bool opt_galera_info= 0;
 
 #define OPT_SYSTEM_ALL 1
@@ -230,6 +234,7 @@ static void dynstr_append_mem_checked(DYNAMIC_STRING *str, const char *append,
 static void dynstr_realloc_checked(DYNAMIC_STRING *str, ulong additional_size);
 
 static int do_start_slave_sql(MYSQL *mysql_con);
+static my_bool include_database(const char *hash_key);
 /*
   Constant for detection of default value of default_charset.
   If default_charset is equal to mysql_universal_client_charset, then
@@ -267,6 +272,8 @@ TYPELIB compatible_mode_typelib= CREATE_TYPELIB_FOR(compatible_mode_names);
 static HASH ignore_table, ignore_data;
 
 static HASH ignore_database;
+
+static HASH explicitly_used_databases;
 
 static async_pool::connection_pool connection_pool;
 
@@ -617,6 +624,9 @@ static struct my_option my_long_options[] =
   {"triggers", 0, "Dump triggers for each dumped table.",
    &opt_dump_triggers, &opt_dump_triggers, 0, GET_BOOL,
    NO_ARG, 1, 0, 0, 0, 0, 0},
+  {"sys-triggers", 0, "Dump system triggers.",
+    &opt_dump_sys_triggers, &opt_dump_sys_triggers, 0, GET_BOOL,
+    NO_ARG, 0, 0, 0, 0, 0, 0},
   {"tz-utc", 0,
    "Set connection time zone to UTC before commencing the dump and add "
    "SET TIME_ZONE=´+00:00´ to the top of the dump file.",
@@ -1197,6 +1207,9 @@ static int get_options(int *argc, char ***argv)
   if (my_hash_init(PSI_NOT_INSTRUMENTED, &ignore_table, charset_info, 16, 0, 0,
                    get_table_key, my_free, 0))
     return(EX_EOM);
+  if (my_hash_init(PSI_NOT_INSTRUMENTED, &explicitly_used_databases,
+                   charset_info, 16, 0, 0, get_table_key, my_free, 0))
+    return(EX_EOM);
   /* Don't copy internal log tables */
   if (my_hash_insert(&ignore_table, (uchar*) my_strdup(PSI_NOT_INSTRUMENTED,
                                         "mysql.apply_status", MYF(MY_WME))) ||
@@ -1415,6 +1428,15 @@ static int get_options(int *argc, char ***argv)
             "%s: --ignore-database can only be used together with --all-databases"
             " or --wildcards --databases.\n",
 	    my_progname_short);
+    return(EX_USAGE);
+  }
+  if (ignore_database.records && opt_dump_sys_triggers &&
+      !include_database("mysql"))
+  {
+    fprintf(stderr,
+            "%s: --ignore-database=mysql can't be used "
+            "together with --sys-triggers.\n",
+            my_progname_short);
     return(EX_USAGE);
   }
   if (opt_xml && multi_file_output)
@@ -2045,6 +2067,9 @@ static void free_resources()
     my_hash_free(&ignore_table);
   if (my_hash_inited(&ignore_data))
     my_hash_free(&ignore_data);
+  if (my_hash_inited(&explicitly_used_databases))
+    my_hash_free(&explicitly_used_databases);
+
   dynstr_free(&extended_row);
   dynstr_free(&dynamic_where);
   dynstr_free(&insert_pat);
@@ -3941,6 +3966,126 @@ static void send_query_completion_func(MYSQL* mysql, const char* query,
       mysql_error(mysql));
 }
 
+
+/**
+  Check that server is started against upgraded database containing all
+  columns required for support if system triggers. Print error and exit
+  in case the database must be upgraded before system triggers can be dumped.
+
+  @return true in case system tables were upgraded, else false
+*/
+
+static bool check_database_upgraded()
+{
+  const char *query="SELECT `kind`, `when`, `ddl_type` FROM mysql.event "
+                    "WHERE 1=0";
+
+  if (mysql_query(mysql, query))
+  {
+    if (mysql_errno(mysql) == ER_BAD_FIELD_ERROR)
+    {
+      maybe_die(EX_MYSQLERR,
+                "[ERROR] Missed columns required for support of "
+                "system triggers. Please upgrade the database.\n");
+
+    }
+    else
+    {
+      maybe_die(EX_MYSQLERR, "Couldn't execute '%s': %s (%d)",
+                query, mysql_error(mysql), mysql_errno(mysql));
+    }
+    return false;
+  }
+  else
+  {
+    /*
+      Fetch result set rows to clean up server state and prepare for
+      running next possible query.
+    */
+    MYSQL_RES *res= NULL;
+    MYSQL_ROW row;
+    res= mysql_use_result(mysql);
+    if (!res)
+    {
+      DB_error(mysql, "when retrieving data from server");
+      return false;
+    }
+
+    while ((row= mysql_fetch_row(res)));
+    mysql_free_result(res);
+  }
+  return true;
+}
+
+
+/**
+  Check whether mariadb-dump is started with the option --sys-triggers
+  against the server with system triggers support and the table
+  being dumped is mysql.event
+
+  @param db  db name
+  @param table  table name
+
+  @return true in case records for triggers should be skipped on dumping
+          the table mysql.event else false
+*/
+
+static inline bool should_skip_records_for_triggers(const char *db,
+                                                    const char *table)
+{
+  return
+    opt_dump_sys_triggers &&
+    !cmp_database(db, "mysql") &&
+    !cmp_table(table, "event");
+}
+
+
+/**
+  Construct the condition string that append to the query buffer used for
+  dumping the table
+
+  @param [out]  query_string  dynamic buffer where to append the where condition
+  @param        db            db name
+  @param table                table name
+*/
+
+static void
+make_where_condition(DYNAMIC_STRING *query_string,
+                     const char *where, const char *db, const char *table)
+{
+  if (where)
+  {
+    if (should_skip_records_for_triggers(db, table))
+    {
+      dynstr_append_checked(query_string, " WHERE (");
+      dynstr_append_checked(query_string, where);
+      dynstr_append_checked(query_string, ")");
+      /*
+        In case the option --sys-triggers is specified, dumping of
+        the mysql.event table should skip any records relating to triggers,
+        that is implicitly add to the query from mysql.event the extra
+        condition predicate: "AND kind = 'SCHEDULE'" to fetch only records
+        relating with real events.
+      */
+      dynstr_append_checked(query_string, " AND kind = 'SCHEDULE' ");
+    }
+    else
+    {
+      dynstr_append_checked(query_string, " WHERE ");
+      dynstr_append_checked(query_string, where);
+    }
+  }
+  else if (should_skip_records_for_triggers(db, table))
+    /*
+      In case the options --sys-trigger is specified, dumping of
+      the mysql.event table should skip any records relating to triggers,
+      that is implicitly append to the query from mysql.event the extra
+      condition "WHERE kind = 'SCHEDULE'" to fetch only records
+      relating with real events.
+    */
+    dynstr_append_checked(query_string, " WHERE kind = 'SCHEDULE'");
+}
+
 /*
 
  SYNOPSIS
@@ -4102,11 +4247,8 @@ static void dump_table(const char *table, const char *db, const uchar *hash_key,
     if (versioned)
       vers_append_system_time(&query_string);
 
-    if (where)
-    {
-      dynstr_append_checked(&query_string, " WHERE ");
-      dynstr_append_checked(&query_string, where);
-    }
+    make_where_condition(&query_string, where, db, table);
+
     if (opt_header)
       dynstr_append_checked(&query_string, ") s");
 
@@ -4150,12 +4292,11 @@ static void dump_table(const char *table, const char *db, const uchar *hash_key,
       vers_append_system_time(&query_string);
 
     if (where)
-    {
-      print_comment(md_result_file, 0, "-- WHERE:  %s\n", fix_for_comment(where));
+      print_comment(md_result_file, 0, "-- WHERE:  %s\n",
+                    fix_for_comment(where));
 
-      dynstr_append_checked(&query_string, " WHERE ");
-      dynstr_append_checked(&query_string, where);
-    }
+    make_where_condition(&query_string, where, db, table);
+
     if (order_by)
     {
       print_comment(md_result_file, 0, "-- ORDER BY:  %s\n", fix_for_comment(order_by));
@@ -5336,17 +5477,40 @@ static int dump_all_databases()
   MYSQL_ROW row;
   MYSQL_RES *tableres;
   int result=0;
+  char mysql_db[]= "mysql";
+
+  /*
+    In case it is requested to dump system triggers, first dump
+    the mysql database since it contains the table mysql.event where
+    triggers' metadata stored
+  */
+  if (opt_dump_sys_triggers &&
+      dump_all_tables_in_db(mysql_db))
+    return 1;
 
   if (mysql_query_with_error_report(mysql, &tableres, "SHOW DATABASES"))
-    return 1;
+     return 1;
+
   while ((row= mysql_fetch_row(tableres)))
   {
-    if (is_IS_or_PS(row[0]) || is_SyS(row[0]))
+    if (is_IS_or_PS(row[0]) || is_SyS(row[0]) ||
+        /*
+          In case system triggers to be dumped, skip the `mysql` database
+          since one is dumped before entering into the while loop
+        */
+        (opt_dump_sys_triggers && !cmp_database(row[0], mysql_db)))
       continue;
 
     if (include_database(row[0]))
+    {
       if (dump_all_tables_in_db(row[0]))
         result=1;
+      uchar* dbname=(uchar*) my_strdup(PSI_NOT_INSTRUMENTED,
+                                       row[0], MYF(MY_WME));
+      if (!dbname || my_hash_insert(&explicitly_used_databases, dbname))
+        die(EX_EOM,
+            "Couldn't add entry into hash table for the key '%s'", row[0]);
+    }
   }
   mysql_free_result(tableres);
   if (seen_views)
@@ -5382,6 +5546,11 @@ static int dump_databases(char **db_names)
 
   for (db= db_names ; *db ; db++)
   {
+    uchar* dbname= (uchar*) my_strdup(PSI_NOT_INSTRUMENTED, *db, MYF(MY_WME));
+    if (!dbname ||
+        my_hash_insert(&explicitly_used_databases, dbname))
+      die(EX_EOM, "Couldn't add entry into hash table for the key '%s'", *db);
+
     if (dump_all_tables_in_db(*db))
       result=1;
   }
@@ -5928,6 +6097,11 @@ static int dump_selected_tables(char *db, char **table_names, int tables)
 
   if (opt_dir)
     ensure_out_dir_exists(db);
+
+  uchar* dbname= (uchar*) my_strdup(PSI_NOT_INSTRUMENTED, db, MYF(MY_WME));
+  if (!dbname ||
+      my_hash_insert(&explicitly_used_databases, dbname))
+    die(EX_EOM, "Couldn't add entry into hash table for the key '%s'", db);
 
   init_alloc_root(PSI_NOT_INSTRUMENTED, &glob_root, 8192, 0, MYF(0));
   if (!(dump_tables= pos= (char**) alloc_root(&glob_root,
@@ -7263,6 +7437,108 @@ free_buf_and_exit:
   DBUG_VOID_RETURN;
 }
 
+static int init_dumping_sys_triggers(char *qdatabase __attribute__((unused)))
+{
+    return 0;
+}
+
+
+/**
+  Return true in case the database specified by name name is not dumped,
+  else false.
+*/
+
+static bool filter_out_database(const char *db_name)
+{
+  return !my_hash_search(&explicitly_used_databases,
+                         (uchar*) db_name, strlen(db_name));
+}
+
+/**
+  Dump system triggers if is possible (that is in case the table mysql.event
+  contains all required columns).
+  Don't perform dumping of system triggers for databases listed in
+  the option 'ignore-database'.
+*/
+
+static void dump_sys_triggers()
+{
+  char query_buff[QUERY_LENGTH];
+  MYSQL_RES *triggers_list_rs= nullptr;
+
+  DBUG_PRINT("info", ("Dumping system trigger"));
+
+  my_snprintf(query_buff, sizeof(query_buff),
+              "SELECT db, name FROM mysql.event WHERE kind <> 'SCHEDULE'");
+  if (mysql_query_with_error_report(mysql, &triggers_list_rs, query_buff) ||
+      switch_character_set_results(mysql, "binary"))
+  {
+    mysql_free_result(triggers_list_rs);
+    maybe_exit(EX_MYSQLERR);
+
+    return;
+  }
+
+  my_bool opt_databases_saved= opt_databases;
+  opt_databases= true;
+
+  auto scope_cleaner= make_scope_exit(
+    [&]()
+    {
+      (void)switch_character_set_results(mysql, default_charset);
+      opt_databases= opt_databases_saved;
+
+      mysql_free_result(triggers_list_rs);
+    }
+  );
+
+  if (mysql_num_rows(triggers_list_rs))
+  {
+    MYSQL_ROW row;
+    while ((row= mysql_fetch_row(triggers_list_rs)))
+    {
+      MYSQL_RES *show_create_trigger_rs;
+      char       name_buff[NAME_LEN*4+3];
+      char       db_cl_name[MY_CS_COLLATION_NAME_SIZE];
+      char      *db_name;
+
+      db_name= row[0];
+
+      if (!include_database(db_name))
+        continue;
+
+      /*
+        If the database specified by name is not dumped, then system triggers
+        stored in that database shouldn't be dumped too.
+      */
+      if (filter_out_database(db_name))
+        continue;
+
+      my_snprintf(query_buff, sizeof (query_buff), "SHOW CREATE TRIGGER %s",
+                  quote_name(row[1], name_buff, true));
+
+      if (init_dumping(db_name, init_dumping_sys_triggers) ||
+          fetch_db_collation(db_name, db_cl_name, sizeof (db_cl_name)) ||
+          mysql_query_with_error_report(mysql, &show_create_trigger_rs,
+                                        query_buff))
+      {
+        maybe_exit(EX_MYSQLERR);
+        continue;
+      }
+
+      if (dump_trigger(md_result_file, show_create_trigger_rs,
+                       db_name, db_cl_name))
+      {
+        mysql_free_result(show_create_trigger_rs);
+        maybe_exit(EX_MYSQLERR);
+        continue;
+      }
+
+      mysql_free_result(show_create_trigger_rs);
+    }
+  }
+}
+
 
 int main(int argc, char **argv)
 {
@@ -7412,6 +7688,27 @@ int main(int argc, char **argv)
   if (extended_insert)
     init_dynamic_string_checked(&extended_row, "", 1024, 1024);
 
+  if (opt_dump_sys_triggers)
+  {
+    if (mysql_get_server_version(mysql) >= FIRST_SYS_TRIGGER_VERSION)
+    {
+
+      if (!check_database_upgraded())
+        /*
+          Turn off the --sys-triggers since the mysql.event wasn't upgraded
+          and the --force option is specified by user
+        */
+        opt_dump_sys_triggers= false;
+    }
+    else
+    {
+      maybe_die(EX_MYSQLERR,
+                "Unable to dump system triggers against a server "
+                "older than 13.3");
+      opt_dump_sys_triggers= false;
+    }
+  }
+
   if (opt_alldbs)
   {
     if (!opt_alltspcs && !opt_notspcs)
@@ -7464,6 +7761,9 @@ int main(int argc, char **argv)
       }
     }
   }
+
+  if (opt_dump_sys_triggers)
+    dump_sys_triggers();
 
   if ((opt_system & OPT_SYSTEM_PLUGINS) && dump_all_plugins() && !first_error)
     first_error= EX_MYSQLERR;

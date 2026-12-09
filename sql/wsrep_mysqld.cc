@@ -2817,17 +2817,14 @@ bool wsrep_can_run_in_toi(THD *thd, const char *db, const char *table,
     break;
   case SQLCOM_CREATE_TRIGGER:
 
-    DBUG_ASSERT(first_table);
-
-    if (thd->find_temporary_table(first_table))
+    if (first_table && thd->find_temporary_table(first_table))
     {
       return false;
     }
     return true;
     break;
   case SQLCOM_DROP_TRIGGER:
-    DBUG_ASSERT(table_list);
-    if (thd->find_temporary_table(table_list))
+    if (table_list && thd->find_temporary_table(table_list))
     {
       return false;
     }
