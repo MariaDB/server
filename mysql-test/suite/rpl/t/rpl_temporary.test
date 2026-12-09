@@ -250,7 +250,10 @@ SET debug_sync= 'dispatch_command_before_set_time WAIT_FOR mdev42844_never TIMEO
 --connection slave
 --enable_query_log
 
-# The server will now close done
+# Disconnect con2 so it cleans up its temporary tables before
+# future tests run
+--connection master
+--disconnect con2
 
 #
 # Bug#17284 erroneous temp table cleanup on slave
