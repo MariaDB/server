@@ -1811,9 +1811,10 @@ static Sys_var_mybool Sys_lower_case_file_system(
 
 static Sys_var_uint Sys_lower_case_table_names(
        "lower_case_table_names",
-       "If set to 1 table names are stored in lowercase on disk and table "
-       "names will be case-insensitive.  Should be set to 2 if you are using "
-       "a case insensitive file system",
+       "How table and database names are stored and compared. If set to 0, "
+       "names are stored as given and compared case-sensitively. If set to 1, "
+       "names are stored in lowercase and compared case-insensitively. If set "
+       "to 2, names are stored as given and compared in lowercase",
        READ_ONLY GLOBAL_VAR(lower_case_table_names),
        CMD_LINE(OPT_ARG, OPT_LOWER_CASE_TABLE_NAMES),
        VALID_RANGE(0, 2),
@@ -4242,6 +4243,7 @@ static Sys_var_set Sys_old_behavior(
 */
 static const char *new_mode_all_names[]=
 {
+  "REORDER_EXPENSIVE_CONDS",
   "FIX_DISK_TMPTABLE_COSTS",        // Default from here, See NEW_MODE_MAX
   "FIX_INDEX_STATS_FOR_ALL_NULLS",
   "FIX_INDEX_LOOKUP_COST",
@@ -4252,11 +4254,11 @@ static const char *new_mode_all_names[]=
 
 static int new_mode_hidden_names[] =
 {
-  0,  // FIX_DISK_TMPTABLE_COSTS
-  1,  // FIX_INDEX_STATS_FOR_ALL_NULLS
-  2,  // FIX_INDEX_LOOKUP_COST
-  3,  // TEST_WARNING1
-  4,  // TEST_WARNING2
+  1,  // FIX_DISK_TMPTABLE_COSTS
+  2,  // FIX_INDEX_STATS_FOR_ALL_NULLS
+  3,  // FIX_INDEX_LOOKUP_COST
+  4,  // TEST_WARNING1
+  5,  // TEST_WARNING2
   -1
 };
 

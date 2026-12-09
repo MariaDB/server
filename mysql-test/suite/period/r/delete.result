@@ -437,6 +437,21 @@ x	s	e
 1	2000-01-01	2000-01-10
 2	2000-02-01	2000-02-10
 drop table t1, t2;
+#
+# MDEV-42920 Stale STORED generated column in rows inserted by
+#            UPDATE/DELETE ... FOR PORTION OF when a BEFORE INSERT
+#            trigger changes the base column
+#
+create table t1 (id int, b blob, gs blob as (concat('S', b)) stored,
+s date, e date, period for p (s, e));
+insert into t1 (id, b, s, e) values (1, 'nn', '2020-01-01', '2020-12-31');
+create trigger tr1 before insert on t1 for each row set new.b= 'xx';
+delete from t1 for portion of p from '2020-03-01' to '2020-06-01';
+select id, b, gs, s, e from t1 order by s;
+id	b	gs	s	e
+1	xx	Sxx	2020-01-01	2020-03-01
+1	xx	Sxx	2020-06-01	2020-12-31
+drop table t1;
 # End of 10.11 tests
 #
 # MDEV-40821 SIGSEGV in Window_funcs_sort::setup

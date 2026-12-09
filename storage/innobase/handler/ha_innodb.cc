@@ -160,6 +160,9 @@ MDL_ticket *get_mdl_ticket(TABLE *table) noexcept;
 #ifdef WITH_WSREP
 #include <mysql/service_md5.h>
 #include "wsrep_sst.h"
+static
+void
+wsrep_wait_until_initialized(handlerton* hton);
 #endif /* WITH_WSREP */
 
 #define INSIDE_HA_INNOBASE_CC
@@ -4344,6 +4347,7 @@ static int innodb_init(void* p)
 	innobase_hton->set_checkpoint=innobase_wsrep_set_checkpoint;
 	innobase_hton->get_checkpoint=innobase_wsrep_get_checkpoint;
 	innobase_hton->disable_internal_writes=innodb_disable_internal_writes;
+	innobase_hton->wait_until_initialized=wsrep_wait_until_initialized;
 #endif /* WITH_WSREP */
 
 	innobase_hton->check_version = innodb_check_version;
@@ -19776,6 +19780,19 @@ void lock_wait_wsrep_kill(trx_t *bf_trx, my_thread_id thd_id, trx_id_t trx_id)
           DBUG_ASSERT(!debug_sync_set_action(bf_thd, STRING_WITH_LEN(act2)));
         };);
 #endif /* ENABLED_DEBUG_SYNC*/
+}
+
+/** Block until the background rollback of transactions recovered at
+startup has completed. Called by wsrep before IST applying starts, as
+IST appliers could otherwise block on locks held by the recovered
+transactions. */
+static
+void
+wsrep_wait_until_initialized(handlerton*)
+{
+	DBUG_ENTER("wsrep_wait_until_initialized");
+	trx_rollback_wait_for_recovered();
+	DBUG_VOID_RETURN;
 }
 
 /** This function forces the victim transaction to abort. Aborting the

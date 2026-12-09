@@ -49,7 +49,7 @@ static void wsrep_replication_process(THD *thd,
 {
   DBUG_ENTER("wsrep_replication_process");
 
-  Wsrep_applier_service applier_service(thd);
+  Wsrep_applier_service applier_service(thd, true);
 
   WSREP_INFO("Starting applier thread %llu", thd->thread_id);
   enum wsrep::provider::status

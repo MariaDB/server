@@ -1133,7 +1133,14 @@ json_norm_parse(struct json_norm_value *root, json_engine_t *je, MEM_ROOT *curre
         struct json_norm_kv* kv;
         kv = json_norm_object_get_last_element(&curr_val->value.object);
         new_val_ptr = &kv->value;
-        mem_root_dynamic_array_resize_and_set_val(stack, &new_val_ptr, ++current);
+        if (mem_root_dynamic_array_resize_and_set_val(stack, &new_val_ptr,
+                                                      ++current))
+        {
+          if (mem_root_dynamic_array_resize_not_allowed(stack))
+            je->s.error= JE_DEPTH;
+          err= 1;
+          goto json_norm_parse_end;
+        }
       }
       break;
     }
@@ -1159,7 +1166,14 @@ json_norm_parse(struct json_norm_value *root, json_engine_t *je, MEM_ROOT *curre
       {
         struct json_norm_value* element =
                 json_norm_array_get_last_element(current_arr);
-        mem_root_dynamic_array_resize_and_set_val(stack, &element, ++current);
+        if (mem_root_dynamic_array_resize_and_set_val(stack, &element,
+                                                      ++current))
+        {
+          if (mem_root_dynamic_array_resize_not_allowed(stack))
+            je->s.error= JE_DEPTH;
+          err= 1;
+          goto json_norm_parse_end;
+        }
       }
       break;
     }

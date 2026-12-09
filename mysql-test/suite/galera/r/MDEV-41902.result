@@ -1,0 +1,111 @@
+connection node_2;
+connection node_1;
+connection node_1;
+connection node_2;
+connection node_1;
+CREATE TABLE t1 (f1 INTEGER PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+connection node_1;
+connection node_2;
+#
+# Make node_1 leave the cluster, so that node_2 is the last node and can
+# safely bootstrap.
+#
+connection node_1;
+SET GLOBAL wsrep_cluster_address = '';
+connection node_2;
+SET SESSION wsrep_on = ON;
+SET SESSION wsrep_sync_wait = 15;
+#
+# Bootstrap a new cluster on node_2: this sets wsrep_new_cluster
+#
+SET GLOBAL wsrep_cluster_address = 'gcomm://';
+#
+# node_2 was already primary with cluster size 1 after node_1 left, so
+# that does not tell whether the change took effect. Check that node_2
+# reconnected (it gets a new gcomm uuid) and that the provider was asked
+# to bootstrap.
+#
+SELECT 1 AS node_2_reconnected;
+node_2_reconnected
+1
+FOUND 1 /Connecting with bootstrap option: 1/ in mysqld.2.err
+FOUND 1 /bootstrapping new group/ in mysqld.2.err
+SELECT VARIABLE_VALUE AS node_2_cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+node_2_cluster_size
+1
+#
+# Let node_1 join node_2
+#
+connection node_1;
+connection node_2;
+SET SESSION wsrep_on = ON;
+SET SESSION wsrep_sync_wait = 15;
+SELECT VARIABLE_VALUE AS node_2_cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+node_2_cluster_size
+2
+#
+# Make node_2 leave the cluster by pointing it to an invalid address.
+# The connection fails, so node_2 stays disconnected and node_1 is left
+# alone in the cluster.
+#
+SET GLOBAL wsrep_cluster_address = 'foo://';
+SET SESSION wsrep_on = ON;
+SET SESSION wsrep_sync_wait = 15;
+connection node_1;
+SET SESSION wsrep_on = ON;
+SET SESSION wsrep_sync_wait = 15;
+#
+# Point node_2 to node_1: it must join node_1's cluster rather than
+# bootstrap a new one
+#
+connection node_2;
+#
+# The provider must have been asked to bootstrap only for gcomm://
+#
+FOUND 1 /Connecting with bootstrap option: 1/ in mysqld.2.err
+connection node_1;
+SET SESSION wsrep_on = ON;
+SET SESSION wsrep_sync_wait = 15;
+SELECT VARIABLE_VALUE AS node_1_cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+node_1_cluster_size
+2
+connection node_2;
+SELECT VARIABLE_VALUE AS node_2_cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+node_2_cluster_size
+2
+#
+# The nodes must be in the same cluster: changes replicate
+#
+connection node_1;
+INSERT INTO t1 VALUES (2);
+connection node_2;
+SELECT COUNT(*) AS expect_2 FROM t1;
+expect_2
+2
+#
+# Node_2 must have bootstrapped only once
+#
+FOUND 1 /bootstrapping new group/ in mysqld.2.err
+#
+# Restore the original cluster addresses
+#
+connection node_2;
+SET GLOBAL wsrep_cluster_address = '';
+connection node_1;
+SET SESSION wsrep_on = ON;
+SET SESSION wsrep_sync_wait = 15;
+connection node_2;
+connection node_1;
+SET SESSION wsrep_on = ON;
+SET SESSION wsrep_sync_wait = 15;
+DROP TABLE t1;
+connection node_2;
+CALL mtr.add_suppression("Backend not supported: foo");
+CALL mtr.add_suppression("Failed to initialize backend using 'foo");
+CALL mtr.add_suppression("Failed to open channel 'my_wsrep_cluster' at 'foo");
+CALL mtr.add_suppression("gcs connect failed: Socket type not supported");
+CALL mtr.add_suppression("wsrep::connect\\(\\) failed: 7");
+CALL mtr.add_suppression("WSREP: wsrep::connect\\(foo://\\) failed: 7");
+disconnect node_2;
+disconnect node_1;

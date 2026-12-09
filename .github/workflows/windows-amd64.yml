@@ -1,0 +1,90 @@
+name: More MTR on Windows
+
+on:
+  push:
+    branches:
+      - 'main'
+      - 'bb-*'
+      - '[0-9]+.[0-9]+'
+      - '*wlad*'
+      - '*elenst*'
+  pull_request:
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+
+    strategy:
+      # Let both variants run to completion even if one of them fails
+      fail-fast: false
+      matrix:
+        include:
+          - name: actions/win-rpl-small
+            parallel: 8
+            mtr_extra_args: '--suite=rpl'
+          - name: actions/win-rpl-big-only
+            parallel: 4
+            mtr_extra_args: '--suite=rpl --big --big'
+
+    concurrency:
+      # The matrix variant must be part of the group, otherwise
+      # the two parallel jobs would cancel each other
+      group: ${{ github.workflow }}-${{ github.ref }}-${{ matrix.name }}
+      cancel-in-progress: true
+
+    runs-on: windows-2025
+
+    steps:
+
+      - name: Configure git
+        run: |
+          # We won't be able to successfully run mtr
+          # unless we configure autocrlf.
+          git config --global core.autocrlf input
+
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/system-info
+
+      - id: bison
+        uses: ./.github/actions/winflexbison
+
+      - name: Build
+        run: |
+          # speedup checkout by excluding uninteresting modules
+          git config submodule.storage/columnstore/columnstore.update none
+          git config submodule.storage/maria/libmarias3.update none
+          git config submodule.storage/rocksdb/rocksdb.update none
+          git config submodule.wsrep-lib.update none
+          mkdir bld
+          cd bld
+          cmake .. -DWITH_SSL=bundled `
+            -DPLUGIN_COLUMNSTORE=NO `
+            -DPLUGIN_CONNECT=NO `
+            -DPLUGIN_MROONGA=NO `
+            -DPLUGIN_OQGRAPH=NO `
+            -DPLUGIN_ROCKSDB=NO `
+            -DPLUGIN_SPIDER=NO `
+            -DPLUGIN_SPHINX=NO
+          cmake --build . --config Debug --verbose -- -m
+
+      # A successful build proves bison works; save before the slow tests.
+      - uses: ./.github/actions/winflexbison-save
+        with:
+          key: ${{ steps.bison.outputs.key }}
+          fresh: ${{ steps.bison.outputs.fresh }}
+
+      - name: Test MTR
+        run: |
+          $env:PATH = "C:\Strawberry\perl\bin;$env:PATH;C:\Program Files (x86)\Windows Kits\10\Debuggers\x64"
+          $parallel = ${{ matrix.parallel }}
+          # Split extra options into an array; an empty value yields
+          # no arguments at all when splatted below
+          $extra = @("${{ matrix.mtr_extra_args }}" -split '\s+' | Where-Object { $_ })
+          perl bld\mysql-test\mysql-test-run.pl `
+            --force `
+            --max-test-fail=0 `
+            --parallel=$parallel `
+            --verbose-restart `
+            --retry=2 `
+            @extra

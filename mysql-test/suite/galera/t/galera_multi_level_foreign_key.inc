@@ -46,6 +46,15 @@ COMMIT;
 SET GLOBAL DEBUG_DBUG = '-d,sync.wsrep_apply_toi';
 SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_toi";
 
+#
+# Wait until the applier has left the sync point before RESET,
+# otherwise RESET can clear the signal before the applier sees it.
+#
+let $wait_condition = SELECT COUNT(*) = 0
+  FROM INFORMATION_SCHEMA.PROCESSLIST
+  WHERE STATE = 'debug sync point: now';
+--source include/wait_condition.inc
+
 
 #
 # Cleanup

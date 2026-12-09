@@ -1275,11 +1275,12 @@ static inline int mem_root_dynamic_array_set_val(MEM_ROOT_DYNAMIC_ARRAY *array,
 static inline int mem_root_dynamic_array_resize_and_set_val(MEM_ROOT_DYNAMIC_ARRAY *array,
                                    const void *element, size_t idx)
 {
-  if (array->malloc_flags & MY_BUFFER_NO_RESIZE)
-    return TRUE;
-
   if (idx >= array->max_element)
   {
+    /* Fixed-size arrays can be written within bounds, but never grown. */
+    if (array->malloc_flags & MY_BUFFER_NO_RESIZE)
+      return TRUE;
+
     if (mem_root_allocate_dynamic(array->mem_root, array, idx))
       return 1;
   }
@@ -1298,11 +1299,12 @@ static inline int mem_root_dynamic_array_resize_and_set_val(MEM_ROOT_DYNAMIC_ARR
 
 static inline void* mem_root_dynamic_array_resize_and_get_val(MEM_ROOT_DYNAMIC_ARRAY *array, size_t idx)
 {
-  if (array->malloc_flags & MY_BUFFER_NO_RESIZE)
-    return NULL;
-
   if (idx >= array->max_element)
   {
+    /* Fixed-size arrays can be read within bounds, but never grown. */
+    if (array->malloc_flags & MY_BUFFER_NO_RESIZE)
+      return NULL;
+
     if (mem_root_allocate_dynamic(array->mem_root, array, idx))
       return NULL;
   }

@@ -1,0 +1,90 @@
+#
+# MDEV-42499: IST applying must not start while InnoDB is still rolling
+# back transactions recovered at startup.
+#
+# Node 2 has an uncommitted transaction when it is killed. Node 1 then
+# commits a conflicting row, which node 2 receives as the first IST write
+# set when it rejoins. The rollback of the recovered transaction on node 2
+# is delayed, and the joiner must wait for it before IST applying starts.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug.inc
+--source include/force_restart.inc
+
+--let $node_1=node_1
+--let $node_2=node_2
+--source include/auto_increment_offset_save.inc
+
+--error 0,1,2
+--remove_file $MYSQL_TMP_DIR/galera_wsrep_recover.log
+
+--connection node_1
+CREATE TABLE t1 (id INT PRIMARY KEY, f2 VARCHAR(10)) ENGINE=InnoDB;
+CREATE TABLE t2 (id INT PRIMARY KEY) ENGINE=InnoDB;
+
+--connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2
+--connection node_2a
+--let $wait_condition = SELECT COUNT(*) = 2 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME IN ('t1','t2');
+--source include/wait_condition.inc
+
+# Uncommitted local transaction, recovered and rolled back at restart.
+BEGIN;
+INSERT INTO t1 VALUES (1,'node2'),(2,'node2'),(3,'node2'),(4,'node2'),
+                      (5,'node2'),(6,'node2'),(7,'node2');
+
+# Commit something else, so that the redo of the uncommitted insert is
+# made durable.
+--connection node_2
+INSERT INTO t2 VALUES (1);
+SET SESSION wsrep_sync_wait = 0;
+--source include/kill_galera.inc
+--disconnect node_2a
+
+--connection node_1
+--let $wait_condition = SELECT VARIABLE_VALUE = 1 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+--source include/wait_condition.inc
+
+# First IST write set: conflicts with the recovered row id=1 on node 2.
+INSERT INTO t1 VALUES (1,'node1');
+INSERT INTO t1 VALUES (100,'node1');
+
+--connection node_2
+--let $galera_wsrep_recover_server_id = 2
+--let $wsrep_recover_additional = --debug-dbug=d,ib_delay_recovered_rollback
+--source suite/galera/include/galera_wsrep_recover.inc
+--let $wsrep_recover_additional =
+
+--let $start_mysqld_params = --debug-dbug=d,ib_delay_recovered_rollback
+--let $_expect_file_name = $MYSQLTEST_VARDIR/tmp/mysqld.2.expect
+--source include/start_mysqld.inc
+--let $start_mysqld_params =
+
+--connection node_2
+--source include/wait_until_connected_again.inc
+--source include/galera_wait_ready.inc
+--let $wait_condition = SELECT COUNT(*) = 2 FROM t1;
+--source include/wait_condition.inc
+
+--let $assert_file = $MYSQLTEST_VARDIR/log/mysqld.2.err
+--let $assert_only_after = CURRENT_TEST: galera.galera_ist_recovered_trx_rollback
+--let $assert_text = InnoDB held IST applying until recovered transactions were rolled back
+--let $assert_select = Waiting for the rollback of recovered transactions to complete before applying replication events
+--let $assert_count = 1
+--source include/assert_grep.inc
+
+# Node 2 joined with IST, and IST applying started only after the
+# rollback had completed.
+--let $assert_only_after = Rollback of recovered transactions completed
+--let $assert_text = IST applying started after recovered transactions were rolled back
+--let $assert_select = IST applying starts with
+--let $assert_count = 1
+--source include/assert_grep.inc
+
+SELECT * FROM t1 ORDER BY id;
+--connection node_1
+SELECT * FROM t1 ORDER BY id;
+
+DROP TABLE t1, t2;
+
+--source include/auto_increment_offset_restore.inc

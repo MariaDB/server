@@ -1,0 +1,37 @@
+name: System information
+description: Print CPU, memory, volumes with their filesystems, and the runner directories.
+
+runs:
+  using: composite
+  steps:
+    - shell: pwsh
+      run: |
+        $cs   = Get-CimInstance Win32_ComputerSystem
+        $cpus = Get-CimInstance Win32_Processor
+        $os   = Get-CimInstance Win32_OperatingSystem
+
+        Write-Host "=== OS ==="
+        Write-Host ("{0} {1} ({2})" -f $os.Caption, $os.Version, $os.OSArchitecture)
+
+        Write-Host "`n=== CPU ==="
+        $cpus | ForEach-Object {
+          Write-Host ("{0} | cores: {1} | logical processors: {2}" -f $_.Name.Trim(), $_.NumberOfCores, $_.NumberOfLogicalProcessors)
+        }
+        Write-Host ("Total logical processors: {0}" -f $cs.NumberOfLogicalProcessors)
+
+        Write-Host "`n=== Memory ==="
+        Write-Host ("Total physical: {0:N2} GB" -f ($cs.TotalPhysicalMemory / 1GB))
+        Write-Host ("Free physical:  {0:N2} GB" -f ($os.FreePhysicalMemory * 1KB / 1GB))
+        Write-Host ("Commit limit:   {0:N2} GB" -f ($os.TotalVirtualMemorySize * 1KB / 1GB))
+
+        Write-Host "`n=== Volumes ==="
+        Get-Volume | Where-Object DriveLetter |
+          Select-Object DriveLetter, FileSystemType,
+            @{n='Size(GB)'; e={[math]::Round($_.Size / 1GB, 2)}},
+            @{n='Free(GB)'; e={[math]::Round($_.SizeRemaining / 1GB, 2)}} |
+          Format-Table -AutoSize | Out-String | Write-Host
+
+        Write-Host "=== Directories ==="
+        Write-Host "RUNNER_TEMP=$env:RUNNER_TEMP"
+        Write-Host "TEMP=$env:TEMP"
+        Write-Host "GITHUB_WORKSPACE=$env:GITHUB_WORKSPACE"

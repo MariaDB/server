@@ -1,0 +1,45 @@
+connection node_2;
+connection node_1;
+#
+# MDEV-42396 Setting wsrep_slave_threads while an applier thread
+# exits leaves too few appliers
+#
+# An applier that already committed to exit (it decremented the
+# pending reduction in wsrep_slave_count_change back towards 0)
+# is still counted in wsrep_running_applier_threads until it
+# actually finishes exiting, which can take a while. A
+# wsrep_slave_threads increase that lands in that window must
+# still end up with that many appliers running once the exiting
+# one has left.
+#
+connection node_1;
+SET GLOBAL wsrep_slave_threads=2;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+connect node_1a,127.0.0.1,root,,test,$NODE_MYPORT_1;
+connection node_1;
+SET GLOBAL debug_dbug = '+d,wsrep_applier_thread_exiting_notify_and_wait';
+# Ask for one fewer applier: the next one to apply a write set
+# will commit to exiting, but not actually exit yet.
+SET GLOBAL wsrep_slave_threads=1;
+connection node_2;
+INSERT INTO t1 VALUES (1);
+connection node_1a;
+# Blocks until an applier has committed to exit and is paused
+# right before it actually leaves wsrep_running_applier_threads.
+SET DEBUG_SYNC = 'now WAIT_FOR wsrep_applier_thread_exiting';
+# Ask for 2 appliers again while the exiting one is still being
+# counted as running.
+connection node_1;
+SET GLOBAL wsrep_slave_threads=2;
+connection node_1a;
+SET DEBUG_SYNC = 'now SIGNAL wsrep_applier_thread_exiting_continue';
+connection node_1;
+connection node_2;
+connection node_1a;
+SET DEBUG_SYNC = 'RESET';
+disconnect node_1a;
+connection node_1;
+DROP TABLE t1;
+SET GLOBAL wsrep_slave_threads=DEFAULT;
+disconnect node_2;
+disconnect node_1;

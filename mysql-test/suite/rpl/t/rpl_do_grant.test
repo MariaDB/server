@@ -108,8 +108,8 @@ GRANT CREATE ROUTINE ON bug42217_db.* TO 'create_rout_db'@'localhost'
 -- sync_slave_with_master
 -- connection master
 
-connect (create_rout_db_master, localhost, create_rout_db, create_rout_db, bug42217_db,$MASTER_MYPORT,);
-connect (create_rout_db_slave, localhost, create_rout_db, create_rout_db, bug42217_db, $SLAVE_MYPORT,);
+connect (create_rout_db_master, localhost, create_rout_db, create_rout_db, bug42217_db,$MASTER_MYPORT,$MASTER_MYSOCK);
+connect (create_rout_db_slave, localhost, create_rout_db, create_rout_db, bug42217_db, $SLAVE_MYPORT,$SLAVE_MYSOCK);
 
 connection create_rout_db_master;
 
@@ -145,8 +145,13 @@ connection create_rout_db_slave;
 USE bug42217_db;
 SHOW CREATE FUNCTION upgrade_del_func;
 SELECT upgrade_del_func();
-
+# Disconnect before DROP USER on the slave, otherwise the server might emit
+# note ER_ACTIVE_CONNECTIONS_FOR_USER_TO_DROP (depending on the version)
+disconnect create_rout_db_slave;
 connection slave;
+let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.processlist
+                     WHERE user = 'create_rout_db';
+--source include/wait_condition.inc
 DELETE FROM mysql.procs_priv;
 FLUSH PRIVILEGES;
 USE bug42217_db;
@@ -179,7 +184,6 @@ SELECT upgrade_alter_func();
 
 ###### CLEAN UP SECTION ##############
 disconnect create_rout_db_master;
-disconnect create_rout_db_slave;
 connection master;
 USE bug42217_db;
 DROP FUNCTION upgrade_del_func;

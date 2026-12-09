@@ -2,6 +2,8 @@ create table t1(f1 int not null, f2 int not null, index idx(f2))engine=innodb;
 create table t2(f1 int primary key, f2 int, index idx(f2))engine=innodb;
 insert into t1 values(1, 2);
 insert into t2 values(1, 2);
+create table parent(a int primary key, b int as (a) virtual)engine=innodb;
+create table child(a int, foreign key(a) references parent(a))engine=innodb;
 SET GLOBAL innodb_fast_shutdown = 0;
 # restart: --innodb-log-recovery-target=20480
 SELECT COUNT(*) FROM INFORMATION_SCHEMA.ENGINES
@@ -42,6 +44,8 @@ rename table t3 to t1;
 truncate table t1;
 show tables;
 Tables_in_test
+child
+parent
 t1
 t2
 # restart: --innodb-force-recovery=5
@@ -72,9 +76,29 @@ create schema db;
 drop schema db;
 show tables;
 Tables_in_test
+child
+parent
 t1
 t2
 # restart: --innodb-force-recovery=6
+#
+# MDEV-42647 Non-core dictionary tables not loaded with
+# innodb_force_recovery=6
+#
+show create table parent;
+Table	Create Table
+parent	CREATE TABLE `parent` (
+  `a` int(11) NOT NULL,
+  `b` int(11) GENERATED ALWAYS AS (`a`) VIRTUAL,
+  PRIMARY KEY (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+show create table child;
+Table	Create Table
+child	CREATE TABLE `child` (
+  `a` int(11) DEFAULT NULL,
+  KEY `a` (`a`),
+  CONSTRAINT `1` FOREIGN KEY (`a`) REFERENCES `parent` (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
 select * from t2;
 f1	f2
 1	2
@@ -100,6 +124,8 @@ drop table t2;
 ERROR HY000: Table 't2' is read only
 show tables;
 Tables_in_test
+child
+parent
 t1
 t2
 # restart: --innodb-force-recovery=2
@@ -134,5 +160,6 @@ f1	f2
 1	2
 9	10
 drop table t2;
+drop table child, parent;
 show tables;
 Tables_in_test

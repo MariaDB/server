@@ -1452,6 +1452,18 @@ dict_load_virtual_col(mtr_t &mtr, dict_table_t *table, bool uncommitted,
 		return DB_SUCCESS;
 	}
 
+	if (!dict_sys.sys_virtual) {
+		/* SYS_VIRTUAL is always loaded by
+		dict_sys_t::load_sys_tables() if it exists and its definition
+		is valid. We can only get here if it was missing or invalid
+		and could not be (re)created, because innodb_force_recovery>2
+		was specified. */
+		ut_ad(srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO);
+		my_error(ER_UNKNOWN_TABLE, MYF(ME_ERROR_LOG),
+			 table->name.m_name, "SYS_VIRTUAL");
+		return DB_CORRUPTION;
+	}
+
 	dict_index_t*	sys_virtual_index;
 	btr_pcur_t	pcur;
 
