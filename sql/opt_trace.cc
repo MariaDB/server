@@ -263,6 +263,71 @@ void opt_trace_disable_if_no_stored_proc_func_access(THD *thd, sp_head *sp)
   }
 }
 
+/* Requires main_security_ctx to be active. @see opt_trace.h */
+static bool table_access_missing(THD *thd, TABLE_LIST *t)
+{
+  /*
+    Anonymous derived tables (as in
+    "SELECT ... FROM (SELECT ...)") and table functions
+    don't have their grant.privilege set.
+  */
+  if (t->is_anonymous_derived_table() || t->table_function)
+    return false;
+
+  const GRANT_INFO backup_grant_info= t->grant;
+  Security_context *const backup_table_sctx= t->security_ctx;
+  t->security_ctx= NULL;
+
+  /*
+    check_table_access() skips check_access() for sequences, leaving
+    grant.privilege empty, so fill in the db/global-level privilege here.
+  */
+  if (t->sequence)
+    check_access(thd, SELECT_ACL, t->get_db_name().str,
+                 &t->grant.privilege, &t->grant.m_internal, 0, true);
+
+  /*
+    (1) check_table_access() fills t->grant.privilege.
+    (2) Because SELECT privileges can be column-based,
+    check_table_access() will return 'false' as long as there is SELECT
+    privilege on one column. But we want a table-level privilege.
+  */
+  bool rc= check_table_access(thd, SELECT_ACL, t, false, 1, true) ||  // (1)
+           ((t->grant.privilege & SELECT_ACL) == NO_ACL);             // (2)
+  if (t->is_view())
+  {
+    /*
+      It's a view which has already been opened: we are executing a
+      prepared statement. The view has been unfolded in the global list of
+      tables. So underlying tables will be automatically checked in the
+      present function, but we need an explicit check of SHOW VIEW:
+    */
+    rc|= check_table_access(thd, SHOW_VIEW_ACL, t, false, 1, true);
+  }
+  t->security_ctx= backup_table_sctx;
+  t->grant= backup_grant_info;
+  return rc;
+}
+
+bool opt_trace_table_access_missing(THD *thd, TABLE_LIST *t)
+{
+  /* Event Scheduler threads have no usable security context, see (2) above */
+  if (thd->system_thread)
+    return false;
+  Security_context *const backup_thd_sctx= thd->security_context();
+  thd->set_security_context(&thd->main_security_ctx);
+  /*
+    check_table_access() stops at lex->first_not_own_table() without
+    filling the privileges, so hide the boundary: t may be a prelocked table.
+  */
+  TABLE_LIST **const backup_own_last= thd->lex->query_tables_own_last;
+  thd->lex->query_tables_own_last= NULL;
+  bool rc= table_access_missing(thd, t);
+  thd->lex->query_tables_own_last= backup_own_last;
+  thd->set_security_context(backup_thd_sctx);
+  return rc;
+}
+
 /**
    If tracing, context recording or replay is on, checks additional privileges on a list of tables/views,
    to make sure that the user has the right to do SHOW CREATE TABLE/VIEW and
@@ -290,57 +355,13 @@ void opt_trace_disable_if_no_tables_access(THD *thd, TABLE_LIST *tbl)
   for (TABLE_LIST *t= tbl; t != NULL && t != first_not_own_table;
        t= t->next_global)
   {
-    /*
-      Anonymous derived tables (as in
-      "SELECT ... FROM (SELECT ...)") and table functions
-      don't have their grant.privilege set.
-    */
-    if (!t->is_anonymous_derived_table() &&
-        !t->table_function)
+    if (table_access_missing(thd, t))
     {
-      const GRANT_INFO backup_grant_info= t->grant;
-      Security_context *const backup_table_sctx= t->security_ctx;
-      t->security_ctx= NULL;
-
-      /*
-        check_table_access() skips check_access() for sequences, leaving
-        grant.privilege empty, so fill in the db/global-level privilege here.
-      */
-      if (t->sequence)
-        check_access(thd, SELECT_ACL, t->get_db_name().str,
-                     &t->grant.privilege, &t->grant.m_internal, 0, true);
-
-      /*
-        (1) check_table_access() fills t->grant.privilege.
-        (2) Because SELECT privileges can be column-based,
-        check_table_access() will return 'false' as long as there is SELECT
-        privilege on one column. But we want a table-level privilege.
-      */
-
-      bool rc =
-          check_table_access(thd, SELECT_ACL, t, false, 1, true) ||  // (1)
-          ((t->grant.privilege & SELECT_ACL) == NO_ACL);             // (2)
-      if (t->is_view())
-      {
-        /*
-          It's a view which has already been opened: we are executing a
-          prepared statement. The view has been unfolded in the global list of
-          tables. So underlying tables will be automatically checked in the
-          present function, but we need an explicit check of SHOW VIEW:
-        */
-        rc |= check_table_access(thd, SHOW_VIEW_ACL, t, false, 1, true);
-      }
-      t->security_ctx= backup_table_sctx;
-      t->grant= backup_grant_info;
-      if (rc)
-      {
-        report_missing_privilege(thd);
-        break;
-      }
+      report_missing_privilege(thd);
+      break;
     }
   }
   thd->set_security_context(backup_thd_sctx);
-  return;
 }
 
 void opt_trace_disable_if_no_view_access(THD *thd, TABLE_LIST *view,
