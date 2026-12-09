@@ -59,6 +59,7 @@ class Rpl_filter;
 
 struct rpl_group_info;
 struct inuse_relaylog;
+class Table_map_log_event;
 
 class Relay_log_info:
   public Relay_log_info_file, public Slave_reporting_capability
@@ -346,6 +347,23 @@ public:
 #endif  
 
   enum_gtid_skip_type gtid_skip_flag;
+
+  /*
+    MDEV-37591: the slave's copy of the master's Table_map array. The index
+    is the slot, which is the table id of a Rows_log_event with
+    TABLE_ID_IS_SLOT_F, and 1-based. An entry is the definition of the slot,
+    a Table_map event that is owned by the array. The array is filled by
+    Table_map_list_log_event and by the Table_map events with
+    TM_BIT_SLOT_DEF_F, and it is used by the SQL thread only. It stays in
+    memory, no slot is rebound in this version.
+  */
+  Table_map_log_event **tm_defs;
+  uint tm_defs_size;
+  /* Takes the ownership of def, also when it fails. */
+  int set_tm_def(ulonglong slot, Table_map_log_event *def);
+  Table_map_log_event *get_tm_def(ulonglong slot) const
+  { return slot < tm_defs_size ? tm_defs[slot] : NULL; }
+  void free_tm_defs();
 
   /*
     inited changes its value within LOCK_active_mi-guarded critical

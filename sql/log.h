@@ -19,6 +19,7 @@
 
 #include "handler.h"                            /* my_xid */
 #include "rpl_constants.h"
+#include <atomic>
 
 class Relay_log_info;
 class Gtid_index_writer;
@@ -304,6 +305,7 @@ typedef struct st_log_info
 #define LOG_TABLE      4U
 
 class Log_event;
+class Table_map_log_event;
 class Rows_log_event;
 
 enum enum_log_type { LOG_UNKNOWN, LOG_NORMAL, LOG_BIN };
@@ -722,6 +724,24 @@ class MYSQL_BIN_LOG: public TC_LOG, public Event_log
   mysql_mutex_t LOCK_xid_list;
   mysql_cond_t  COND_xid_list;
   mysql_cond_t  COND_relay_log_updated, COND_bin_log_updated;
+
+  /*
+    MDEV-37591. The Table_map array of the binlog:
+    the slot index is the table id of a Rows event, and the record of a slot
+    is the Table_map event that defines it. The array has its fixed capacity
+    TABLE_MAP_ARRAY_MAX, is allocated once, and a record never moves, so a
+    record below tm_count can be read without a lock. Records are added under
+    LOCK_tm_array, one at a time. The lock order is LOCK_tm_array, then
+    LOCK_log. The binlog does not take LOCK_tm_array when it opens a file and
+    writes the Table_map_list event.
+  */
+  mysql_mutex_t LOCK_tm_array;
+  DYNAMIC_ARRAY tm_array;                       /* of Tm_array_record */
+  std::atomic<uint> tm_count;                   /* published records */
+  MEM_ROOT tm_root;                             /* the images of the records */
+  bool tm_inited;
+  bool tm_array_init();
+  bool write_table_map_def(THD *thd, Table_map_log_event *ev);
   ulonglong bytes_written;
   ulonglong binlog_space_total;
   IO_CACHE index_file;
@@ -1069,6 +1089,14 @@ public:
   bool write_incident(THD *thd);
   void write_binlog_checkpoint_event_already_locked(const char *name, uint len);
   bool write_table_map(THD *thd, TABLE *table);
+  /*
+    Give the share of the table a slot of the Table_map array, if it has none,
+    and write the definition of the slot into the binlog, in a GTID group of
+    its own. Returns the slot, or 0 on an error, which is reported.
+  */
+  uint tm_bind(THD *thd, TABLE *table);
+  /* Write the Table_map_list event. LOCK_log is held. */
+  bool write_table_map_list();
 
   void start_union_events(THD *thd, query_id_t query_id_param);
   void stop_union_events(THD *thd);

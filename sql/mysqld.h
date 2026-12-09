@@ -324,7 +324,7 @@ extern PSI_mutex_key key_PAGE_lock, key_LOCK_sync, key_LOCK_active,
 #endif /* HAVE_MMAP */
 
 extern PSI_mutex_key key_BINLOG_LOCK_index, key_BINLOG_LOCK_binlog_use,
-  key_BINLOG_LOCK_xid_list,
+  key_BINLOG_LOCK_xid_list, key_BINLOG_LOCK_tm_array,
   key_BINLOG_LOCK_binlog_background_thread,
   key_LOCK_binlog_end_pos,
   key_delayed_insert_mutex, key_hash_filo_lock, key_LOCK_active_mi,

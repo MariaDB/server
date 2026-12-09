@@ -752,6 +752,7 @@ const char* Log_event::get_type_str(Log_event_type type)
   case UPDATE_ROWS_COMPRESSED_EVENT_V1: return "Update_rows_compressed_v1";
   case DELETE_ROWS_COMPRESSED_EVENT_V1: return "Delete_rows_compressed_v1";
   case PARTIAL_ROW_DATA_EVENT: return "Partial_rows";
+  case TABLE_MAP_LIST_EVENT: return "Table_map_list";
 
   default: return "Unknown";				/* impossible */
   }
@@ -1297,6 +1298,10 @@ Log_event *Log_event::read_log_event_no_checksum(
   case PARTIAL_ROW_DATA_EVENT:
       DBUG_ASSERT(event_len <= UINT32_MAX);
       ev= new Partial_rows_log_event(buf, event_len);
+      break;
+  case TABLE_MAP_LIST_EVENT:
+      DBUG_ASSERT(event_len <= UINT32_MAX);
+      ev= new Table_map_list_log_event(buf, event_len);
       break;
     case BEGIN_LOAD_QUERY_EVENT:
       DBUG_ASSERT(event_len <= UINT32_MAX);
@@ -2236,6 +2241,7 @@ uint8 Format_description_log_event::byte_data_for_post_header_len[256]= {
   ROWS_HEADER_LEN_V2,                        // UPDATE_ROWS_COMPRESSED_EVENT
   ROWS_HEADER_LEN_V2,                        // DELETE_ROWS_COMPRESSED_EVENT
   PARTIAL_ROWS_HEADER_LEN,
+  TABLE_MAP_LIST_HEADER_LEN,
 };
 
 /**
@@ -2761,6 +2767,84 @@ Gtid_list_log_event::Gtid_list_log_event(const uchar *buf, size_t event_len)
     }
   }
 #endif
+}
+
+
+/*
+  Table_map_list_log_event, the part that is shared by the server and the
+  client.
+*/
+
+Table_map_list_log_event::Table_map_list_log_event(const uchar *buf,
+                                                   size_t event_len)
+  : Log_event(buf, event_len), count(0), entries(NULL), copy(NULL),
+    data_size(0)
+{
+  const uint header_size= Format_description_log_event::common_header_len;
+  if (unlikely(event_len < (size_t) header_size + TABLE_MAP_LIST_HEADER_LEN))
+    return;
+
+  buf+= header_size;
+  size_t left= event_len - header_size - TABLE_MAP_LIST_HEADER_LEN;
+  uint32 n= uint4korr(buf);
+  buf+= TABLE_MAP_LIST_HEADER_LEN;
+  /* every record takes at least its length */
+  if (unlikely(n > left / element_header))
+    return;
+  data_size= (uint32) (event_len - header_size);
+
+  if (!(entries= (Entry*) my_malloc(PSI_INSTRUMENT_ME,
+                                    (n + 1) * sizeof(Entry), MYF(MY_WME))) ||
+      !(copy= (uchar*) my_memdup(PSI_INSTRUMENT_ME, buf, left, MYF(MY_WME))))
+  {
+    my_free(entries);
+    entries= NULL;
+    return;
+  }
+
+  const uchar *p= copy;
+  const uchar *const end= copy + left;
+  for (uint32 i= 0; i < n; i++)
+  {
+    if (unlikely((size_t) (end - p) < element_header))
+      goto bad;
+    uint32 len= uint4korr(p);
+    p+= element_header;
+    if (unlikely((size_t) (end - p) < len))
+      goto bad;
+    entries[i].img= p;
+    entries[i].len= len;
+    p+= len;
+  }
+  count= n;
+  return;
+
+bad:
+  my_free(entries);
+  entries= NULL;
+}
+
+
+bool Table_map_list_log_event::entry_names(const Entry &e, ulonglong *slot,
+                                           const char **db, size_t *dblen,
+                                           const char **tbl, size_t *tbllen)
+{
+  const uint header_size= Format_description_log_event::common_header_len;
+  const uchar *p= e.img + header_size;
+  const uchar *const end= e.img + e.len;
+  if (e.len < header_size + TABLE_MAP_HEADER_LEN + 4)
+    return true;
+  *slot= (ulonglong) uint6korr(p + TM_MAPID_OFFSET);
+  p+= TABLE_MAP_HEADER_LEN;
+  *dblen= *p++;
+  *db= (const char*) p;
+  p+= *dblen + 1;
+  if (p >= end)
+    return true;
+  *tbllen= *p++;
+  *tbl= (const char*) p;
+  p+= *tbllen + 1;
+  return p > end;
 }
 
 
@@ -3625,7 +3709,8 @@ Table_map_log_event::Table_map_log_event(const uchar *buf, size_t event_len)
     m_memory(NULL), m_table_id(ULONGLONG_MAX), m_flags(0),
     m_data_size(0), m_field_metadata(0), m_field_metadata_size(0),
     m_null_bits(0), m_meta_memory(NULL),
-    m_optional_metadata_len(0), m_optional_metadata(NULL)
+    m_optional_metadata_len(0), m_optional_metadata(NULL),
+    m_image(NULL), m_image_len(0)
 {
   unsigned int bytes_read= 0;
   DBUG_ENTER("Table_map_log_event::Table_map_log_event(const char*,uint,...)");
@@ -3658,6 +3743,15 @@ Table_map_log_event::Table_map_log_event(const uchar *buf, size_t event_len)
               (m_table_id & MAX_TABLE_MAP_ID) != 0);
 
   m_flags= uint2korr(post_start);
+
+  if (m_flags & TM_BIT_SLOT_DEF_F)
+  {
+    /* A definition of a slot outlives the event, see get_image() */
+    if (!(m_image= (uchar*) my_memdup(PSI_INSTRUMENT_ME, buf, event_len,
+                                      MYF(MY_WME))))
+      DBUG_VOID_RETURN;                 /* m_memory == NULL: invalid */
+    m_image_len= event_len;
+  }
 
   /* Read the variable part of the event */
   const uchar *const vpart= buf + common_header_len + post_header_len;
@@ -3822,6 +3916,7 @@ Table_map_log_event::~Table_map_log_event()
   my_free(m_memory);
   my_free(m_optional_metadata);
   m_optional_metadata= NULL;
+  my_free(m_image);
 }
 
 /**

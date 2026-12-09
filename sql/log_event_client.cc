@@ -2429,6 +2429,42 @@ err:
 }
 
 
+bool
+Table_map_list_log_event::print(FILE *file, PRINT_EVENT_INFO *print_event_info)
+{
+  if (print_event_info->short_form)
+    return 0;
+
+  Write_on_release_cache cache(&print_event_info->head_cache, file,
+                               Write_on_release_cache::FLUSH_F);
+  char buf[21];
+
+  if (print_header(&cache, print_event_info, FALSE) ||
+      my_b_printf(&cache, "\tTable_map list [%u"
+                  " %s]\n", count, count == 1 ? "slot" : "slots"))
+    goto err;
+
+  for (uint32 i= 0; i < count; i++)
+  {
+    ulonglong slot;
+    const char *db, *tbl;
+    size_t dblen, tbllen;
+    if (entry_names(entries[i], &slot, &db, &dblen, &tbl, &tbllen))
+    {
+      if (my_b_printf(&cache, "# ?\n"))
+        goto err;
+      continue;
+    }
+    if (my_b_printf(&cache, "# %s: %`s.%`s\n", ullstr(slot, buf), db, tbl))
+      goto err;
+  }
+
+  return cache.flush_data();
+err:
+  return 1;
+}
+
+
 bool Intvar_log_event::print(FILE* file, PRINT_EVENT_INFO* print_event_info)
 {
   char llbuff[22];
@@ -3213,10 +3249,12 @@ bool Table_map_log_event::print(FILE *file, PRINT_EVENT_INFO *print_event_info)
 
     print_header(&print_event_info->head_cache, print_event_info, TRUE);
     if (my_b_printf(&print_event_info->head_cache,
-                    "\tTable_map: %`s.%`s mapped to number %s%s\n",
+                    "\tTable_map: %`s.%`s mapped to number %s%s%s\n",
                     m_dbnam, m_tblnam, ullstr(m_table_id, llbuff),
                     ((m_flags & TM_BIT_HAS_TRIGGERS_F) ?
-                     " (has triggers)" : "")))
+                     " (has triggers)" : ""),
+                    ((m_flags & TM_BIT_SLOT_DEF_F) ?
+                     " (defines an array slot)" : "")))
       goto err;
   }
   if (!print_event_info->short_form || print_event_info->print_row_count)

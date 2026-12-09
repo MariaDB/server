@@ -246,6 +246,7 @@ typedef uint32_t rpl_bug_id_t;
 #define START_ENCRYPTION_HEADER_LEN 0
 #define XA_PREPARE_HEADER_LEN 0
 #define PARTIAL_ROWS_HEADER_LEN  (4 + 4 + 1)
+#define TABLE_MAP_LIST_HEADER_LEN 4
 
 /* 
   Max number of possible extra bytes in a replication event compared to a
@@ -794,6 +795,13 @@ enum Log_event_type
     Partial Row Data Event
   */
   PARTIAL_ROW_DATA_EVENT = 172,
+
+  /*
+    MDEV-37591: the definitions of the table ids (Table_map array) that the
+    master has bound so far. Written at the start of every binlog file, right
+    after the Gtid_list event.
+  */
+  TABLE_MAP_LIST_EVENT = 173,
 
   /* Add new MariaDB events here - right above this comment!  */
 
@@ -1791,6 +1799,7 @@ public:
     case HEARTBEAT_LOG_EVENT:
     case BINLOG_CHECKPOINT_EVENT:
     case GTID_LIST_EVENT:
+    case TABLE_MAP_LIST_EVENT:
     case START_ENCRYPTION_EVENT:
       return false;
 
@@ -3713,6 +3722,92 @@ public:
 
 
 /**
+  A record of the master's Table_map array (MDEV-37591): the table id the
+  slot stands for and the serialized Table_map event that defines the slot.
+*/
+struct Tm_array_record
+{
+  /* table_map_id of the TABLE_SHARE that bound the slot (master side only) */
+  ulonglong owner;
+  /*
+    Common header, post-header and body of the Table_map event, without a
+    checksum. The table id of the event is the slot (1-based).
+  */
+  uchar *img;
+  uint32 len;
+};
+
+
+/**
+  @class Table_map_list_log_event
+
+  MDEV-37591. Logged at the start of every binlog file, right after the
+  Gtid_list event. It lists the slots of
+  the master's Table_map array that are bound at that moment, so that a slave
+  that starts reading from the head of the file knows the table behind the
+  table id of a Rows event that has no Table_map event in front of it
+  (Rows_log_event::TABLE_ID_IS_SLOT_F).
+
+  A slot is defined, or redefined, by a Table_map event with
+  Table_map_log_event::TM_BIT_SLOT_DEF_F in a GTID group of its own, written
+  when the table is first used.
+
+  @section Table_map_list_log_event_binary_format Binary Format
+
+  Post-Header: count, 4 byte unsigned integer, the number of records.
+
+  Body: count times
+  - len: 4 byte unsigned integer, the length of the Table_map event
+  - the Table_map event as logged: common header, post-header and body, no
+    checksum. Its table id is the slot.
+*/
+
+class Table_map_list_log_event: public Log_event
+{
+public:
+  struct Entry
+  {
+    const uchar *img;
+    uint32 len;
+  };
+  uint32 count;
+  Entry *entries;
+  /* Event body as received, the entries point into it. NULL on the master. */
+  uchar *copy;
+  uint32 data_size;
+
+  static const uint element_header= 4;
+#ifdef MYSQL_SERVER
+  /* Snapshot of the first 'count_arg' records, which are not modified */
+  Table_map_list_log_event(const Tm_array_record *recs, uint32 count_arg);
+#ifdef HAVE_REPLICATION
+  void pack_info(Protocol *protocol) override;
+#endif
+#else
+  bool print(FILE *file, PRINT_EVENT_INFO *print_event_info) override;
+#endif
+  Table_map_list_log_event(const uchar *buf, size_t event_len);
+  ~Table_map_list_log_event() { my_free(entries); my_free(copy); }
+  /*
+    The slot and the names of the table of the Table_map event that an entry
+    holds. The names are 0-terminated and point into the entry.
+    @return true if the entry is malformed
+  */
+  static bool entry_names(const Entry &e, ulonglong *slot,
+                          const char **db, size_t *dblen,
+                          const char **tbl, size_t *tbllen);
+  Log_event_type get_type_code() override { return TABLE_MAP_LIST_EVENT; }
+  int get_data_size() override { return (int) data_size; }
+  bool is_valid() const override { return entries != NULL; }
+#if defined(MYSQL_SERVER) && defined(HAVE_REPLICATION)
+  bool write(Log_event_writer *writer) override;
+  int do_apply_event(rpl_group_info *rgi) override;
+  enum_skip_reason do_shall_skip(rpl_group_info *rgi) override;
+#endif
+};
+
+
+/**
   @class Append_block_log_event
 
   @section Append_block_log_event_binary_format Binary Format
@@ -4591,6 +4686,12 @@ public:
     TM_NO_FLAGS = 0U,
     TM_BIT_LEN_EXACT_F = (1U << 0),
     // MariaDB flags (we starts from the other end)
+    /*
+      MDEV-37591: the event defines (or redefines) the slot of the Table_map
+      array that is its table id. It is written in a GTID group of its own and
+      never precedes a Rows event of the same statement.
+    */
+    TM_BIT_SLOT_DEF_F= (1U << 13),
     TM_BIT_HAS_TRIGGERS_F= (1U << 14)
   };
 
@@ -4617,6 +4718,40 @@ public:
   ulonglong get_table_id() const        { return m_table_id; }
   const char *get_table_name() const { return m_tblnam; }
   const char *get_db_name() const    { return m_dbnam; }
+  bool is_slot_def() const           { return m_flags & TM_BIT_SLOT_DEF_F; }
+  /*
+    The bytes (common header, post-header and body, no checksum) the event was
+    parsed from. Kept only for an event that defines a slot, so that the
+    receiver can make a copy that outlives the event.
+  */
+  const uchar *get_image() const        { return m_image; }
+  size_t get_image_len() const          { return m_image_len; }
+  /*
+    Turn a copy of a defining event into a stored definition: drop the image
+    and the mark, so that applying it adds the table to the statement, which is
+    what a Table_map event does.
+  */
+  void make_stored_def()
+  {
+    my_free(m_image);
+    m_image= NULL;
+    m_image_len= 0;
+    m_flags&= ~TM_BIT_SLOT_DEF_F;
+  }
+#ifdef MYSQL_SERVER
+  void set_slot_def()                { m_flags|= TM_BIT_SLOT_DEF_F; }
+#ifdef HAVE_REPLICATION
+  /*
+    Apply a definition kept in the slave's Table_map array: add the table to
+    the tables to lock of the statement, as if this event had just been read.
+  */
+  int apply_slot_def(rpl_group_info *rgi, THD *thd_arg)
+  {
+    thd= thd_arg;
+    return do_apply_event(rgi);
+  }
+#endif
+#endif
 
   Log_event_type get_type_code() override { return TABLE_MAP_EVENT; }
   enum_logged_status logged_status() override { return LOGGED_TABLE_MAP; }
@@ -4625,7 +4760,8 @@ public:
   int get_data_size() override { return (uint) m_data_size; }
 #ifdef MYSQL_SERVER
 #ifdef HAVE_REPLICATION
-   bool is_part_of_group() override { return 1; }
+   /* The definition of a slot ends the standalone group it is in */
+   bool is_part_of_group() override { return !is_slot_def(); }
 #endif
   virtual int save_field_metadata();
   bool write_data_header(Log_event_writer *writer) override;
@@ -4724,6 +4860,8 @@ private:
   uchar         *m_meta_memory;
   unsigned int   m_optional_metadata_len;
   unsigned char *m_optional_metadata;
+  uchar         *m_image;                  // see get_image()
+  size_t         m_image_len;
   friend RPL_TABLE_LIST;
 };
 
@@ -4784,7 +4922,14 @@ public:
     COMPLETE_ROWS_F = (1U << 3),
 
     /* Value of the OPTION_NO_CHECK_CONSTRAINT_CHECKS flag in thd->options */
-    NO_CHECK_CONSTRAINT_CHECKS_F = (1U << 7)
+    NO_CHECK_CONSTRAINT_CHECKS_F = (1U << 7),
+
+    /*
+      MDEV-37591: the table id of this event is an index in the master's
+      Table_map array. No Table_map event precedes the event; the slave finds
+      the table definition in its copy of the array.
+    */
+    TABLE_ID_IS_SLOT_F = (1U << 13)
   };
 
   typedef uint16 flag_set;

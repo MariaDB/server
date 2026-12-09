@@ -33,6 +33,10 @@
 
 table_mapping::table_mapping()
   : m_free(0)
+#ifndef MYSQL_CLIENT
+    , m_slot_mode(false), m_slots(NULL), m_slots_size(0), m_touched(NULL),
+    m_touched_n(0), m_touched_cap(0)
+#endif
 {
 #ifdef MYSQL_CLIENT
   PSI_memory_key psi_key= PSI_NOT_INSTRUMENTED;
@@ -63,12 +67,20 @@ table_mapping::~table_mapping()
 #endif
   my_hash_free(&m_table_ids);
   free_root(&m_mem_root, MYF(0));
+#ifndef MYSQL_CLIENT
+  my_free(m_slots);
+  my_free(m_touched);
+#endif
 }
 
 TABLE* table_mapping::get_table(ulonglong table_id)
 {
   DBUG_ENTER("table_mapping::get_table(ulong)");
   DBUG_PRINT("enter", ("table_id: %llu", table_id));
+#ifndef MYSQL_CLIENT
+  if (m_slot_mode)
+    DBUG_RETURN(table_id < m_slots_size ? m_slots[table_id] : NULL);
+#endif
   entry *e= find_entry(table_id);
   if (e) 
   {
@@ -108,12 +120,54 @@ int table_mapping::expand()
   return 0;
 }
 
+#ifndef MYSQL_CLIENT
+int table_mapping::set_slot(ulonglong table_id, TABLE *table)
+{
+  if (table_id >= m_slots_size)
+  {
+    /* The array is as long as the highest slot used needs it to be */
+    if (table_id > TABLE_MAP_ARRAY_MAX)
+      return ERR_LIMIT_EXCEEDED;
+    uint new_size= m_slots_size ? m_slots_size : 64;
+    while (new_size <= table_id)
+      new_size*= 2;
+    TABLE **tmp= (TABLE**) my_realloc(key_memory_table_mapping_root, m_slots,
+                                      new_size * sizeof(TABLE*),
+                                      MYF(MY_WME | MY_ALLOW_ZERO_PTR));
+    if (!tmp)
+      return ERR_MEMORY_ALLOCATION;
+    bzero(tmp + m_slots_size, (new_size - m_slots_size) * sizeof(TABLE*));
+    m_slots= tmp;
+    m_slots_size= new_size;
+  }
+  if (m_touched_n == m_touched_cap)
+  {
+    uint new_cap= m_touched_cap ? m_touched_cap * 2 : 8;
+    uint *tmp= (uint*) my_realloc(key_memory_table_mapping_root, m_touched,
+                                  new_cap * sizeof(uint),
+                                  MYF(MY_WME | MY_ALLOW_ZERO_PTR));
+    if (!tmp)
+      return ERR_MEMORY_ALLOCATION;
+    m_touched= tmp;
+    m_touched_cap= new_cap;
+  }
+  if (!m_slots[table_id])
+    m_touched[m_touched_n++]= (uint) table_id;
+  m_slots[table_id]= table;
+  return 0;
+}
+#endif
+
 int table_mapping::set_table(ulonglong table_id, TABLE* table)
 {
   DBUG_ENTER("table_mapping::set_table(ulong,TABLE*)");
   DBUG_PRINT("enter", ("table_id: %llu  table: %p (%s)",
 		       table_id,
 		       table, MAYBE_TABLE_NAME(table)));
+#ifndef MYSQL_CLIENT
+  if (m_slot_mode)
+    DBUG_RETURN(set_slot(table_id, table));
+#endif
   entry *e= find_entry(table_id);
   if (e == 0)
   {
@@ -147,6 +201,15 @@ int table_mapping::set_table(ulonglong table_id, TABLE* table)
 
 int table_mapping::remove_table(ulonglong table_id)
 {
+#ifndef MYSQL_CLIENT
+  if (m_slot_mode)
+  {
+    if (table_id >= m_slots_size || !m_slots[table_id])
+      return 1;
+    m_slots[table_id]= NULL;            /* stays in m_touched, cleared again */
+    return 0;
+  }
+#endif
   entry *e= find_entry(table_id);
   if (e)
   {
@@ -166,6 +229,16 @@ int table_mapping::remove_table(ulonglong table_id)
 void table_mapping::clear_tables()
 {
   DBUG_ENTER("table_mapping::clear_tables()");
+#ifndef MYSQL_CLIENT
+  if (m_slot_mode)
+  {
+    /* Only the entries the statement has set, never the whole array */
+    for (uint i= 0; i < m_touched_n; i++)
+      m_slots[m_touched[i]]= NULL;
+    m_touched_n= 0;
+    m_slot_mode= false;
+  }
+#endif
   for (uint i= 0; i < m_table_ids.records; i++)
   {
     entry *e= (entry *)my_hash_element(&m_table_ids, i);

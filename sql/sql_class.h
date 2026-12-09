@@ -3854,6 +3854,12 @@ public:
 
   /* 1 if binlog table maps has been written */
   bool binlog_table_maps;
+  /*
+    1 if the Rows events of the statement are logged with the slot of the
+    binlog's Table_map array as the table id, and no Table_map event is
+    written for the statement. Valid when binlog_table_maps is set.
+  */
+  bool binlog_slot_mode;
 
   void issue_unsafe_warnings();
   void reset_unsafe_warnings()
@@ -3862,6 +3868,7 @@ public:
   void reset_binlog_for_next_statement()
   {
     binlog_table_maps= 0;
+    binlog_slot_mode= 0;
   }
   bool binlog_table_should_be_logged(const LEX_CSTRING *db);
 

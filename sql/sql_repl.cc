@@ -2384,7 +2384,17 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
   switch (info->gtid_skip_group)
   {
   case GTID_SKIP_STANDALONE:
-    if (!Log_event::is_part_of_group(event_type))
+    /*
+      MDEV-37591: the Table_map event that defines a slot of the Table_map
+      array ends its standalone group, although a Table_map event is part of a
+      group in other places. Otherwise the skip would go on into the
+      transaction that follows.
+    */
+    if (!Log_event::is_part_of_group(event_type) ||
+        (event_type == TABLE_MAP_EVENT &&
+         len >= ev_offset + LOG_EVENT_HEADER_LEN + TABLE_MAP_HEADER_LEN &&
+         (uint2korr(packet->ptr() + ev_offset + LOG_EVENT_HEADER_LEN +
+                    TM_FLAGS_OFFSET) & Table_map_log_event::TM_BIT_SLOT_DEF_F)))
       info->gtid_skip_group= GTID_SKIP_NOT;
     return NULL;
   case GTID_SKIP_TRANSACTION:

@@ -3600,6 +3600,125 @@ Gtid_list_log_event::pack_info(Protocol *protocol)
 
 
 /**************************************************************************
+	Table_map_list_log_event methods
+**************************************************************************/
+
+Table_map_list_log_event::
+Table_map_list_log_event(const Tm_array_record *recs, uint32 count_arg)
+  : count(0), entries(NULL), copy(NULL),
+    data_size(TABLE_MAP_LIST_HEADER_LEN)
+{
+  cache_type= EVENT_NO_CACHE;
+  /* Failure to allocate memory will be caught by is_valid() returning false. */
+  if (!(entries= (Entry*) my_malloc(PSI_INSTRUMENT_ME,
+                                    (count_arg + 1) * sizeof(Entry),
+                                    MYF(MY_WME))))
+    return;
+  for (uint32 i= 0; i < count_arg; i++)
+  {
+    entries[i].img= recs[i].img;
+    entries[i].len= recs[i].len;
+    data_size+= element_header + recs[i].len;
+  }
+  count= count_arg;
+}
+
+
+#if defined(HAVE_REPLICATION)
+bool Table_map_list_log_event::write(Log_event_writer *writer)
+{
+  uchar buf[TABLE_MAP_LIST_HEADER_LEN];
+
+  int4store(buf, count);
+  if (write_header(writer, get_data_size()) ||
+      write_data(writer, buf, sizeof(buf)))
+    return true;
+  for (uint32 i= 0; i < count; i++)
+  {
+    uchar len[element_header];
+    int4store(len, entries[i].len);
+    if (write_data(writer, len, sizeof(len)) ||
+        write_data(writer, entries[i].img, entries[i].len))
+      return true;
+  }
+  return write_footer(writer);
+}
+
+
+int Table_map_list_log_event::do_apply_event(rpl_group_info *rgi)
+{
+  Relay_log_info *rli= rgi->rli;
+
+  for (uint32 i= 0; i < count; i++)
+  {
+    Table_map_log_event *def=
+      new Table_map_log_event(entries[i].img, entries[i].len);
+    if (!def || !def->is_valid())
+    {
+      delete def;
+      rli->report(ERROR_LEVEL, ER_SLAVE_FATAL_ERROR, rgi->gtid_info(),
+                  ER_THD(thd, ER_SLAVE_FATAL_ERROR),
+                  "Table_map_list event has a malformed Table_map");
+      return 1;
+    }
+    ulonglong slot= def->get_table_id();
+    def->make_stored_def();
+    if (rli->set_tm_def(slot, def))
+    {
+      rli->report(ERROR_LEVEL, ER_SLAVE_FATAL_ERROR, rgi->gtid_info(),
+                  ER_THD(thd, ER_SLAVE_FATAL_ERROR),
+                  "Table_map_list event has a slot out of range");
+      return 1;
+    }
+  }
+  return Log_event::do_apply_event(rgi);
+}
+
+
+Log_event::enum_skip_reason
+Table_map_list_log_event::do_shall_skip(rpl_group_info *rgi)
+{
+  enum_skip_reason reason= Log_event::do_shall_skip(rgi);
+  if (reason == EVENT_SKIP_COUNT)
+    reason= EVENT_SKIP_NOT;
+  return reason;
+}
+
+
+void Table_map_list_log_event::pack_info(Protocol *protocol)
+{
+  char buf_mem[1024];
+  String buf(buf_mem, sizeof(buf_mem), system_charset_info);
+
+  buf.length(0);
+  buf.append(STRING_WITH_LEN("["));
+  for (uint32 i= 0; i < count; i++)
+  {
+    ulonglong slot;
+    const char *db, *tbl;
+    size_t dblen, tbllen;
+    if (i)
+      buf.append(STRING_WITH_LEN(", "));
+    if (entry_names(entries[i], &slot, &db, &dblen, &tbl, &tbllen))
+    {
+      buf.append(STRING_WITH_LEN("?"));
+      continue;
+    }
+    buf.append_ulonglong(slot);
+    buf.append(STRING_WITH_LEN("=`"));
+    buf.append(db, dblen);
+    buf.append(STRING_WITH_LEN("`.`"));
+    buf.append(tbl, tbllen);
+    buf.append('`');
+  }
+  buf.append(STRING_WITH_LEN("]"));
+  protocol->store(&buf);
+}
+#endif  /* HAVE_REPLICATION */
+
+
+
+/**************************************************************************
 	Intvar_log_event methods
 **************************************************************************/
 
@@ -5106,6 +5225,41 @@ int Rows_log_event::do_apply_event(rpl_group_info *rgi)
                     };);
 
 
+    if (get_flags(TABLE_ID_IS_SLOT_F))
+    {
+      /*
+        MDEV-37591: no Table_map event precedes this event, its table id is
+        an index of the master's Table_map array, of which the slave has a
+        copy. Add the table to the tables to lock of the statement as the
+        Table_map event would, and map the table ids of the statement by index.
+        A statement of this kind has the table of this event only.
+      */
+      Relay_log_info *const mrli= rgi->rli;
+      Table_map_log_event *def;
+      if (unlikely(rgi->tables_to_lock) ||
+          unlikely(!(def= mrli->get_tm_def(m_table_id))))
+      {
+        char buf[160];
+        my_snprintf(buf, sizeof(buf),
+                    "Rows event with table id %llu that is a Table_map array "
+                    "slot, but %s", (ulonglong) m_table_id,
+                    rgi->tables_to_lock ?
+                    "the statement has a Table_map event" :
+                    "the slave has no definition of the slot");
+        rli->report(ERROR_LEVEL, ER_SLAVE_FATAL_ERROR, rgi->gtid_info(),
+                    ER_THD(thd, ER_SLAVE_FATAL_ERROR), buf);
+        thd->is_slave_error= 1;
+        error= 1;
+        goto err;
+      }
+      rgi->m_table_map.set_slot_mode();
+      if (unlikely((error= def->apply_slot_def(rgi, thd))))
+      {
+        thd->is_slave_error= 1;
+        goto err;
+      }
+    }
+
     /*
       Trigger's procedures work with global table list. So we have to add
       rgi->tables_to_lock content there to get trigger's in the list.
@@ -6597,7 +6751,9 @@ Table_map_log_event::Table_map_log_event(THD *thd, TABLE *tbl, ulonglong tid,
     m_null_bits(0),
     m_meta_memory(NULL),
     m_optional_metadata_len(0),
-    m_optional_metadata(NULL)
+    m_optional_metadata(NULL),
+    m_image(NULL),
+    m_image_len(0)
 {
   uchar cbuf[MAX_INT_WIDTH];
   uchar *cbuf_end;
@@ -6800,6 +6956,32 @@ int Table_map_log_event::do_apply_event(rpl_group_info *rgi)
   Relay_log_info const *rli= rgi->rli;
   DBUG_ENTER("Table_map_log_event::do_apply_event(Relay_log_info*)");
 
+  if (is_slot_def())
+  {
+    /*
+      MDEV-37591: not a Table_map of a statement, but the definition of a slot
+      of the master's Table_map array, in a GTID group of its own. Keep a copy
+      of the event, which is deleted after it is applied, in the slave's array.
+    */
+    Table_map_log_event *def= m_image ?
+      new Table_map_log_event(m_image, m_image_len) : NULL;
+    if (!def || !def->is_valid())
+    {
+      delete def;
+      my_error(ER_SLAVE_FATAL_ERROR, MYF(0),
+               "Cannot keep the definition of a Table_map array slot");
+      DBUG_RETURN(1);
+    }
+    def->make_stored_def();
+    if (const_cast<Relay_log_info*>(rli)->set_tm_def(m_table_id, def))
+    {
+      my_error(ER_SLAVE_FATAL_ERROR, MYF(0),
+               "Table_map array slot is out of range");
+      DBUG_RETURN(1);
+    }
+    DBUG_RETURN(0);
+  }
+
   /* Step the query id to mark what columns that are actually used. */
   thd->set_query_id(next_query_id());
 
@@ -6916,6 +7098,15 @@ int Table_map_log_event::do_apply_event(rpl_group_info *rgi)
 Log_event::enum_skip_reason
 Table_map_log_event::do_shall_skip(rpl_group_info *rgi)
 {
+  if (is_slot_def())
+  {
+    /*
+      A definition is not counted by sql_slave_skip_counter, otherwise the
+      Rows events that rely on it would not find their table.
+    */
+    enum_skip_reason reason= Log_event::do_shall_skip(rgi);
+    return reason == EVENT_SKIP_COUNT ? EVENT_SKIP_NOT : reason;
+  }
   /*
     If the slave skip counter is 1, then we should not start executing
     on the next event.
@@ -6925,6 +7116,9 @@ Table_map_log_event::do_shall_skip(rpl_group_info *rgi)
 
 int Table_map_log_event::do_update_pos(rpl_group_info *rgi)
 {
+  /* The definition ends its GTID group, so it is a statement of its own */
+  if (is_slot_def())
+    return Log_event::do_update_pos(rgi);
   rgi->inc_event_relay_log_pos();
   return 0;
 }

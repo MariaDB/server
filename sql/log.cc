@@ -4389,6 +4389,9 @@ MYSQL_BIN_LOG::MYSQL_BIN_LOG(uint *sync_period)
   index_file_name[0] = 0;
   bzero((char*) &index_file, sizeof(index_file));
   bzero((char*) &purge_index_file, sizeof(purge_index_file));
+  bzero((char*) &tm_array, sizeof(tm_array));
+  tm_count.store(0, std::memory_order_relaxed);
+  tm_inited= false;
 }
 
 void MYSQL_BIN_LOG::stop_background_thread()
@@ -4450,6 +4453,13 @@ void MYSQL_BIN_LOG::cleanup()
     mysql_mutex_destroy(&LOCK_index);
     mysql_mutex_destroy(&LOCK_binlog_use);
     mysql_mutex_destroy(&LOCK_xid_list);
+    mysql_mutex_destroy(&LOCK_tm_array);
+    if (tm_inited)
+    {
+      delete_dynamic(&tm_array);
+      free_root(&tm_root, MYF(0));
+      tm_inited= false;
+    }
     mysql_mutex_destroy(&LOCK_binlog_background_thread);
     mysql_mutex_destroy(&LOCK_binlog_end_pos);
     mysql_cond_destroy(&COND_relay_log_updated);
@@ -4481,6 +4491,8 @@ void MYSQL_BIN_LOG::init_pthread_objects()
                    MY_MUTEX_INIT_SLOW);
   mysql_mutex_init(key_BINLOG_LOCK_xid_list,
                    &LOCK_xid_list, MY_MUTEX_INIT_FAST);
+  mysql_mutex_init(key_BINLOG_LOCK_tm_array,
+                   &LOCK_tm_array, MY_MUTEX_INIT_FAST);
   mysql_cond_init(m_key_relay_log_update, &COND_relay_log_updated, 0);
   mysql_cond_init(m_key_bin_log_update, &COND_bin_log_updated, 0);
   mysql_cond_init(m_key_COND_queue_busy, &COND_queue_busy, 0);
@@ -4838,6 +4850,14 @@ bool MYSQL_BIN_LOG::open(const char *log_name,
         }
         else
           gtid_index= nullptr;
+
+        /*
+          MDEV-37591: the definitions of the slots of the Table_map array that
+          are bound so far. The first offset of the GTID index is before the
+          event, so a slave that starts from it gets the event too.
+        */
+        if (write_table_map_list())
+          goto err;
 
         /* Output a binlog checkpoint event at the start of the binlog file. */
 
@@ -7873,6 +7893,55 @@ bool THD::binlog_write_annotated_row(bool use_trans_cache)
 
 
 /**
+  MDEV-37591. Can the Rows events of the statement carry the slot of the
+  Table_map array as the table id, instead of the table id of the share and a
+  Table_map event in front of them?
+
+  Only if the statement changes the rows of one table, so that the slave need
+  not look for the other tables of the statement, and if the definition of the
+  slot can be written to the binlog right away, in a GTID group of its own. In
+  the other cases the statement gets Table_map events as always.
+
+  @return the table that is mapped, or NULL for a statement that is not
+*/
+
+static TABLE *tm_slot_candidate(THD *thd, MYSQL_LOCK **locks,
+                                MYSQL_LOCK **locks_end)
+{
+  TABLE *first= NULL;
+
+  if (opt_binlog_engine_hton ||
+      !mysql_bin_log.is_open() || WSREP(thd) ||
+      (thd->variables.option_bits & (OPTION_GTID_BEGIN | OPTION_BIN_COMMIT_OFF)) ||
+      thd->binlog_evt_union.do_union)
+    return NULL;
+
+  for (MYSQL_LOCK **cur_lock= locks; cur_lock < locks_end ; cur_lock++)
+  {
+    TABLE **const end_ptr= (*cur_lock)->table + (*cur_lock)->table_count;
+    for (TABLE **table_ptr= (*cur_lock)->table;
+         table_ptr != end_ptr ;
+         table_ptr++)
+    {
+      TABLE *table= *table_ptr;
+      if (table->current_lock != F_WRLCK || !table->file->row_logging)
+        continue;
+      if (!first)
+      {
+        /* A temporary table has no stable share, an online alter has its own log */
+        if (table->s->tmp_table != NO_TMP_TABLE || table->s->online_alter_binlog)
+          return NULL;
+        first= table;
+      }
+      else if (table->s != first->s)
+        return NULL;
+    }
+  }
+  return first;
+}
+
+
+/**
    Write table map events for all tables that are using row logging.
    This includes all tables used by this statement, including tables
    used in triggers.
@@ -7944,6 +8013,19 @@ bool THD::binlog_write_table_maps()
                                  variables.option_bits & OPTION_GTID_BEGIN))
     DBUG_RETURN(1);
 
+  /*
+    MDEV-37591: the table of the statement may be mapped by its slot in the
+    binlog's Table_map array. Its definition is then in the binlog already,
+    or is written now, before any Rows event that uses it.
+  */
+  if (TABLE *slot_table= tm_slot_candidate(this, locks, locks_end))
+  {
+    uint slot= slot_table->s->array_index.load(std::memory_order_acquire);
+    if (!slot && !(slot= mysql_bin_log.tm_bind(this, slot_table)))
+      DBUG_RETURN(1);
+    binlog_slot_mode= 1;
+  }
+
   for (MYSQL_LOCK **cur_lock= locks ; cur_lock < locks_end ; cur_lock++)
   {
     TABLE **const end_ptr= (*cur_lock)->table + (*cur_lock)->table_count;
@@ -7954,7 +8036,7 @@ bool THD::binlog_write_table_maps()
       TABLE *table= *table_ptr;
       if (table->current_lock != F_WRLCK || ! table->file->row_logging)
         continue;
-      if (mysql_bin_log.write_table_map(this, table))
+      if (!binlog_slot_mode && mysql_bin_log.write_table_map(this, table))
         DBUG_RETURN(1);
       if (table->restore_row_logging)
       {
@@ -8039,6 +8121,239 @@ write_err:
       table->current_lock == F_WRLCK)
     cache_data->set_incident();
   DBUG_RETURN(error);
+}
+
+
+/*
+  MDEV-37591: the master's Table_map array.
+*/
+
+bool MYSQL_BIN_LOG::tm_array_init()
+{
+  mysql_mutex_assert_owner(&LOCK_tm_array);
+  if (tm_inited)
+    return false;
+  /*
+    The array is allocated once with its full capacity. A record is never
+    added when the array is full, so the buffer is never reallocated, and the
+    records never move.
+  */
+  if (my_init_dynamic_array(PSI_INSTRUMENT_ME, &tm_array,
+                            sizeof(Tm_array_record), TABLE_MAP_ARRAY_MAX,
+                            0, MYF(0)))
+    return true;
+  init_alloc_root(PSI_INSTRUMENT_ME, &tm_root, 16384, 0, MYF(0));
+  tm_inited= true;
+  return false;
+}
+
+
+/**
+  Serialize a Table_map event into the memory of the array: the common header,
+  the post-header and the body, with no checksum, and with the log position 0.
+
+  @return the image or NULL; *len is its length
+*/
+static uchar *tm_serialize(MEM_ROOT *root, Table_map_log_event *ev,
+                           uint32 *len)
+{
+  IO_CACHE cache;
+  uchar *img= NULL;
+  Log_event::enum_event_cache_type saved_type= ev->cache_type;
+
+  if (open_cached_file(&cache, mysql_tmpdir, "tm", 8192, MYF(MY_WME)))
+    return NULL;
+  /* Event of a cache: no log position */
+  ev->cache_type= Log_event::EVENT_STMT_CACHE;
+  Log_event_writer writer(&cache, NULL, BINLOG_CHECKSUM_ALG_OFF, NULL);
+  if (!writer.write(ev))
+  {
+    size_t n= my_b_tell(&cache);
+    if (n == ev->data_written &&
+        !reinit_io_cache(&cache, READ_CACHE, 0, 0, 0) &&
+        (img= (uchar*) alloc_root(root, n)))
+    {
+      if (my_b_read(&cache, img, n))
+        img= NULL;
+      else
+        *len= (uint32) n;
+    }
+  }
+  ev->cache_type= saved_type;
+  ev->log_pos= 0;
+  close_cached_file(&cache);
+  return img;
+}
+
+
+/**
+  Write the Table_map event that defines a slot of the array into the binlog,
+  in a GTID group of its own, as a table definition statement is. It is
+  written and synced before the function returns, as the other events that
+  are written directly. The caller holds LOCK_tm_array.
+
+  The function takes what a direct write of an event takes, see
+  MYSQL_BIN_LOG::write(Log_event*). It leaves the session as it was, except
+  for the position of the binlog it has written.
+*/
+
+bool MYSQL_BIN_LOG::write_table_map_def(THD *thd, Table_map_log_event *ev)
+{
+  bool error= true;
+  my_off_t offset= 0, org_tell;
+  bool check_purge= false;
+  ulong prev_binlog_id;
+  const uint64 saved_seq_no= thd->variables.gtid_seq_no;
+  rpl_gtid saved_gtid= *thd->get_last_commit_gtid();
+  DBUG_ENTER("MYSQL_BIN_LOG::write_table_map_def");
+
+  DBUG_ASSERT(!thd->backup_commit_lock);
+  if (!(thd->backup_commit_lock= thd->mdl_context.MDL_ACQUIRE_LOCK(
+          MDL_key::BACKUP, "", "", MDL_BACKUP_COMMIT, MDL_EXPLICIT,
+          thd->variables.lock_wait_timeout)))
+    DBUG_RETURN(true);
+  if (thd->wait_for_prior_commit())
+  {
+    thd->mdl_context.release_lock(thd->backup_commit_lock);
+    thd->backup_commit_lock= 0;
+    DBUG_RETURN(true);
+  }
+
+  org_tell= my_b_tell(&log_file);
+  mysql_mutex_lock(&LOCK_log);
+  prev_binlog_id= current_binlog_id;
+  /* The Gtid event of the group must not take a seq_no set for the statement */
+  thd->variables.gtid_seq_no= 0;
+  error= write_gtid_event(thd, nullptr, true, false, 0, false, false, false);
+  thd->mdl_context.release_lock(thd->backup_commit_lock);
+  thd->backup_commit_lock= 0;
+
+  if (!error)
+  {
+    ev->cache_type= Log_event::EVENT_NO_CACHE;
+    ev->log_pos= 0;
+    error= write_event(ev);
+  }
+  if (!error)
+  {
+    bool synced;
+
+    offset= my_b_tell(&log_file);
+    update_gtid_index((uint32) offset, thd->get_last_commit_gtid());
+    if ((error= flush_and_sync(&synced)))
+    {
+    }
+#ifdef HAVE_REPLICATION
+    else if (repl_semisync_master.report_binlog_update(thd, thd, log_file_name,
+                                                       offset))
+    {
+      sql_print_error("Failed to run 'after_flush' hooks");
+      error= 1;
+    }
+#endif
+    else
+    {
+      /* So that a dump thread can read it, as the commit of a group does */
+      update_binlog_end_pos(offset);
+      if ((error= rotate(false, &check_purge)))
+        check_purge= false;
+    }
+    status_var_add(thd->status_var.binlog_bytes_written, offset - org_tell);
+  }
+
+  mysql_mutex_lock(&LOCK_after_binlog_sync);
+  mysql_mutex_unlock(&LOCK_log);
+#ifdef HAVE_REPLICATION
+  if (likely(!error) &&
+      repl_semisync_master.wait_after_sync(log_file_name, offset))
+    error= 1;
+#endif
+  mysql_mutex_lock(&LOCK_commit_ordered);
+  mysql_mutex_unlock(&LOCK_after_binlog_sync);
+  if (offset)
+    last_commit_pos_offset= offset;
+  mysql_mutex_unlock(&LOCK_commit_ordered);
+
+  if (check_purge)
+    checkpoint_and_purge(prev_binlog_id);
+
+  thd->variables.gtid_seq_no= saved_seq_no;
+  thd->set_last_commit_gtid(saved_gtid);
+  DBUG_RETURN(error);
+}
+
+
+uint MYSQL_BIN_LOG::tm_bind(THD *thd, TABLE *table)
+{
+  TABLE_SHARE *const s= table->s;
+  uint slot;
+  DBUG_ENTER("MYSQL_BIN_LOG::tm_bind");
+
+  mysql_mutex_lock(&LOCK_tm_array);
+  if ((slot= s->array_index.load(std::memory_order_acquire)))
+    goto end;                                   /* bound by another thread */
+
+  if (tm_array_init())
+    goto end;
+  if ((slot= tm_count.load(std::memory_order_relaxed)) >= TABLE_MAP_ARRAY_MAX)
+  {
+    my_printf_error(ER_UNKNOWN_ERROR,
+                    "The Table_map array of the binlog is full (%u slots)",
+                    MYF(0), (uint) TABLE_MAP_ARRAY_MAX);
+    slot= 0;
+    goto end;
+  }
+  slot++;                                       /* 1-based */
+  {
+    Table_map_log_event ev(thd, table, slot, false);
+    Tm_array_record rec;
+
+    ev.set_slot_def();
+    if (!ev.is_valid() ||
+        !(rec.img= tm_serialize(&tm_root, &ev, &rec.len)))
+    {
+      slot= 0;
+      goto end;
+    }
+    rec.owner= s->table_map_id;
+    if (insert_dynamic(&tm_array, &rec))
+    {
+      slot= 0;
+      goto end;
+    }
+    /*
+      The record is published before the event is written. Whoever opens a
+      new binlog file from here on lists the slot, so a rotation inside the
+      write loses nothing. If the write fails the slot stays unused.
+    */
+    tm_count.store(slot, std::memory_order_release);
+    if (write_table_map_def(thd, &ev))
+    {
+      slot= 0;
+      goto end;
+    }
+  }
+  /*
+    The definition is in the binlog. A reader that sees the index now can
+    rely on that, and need not write anything.
+  */
+  s->array_index.store(slot, std::memory_order_release);
+end:
+  mysql_mutex_unlock(&LOCK_tm_array);
+  DBUG_RETURN(slot);
+}
+
+
+bool MYSQL_BIN_LOG::write_table_map_list()
+{
+  mysql_mutex_assert_owner(&LOCK_log);
+  /* The records below tm_count are never modified */
+  uint n= tm_count.load(std::memory_order_acquire);
+  Table_map_list_log_event ev(n ? dynamic_element(&tm_array, 0,
+                                                  Tm_array_record*) : NULL, n);
+  if (!ev.is_valid())
+    return true;
+  return write_event(&ev);
 }
 
 
@@ -8282,6 +8597,18 @@ Event_log::prepare_pending_rows_event(THD *thd, TABLE* table,
   DBUG_ASSERT(table->s->table_map_id != ~0UL);
 
   /*
+    MDEV-37591: the id of the table in the events of the main binlog is the
+    slot of its share if the statement is mapped that way. The other logs, the
+    ones of online alter, keep the table id of the share.
+  */
+  const bool slot_id= thd->binlog_slot_mode &&
+                      this == mysql_bin_log.as_event_log();
+  const ulonglong tid= slot_id ?
+                       (ulonglong) table->s->array_index.load(std::memory_order_relaxed) :
+                       table->s->table_map_id;
+  DBUG_ASSERT(!slot_id || tid != 0);
+
+  /*
     There is no good place to set up the transactional data, so we
     have to do it here.
   */
@@ -8302,17 +8629,18 @@ Event_log::prepare_pending_rows_event(THD *thd, TABLE* table,
   */
   if (!pending ||
       pending->server_id != serv_id ||
-      pending->get_table_id() != table->s->table_map_id ||
+      pending->get_table_id() != tid ||
       pending->get_general_type_code() != event_factory.type_code ||
       pending->get_data_size() + needed > opt_binlog_rows_event_max_size ||
       pending->read_write_bitmaps_cmp(table) == FALSE)
   {
     /* Create a new RowsEventT... */
     Rows_log_event* const
-            ev= event_factory.create(thd, table, table->s->table_map_id,
-                                     is_transactional);
+            ev= event_factory.create(thd, table, tid, is_transactional);
     if (unlikely(!ev))
       DBUG_RETURN(NULL);
+    if (slot_id)
+      ev->set_flags(Rows_log_event::TABLE_ID_IS_SLOT_F);
     ev->server_id= serv_id; // I don't like this, it's too easy to forget.
     /*
       flush the pending event and replace it with the newly created
@@ -14406,7 +14734,11 @@ int TC_LOG_BINLOG::recover(LOG_INFO *linfo, const char *last_log_name,
 
 #ifdef HAVE_REPLICATION
       if (ctx.last_gtid_valid &&
-          ((ctx.last_gtid_standalone && !ev->is_part_of_group(typ)) ||
+          ((ctx.last_gtid_standalone &&
+            (!ev->is_part_of_group(typ) ||
+             /* MDEV-37591: the definition of a slot ends its group */
+             (typ == TABLE_MAP_EVENT &&
+              static_cast<Table_map_log_event*>(ev)->is_slot_def()))) ||
            (!ctx.last_gtid_standalone &&
             (typ == XID_EVENT || ctx.last_gtid_no2pc))))
       {

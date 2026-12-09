@@ -67,6 +67,8 @@ Relay_log_info::Relay_log_info(bool is_slave_recovery, const char* thread_name)
    m_flags(0)
 {
   DBUG_ENTER("Relay_log_info::Relay_log_info");
+  tm_defs= NULL;
+  tm_defs_size= 0;
   group_relay_log_pos= group_master_log_pos= sql_delay= 0;
   relay_log.is_relay_log= TRUE;
   relay_log_state.init();
@@ -107,6 +109,7 @@ Relay_log_info::~Relay_log_info()
 {
   DBUG_ENTER("Relay_log_info::~Relay_log_info");
 
+  free_tm_defs();
   reset_inuse_relaylog();
   mysql_mutex_destroy(&run_lock);
   mysql_mutex_destroy(&data_lock);
@@ -117,6 +120,47 @@ Relay_log_info::~Relay_log_info()
   mysql_cond_destroy(&log_space_cond);
   relay_log.cleanup();
   DBUG_VOID_RETURN;
+}
+
+
+int Relay_log_info::set_tm_def(ulonglong slot, Table_map_log_event *def)
+{
+  if (slot == 0 || slot > TABLE_MAP_ARRAY_MAX)
+  {
+    delete def;
+    return 1;
+  }
+  if (slot >= tm_defs_size)
+  {
+    uint new_size= tm_defs_size ? tm_defs_size : 64;
+    while (new_size <= slot)
+      new_size*= 2;
+    Table_map_log_event **tmp=
+      (Table_map_log_event**) my_realloc(PSI_INSTRUMENT_ME, tm_defs,
+                                         new_size * sizeof(*tmp),
+                                         MYF(MY_WME | MY_ALLOW_ZERO_PTR));
+    if (!tmp)
+    {
+      delete def;
+      return 1;
+    }
+    bzero(tmp + tm_defs_size, (new_size - tm_defs_size) * sizeof(*tmp));
+    tm_defs= tmp;
+    tm_defs_size= new_size;
+  }
+  delete tm_defs[slot];
+  tm_defs[slot]= def;
+  return 0;
+}
+
+
+void Relay_log_info::free_tm_defs()
+{
+  for (uint i= 0; i < tm_defs_size; i++)
+    delete tm_defs[i];
+  my_free(tm_defs);
+  tm_defs= NULL;
+  tm_defs_size= 0;
 }
 
 
