@@ -48,6 +48,7 @@ static char *opt_plugin_dir= 0, *opt_default_auth= 0;
 static bool sql_log_bin_off= false;
 
 static uint opt_protocol=0;
+static int opt_address_family= AF_UNSPEC;
 static myf error_flags; /* flags to pass to my_printf_error, like ME_BELL */
 
 #include <sslopt-vars.h>
@@ -146,6 +147,10 @@ static struct my_option my_long_options[] =
   {"host", 'h', "Connect to host. Defaults in the following order: "
   "$MARIADB_HOST, and then localhost",
    &host, &host, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+  {"ipv4", '4', "Resolve the host name to IPv4 addresses only.",
+   0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
+  {"ipv6", '6', "Resolve the host name to IPv6 addresses only.",
+   0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"local", 'l', "Local command, don't write to binlog.",
    &opt_local, &opt_local, 0, GET_BOOL, NO_ARG, 0, 0, 0,
    0, 0, 0},
@@ -224,6 +229,24 @@ get_one_option(const struct my_option *opt, const char *argument,
                const char *filename)
 {
   switch(opt->id) {
+  case '4':
+    if (opt_address_family == AF_INET6)
+    {
+      fprintf(stderr, "%s: --ipv4 and --ipv6 are mutually exclusive\n",
+              my_progname);
+      return 1;
+    }
+    opt_address_family= AF_INET;
+    break;
+  case '6':
+    if (opt_address_family == AF_INET)
+    {
+      fprintf(stderr, "%s: --ipv4 and --ipv6 are mutually exclusive\n",
+              my_progname);
+      return 1;
+    }
+    opt_address_family= AF_INET6;
+    break;
   case 'c':
     opt_count_iterations= 1;
     break;
@@ -374,6 +397,9 @@ int main(int argc,char *argv[])
 
   if (opt_protocol)
     mysql_options(&mysql,MYSQL_OPT_PROTOCOL,(char*)&opt_protocol);
+  if (opt_address_family != AF_UNSPEC)
+    mysql_options(&mysql, MARIADB_OPT_NET_ADDRESS_FAMILY,
+                  (char*) &opt_address_family);
   if (!strcmp(default_charset,MYSQL_AUTODETECT_CHARSET_NAME))
     default_charset= (char *)my_default_csname();
   my_set_console_cp(default_charset);

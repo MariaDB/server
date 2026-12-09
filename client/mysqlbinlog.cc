@@ -96,6 +96,7 @@ ulong opt_binlog_rows_event_max_size;
 ulonglong test_flags = 0;
 ulong opt_binlog_rows_event_max_encoded_size= MAX_MAX_ALLOWED_PACKET;
 static uint opt_protocol= 0;
+static int opt_address_family= AF_UNSPEC;
 static FILE *result_file;
 static char *result_file_name= 0;
 static const char *output_prefix= "";
@@ -2210,6 +2211,10 @@ static struct my_option my_options[] =
   {"host", 'h', "Get the binlog from server. Defaults in the following order: "
   "$MARIADB_HOST, and then localhost",
    &host, &host, 0, GET_STR_ALLOC, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+  {"ipv4", '4', "Resolve the host name to IPv4 addresses only.",
+   0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
+  {"ipv6", '6', "Resolve the host name to IPv6 addresses only.",
+   0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"local-load", 'l', "Prepare local temporary files for LOAD DATA INFILE in the specified directory.",
    &dirname_for_local_load, &dirname_for_local_load, 0,
    GET_STR_ALLOC, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
@@ -2811,6 +2816,24 @@ get_one_option(const struct my_option *opt, const char *argument,
   bool tty_password=0;
 
   switch (opt->id) {
+  case '4':
+    if (opt_address_family == AF_INET6)
+    {
+      fprintf(stderr, "%s: --ipv4 and --ipv6 are mutually exclusive\n",
+              my_progname);
+      return 1;
+    }
+    opt_address_family= AF_INET;
+    break;
+  case '6':
+    if (opt_address_family == AF_INET)
+    {
+      fprintf(stderr, "%s: --ipv4 and --ipv6 are mutually exclusive\n",
+              my_progname);
+      return 1;
+    }
+    opt_address_family= AF_INET6;
+    break;
 #ifndef DBUG_OFF
   case '#':
     if (!argument)
@@ -3111,6 +3134,9 @@ static Exit_status safe_connect()
 
   if (opt_protocol)
     mysql_options(mysql, MYSQL_OPT_PROTOCOL, (char*) &opt_protocol);
+  if (opt_address_family != AF_UNSPEC)
+    mysql_options(mysql, MARIADB_OPT_NET_ADDRESS_FAMILY,
+                  (char*) &opt_address_family);
   mysql_options(mysql, MYSQL_OPT_CONNECT_ATTR_RESET, 0);
   mysql_options4(mysql, MYSQL_OPT_CONNECT_ATTR_ADD,
                  "program_name", "mysqlbinlog");

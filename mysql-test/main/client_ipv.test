@@ -1,0 +1,18 @@
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-41422: -4 and -6 restrict the address family
+--echo #
+
+--echo # both flags
+--replace_regex /.*--ipv4 and --ipv6 are mutually exclusive/CLIENT: --ipv4 and --ipv6 are mutually exclusive/
+--error 1
+--exec $MYSQL -4 -6 -e "SELECT 1" 2>&1
+
+--echo # IPv6 lookup of an IPv4 literal
+--replace_regex /Unknown server host '127.0.0.1' \(-?[0-9]+\)/Unknown server host '127.0.0.1' (NN)/
+--error 1
+--exec $MYSQL --protocol=TCP -h 127.0.0.1 -6 -e "SELECT 1" 2>&1
+
+--echo # IPv4 lookup reaches the server
+--exec $MYSQL --protocol=TCP -h 127.0.0.1 -4 -e "SELECT 1" 2>&1

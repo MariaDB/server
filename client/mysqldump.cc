@@ -201,6 +201,7 @@ FILE *md_result_file= 0;
 FILE *stderror_file=0;
 
 static uint opt_protocol= 0;
+static int opt_address_family= AF_UNSPEC;
 static char *opt_plugin_dir= 0, *opt_default_auth= 0;
 static uint opt_parallel= 0;
 static char *opt_dir;
@@ -457,6 +458,10 @@ static struct my_option my_long_options[] =
   {"host", 'h', "Connect to host. Defaults in the following order: "
   "$MARIADB_HOST, and then localhost",
    &current_host, &current_host, 0, GET_STR_ALLOC, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+  {"ipv4", '4', "Resolve the host name to IPv4 addresses only.",
+   0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
+  {"ipv6", '6', "Resolve the host name to IPv6 addresses only.",
+   0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"ignore-database", OPT_IGNORE_DATABASE,
    "Do not dump the specified database. To specify more than one database to ignore, "
    "use the directive multiple times, once for each database. Only takes effect "
@@ -958,6 +963,24 @@ get_one_option(const struct my_option *opt,
 {
 
   switch (opt->id) {
+  case '4':
+    if (opt_address_family == AF_INET6)
+    {
+      fprintf(stderr, "%s: --ipv4 and --ipv6 are mutually exclusive\n",
+              my_progname);
+      return 1;
+    }
+    opt_address_family= AF_INET;
+    break;
+  case '6':
+    if (opt_address_family == AF_INET)
+    {
+      fprintf(stderr, "%s: --ipv4 and --ipv6 are mutually exclusive\n",
+              my_progname);
+      return 1;
+    }
+    opt_address_family= AF_INET6;
+    break;
   case 'p':
     if (argument == disabled_my_option)
       argument= (char*) "";                     /* Don't require password */
@@ -2090,6 +2113,9 @@ static MYSQL* connect_to_db(char *host, char *user,char *passwd)
   SET_SSL_OPTS_WITH_CHECK(con);
   if (opt_protocol)
     mysql_options(con,MYSQL_OPT_PROTOCOL,(char*)&opt_protocol);
+  if (opt_address_family != AF_UNSPEC)
+    mysql_options(con, MARIADB_OPT_NET_ADDRESS_FAMILY,
+                  (char*) &opt_address_family);
   mysql_options(con, MYSQL_SET_CHARSET_NAME, default_charset);
 
   if (opt_plugin_dir && *opt_plugin_dir)

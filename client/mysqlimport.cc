@@ -70,6 +70,7 @@ static char	*opt_password=0, *current_user=0,
 		*escaped=0, *opt_columns=0, 
 		*default_charset= (char*) MYSQL_AUTODETECT_CHARSET_NAME;
 static uint     opt_mysql_port= 0, opt_protocol= 0;
+static int      opt_address_family= AF_UNSPEC;
 static char * opt_mysql_unix_port=0;
 static char *opt_plugin_dir= 0, *opt_default_auth= 0;
 static longlong opt_ignore_lines= -1;
@@ -207,6 +208,10 @@ static struct my_option my_long_options[] =
   {"host", 'h', "Connect to host. Defaults in the following order: "
   "$MARIADB_HOST, and then localhost",
    &current_host, &current_host, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+  {"ipv4", '4', "Resolve the host name to IPv4 addresses only.",
+   0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
+  {"ipv6", '6', "Resolve the host name to IPv6 addresses only.",
+   0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"ignore", 'i', "If duplicate unique key was found, keep old row.",
    &ignore, &ignore, 0, GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"ignore-foreign-keys", 'k',
@@ -328,6 +333,24 @@ get_one_option(const struct my_option *opt, const char *argument,
                const char *filename)
 {
   switch(opt->id) {
+  case '4':
+    if (opt_address_family == AF_INET6)
+    {
+      fprintf(stderr, "%s: --ipv4 and --ipv6 are mutually exclusive\n",
+              my_progname);
+      return 1;
+    }
+    opt_address_family= AF_INET;
+    break;
+  case '6':
+    if (opt_address_family == AF_INET)
+    {
+      fprintf(stderr, "%s: --ipv4 and --ipv6 are mutually exclusive\n",
+              my_progname);
+      return 1;
+    }
+    opt_address_family= AF_INET6;
+    break;
   case 'p':
     if (argument == disabled_my_option)
       argument= (char*) "";			/* Don't require password */
@@ -895,6 +918,9 @@ static MYSQL *db_connect(char *host, char *database,
   SET_SSL_OPTS(mysql);
   if (opt_protocol)
     mysql_options(mysql,MYSQL_OPT_PROTOCOL,(char*)&opt_protocol);
+  if (opt_address_family != AF_UNSPEC)
+    mysql_options(mysql, MARIADB_OPT_NET_ADDRESS_FAMILY,
+                  (char*) &opt_address_family);
 
   if (opt_plugin_dir && *opt_plugin_dir)
     mysql_options(mysql, MYSQL_PLUGIN_DIR, opt_plugin_dir);
