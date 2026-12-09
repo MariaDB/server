@@ -1,4 +1,5 @@
 set sql_mode="";
+set default_authentication=mysql_native_password;
 CREATE DATABASE test_user_db;
 SELECT user,plugin,authentication_string FROM mysql.user WHERE user != 'root';
 User	plugin	authentication_string

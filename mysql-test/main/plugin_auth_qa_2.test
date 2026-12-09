@@ -10,6 +10,7 @@
 --source include/count_sessions.inc
 
 CREATE DATABASE test_user_db;
+set default_authentication=mysql_native_password;
 
 --echo ========== test 1.1.3.2 ====================================
 --echo === check contens of components of info ====================

@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2011, 2016, MariaDB
+   Copyright (c) 2011, 2026, MariaDB plc
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -71,20 +71,21 @@ end:
 
 static X509 *vio_gencert(EVP_PKEY *pkey)
 {
-  X509 *x;
-  X509_NAME *name;
+  X509 *x= X509_new();
+  X509_NAME *name= X509_NAME_new();
 
-  if (!(x= X509_new()))
+  if (!x || !name)
     goto err;
 
   if (!X509_set_version(x, X509_VERSION_3))
     goto err;
   if (!ASN1_INTEGER_set(X509_get_serialNumber(x), 1))
     goto err;
-  if (!(name= X509_get_subject_name(x)))
-    goto err;
+
   if (!X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
          (uchar*)STRING_WITH_LEN("MariaDB Server"), -1, 0))
+    goto err;
+  if (!X509_set_subject_name(x, name))
     goto err;
   if (!X509_set_issuer_name(x, name))
     goto err;
@@ -97,9 +98,11 @@ static X509 *vio_gencert(EVP_PKEY *pkey)
   if (!X509_sign(x, pkey, EVP_sha256()))
     goto err;
 
+  X509_NAME_free(name);
   return x;
 
 err:
+  X509_NAME_free(name);
   X509_free(x);
   return NULL;
 }
@@ -567,6 +570,19 @@ new_VioSSLAcceptorFd(const char *key_file, const char *cert_file,
   }
   /* Set max number of cached sessions, returns the previous size */
   SSL_CTX_sess_set_cache_size(ssl_fd->ssl_context, 128);
+
+  /*
+    Enable support for TLS 1.3 early data (0-RTT, TLS in zero round-trips).
+    Don't enable TLS server anti-replay feature (SSL_OP_NO_ANTI_REPLAY) - may
+    be it's needed for HTTP, but it's expensive and our auth protocol doesn't
+    allow replays already.
+  */
+#ifdef TLS1_3_VERSION
+  SSL_CTX_set_max_early_data(ssl_fd->ssl_context, MAX_EARLY_DATA);
+#ifdef SSL_OP_NO_ANTI_REPLAY
+  SSL_CTX_set_options(ssl_fd->ssl_context, SSL_OP_NO_ANTI_REPLAY);
+#endif
+#endif
 
   SSL_CTX_set_verify(ssl_fd->ssl_context, verify, NULL);
 

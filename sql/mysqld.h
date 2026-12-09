@@ -90,7 +90,7 @@ extern void init_net_server_extension(THD *thd);
 extern void handle_accepted_socket(MYSQL_SOCKET new_sock, MYSQL_SOCKET sock);
 extern void create_new_thread(CONNECT *connect);
 
-extern void ssl_acceptor_stats_update(int sslaccept_ret);
+extern void ssl_acceptor_stats_update(struct st_vio *vio);
 extern int reinit_ssl();
 
 extern "C" MYSQL_PLUGIN_IMPORT CHARSET_INFO *system_charset_info;
@@ -152,6 +152,7 @@ extern char *default_tz_name;
 extern Time_zone *default_tz;
 extern char *my_bind_addr_str;
 extern const char *default_storage_engine, *default_tmp_storage_engine;
+extern const char *default_authentication;
 extern const char *enforced_storage_engine;
 extern char *gtid_pos_auto_engines;
 extern plugin_ref *opt_gtid_pos_auto_plugins;

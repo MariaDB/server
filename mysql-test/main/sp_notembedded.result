@@ -207,6 +207,7 @@ DROP EVENT teste_bug11763507;
 # -- End of 5.1 tests
 # ------------------------------------------------------------------
 # switching from mysql.global_priv to mysql.user
+set default_authentication=mysql_native_password;
 grant create routine on test.* to foo1@localhost identified by 'foo';
 update mysql.user set authentication_string = replace(authentication_string, '*', '-') where user='foo1';
 connect  foo,localhost,foo1,foo;

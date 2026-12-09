@@ -216,6 +216,7 @@ grant select on *.* to 'mysqltest_2';
 grant insert on test.* to 'mysqltest_2';
 grant update on test.t1 to 'mysqltest_2';
 grant update (c2) on test.t2 to 'mysqltest_2';
+--replace_regex /:[A-Za-z0-9+\/]{43}/:password/ /:[A-Za-z0-9+\/]{24}:/:salt:/
 --sorted_result
 select Host,User,Password,plugin,authentication_string from mysql.user where user like 'mysqltest_%';
 --sorted_result
@@ -225,10 +226,12 @@ select host,db,user,table_name from mysql.tables_priv where user like 'mysqltest
 --sorted_result
 select host,db,user,table_name,column_name from mysql.columns_priv where user like 'mysqltest_%';
 show grants for 'mysqltest_1';
+--replace_regex /:[A-Za-z0-9+\/]{43}'/:password'/ /:[A-Za-z0-9+\/]{24}:/:salt:/
 show grants for 'mysqltest_2';
 #
 # Drop
 drop user 'mysqltest_1';
+--replace_regex /:[A-Za-z0-9+\/]{43}/:password/ /:[A-Za-z0-9+\/]{24}:/:salt:/
 --sorted_result
 select Host,User,Password,plugin,authentication_string from mysql.user where user like 'mysqltest_%';
 --sorted_result
@@ -242,6 +245,7 @@ show grants for 'mysqltest_1';
 #
 # Rename
 rename user 'mysqltest_2' to 'mysqltest_1';
+--replace_regex /:[A-Za-z0-9+\/]{43}/:password/ /:[A-Za-z0-9+\/]{24}:/:salt:/
 --sorted_result
 select Host,User,Password,plugin,authentication_string from mysql.user where user like 'mysqltest_%' ;
 --sorted_result
@@ -250,6 +254,7 @@ select host,db,user from mysql.db where user like 'mysqltest_%' ;
 select host,db,user,table_name from mysql.tables_priv where user like 'mysqltest_%' ;
 --sorted_result
 select host,db,user,table_name,column_name from mysql.columns_priv where user like 'mysqltest_%' ;
+--replace_regex /:[A-Za-z0-9+\/]{43}'/:password'/ /:[A-Za-z0-9+\/]{24}:/:salt:/
 show grants for 'mysqltest_1';
 drop user 'mysqltest_1', 'mysqltest_3';
 --error ER_CANNOT_USER
@@ -654,6 +659,7 @@ SELECT user,host,password,plugin,authentication_string,insert_priv FROM user WHE
 
 # show that GRANT ... TO CURRENT_USER() IDENTIFIED BY ... works now
 GRANT INSERT ON *.* TO CURRENT_USER() IDENTIFIED BY 'keksdose';
+--replace_regex /:[A-Za-z0-9+\/]{43}/:password/ /:[A-Za-z0-9+\/]{24}:/:salt:/
 SELECT user,host,password,plugin,authentication_string,insert_priv FROM user WHERE user=@u AND host=@h;
 
 UPDATE global_priv SET priv=@root_priv where user='root' and host='localhost';

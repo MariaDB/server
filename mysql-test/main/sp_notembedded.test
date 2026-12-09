@@ -299,6 +299,7 @@ DROP EVENT teste_bug11763507;
 # (creating a new procedure changes the password)
 #
 --source include/switch_to_mysql_user.inc
+set default_authentication=mysql_native_password;
 grant create routine on test.* to foo1@localhost identified by 'foo';
 update mysql.user set authentication_string = replace(authentication_string, '*', '-') where user='foo1';
 --connect (foo,localhost,foo1,foo)

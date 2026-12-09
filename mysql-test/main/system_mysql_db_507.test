@@ -27,7 +27,7 @@ flush privileges;
 --echo # Create users without the password column present.
 --echo #
 create user foo;
-create user goo identified by "foo";
+create user goo identified with mysql_native_password using password("foo");
 select OLD_PASSWORD("ioo");
 create user ioo identified with "mysql_old_password" as "7a8f886d28473e85";
 
