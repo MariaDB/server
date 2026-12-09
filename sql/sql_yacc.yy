@@ -2570,11 +2570,8 @@ create:
               MYSQL_YYABORT;
             lex->current_select->parsing_place= BEFORE_OPT_LIST;
             if ($2 == HA_LEX_CREATE_GTT)
-            {
-               Lex->create_info.gtt_options=
-               (gtt_table_options) ((uint) GTT_TABLE |
-                                    (uint) GTT_ON_COMMIT_DELETE_ROWS);
-            }
+              Lex->create_info.gtt_options= (GTT_TABLE |
+                                             GTT_ON_COMMIT_DELETE_ROWS);
             if (lex->set_command_with_check(SQLCOM_CREATE_TABLE, $2, $1 | $4))
                MYSQL_YYABORT;
           }
@@ -5986,7 +5983,7 @@ create_on_commit_action:
           DELETE_SYM ROWS_SYM
         | PRESERVE_SYM ROWS_SYM
           {
-            Lex->create_info.gtt_options&= ~(uint) GTT_ON_COMMIT_DELETE_ROWS;
+            Lex->create_info.gtt_options&= ~GTT_ON_COMMIT_DELETE_ROWS;
           }
         ;
 

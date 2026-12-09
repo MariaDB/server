@@ -36,7 +36,7 @@ void sha256_crypt_r(const unsigned char *key, size_t key_len,
 #if defined __clang_major__ && __clang_major__ > 20
     __attribute__((nonstring))
 #endif
-  = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
   void *ctx = alloca(my_sha256_context_size());
   unsigned char *p_bytes = alloca(key_len);
   unsigned char *s_bytes = alloca(salt_len);

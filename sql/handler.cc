@@ -7656,7 +7656,6 @@ bool handler::check_table_binlog_row_based_internal()
 #endif
   return (!(thd->binlog_state & BINLOG_STATE_TMP_DISABLED) &&
           table->s->can_do_row_logging &&
-          table->s->using_binlog() &&
           !table->versioned(VERS_TRX_ID) &&
           thd->is_current_stmt_binlog_format_row() &&
           /*

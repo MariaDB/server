@@ -82,6 +82,7 @@
 #include "debug.h"                              // debug_crash_here
 #include <my_bit.h>
 #include "rpl_rli.h"
+#include "temporary_tables.h"                   // is_gtt_instance()
 
 #ifdef WITH_WSREP
 #include "wsrep_mysqld.h" /* wsrep_append_table_keys() */
@@ -534,6 +535,90 @@ void upgrade_lock_type(THD *thd, thr_lock_type *lock_type,
 }
 
 
+/*
+  Check if INSERT DELAYED has to be done as a normal insert because the
+  statement uses a temporary table (local or GTT) or a view
+
+  The delayed insert thread can't see the temporary tables of the
+  connection. With statement based logging, it logs the query, which a
+  replica can't run with the same data if the query reads a GTT.
+
+  Called before the tables are opened, where local temporary tables
+  and existing GTT instances are pre-opened by mysql_execute_command(),
+  and by PREPARE after the tables are opened. A GTT definition without
+  an instance and a view that are not opened are found with
+  ha_table_exists().
+
+  @param tables  All tables of the statement, linked with next_global
+
+  @return true   Use a normal insert
+  @return false  INSERT DELAYED can be used
+*/
+
+bool delayed_needs_normal_insert(THD *thd, TABLE_LIST *tables)
+{
+  for (TABLE_LIST *tl= tables; tl; tl= tl->next_global)
+  {
+    Table_type type;
+
+    if (tl->view)
+      return true;
+    if (tl->table)
+    {
+      TABLE_SHARE *share= tl->table->s;
+      /*
+        A local temporary table, a GTT instance or a GTT definition.
+        INFORMATION_SCHEMA and derived tables are also temporary tables
+        and are allowed.
+      */
+      if (share->tmp_table == NON_TRANSACTIONAL_TMP_TABLE ||
+          share->tmp_table == TRANSACTIONAL_TMP_TABLE || share->is_gtt())
+        return true;
+      continue;
+    }
+    /*
+      Derived and INFORMATION_SCHEMA tables can't be a GTT or a view.
+      This only avoids pointless calls to ha_table_exists().
+    */
+    if (tl->derived || tl->schema_table)
+      continue;
+    /*
+      db.str is not set for a table name without a database in a
+      statement with a WITH clause when there is no current database.
+      The name may be a CTE, which is resolved later, see
+      add_table_to_list() and MDEV-18460.
+    */
+    if (!tl->db.str)
+      continue;
+    type= ha_table_exists(thd, &tl->db, &tl->table_name);
+    if (type == TABLE_TYPE_GLOBAL_TEMPORARY || type == TABLE_TYPE_VIEW)
+      return true;
+  }
+  return false;
+}
+
+
+#ifndef EMBEDDED_LIBRARY
+/*
+  True if an opened table in the list is a GTT instance
+
+  Only a GTT instance can appear here after delayed_needs_normal_insert()
+  returned false: another connection replaced a table with a GTT. Other
+  temporary tables, like INFORMATION_SCHEMA tables, are allowed.
+*/
+
+static bool uses_gtt_instance(TABLE_LIST *tables)
+{
+  for (TABLE_LIST *tl= tables; tl; tl= tl->next_global)
+  {
+    if (is_gtt_instance(tl))
+      return true;
+  }
+  return false;
+}
+#endif /* EMBEDDED_LIBRARY */
+
+
 /**
   Find or create a delayed insert thread for the first table in
   the table list, then open and lock the remaining tables.
@@ -561,6 +646,9 @@ static
 bool open_and_lock_for_insert_delayed(THD *thd, TABLE_LIST *table_list)
 {
   MDL_request protection_request;
+#ifndef EMBEDDED_LIBRARY
+  bool error= FALSE;
+#endif
   DBUG_ENTER("open_and_lock_for_insert_delayed");
 
 #ifndef EMBEDDED_LIBRARY
@@ -570,6 +658,9 @@ bool open_and_lock_for_insert_delayed(THD *thd, TABLE_LIST *table_list)
     my_error(ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION, MYF(0));
     DBUG_RETURN(true);
   }
+
+  if (delayed_needs_normal_insert(thd, table_list))
+    goto normal_insert;
 
   /*
     In order for the deadlock detector to be able to find any deadlocks
@@ -597,7 +688,6 @@ bool open_and_lock_for_insert_delayed(THD *thd, TABLE_LIST *table_list)
     */
     DBUG_RETURN(TRUE);
 
-  bool error= FALSE;
   if (delayed_get_table(thd, &protection_request, table_list))
     error= TRUE;
   else if (table_list->table)
@@ -610,6 +700,16 @@ bool open_and_lock_for_insert_delayed(THD *thd, TABLE_LIST *table_list)
         open_and_lock_tables(thd, table_list->next_global, TRUE,
                              MYSQL_OPEN_IGNORE_ENGINE_STATS))
     {
+      end_delayed_insert(thd);
+      error= TRUE;
+    }
+    else if (uses_gtt_instance(table_list->next_global))
+    {
+      /*
+        Another connection replaced a table with a GTT after
+        delayed_needs_normal_insert() was called
+      */
+      my_error(ER_TABLE_DEF_CHANGED, MYF(0));
       end_delayed_insert(thd);
       error= TRUE;
     }
@@ -641,6 +741,8 @@ bool open_and_lock_for_insert_delayed(THD *thd, TABLE_LIST *table_list)
 
   if (error || table_list->table)
     DBUG_RETURN(error);
+
+normal_insert:
 #endif
   /*
     * This is embedded library and we don't have auxiliary
@@ -648,7 +750,9 @@ bool open_and_lock_for_insert_delayed(THD *thd, TABLE_LIST *table_list)
     * a lock upgrade was requested inside delayed_get_table
       because
       - there are too many delayed insert threads OR
-      - the table has triggers.
+      - the table has triggers OR
+    * the statement uses a temporary table or a view, see
+      delayed_needs_normal_insert().
     Use a normal insert.
   */
   table_list->lock_type= TL_WRITE;
@@ -2567,6 +2671,12 @@ public:
   mysql_mutex_t mutex;
   mysql_cond_t cond, cond_client;
   uint tables_in_use, stacked_inserts;
+  /*
+    Set to wake up the thread: when a row is queued, when a client
+    wants the table locked (get_local_table()), when a client is done
+    and the table can be unlocked (end_delayed_insert()), and when a
+    killed thread has no more users (unlock())
+  */
   volatile bool status;
   bool retry;
   /**
@@ -2602,8 +2712,6 @@ public:
     thd.query_id= 0;
     strmake_buf(thd.security_ctx->priv_user, thd.security_ctx->user);
     thd.current_tablenr=0;
-    lex_start(&thd);
-    thd.reset_for_next_command();
     thd.set_command(COM_DELAYED_INSERT);
     thd.lex->current_select= lex->current_select;
     thd.lex->sql_command= lex->sql_command;        // For innodb::store_lock()
@@ -2733,27 +2841,26 @@ Delayed_insert *find_handler(THD *thd, TABLE_LIST *table_list)
                   a normal INSERT
                 Two latter cases indicate a request for lock upgrade.
 
-  XXX: why do we regard INSERT DELAYED into a view as an error and
-  do not simply perform a lock upgrade?
+  LOCK_delayed_insert protects the list of delayed insert threads and
+  is only held for short times. LOCK_delayed_create serializes the
+  creation of a new thread, so that only one thread is created for a
+  table. It is held while the new thread opens the table, which can
+  take long, so lookups of existing threads must not use it. The new
+  thread is added to the list only after the table is opened. The
+  client must wait for this, as the thread clones the client's
+  metadata lock tickets and reports open errors to the client.
+  LOCK_delayed_create is global, so creating threads for different
+  tables is serialized.
 
-  TODO: The approach with using two mutexes to work with the
-  delayed thread list -- LOCK_delayed_insert and
-  LOCK_delayed_create -- is redundant, and we only need one of
-  them to protect the list.  The reason we have two locks is that
-  we do not want to block look-ups in the list while we're waiting
-  for the newly created thread to open the delayed table. However,
-  this wait itself is redundant -- we always call get_local_table
-  later on, and there wait again until the created thread acquires
-  a table lock.
-
-  As is redundant the concept of locks_in_memory, since we already
-  have another counter with similar semantics - tables_in_use,
-  both of them are devoted to counting the number of producers for
-  a given consumer (delayed insert thread), only at different
-  stages of producer-consumer relationship.
-
-  The 'status' variable in Delayed_insert is redundant
-  too, since there is already di->stacked_inserts.
+  locks_in_memory and tables_in_use both count the clients of a
+  delayed insert thread, at different stages: locks_in_memory from
+  find_handler() until get_local_table() has been called, protected
+  by LOCK_delayed_insert, and tables_in_use from get_local_table()
+  until end_delayed_insert(), protected by Delayed_insert::mutex.
+  tables_in_use also tells the thread to lock the table. One counter
+  could be enough, but it would need a common mutex which would add
+  extra overhead and memory, which would defy the purpose of having
+  only one counter.
 */
 
 static
@@ -4593,6 +4700,18 @@ bool select_insert::prepare_eof(bool in_create_table)
       thd->clear_error();
     else
       errcode= query_error_code(thd, killed_status == NOT_KILLED);
+    /*
+      StatementBinlog forces statement format, so that a statement that
+      created history partitions is logged even if it wrote no rows
+      (MDEV-25477). This is only done for INSERT ... SELECT:
+      can_rollback_data() is true for CREATE ... SELECT, as the new
+      table is dropped on failure. It is also only done if
+      OPTION_BINLOG_THIS_STMT is set and no row event is pending. For
+      INSERT ... SELECT the option is only set when history partitions
+      are created, which means that a base table is written and a row
+      event is pending. So this never logs a statement that reads a
+      temporary table that is not logged.
+    */
     StatementBinlog stmt_binlog(thd, !can_rollback_data() &&
                                 thd->binlog_need_stmt_format(trans_table));
     res= thd->binlog_query(THD::ROW_QUERY_TYPE,
@@ -5122,6 +5241,19 @@ int select_create::postlock(THD *thd, TABLE **tables)
   if (unlikely(error))
     return error;
 
+  /*
+    The binlog format is now decided. With row-based replication, start
+    a statement transaction before anything is written to the binary
+    log, so that the CREATE TABLE and the rows are logged in one
+    transaction.
+  */
+  if (!thd->lex->tmp_table() &&
+      thd->is_current_stmt_binlog_format_row() &&
+      thd->binlog_ready_no_wsrep())
+  {
+    thd->binlog_start_trans_and_stmt();
+  }
+
   TABLE const *const table = *tables;
   if ((thd->is_current_stmt_binlog_format_row() &&
       !table->s->tmp_table) || table->s->is_gtt())
@@ -5138,18 +5270,6 @@ select_create::prepare(List<Item> &_values, SELECT_LEX_UNIT *u)
   DBUG_ENTER("select_create::prepare");
 
   unit= u;
-
-  /*
-    Start a statement transaction before the create if we are using
-    row-based replication for the statement.  If we are creating a
-    temporary table, we need to start a statement transaction.
-  */
-  if (!thd->lex->tmp_table() &&
-      thd->is_current_stmt_binlog_format_row() &&
-      thd->binlog_ready_no_wsrep())
-  {
-    thd->binlog_start_trans_and_stmt();
-  }
 
   if (!(table= create_table_from_items(thd, &values, &extra_lock)))
   {

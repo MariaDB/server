@@ -161,7 +161,10 @@ enum enum_binlog_row_image {
   BINLOG_ROW_IMAGE_FULL_NODUP= 3
 };
 
-enum enum_tmp_table_type { TMP_TABLE_LOCAL, TMP_TABLE_GLOBAL, TMP_TABLE_LOCAL_OR_GLOBAL };
+enum enum_tmp_table_type
+{
+  TMP_TABLE_LOCAL, TMP_TABLE_GLOBAL, TMP_TABLE_LOCAL_OR_GLOBAL
+};
 
 /* Bits for different SQL modes modes (including ANSI mode) */
 #define MODE_REAL_AS_FLOAT              (1ULL << 0)
@@ -3930,8 +3933,8 @@ public:
     BINLOG_STATE_TMP_DISABLED      Used by sp_head::execute_function()
     BINLOG_STATE_SUBSTMT_DISABLED  Used by THD::reset_sub_statement_stat()
     BINLOG_STATE_UNION_DISABLED    Used by start_union_events()
-    It is ok to ignore BINLOG_STATE_BYPASS as if binlogging is disabled there is
-    always another bit set.
+    It is ok to ignore BINLOG_STATE_BYPASS as if binlogging is disabled
+    there is always another bit set.
   */
   inline bool binlog_ready_later()
   {
@@ -5978,10 +5981,12 @@ public:
   TABLE *find_temporary_table(const Lex_ident_db &db,
                               const Lex_ident_table &table_name,
                               Temporary_table_state state= TMP_TABLE_IN_USE,
-                              enum_tmp_table_type find_kind= TMP_TABLE_LOCAL_OR_GLOBAL);
+                              enum_tmp_table_type find_kind=
+                                TMP_TABLE_LOCAL_OR_GLOBAL);
   TABLE *find_temporary_table(const TABLE_LIST *tl,
                               Temporary_table_state state= TMP_TABLE_IN_USE,
-                              enum_tmp_table_type find_kind= TMP_TABLE_LOCAL_OR_GLOBAL);
+                              enum_tmp_table_type find_kind=
+                                TMP_TABLE_LOCAL_OR_GLOBAL);
 
   TMP_TABLE_SHARE *find_tmp_table_share(const Lex_ident_db &db,
                                         const Lex_ident_table &table_name,
@@ -5990,17 +5995,20 @@ public:
                                         enum_tmp_table_type find_kind);
   TMP_TABLE_SHARE *find_tmp_table_share(const char *key, size_t key_length,
                                         enum_tmp_table_type find_kind,
-                                        bool use_base_name = 0);
+                                        bool use_base_name= false);
 
-  bool use_gtt_definition(const TABLE_LIST *table) const;
+  bool use_gtt_definition(const TABLE_LIST *table,
+                          bool prepare_uses_definition= true) const;
 
   bool open_temporary_table_impl(TABLE_LIST *tl, TABLE **table,
                                  enum_tmp_table_type find_kind);
   bool open_temporary_table(TABLE_LIST *tl,
-                            enum_tmp_table_type find_kind= TMP_TABLE_LOCAL_OR_GLOBAL);
+                            enum_tmp_table_type find_kind=
+                              TMP_TABLE_LOCAL_OR_GLOBAL);
   bool check_and_open_tmp_table(TABLE_LIST *tl);
   bool open_temporary_tables(TABLE_LIST *tl,
-                             enum_tmp_table_type find_kind= TMP_TABLE_LOCAL_OR_GLOBAL);
+                             enum_tmp_table_type find_kind=
+                               TMP_TABLE_LOCAL_OR_GLOBAL);
   /*
     Open or create the GTT instance of the connection. The GTT
     transaction participant is registered later by open_tables() or
@@ -6076,11 +6084,13 @@ private:
                                           const Lex_ident_table &table_name);
   TABLE *find_temporary_table(const char *key, uint key_length,
                               Temporary_table_state state,
-                              enum_tmp_table_type find_kind= TMP_TABLE_LOCAL_OR_GLOBAL);
+                              enum_tmp_table_type find_kind=
+                                TMP_TABLE_LOCAL_OR_GLOBAL);
   TABLE *open_temporary_table(TMP_TABLE_SHARE *share,
                               const Lex_ident_table &alias);
   bool find_and_use_tmp_table(const TABLE_LIST *tl, TABLE **out_table,
-                              enum_tmp_table_type find_kind= TMP_TABLE_LOCAL_OR_GLOBAL);
+                              enum_tmp_table_type find_kind=
+                                TMP_TABLE_LOCAL_OR_GLOBAL);
   bool use_temporary_table(TABLE *table, TABLE **out_table);
   void close_temporary_table(TABLE *table);
   bool log_events_and_free_tmp_shares();
@@ -8048,9 +8058,9 @@ public:
 */
 #define CF_DB_CHANGE (1U << 23)
 /**
-  ALTER TABLE, CREATE/DROP INDEX, etc
+  Statement that deletes existing rows (DELETE, DELETE_MULTI)
 */
-#define CF_ALTER_TABLE (1U << 24)
+#define CF_DELETES_DATA (1U << 24)
 
 #ifdef WITH_WSREP
 /**
@@ -8064,9 +8074,9 @@ public:
 #endif /* WITH_WSREP */
 
 /**
-  Statement that deletes existing rows (DELETE, DELETE_MULTI)
+  ALTER TABLE, CREATE/DROP INDEX, etc
 */
-#define CF_DELETES_DATA (1U << 27)
+#define CF_ALTER_TABLE (1U << 27)
 
 /**
   If Global temporary table is used, this statement will open a parent handle.

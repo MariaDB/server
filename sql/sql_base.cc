@@ -2120,10 +2120,11 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
 
     /*
       A global temporary table does not have to be part of the LOCK
-      TABLES list, in the same way as a local temporary table.
+      TABLES list, in the same way as a local temporary table. As only
+      the instance can be locked, also PREPARE uses the instance here.
     */
     if (thd->locked_tables_mode != LTM_PRELOCKED &&
-        !thd->use_gtt_definition(table_list))
+        !thd->use_gtt_definition(table_list, false))
     {
       int res= open_gtt_in_locked_tables_mode(thd, table_list, true);
       if (res < 0)
@@ -2343,7 +2344,8 @@ retry_share:
 
     if (share->table_type == TABLE_TYPE_GLOBAL_TEMPORARY)
     {
-      if (!thd->use_gtt_definition(table_list))
+      if (!(flags & MYSQL_OPEN_GTT_DEFINITION) &&
+          !thd->use_gtt_definition(table_list))
       {
         if (unlikely(thd->open_gtt_instance(share, table_list)))
           goto err_lock;
@@ -5584,8 +5586,7 @@ static bool check_lock_and_start_stmt(THD *thd,
     lock_type= table_list->lock_type;
 
   if ((int) lock_type >= (int) TL_FIRST_WRITE &&
-      (int) table_list->table->reginfo.lock_type < (int) TL_FIRST_WRITE &&
-      table_list->table->s->tmp_table == NO_TMP_TABLE)
+      (int) table_list->table->reginfo.lock_type < (int) TL_FIRST_WRITE)
   {
     my_error(ER_TABLE_NOT_LOCKED_FOR_WRITE, MYF(0),
              table_list->table->alias.c_ptr());

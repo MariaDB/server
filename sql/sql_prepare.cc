@@ -1317,20 +1317,20 @@ insert_params_from_actual_params_with_log(Prepared_statement *stmt,
     TRUE              error, error message is set in THD
 */
 
-static bool mysql_test_insert_common(Prepared_statement *stmt,
-                                     TABLE_LIST *table_list,
-                                     List<Item> &fields,
-                                     List<List_item> &values_list,
-                                     List<Item> &update_fields,
-                                     List<Item> &update_values,
-                                     enum_duplicates duplic,
-                                     bool ignore)
+static bool mysql_test_insert(Prepared_statement *stmt,
+                              TABLE_LIST *table_list,
+                              List<Item> &fields,
+                              List<List_item> &values_list,
+                              List<Item> &update_fields,
+                              List<Item> &update_values,
+                              enum_duplicates duplic,
+                              bool ignore)
 {
   THD *thd= stmt->thd;
   List_iterator_fast<List_item> its(values_list);
   List_item *values;
   bool cache_results= FALSE;
-  DBUG_ENTER("mysql_test_insert_common");
+  DBUG_ENTER("mysql_test_insert");
 
   if (insert_precheck(thd, table_list))
     goto error;
@@ -1369,8 +1369,14 @@ static bool mysql_test_insert_common(Prepared_statement *stmt,
     value_count= values->elements;
     its.rewind();
 
+    /*
+      INSERT DELAYED that uses a temporary table or a view is done as a
+      normal insert, see delayed_needs_normal_insert()
+    */
     if (table_list->lock_type == TL_WRITE_DELAYED &&
-        !(table_list->table->file->ha_table_flags() & HA_CAN_INSERT_DELAYED))
+        !(table_list->table->file->ha_table_flags() &
+          HA_CAN_INSERT_DELAYED) &&
+        !delayed_needs_normal_insert(thd, table_list))
     {
       my_error(ER_DELAYED_NOT_SUPPORTED, MYF(0), (table_list->view ?
                                                   table_list->view_name.str :
@@ -1397,44 +1403,6 @@ static bool mysql_test_insert_common(Prepared_statement *stmt,
 error:
   /* insert_values is cleared in open_table */
   DBUG_RETURN(TRUE);
-}
-
-
-/**
-  Open temporary tables if required and validate INSERT statement.
-
-  @param stmt               prepared statement
-  @param tables             global/local table list
-
-  @retval
-    FALSE             success
-  @retval
-    TRUE              error, error message is set in THD
-*/
-
-static bool mysql_test_insert(Prepared_statement *stmt,
-                              TABLE_LIST *table_list,
-                              List<Item> &fields,
-                              List<List_item> &values_list,
-                              List<Item> &update_fields,
-                              List<Item> &update_values,
-                              enum_duplicates duplic, bool ignore)
-{
-  THD *thd= stmt->thd;
-
-  /*
-    Since INSERT DELAYED doesn't support temporary tables, we could
-    not pre-open temporary tables for SQLCOM_INSERT / SQLCOM_REPLACE.
-    Open them here instead.
-  */
-  if (table_list->lock_type != TL_WRITE_DELAYED)
-  {
-    if (thd->open_temporary_tables(table_list, TMP_TABLE_LOCAL))
-      return true;
-  }
-
-  return mysql_test_insert_common(stmt, table_list, fields, values_list,
-                                  update_fields, update_values, duplic, ignore);
 }
 
 
@@ -1809,8 +1777,26 @@ static int mysql_test_show_create_table(Prepared_statement *stmt,
   List<Item> fields;
   char buff[2048];
   String buffer(buff, sizeof(buff), system_charset_info);
+  Open_tables_backup open_tables_backup;
+  bool error;
+  int res;
 
-  if (mysqld_show_create_get_fields(thd, tables, &fields, &buffer))
+  /*
+    A GTT definition that is not locked under LOCK TABLES is opened with
+    an empty open tables state, as in mysqld_show_create()
+  */
+  if ((res= show_create_needs_own_tables_state(thd, tables)) < 0)
+    DBUG_RETURN(1);
+  if (res > 0)
+  {
+    thd->reset_n_backup_open_tables_state(&open_tables_backup);
+    error= mysqld_show_create_get_fields(thd, tables, &fields, &buffer);
+    close_thread_tables(thd);
+    thd->restore_backup_open_tables_state(&open_tables_backup);
+  }
+  else
+    error= mysqld_show_create_get_fields(thd, tables, &fields, &buffer);
+  if (error)
     DBUG_RETURN(1);
 
   DBUG_RETURN(send_stmt_metadata(thd, stmt, &fields));
@@ -2251,7 +2237,12 @@ static bool check_prepared_statement(Prepared_statement *stmt)
   */
   if (sql_command_flags[sql_command] & CF_PREOPEN_TMP_TABLES)
   {
-    if (thd->open_temporary_tables(tables, TMP_TABLE_LOCAL))
+    /*
+      Existing GTT instances are also pre-opened, as in
+      mysql_execute_command(), so that EXECUTE finds the same table
+      definition as PREPARE
+    */
+    if (thd->open_temporary_tables(tables))
       goto error;
   }
 
@@ -2269,10 +2260,10 @@ static bool check_prepared_statement(Prepared_statement *stmt)
     break;
 
   case SQLCOM_LOAD:
-    res= mysql_test_insert_common(stmt, tables, lex->field_list,
-                                  lex->many_values,
-                                  lex->update_list, lex->value_list,
-                                  lex->duplicates, lex->ignore);
+    res= mysql_test_insert(stmt, tables, lex->field_list,
+                           lex->many_values,
+                           lex->update_list, lex->value_list,
+                           lex->duplicates, lex->ignore);
     break;
 
   case SQLCOM_UPDATE:

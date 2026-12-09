@@ -6897,7 +6897,7 @@ void THD::check_binlog_state()
      than one engine is involved and at least one engine is
      self-logging.
 
-  For each error case above, the statement is prevented from beinge
+  For each error case above, the statement is prevented from being
   logged, we report an error, and roll back the statement.  For
   warnings, we set the thd->binlog_flags variable: the warning will be
   printed only if the statement is successfully logged.

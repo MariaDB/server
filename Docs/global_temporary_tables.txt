@@ -1,0 +1,473 @@
+Global temporary tables (GTT)
+=============================
+
+This file describes how global temporary tables are implemented, and
+the functions one should know about when working with the GTT code.
+For the user documentation, see MDEV-35915.
+
+
+1. Concepts
+-----------
+
+A global temporary table is created with:
+
+  CREATE GLOBAL TEMPORARY TABLE t1 (a int)
+    [ON COMMIT DELETE ROWS | ON COMMIT PRESERVE ROWS];
+
+ON COMMIT DELETE ROWS is the default. CREATE GLOBAL TEMPORARY TABLE
+... LIKE has no ON COMMIT clause: a GTT created like a GTT gets the
+ON COMMIT option of the source table, otherwise the default.
+
+There are two kinds of objects:
+
+GTT definition
+  The table created by CREATE GLOBAL TEMPORARY TABLE. It is a normal
+  table on disk: it has a .frm file and engine files, and it is opened
+  through the table definition cache (TDC) like any base table. The
+  engine files are created empty and are never written to, so the
+  definition never has any rows. DDL (CREATE, ALTER, DROP, RENAME,
+  ...) are replicated. The engine sees the definition as a normal
+  table.
+
+GTT instance
+  A private copy of the GTT definition for one connection, with the
+  data of that connection. It is a temporary table (like one created
+  with CREATE TEMPORARY TABLE) in thd->temporary_tables, created from
+  the GTT definition the first time the connection uses the table. A
+  connection only sees its own instances. Instances or changes to
+  instances are never written to the binary log and thus instances are
+  never created by replication.
+
+When is an instance dropped?
+- ON COMMIT DELETE ROWS: at the end of the transaction (commit or
+  rollback), by the GTT transaction participant (see section 6).
+- ON COMMIT PRESERVE ROWS: by TRUNCATE, by DDL on the table name in
+  the same connection.
+- Always: DROP TEMPORARY TABLE t1, DROP TABLE t1, DROP DATABASE of
+  the database, and disconnect.
+
+An empty instance is not kept: dropping the instance is how the data
+is deleted. The next use creates a new instance from the current
+GTT definition. A connection therefore sees changes to the definition
+(for example ALTER TABLE by another connection) only after its old
+instance was dropped.
+
+Local temporary table
+  A table created with CREATE TEMPORARY TABLE. In code and comments,
+  "temporary table" usually covers both local temporary tables and
+  GTT instances, as both are in thd->temporary_tables.
+
+
+2. Main rules
+-------------
+
+- A GTT instance holds no metadata lock (MDL) on the GTT definition.
+  An MDL is only held while the instance is created. DDL on the
+  definition by another connection does not wait for connections that
+  use the GTT. A connection whose definition was dropped or changed
+  keeps using its old instance until the instance is dropped.
+
+- DDL drops the instance of the connection for every table name in
+  the statement (old and new names), after the names are locked.
+  See THD::drop_gtt_instance(). CREATE ... IF NOT EXISTS of an
+  existing table does not drop the instance.
+
+- A local temporary table and a GTT instance with the same name can't
+  exist at the same time in one connection. A local temporary table
+  shadows a GTT definition with the same name, like it shadows a base
+  table.
+
+- GTTs are usable under any lock, like local temporary tables: under
+  LOCK TABLES (also when not listed), FLUSH TABLES ... WITH READ LOCK
+  and FLUSH TABLES WITH READ LOCK. LOCK TABLES of a GTT locks the
+  instance. DDL on the definition under LOCK TABLES fails with
+  ER_TABLE_NOT_LOCKED because the LOCK TABLES only affects the
+  instance, not the definition.
+
+- A statement that uses a GTT is logged in row format. Changes to
+  GTT instances are never logged. Only DDL of the definition is
+  logged. THD::decide_logging_format() switches to row format because
+  share->using_binlog() is false for both instances and definitions.
+
+- pseudo_thread_id and pseudo_slave_mode don't affect GTTs.
+
+- A connection has at most one instance of a GTT. A statement that
+  uses the GTT more than once opens one TABLE object for each use,
+  all on the same instance and its data (see section 5).
+
+- INSERT DELAYED into a GTT is done as a normal insert.
+
+
+3. Data structures
+------------------
+
+enum gtt_table_options (handler.h)
+  GTT_NONE, GTT_TABLE, GTT_ON_COMMIT_DELETE_ROWS.
+  Stored in HA_CREATE_INFO::gtt_options and TABLE_SHARE::gtt_options.
+
+The .frm file
+  gtt_options is stored in bits 3 and 4 of byte 59 of the .frm header
+  (table.cc, prepare_frm_header() and
+  TABLE_SHARE::init_from_binary_frm_image()).
+
+TABLE_SHARE (table.h)
+  gtt_options           GTT_TABLE | GTT_ON_COMMIT_DELETE_ROWS.
+  table_type            TABLE_TYPE_GLOBAL_TEMPORARY for a GTT
+                        definition. Set to TABLE_TYPE_NORMAL for an
+                        instance.
+  tmp_table             NO_TMP_TABLE for the definition, set for an
+                        instance.
+  table_creation_was_logged
+                        2 for a definition, 0 for an instance.
+
+  Helper functions:
+  is_gtt()              True for a GTT definition or GTT instance.
+  is_gtt_definition()   True for the GTT definition (!tmp_table).
+  is_gtt_instance()     True for a GTT instance (tmp_table set).
+  is_local_tmp_table()  True for a table from CREATE TEMPORARY TABLE.
+  on_commit_delete()    True for ON COMMIT DELETE ROWS.
+
+TMP_TABLE_SHARE (sql_class.h)
+  The share of a temporary table, local or GTT instance.
+  gtt_mdl_count         Used by open_tables() to release the short MDL
+                        taken while opening instances, see
+                        release_gtt_mdl_locks() in temporary_tables.cc.
+  tmp_table_share(TABLE *) returns the TMP_TABLE_SHARE of an open
+  temporary table.
+
+All_tmp_tables_list (sql_class.h), thd->temporary_tables
+  The list of temporary table shares of the connection. GTT instances
+  are added at the end, local temporary tables at the front.
+  gtt_instance_count    Number of GTT instances in the list.
+  gtt_on_commit_delete_count
+                        Number of ON COMMIT DELETE ROWS instances in
+                        the list.
+  committed             Set by the transaction participant when the
+                        transaction ended. The ON COMMIT DELETE ROWS
+                        instances are dropped at the end of the
+                        statement.
+
+enum enum_tmp_table_type (sql_class.h)
+  TMP_TABLE_LOCAL, TMP_TABLE_GLOBAL, TMP_TABLE_LOCAL_OR_GLOBAL.
+  Used by the lookup functions (find_tmp_table_share(),
+  find_temporary_table(), open_temporary_table(), ...) to select
+  which temporary tables to look for.
+
+Table_type (datadict.h)
+  TABLE_TYPE_GLOBAL_TEMPORARY is returned by ha_table_exists() and
+  dd_frm_type() for a GTT definition.
+
+CF_USE_PARENT_GTT_SHARE (sql_class.h)
+  Statement flag: the statement opens the GTT definition instead of
+  the instance. Set in init_update_queries() (sql_parse.cc) for DDL,
+  CREATE VIEW, TRUNCATE, DROP TABLE, GRANT, FLUSH and the SHOW
+  commands. See THD::use_gtt_definition().
+
+
+4. How to detect what a table is
+--------------------------------
+
+For an opened table (table_list->table is set):
+
+  TABLE_SHARE *share= table_list->table->s;
+
+  if (share->is_gtt_instance())
+    ...   /* GTT instance of this connection */
+  else if (share->is_gtt_definition())
+    ...   /* GTT definition, opened from the TDC */
+  else if (share->is_local_tmp_table())
+    ...   /* CREATE TEMPORARY TABLE */
+  else
+    ...   /* Base table (or view, I_S table, ...) */
+
+  /* Any temporary table, local or GTT instance */
+  if (share->tmp_table != NO_TMP_TABLE)
+    ...
+
+  /* Any GTT, definition or instance */
+  if (share->is_gtt())
+    ...
+
+is_temporary_table(TABLE_LIST *) (sql_base.h) is true for a pre-opened
+temporary table, local or GTT instance. It is false for a GTT
+definition. To exclude GTT instances, also test
+!tl->table->s->is_gtt().
+
+For a table that is not opened yet:
+
+  /* Local temporary table or GTT instance of this connection */
+  TMP_TABLE_SHARE *tmp_share=
+    thd->find_tmp_table_share(table_list, TMP_TABLE_LOCAL_OR_GLOBAL);
+  if (tmp_share)
+  {
+    if (tmp_share->is_gtt_instance())
+      ...   /* GTT instance */
+    else
+      ...   /* Local temporary table */
+  }
+
+  /* GTT instance only */
+  thd->find_tmp_table_share(table_list, TMP_TABLE_GLOBAL);
+
+  /* Is the table a GTT definition (with or without an instance)? */
+  if (ha_table_exists(thd, &table_list->db, &table_list->table_name) ==
+      TABLE_TYPE_GLOBAL_TEMPORARY)
+    ...
+
+ha_table_exists() reads the .frm file (or the TDC), so only use it
+when it is needed, for example after the lookup of temporary tables
+found nothing. A local temporary table with the same name shadows the
+definition, so test for temporary tables first. See
+mysql_admin_table() in sql_admin.cc for an example.
+
+thd->has_gtt_instances() is a fast test if the connection has any
+GTT instance. It is always false on a replica applier.
+thd->has_gtt_on_commit_delete_instances() is the same test for ON
+COMMIT DELETE ROWS instances.
+
+is_gtt_instance(const TABLE_LIST *) (temporary_tables.h) tests an
+opened TABLE_LIST.
+
+
+5. Opening a GTT
+----------------
+
+Normal statements (sql_base.cc)
+  1. open_tables() / open_and_process_table() first look for an
+     existing instance (THD::open_temporary_table() with
+     TMP_TABLE_GLOBAL), unless the statement uses the definition
+     (use_gtt_definition()).
+  2. If there is no instance, open_table() takes the MDL on the table
+     name and opens the share from the TDC. If the share has
+     table_type TABLE_TYPE_GLOBAL_TEMPORARY and the statement doesn't
+     use the definition, THD::open_gtt_instance() is called.
+  3. The short MDL is released at the end of open_tables(), see
+     release_gtt_mdl_locks(). The instance holds no MDL.
+
+THD::open_gtt_instance() (temporary_tables.cc)
+  Opens the instance of the connection, or creates it from the
+  definition: it opens the definition, builds the create info with
+  mysql_prepare_alter_table(), and creates a temporary table with
+  mysql_create_table_no_lock(). The TDC share of the definition is
+  released. It does not register the transaction participant, see
+  section 6. Gives an error on a replica applier.
+
+THD::use_gtt_definition() (temporary_tables.cc)
+  True if the statement should open the GTT definition instead of the
+  instance: OPEN_STUB tables, statements with CF_USE_PARENT_GTT_SHARE,
+  and PREPARE (except under LOCK TABLES). Some of these statements
+  (TRUNCATE, SHOW CREATE/COLUMNS/INDEX) look for the instance
+  themselves first. open_table() also opens the definition when it
+  gets the flag MYSQL_OPEN_GTT_DEFINITION, which CREATE ... LIKE uses
+  to write the CREATE statement of a new GTT to the binary log.
+
+Under LOCK TABLES
+  open_gtt_in_locked_tables_mode() (temporary_tables.cc) opens or
+  creates the instance of a GTT that is not in the LOCK TABLES list,
+  with a short MDL on the definition. As only the instance can be
+  locked, PREPARE also uses the instance under LOCK TABLES, and
+  creates it if needed. This is the only case where PREPARE creates
+  an instance.
+
+PREPARE
+  check_prepared_statement() pre-opens existing GTT instances, like
+  mysql_execute_command(), so PREPARE and EXECUTE use the same
+  instance. A GTT without an instance is prepared with the
+  definition. If another connection changes the definition, a
+  prepared statement is only prepared again when the connection has
+  no instance.
+
+Using a GTT more than once in a statement
+  The instance is one TMP_TABLE_SHARE in thd->temporary_tables, and
+  it holds the data. As with a local temporary table, every use of
+  the table in a statement needs its own TABLE object. In
+
+    SELECT * FROM t1, t1 AS t2;
+
+  the first t1 creates the instance and its first TABLE (steps 1-2
+  above). For t2, open_and_process_table() finds the instance in
+  step 1. The first TABLE is in use, so find_and_use_tmp_table()
+  finds no free TABLE, and open_temporary_table_impl() opens a
+  second TABLE from the same share with
+  THD::open_temporary_table(TMP_TABLE_SHARE *, alias). Both TABLE
+  objects use the same data; there is no second copy of the rows.
+  The same is done for every other use of the GTT in the statement.
+
+  As t2 finds the instance in step 1, it takes no MDL. Only the
+  TABLE_LIST that created the instance holds the short MDL.
+
+  The TABLE objects of an instance are in share->all_tmp_tables. At
+  the end of the statement, mark_tmp_table_as_free_for_reuse() marks
+  them as free. They stay open, and later statements reuse them
+  through find_and_use_tmp_table(). They are closed when the
+  instance is dropped.
+
+The key of a temporary table
+  THD::create_tmp_table_def_key() makes the key db + table_name +
+  server_id + pseudo_thread_id. The last two are used to separate
+  temporary tables of different master connections on a replica. For
+  a GTT instance they are ignored (tmp_share_has_key()), so a
+  connection always finds its one instance, also when
+  pseudo_thread_id changed.
+
+
+6. Transactions and ON COMMIT DELETE ROWS
+-----------------------------------------
+
+The GTT code registers a transaction participant, gtt_transaction_participant
+(the "global_temporary_tables" daemon plugin at the end of
+temporary_tables.cc).
+
+- At the end of open_tables(), on success and on error,
+  THD::register_gtt_participant_if_needed() registers it if the
+  connection has an ON COMMIT DELETE ROWS instance. It is not
+  registered while an instance is created: a back-off in
+  open_tables() calls close_tables_for_reopen(), which requires an
+  empty statement transaction. Registering again in later statements
+  does nothing. CREATE GLOBAL TEMPORARY TABLE ... SELECT creates the
+  instance with open_table() outside open_tables(), so
+  select_create::create_table_from_items() registers it itself.
+  PREPARE does not change data, so it does not register the
+  participant. An instance that PREPARE created under LOCK TABLES is
+  registered by the next statement that opens tables.
+- On commit or rollback of the transaction, commit_gtt()
+  calls THD::mark_gtt_committed(), which sets
+  temporary_tables->committed. The participant can't drop the tables
+  itself, as they may still be open.
+- At the end of the statement, mark_tmp_tables_as_free_for_reuse()
+  calls drop_committed_gtt_instances(). The implicit commit of DDL
+  calls it in mysql_execute_command().
+- THD::drop_gtt_delete_rows_instances() drops all ON COMMIT DELETE ROWS
+  instances, and closes HANDLERs on them with a note.
+- XA PREPARE in pseudo_slave_mode detaches the transaction from the
+  connection (slave_applier_reset_xa_trans() in xa.cc). This also ends
+  the transaction for GTTs.
+
+If opening a table fails, the statement transaction must be rolled
+back before close_thread_tables() if open_tables() may have
+registered the participant. In autocommit mode this drops the ON
+COMMIT DELETE ROWS instances that the failed statement created:
+
+  if (unlikely(!thd->in_sub_stmt &&
+               thd->has_gtt_on_commit_delete_instances()))
+    trans_rollback_stmt(thd);
+  close_thread_tables(thd);
+  thd->mdl_context.rollback_to_savepoint(mdl_savepoint);
+
+
+7. DDL and dropping instances
+-----------------------------
+
+THD::drop_gtt_instance(TMP_TABLE_SHARE *)
+THD::drop_gtt_instance(db, table_name)
+  Drop the GTT instance of the connection. Return 0 if there was no
+  instance (only the name variant), 1 if it was dropped, -1 on error.
+  It fails with ER_TABLE_IN_USE if the instance is used by the current
+  statement (CREATE OR REPLACE TABLE t1 SELECT * FROM t1). A pre-opened
+  TABLE of the instance must first be released with
+  thd->mark_tmp_table_as_free_for_reuse().
+
+  Typical use in DDL, after the table names are locked:
+
+    if (thd->drop_gtt_instance(table->db, table->table_name) < 0)
+      goto err;
+
+  Used by DROP TABLE, ALTER TABLE (old and new name), RENAME TABLE,
+  CREATE [OR REPLACE] TABLE, CREATE VIEW and DISCARD/IMPORT
+  TABLESPACE.
+
+DROP TABLE of a GTT drops the instance and then the definition. If the
+definition was already dropped by another connection, only the
+instance is dropped (note ER_GTT_ORPHAN_INSTANCE_DROPPED).
+
+DROP TEMPORARY TABLE drops a local temporary table or a GTT instance,
+never a GTT definition.
+
+THD::drop_gtt_instances_in_db()
+  DROP DATABASE drops the GTT instances of the connection in the
+  database.
+
+TRUNCATE of a GTT drops the instance. Without an instance it does
+nothing and takes no MDL.
+
+
+8. Other commands
+-----------------
+
+ANALYZE, CHECK, REPAIR, OPTIMIZE (sql_admin.cc)
+  Work on the instance. A GTT without an instance gives the status
+  HA_ADMIN_NO_GTT_INSTANCE ("Global temporary table without an
+  instance") and no instance is created. CACHE INDEX and LOAD INDEX
+  give HA_ADMIN_NOT_FOR_GTT. Temporary tables are not binary logged
+  by these commands.
+
+FLUSH TABLES (sql_reload.cc)
+  FLUSH TABLES does not affect instances. FLUSH TABLES t1 WITH READ
+  LOCK / FOR EXPORT takes MDL_SHARED_READ on a GTT definition, so
+  other connections can still create instances while DDL on the
+  definition is blocked. is_temporary_table_for_flush() handles a
+  definition like a temporary table.
+
+SHOW and INFORMATION_SCHEMA (sql_show.cc)
+  SHOW CREATE TABLE, SHOW COLUMNS, SHOW INDEX and DESCRIBE show the
+  instance if it exists, otherwise the definition. SHOW TABLE STATUS
+  and I_S.TABLES show the definition and, if it exists, the instance
+  (table type GLOBAL TEMPORARY). SHOW TABLES only shows the
+  definition.
+
+INSERT DELAYED (sql_insert.cc)
+  INSERT DELAYED that uses a temporary table (local or GTT) or a view
+  anywhere in the statement is done as a normal insert, see
+  delayed_needs_normal_insert(). The delayed insert thread can't see
+  the temporary tables of the connection, and with statement based
+  logging it logs the query, which a replica can't run with the same
+  GTT data. Temporary tables are pre-opened for INSERT and REPLACE
+  (CF_PREOPEN_TMP_TABLES). GTT definitions without an instance and
+  views are found with ha_table_exists(), once per table and
+  statement. PREPARE uses the same rule for its check that the table
+  supports INSERT DELAYED. If another connection replaces a table with
+  a GTT after this check, the statement fails: with
+  ER_TABLE_DEF_CHANGED for a table in a subquery, and with
+  ER_DELAYED_NOT_SUPPORTED for the table inserted into.
+
+HANDLER
+  HANDLER OPEN of a GTT opens the instance. Commit of an ON COMMIT
+  DELETE ROWS GTT or TRUNCATE of an ON COMMIT PRESERVE ROWS GTT
+  closes the HANDLER.
+
+
+9. Replication
+--------------
+
+- GTT instances are never created by the replica applier
+  (thd->rgi_slave). open_gtt_instance() gives ER_GTID_OPEN_TABLE_FAILED
+  if an event uses a GTT.
+- has_gtt_instances() is always false on a replica applier (as it
+  cannot have GTT instances), and lock_temporary_tables() (which
+  switches to the relay log's list of temporary tables) is not needed
+  for GTT code.
+- mariadb-dump doesn't dump the data of GTTs, only the GTT
+  definition.
+
+
+10. Where to find the code
+--------------------------
+
+temporary_tables.h   Declarations of the GTT functions that are not
+                     THD methods. THD methods are in sql_class.h.
+temporary_tables.cc  All GTT-only functions are at the end of the file,
+                     after the comment "Functions for global temporary
+                     tables (GTT)", in the order open, commit, drop.
+                     Add new GTT functions there.
+sql_base.cc          Opening: open_table(), open_and_process_table().
+sql_table.cc         CREATE/DROP/ALTER of GTTs, drop of instances in
+                     DDL.
+sql_admin.cc         ANALYZE/CHECK/REPAIR/OPTIMIZE/CACHE/LOAD INDEX.
+sql_reload.cc        FLUSH TABLES.
+sql_show.cc          SHOW and INFORMATION_SCHEMA.
+sql_class.cc         THD::decide_logging_format().
+table.h, table.cc    TABLE_SHARE helpers, .frm storage.
+
+Tests: main.GTT, main.global_temporary_table,
+binlog.global_temporary_table, rpl.global_temporary_table,
+main.global_temporary_table_debug.

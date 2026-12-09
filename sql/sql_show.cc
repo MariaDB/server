@@ -1220,8 +1220,7 @@ public:
   @return  1  Table is a GTT definition that is not locked
 */
 
-static int show_create_needs_own_tables_state(THD *thd,
-                                              TABLE_LIST *table_list)
+int show_create_needs_own_tables_state(THD *thd, TABLE_LIST *table_list)
 {
   if (thd->locked_tables_mode != LTM_LOCK_TABLES ||
       thd->find_tmp_table_share(table_list, TMP_TABLE_LOCAL_OR_GLOBAL) ||

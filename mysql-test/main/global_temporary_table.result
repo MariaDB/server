@@ -254,13 +254,18 @@ t1	CREATE TABLE `t1` (
   `x` int(11) NOT NULL,
   PRIMARY KEY (`x`)
 ) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+# t3 gets ON COMMIT PRESERVE ROWS from t2
 create global temporary table t3 like t2;
 show create table t3;
 Table	Create Table
 t3	CREATE GLOBAL TEMPORARY TABLE `t3` (
   `x` int(11) NOT NULL,
   PRIMARY KEY (`x`)
-) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT DELETE ROWS
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT PRESERVE ROWS
+# CREATE ... LIKE creates no instance of the new GTT
+select table_name from information_schema.tables
+where table_schema= 'test' and table_name= 't3' and temporary= 'Y';
+table_name
 create temporary table t4 like t2;
 show create table t4;
 Table	Create Table
@@ -502,6 +507,70 @@ select * from t;
 x
 unlock tables;
 drop table t;
+# PREPARE under LOCK TABLES uses the GTT instance, as only the
+# instance can be locked
+create table base_1 (a int);
+create global temporary table tmp_gtt_preserve (a int)
+on commit preserve rows;
+create global temporary table tmp_gtt_delete (a int)
+on commit delete rows;
+lock tables tmp_gtt_preserve write;
+prepare stmt from 'insert into tmp_gtt_preserve values (1)';
+execute stmt;
+execute stmt;
+prepare stmt from 'select * from tmp_gtt_preserve';
+execute stmt;
+a
+1
+1
+execute stmt;
+a
+1
+1
+unlock tables;
+# GTTs that are not in the LOCK TABLES list, without an instance
+lock tables base_1 write;
+prepare stmt from 'select count(*) from tmp_gtt_delete';
+execute stmt;
+count(*)
+0
+execute stmt;
+count(*)
+0
+prepare stmt from 'insert into tmp_gtt_delete values (2)';
+execute stmt;
+execute stmt;
+select * from tmp_gtt_delete;
+a
+prepare stmt from 'select * from tmp_gtt_preserve';
+execute stmt;
+a
+1
+1
+execute stmt;
+a
+1
+1
+prepare stmt from 'show create table tmp_gtt_delete';
+execute stmt;
+Table	Create Table
+tmp_gtt_delete	CREATE GLOBAL TEMPORARY TABLE `tmp_gtt_delete` (
+  `a` int(11) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT DELETE ROWS
+execute stmt;
+Table	Create Table
+tmp_gtt_delete	CREATE GLOBAL TEMPORARY TABLE `tmp_gtt_delete` (
+  `a` int(11) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci ON COMMIT DELETE ROWS
+unlock tables;
+# DDL on a GTT definition under LOCK TABLES is still refused
+lock tables base_1 write;
+prepare stmt from 'alter table tmp_gtt_preserve add b int';
+execute stmt;
+ERROR HY000: Table 'tmp_gtt_preserve' was not locked with LOCK TABLES
+unlock tables;
+deallocate prepare stmt;
+drop table base_1, tmp_gtt_preserve, tmp_gtt_delete;
 create global temporary table t(x int) on commit preserve rows;
 insert t values(1);
 lock tables t write;
@@ -696,11 +765,13 @@ set @save_binlog_format=@@global.binlog_format;
 set global binlog_format=row;
 create global temporary table t (c int) engine=innodb;
 replace delayed t values (0);
-ERROR HY000: DELAYED option not supported for table 't'
+select * from t;
+c
 drop table t;
 create global temporary table t (c int) engine=myisam;
 replace delayed t values (1);
-ERROR HY000: DELAYED option not supported for table 't'
+select * from t;
+c
 drop table t;
 set global binlog_format=@save_binlog_format;
 # MDEV-37381 SIGSEGV in mysql_ha_close_table after HANDLER OPEN of GTT
@@ -935,7 +1006,9 @@ set @save_binlog_format=@@global.binlog_format;
 set global binlog_format=row;
 create global temporary table t (x int) on commit preserve rows;
 insert delayed into t values ();
-ERROR HY000: DELAYED option not supported for table 't'
+select * from t;
+x
+NULL
 drop table t;
 set global binlog_format=@save_binlog_format;
 # MDEV-37657 SIGSEGV in mysql_ha_flush on SHOW CREATE TABLE after HANDLER OPEN GTT
@@ -1496,6 +1569,7 @@ return (select count(*) from t);
 end//
 create trigger tr after insert on t1 for each row insert t values (new.a);
 connection con1;
+# f() inserts a row, so each execution gives a different result
 # No instance exists before the statement
 select f(1);
 f(1)
@@ -1547,5 +1621,195 @@ truncate t;
 connection default;
 drop function f;
 drop table t1, t;
+#
+# INSERT DELAYED that uses a temporary table, local or GTT, or a
+# view anywhere in the statement is done as a normal insert
+#
+create table base_1 (a int) engine=myisam;
+create table base_2 (a int) engine=myisam;
+create temporary table base_2 (a int) engine=myisam;
+create temporary table tmp_local_1 (a int) engine=myisam;
+create global temporary table tmp_gtt_preserve_myisam (a int)
+engine=myisam on commit preserve rows;
+create global temporary table tmp_gtt_delete_innodb (a int)
+engine=innodb on commit delete rows;
+create view view_base_1 as select * from base_1;
+create view view_gtt as select * from tmp_gtt_preserve_myisam;
+insert delayed into tmp_local_1 values (1);
+replace delayed into tmp_local_1 values (2);
+select * from tmp_local_1;
+a
+1
+2
+# The local temporary table shadows the base table
+insert delayed into base_2 values (1);
+select * from base_2;
+a
+1
+drop temporary table base_2;
+select * from base_2;
+a
+# GTT without and with an instance
+insert delayed into tmp_gtt_preserve_myisam values (1);
+insert delayed into tmp_gtt_preserve_myisam values (2);
+select * from tmp_gtt_preserve_myisam;
+a
+1
+2
+begin;
+insert delayed into tmp_gtt_delete_innodb values (1);
+insert delayed into tmp_gtt_delete_innodb values (2);
+select * from tmp_gtt_delete_innodb;
+a
+1
+2
+commit;
+select * from tmp_gtt_delete_innodb;
+a
+# INSERT DELAYED that is changed to a normal insert
+set @save_max_insert_delayed_threads= @@max_insert_delayed_threads;
+set max_insert_delayed_threads= 0;
+insert delayed into tmp_local_1 values (3);
+insert delayed into tmp_gtt_preserve_myisam values (3);
+set max_insert_delayed_threads= @save_max_insert_delayed_threads;
+select * from tmp_local_1;
+a
+1
+2
+3
+select * from tmp_gtt_preserve_myisam;
+a
+1
+2
+3
+# Under LOCK TABLES
+lock tables base_1 write;
+insert delayed into tmp_local_1 values (4);
+insert delayed into tmp_gtt_preserve_myisam values (4);
+unlock tables;
+select * from tmp_local_1;
+a
+1
+2
+3
+4
+select * from tmp_gtt_preserve_myisam;
+a
+1
+2
+3
+4
+# A view is inserted into
+insert delayed into view_base_1 values (5);
+select * from base_1;
+a
+5
+insert delayed into view_gtt values (5);
+select * from tmp_gtt_preserve_myisam;
+a
+1
+2
+3
+4
+5
+# Start a delayed insert thread for base_1
+insert delayed into base_1 values (6);
+flush table base_1;
+select * from base_1;
+a
+5
+6
+# A temporary table or a view is used in a subquery, also when a
+# delayed insert thread exists for the table inserted into
+insert delayed into base_1 values ((select max(a) from tmp_local_1));
+insert delayed into base_1
+values ((select max(a) from tmp_gtt_preserve_myisam));
+insert delayed into base_1 values ((select count(*) from view_gtt));
+truncate table tmp_gtt_preserve_myisam;
+# GTT without an instance in a subquery
+insert delayed into base_1
+values ((select count(*) from tmp_gtt_preserve_myisam));
+# A derived table, an INFORMATION_SCHEMA table and a CTE in a
+# subquery don't need a normal insert
+insert delayed into base_1 values ((select count(*) from (select 1) as dt));
+insert delayed into base_1
+values ((select count(*) from information_schema.schemata
+where schema_name = 'test'));
+# The CTE name has no database, as there is no current database
+connect  con_no_db,localhost,root,,*NO-ONE*;
+insert delayed into test.base_1
+values ((with cte as (select 1 as a) select a from cte));
+disconnect con_no_db;
+connection default;
+flush table base_1;
+select * from base_1;
+a
+5
+6
+4
+5
+5
+0
+1
+1
+1
+# PREPARE uses the same rules. An InnoDB table doesn't support
+# INSERT DELAYED, so PREPARE gives an error for it, but not when
+# the statement is done as a normal insert
+create table base_innodb (a int) engine=innodb;
+create view view_innodb as select * from base_innodb;
+prepare stmt from 'insert delayed into base_innodb values (1)';
+ERROR HY000: DELAYED option not supported for table 'base_innodb'
+prepare stmt from 'insert delayed into tmp_gtt_delete_innodb values (1)';
+execute stmt;
+execute stmt;
+prepare stmt from 'insert delayed into view_innodb values (2)';
+execute stmt;
+execute stmt;
+prepare stmt from
+'insert delayed into base_innodb
+     values ((select count(*) from tmp_gtt_preserve_myisam))';
+execute stmt;
+execute stmt;
+deallocate prepare stmt;
+select * from base_innodb;
+a
+2
+2
+0
+0
+drop view view_innodb;
+drop table base_innodb;
+drop view view_base_1, view_gtt;
+drop temporary table tmp_local_1;
+drop table base_1, base_2, tmp_gtt_preserve_myisam, tmp_gtt_delete_innodb;
+#
+# A prepared statement uses the GTT instance of the connection,
+# also when another connection has changed the definition
+#
+create global temporary table tmp_gtt_preserve (a int)
+on commit preserve rows;
+insert into tmp_gtt_preserve values (1);
+connection con1;
+alter table tmp_gtt_preserve add b int;
+connection default;
+prepare stmt from 'select * from tmp_gtt_preserve';
+execute stmt;
+a
+1
+execute stmt;
+a
+1
+# Without an instance, the statement is prepared again and uses
+# an instance of the new definition
+truncate table tmp_gtt_preserve;
+execute stmt;
+a	b
+insert into tmp_gtt_preserve values (2, 3);
+execute stmt;
+a	b
+2	3
+deallocate prepare stmt;
+drop table tmp_gtt_preserve;
 disconnect con1;
 connection default;

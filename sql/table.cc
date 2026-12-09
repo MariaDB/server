@@ -1964,8 +1964,8 @@ int TABLE_SHARE::init_from_binary_frm_image(THD *thd, bool write,
   share->db_options_in_use= share->db_create_options;
   if (share->mysql_version >= 110400)
   {
-    /* gtt options uses bits 3 & 4 at position 59.  Rest of bits are free*/
-    share->gtt_options= (gtt_table_options) ((uint) (frm_image[59] >> 3) & 3);
+    /* gtt options uses bits 3 & 4 at position 59.  Rest of bits are free */
+    share->gtt_options= (frm_image[59] >> 3) & 3;
   }
   share->table_type= (share->gtt_options ?
                       TABLE_TYPE_GLOBAL_TEMPORARY : TABLE_TYPE_NORMAL);

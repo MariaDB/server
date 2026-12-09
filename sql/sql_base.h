@@ -134,6 +134,9 @@ TABLE *open_ltable(THD *thd, TABLE_LIST *table_list, thr_lock_type update,
 /* Don't use statistics tables */
 #define MYSQL_OPEN_IGNORE_ENGINE_STATS          0x40000
 
+/* Open the definition of a GTT, not the instance of the connection */
+#define MYSQL_OPEN_GTT_DEFINITION               0x80000
+
 /** Please refer to the internals manual. */
 #define MYSQL_OPEN_REOPEN  (MYSQL_OPEN_IGNORE_FLUSH |\
                             MYSQL_OPEN_IGNORE_GLOBAL_READ_LOCK |\

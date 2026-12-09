@@ -1179,7 +1179,8 @@ bool mysql_rm_table(THD *thd,TABLE_LIST *tables, bool if_exists,
     {
       /*
         A pre-opened GTT instance. DROP TABLE drops the GTT definition.
-        The instance is dropped below, after the definition is locked.
+        The instance is dropped below, after the definition has a
+        metadata lock.
         DROP TEMPORARY TABLE drops only the instance, like a local
         temporary table, in mysql_rm_table_no_locks().
       */
@@ -5967,14 +5968,14 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
   local_create_info.options&= ~(HA_LEX_CREATE_TMP_TABLE |
                                 HA_LEX_CREATE_GTT);
   local_create_info.options|= create_info->options;
-  local_create_info.gtt_options= create_info->gtt_options;
-
   /*
-    Do not inherit the ON COMMIT behavior,
-    if the new table is not global temporary.
+    CREATE ... LIKE has no ON COMMIT clause. A GTT created like a GTT
+    gets the ON COMMIT option of the source table.
   */
-  if (!create_info->is_gtt())
-    create_info->gtt_options= GTT_NONE;
+  if (create_info->is_gtt() && src_table->table->s->is_gtt())
+    local_create_info.gtt_options= src_table->table->s->gtt_options;
+  else
+    local_create_info.gtt_options= create_info->gtt_options;
 
   local_create_info.table_options|= create_info->table_options;
   /* Reset auto-increment counter for the new table. */
@@ -6120,8 +6121,13 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
         char buf[2048];
         String query(buf, sizeof(buf), system_charset_info);
         query.length(0);  // Have to zero it since constructor doesn't
+        /*
+          The table is only opened for show_create_table(). For a GTT,
+          open the definition, as an instance is not needed.
+        */
         Open_table_context ot_ctx(thd, MYSQL_OPEN_REOPEN |
-                                  MYSQL_OPEN_IGNORE_KILLED);
+                                  MYSQL_OPEN_IGNORE_KILLED |
+                                  MYSQL_OPEN_GTT_DEFINITION);
         bool new_table= FALSE; // Whether newly created table is open.
 
         if (create_res != 0)
@@ -6345,7 +6351,7 @@ int mysql_discard_or_import_tablespace(THD *thd,
     is a normal table for the engine. As for ALTER TABLE, a pre-opened
     GTT instance of this connection is detached so that the definition
     is opened, and the instance is dropped after the definition is
-    locked.
+    opened with a metadata lock.
   */
   if (table_list->table && table_list->table->s->is_gtt_instance())
   {
@@ -11066,8 +11072,8 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
   /*
     ALTER TABLE, CREATE INDEX and DROP INDEX of a GTT change the GTT
     definition. A pre-opened GTT instance of this connection is detached
-    so that the definition is opened. The instance is dropped after the
-    definition is locked.
+    so that the definition is opened.  The instance is dropped after the
+    definition is opened with a metadata lock.
   */
   if (table_list->table && table_list->table->s->is_gtt_instance() &&
       (thd->sql_command_flags() & CF_ALTER_TABLE))
@@ -11171,7 +11177,7 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
 
     /*
       ALTER TABLE drops the GTT instance of this connection, see
-      THD::drop_gtt_instance(). The GTT definition is locked here.
+      THD::drop_gtt_instance(). The GTT definition has a metadata lock here.
     */
     if (gtt_instance && thd->drop_gtt_instance(gtt_instance) < 0)
       DBUG_RETURN(true);
@@ -13892,8 +13898,6 @@ bool Sql_cmd_create_table_like::execute(THD *thd)
 
     res= open_and_lock_tables(thd, create_info, lex->query_tables, TRUE,
                               MYSQL_OPEN_IGNORE_LOGGING_FORMAT);
-    (void) read_statistics_for_tables_if_needed(thd, lex->query_tables);
-
     if (unlikely(res))
     {
       /* Got error or warning. Set res to 1 if error */
@@ -13902,6 +13906,7 @@ bool Sql_cmd_create_table_like::execute(THD *thd)
       goto end_with_restore_list;
     }
 
+    (void) read_statistics_for_tables_if_needed(thd, lex->query_tables);
 
     /* Ensure we don't try to create something from which we select from */
     if (create_info.or_replace() && !create_info.tmp_table())

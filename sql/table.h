@@ -2889,7 +2889,6 @@ struct TABLE_LIST
   enum_mdl_type mdl_type;
   ulong         table_options;
 
-  uint          gtt_options;
   uint		outer_join;		/* Which join type */
   uint		shared;			/* Used in multi-upd */
   bool          updatable;		/* VIEW/TABLE can be updated now */

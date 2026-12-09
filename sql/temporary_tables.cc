@@ -316,10 +316,10 @@ static bool tmp_share_has_key(TMP_TABLE_SHARE *share,
   @param find_kind      What type of temporary table we are trying to find.
   @param use_base_name  True if we should ignore the unique tmp table
                         identifier (server_id & pseudo_thread_id).
-                        This parameter is essentially used use to check
+                        This parameter is essentially used to check
                         whether there is any temporary table which _shadows_
                         a base table.
-                        (see: Query_cache::send_result_to_client()
+                        (see: Query_cache::send_result_to_client())
 
   @return Success                     A pointer to table share object
           Failure                     NULL
@@ -373,7 +373,7 @@ TMP_TABLE_SHARE *THD::find_tmp_table_share(const char *key, size_t key_length,
 bool THD::open_temporary_table_impl(TABLE_LIST *tl, TABLE **table,
                                     enum_tmp_table_type find_kind)
 {
-  DBUG_ENTER("THD::internal_open_temporary_table");
+  DBUG_ENTER("THD::open_temporary_table_impl");
   /*
     Temporary tables are not safe for parallel replication. They were
     designed to be visible to one thread only, so have no table locking.
@@ -483,10 +483,16 @@ bool THD::open_temporary_table(TABLE_LIST *tl, enum_tmp_table_type find_kind)
     DBUG_RETURN(false);
   }
 
+  /*
+    db.str is not set for a table name without a database in a
+    statement with a WITH clause when there is no current database.
+    The name may be a CTE, which is resolved later, see
+    add_table_to_list() and MDEV-18460.
+  */
   if (!tl->db.str)
   {
     DBUG_PRINT("info",
-               ("Table reference to a temporary table must have database set"));
+               ("db.str not set; Probably table used in a WITH clause"));
     DBUG_RETURN(false);
   }
 
@@ -1849,19 +1855,24 @@ void THD::close_unused_temporary_table_instances(const TABLE_LIST *tl)
   - By statements with CF_USE_PARENT_GTT_SHARE: DDL like ALTER TABLE,
     DROP TABLE, TRUNCATE and CREATE VIEW, and GRANT, FLUSH and SHOW
     commands. See init_update_queries().
-  - When a statement is prepared, as no instance is needed for that.
+  - When a statement is prepared, as no instance is needed for that,
+    unless prepare_uses_definition is false. Under LOCK TABLES only the
+    instance is locked, so PREPARE uses the instance there, see
+    open_table().
 
-  @param table  The table to open
+  @param table                    The table to open
+  @param prepare_uses_definition  If PREPARE uses the GTT definition
 
   @return true   Use the GTT definition
   @return false  Use or create the GTT instance
 */
 
-bool THD::use_gtt_definition(const TABLE_LIST *table) const
+bool THD::use_gtt_definition(const TABLE_LIST *table,
+                             bool prepare_uses_definition) const
 {
   return (table->open_strategy == TABLE_LIST::OPEN_STUB ||
           sql_command_flags() & CF_USE_PARENT_GTT_SHARE ||
-          stmt_arena->is_stmt_prepare());
+          (prepare_uses_definition && stmt_arena->is_stmt_prepare()));
 }
 
 
@@ -1881,7 +1892,7 @@ bool THD::use_gtt_definition(const TABLE_LIST *table) const
 bool THD::open_gtt_instance(TABLE_SHARE *source, TABLE_LIST *out_table)
 {
   // Replica shouldn't use global temporary tables.
-  if (rgi_slave)
+  if (unlikely(rgi_slave))
   {
     // If we're here, replica was fed with an incorrect log.
     my_error(ER_GTID_OPEN_TABLE_FAILED, MYF(0),
@@ -2157,13 +2168,17 @@ static transaction_participant gtt_transaction_participant=
   outside open_tables(). It is not done while an instance is created,
   as a back-off in open_tables() calls close_tables_for_reopen(),
   which requires an empty statement transaction. Registering an
-  already registered participant does nothing.
+  already registered participant does nothing. PREPARE does not
+  change data, so it does not register it. If PREPARE created an
+  instance (only under LOCK TABLES), the next statement that opens
+  tables registers it.
 */
 
 void THD::register_gtt_participant_if_needed()
 {
   if (has_gtt_on_commit_delete_instances() &&
-      !(sql_command_flags() & CF_STATUS_COMMAND))
+      !(sql_command_flags() & CF_STATUS_COMMAND) &&
+      !stmt_arena->is_stmt_prepare())
     trans_register_ha(this, in_multi_stmt_transaction_mode(),
                       &gtt_transaction_participant, 0);
 }

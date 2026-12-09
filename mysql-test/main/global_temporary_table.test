@@ -216,8 +216,12 @@ drop table t3;
 create global temporary table t2(x int primary key) on commit preserve rows;
 create table t1 like t2;
 show create table t1;
+--echo # t3 gets ON COMMIT PRESERVE ROWS from t2
 create global temporary table t3 like t2;
 show create table t3;
+--echo # CREATE ... LIKE creates no instance of the new GTT
+select table_name from information_schema.tables
+  where table_schema= 'test' and table_name= 't3' and temporary= 'Y';
 create temporary table t4 like t2;
 show create table t4;
 
@@ -414,6 +418,46 @@ select * from t;
 unlock tables;
 drop table t;
 
+--echo # PREPARE under LOCK TABLES uses the GTT instance, as only the
+--echo # instance can be locked
+create table base_1 (a int);
+create global temporary table tmp_gtt_preserve (a int)
+  on commit preserve rows;
+create global temporary table tmp_gtt_delete (a int)
+  on commit delete rows;
+lock tables tmp_gtt_preserve write;
+prepare stmt from 'insert into tmp_gtt_preserve values (1)';
+execute stmt;
+execute stmt;
+prepare stmt from 'select * from tmp_gtt_preserve';
+execute stmt;
+execute stmt;
+unlock tables;
+--echo # GTTs that are not in the LOCK TABLES list, without an instance
+lock tables base_1 write;
+prepare stmt from 'select count(*) from tmp_gtt_delete';
+execute stmt;
+execute stmt;
+prepare stmt from 'insert into tmp_gtt_delete values (2)';
+execute stmt;
+execute stmt;
+select * from tmp_gtt_delete;
+prepare stmt from 'select * from tmp_gtt_preserve';
+execute stmt;
+execute stmt;
+prepare stmt from 'show create table tmp_gtt_delete';
+execute stmt;
+execute stmt;
+unlock tables;
+--echo # DDL on a GTT definition under LOCK TABLES is still refused
+lock tables base_1 write;
+prepare stmt from 'alter table tmp_gtt_preserve add b int';
+--error ER_TABLE_NOT_LOCKED
+execute stmt;
+unlock tables;
+deallocate prepare stmt;
+drop table base_1, tmp_gtt_preserve, tmp_gtt_delete;
+
 create global temporary table t(x int) on commit preserve rows;
 insert t values(1);
 lock tables t write;
@@ -590,13 +634,13 @@ set @save_binlog_format=@@global.binlog_format;
 set global binlog_format=row;
 
 create global temporary table t (c int) engine=innodb;
---error ER_DELAYED_NOT_SUPPORTED
 replace delayed t values (0);
+select * from t;
 drop table t;
 
 create global temporary table t (c int) engine=myisam;
---error ER_DELAYED_NOT_SUPPORTED
 replace delayed t values (1);
+select * from t;
 drop table t;
 set global binlog_format=@save_binlog_format;
 
@@ -814,8 +858,8 @@ drop table t;
 set @save_binlog_format=@@global.binlog_format;
 set global binlog_format=row;
 create global temporary table t (x int) on commit preserve rows;
---error ER_DELAYED_NOT_SUPPORTED
 insert delayed into t values ();
+select * from t;
 drop table t;
 set global binlog_format=@save_binlog_format;
 
@@ -1349,6 +1393,8 @@ end//
 create trigger tr after insert on t1 for each row insert t values (new.a);
 
 --connection con1
+--echo # f() inserts a row, so each execution gives a different result
+--disable_ps2_protocol
 --echo # No instance exists before the statement
 select f(1);
 select f(2);
@@ -1376,10 +1422,149 @@ select f(5);
 select * from t order by x;
 unlock tables;
 truncate t;
+--enable_ps2_protocol
 
 --connection default
 drop function f;
 drop table t1, t;
+
+--echo #
+--echo # INSERT DELAYED that uses a temporary table, local or GTT, or a
+--echo # view anywhere in the statement is done as a normal insert
+--echo #
+
+create table base_1 (a int) engine=myisam;
+create table base_2 (a int) engine=myisam;
+create temporary table base_2 (a int) engine=myisam;
+create temporary table tmp_local_1 (a int) engine=myisam;
+create global temporary table tmp_gtt_preserve_myisam (a int)
+  engine=myisam on commit preserve rows;
+create global temporary table tmp_gtt_delete_innodb (a int)
+  engine=innodb on commit delete rows;
+create view view_base_1 as select * from base_1;
+create view view_gtt as select * from tmp_gtt_preserve_myisam;
+
+insert delayed into tmp_local_1 values (1);
+replace delayed into tmp_local_1 values (2);
+select * from tmp_local_1;
+--echo # The local temporary table shadows the base table
+insert delayed into base_2 values (1);
+select * from base_2;
+drop temporary table base_2;
+select * from base_2;
+--echo # GTT without and with an instance
+insert delayed into tmp_gtt_preserve_myisam values (1);
+insert delayed into tmp_gtt_preserve_myisam values (2);
+select * from tmp_gtt_preserve_myisam;
+begin;
+insert delayed into tmp_gtt_delete_innodb values (1);
+insert delayed into tmp_gtt_delete_innodb values (2);
+select * from tmp_gtt_delete_innodb;
+commit;
+select * from tmp_gtt_delete_innodb;
+--echo # INSERT DELAYED that is changed to a normal insert
+set @save_max_insert_delayed_threads= @@max_insert_delayed_threads;
+set max_insert_delayed_threads= 0;
+insert delayed into tmp_local_1 values (3);
+insert delayed into tmp_gtt_preserve_myisam values (3);
+set max_insert_delayed_threads= @save_max_insert_delayed_threads;
+select * from tmp_local_1;
+select * from tmp_gtt_preserve_myisam;
+--echo # Under LOCK TABLES
+lock tables base_1 write;
+insert delayed into tmp_local_1 values (4);
+insert delayed into tmp_gtt_preserve_myisam values (4);
+unlock tables;
+select * from tmp_local_1;
+select * from tmp_gtt_preserve_myisam;
+--echo # A view is inserted into
+insert delayed into view_base_1 values (5);
+select * from base_1;
+insert delayed into view_gtt values (5);
+select * from tmp_gtt_preserve_myisam;
+--echo # Start a delayed insert thread for base_1
+insert delayed into base_1 values (6);
+flush table base_1;
+select * from base_1;
+--echo # A temporary table or a view is used in a subquery, also when a
+--echo # delayed insert thread exists for the table inserted into
+insert delayed into base_1 values ((select max(a) from tmp_local_1));
+insert delayed into base_1
+  values ((select max(a) from tmp_gtt_preserve_myisam));
+insert delayed into base_1 values ((select count(*) from view_gtt));
+truncate table tmp_gtt_preserve_myisam;
+--echo # GTT without an instance in a subquery
+insert delayed into base_1
+  values ((select count(*) from tmp_gtt_preserve_myisam));
+--echo # A derived table, an INFORMATION_SCHEMA table and a CTE in a
+--echo # subquery don't need a normal insert
+insert delayed into base_1 values ((select count(*) from (select 1) as dt));
+insert delayed into base_1
+  values ((select count(*) from information_schema.schemata
+           where schema_name = 'test'));
+--echo # The CTE name has no database, as there is no current database
+--connect (con_no_db,localhost,root,,*NO-ONE*)
+insert delayed into test.base_1
+  values ((with cte as (select 1 as a) select a from cte));
+--disconnect con_no_db
+--connection default
+flush table base_1;
+select * from base_1;
+--echo # PREPARE uses the same rules. An InnoDB table doesn't support
+--echo # INSERT DELAYED, so PREPARE gives an error for it, but not when
+--echo # the statement is done as a normal insert
+create table base_innodb (a int) engine=innodb;
+create view view_innodb as select * from base_innodb;
+--error ER_DELAYED_NOT_SUPPORTED
+prepare stmt from 'insert delayed into base_innodb values (1)';
+prepare stmt from 'insert delayed into tmp_gtt_delete_innodb values (1)';
+execute stmt;
+execute stmt;
+prepare stmt from 'insert delayed into view_innodb values (2)';
+execute stmt;
+execute stmt;
+prepare stmt from
+  'insert delayed into base_innodb
+     values ((select count(*) from tmp_gtt_preserve_myisam))';
+execute stmt;
+execute stmt;
+deallocate prepare stmt;
+select * from base_innodb;
+drop view view_innodb;
+drop table base_innodb;
+if ($gtt_check_replica)
+{
+  --sync_slave_with_master
+  --connection default
+  --let $diff_tables= master:base_1, slave:base_1
+  --source include/diff_tables.inc
+}
+
+drop view view_base_1, view_gtt;
+drop temporary table tmp_local_1;
+drop table base_1, base_2, tmp_gtt_preserve_myisam, tmp_gtt_delete_innodb;
+
+--echo #
+--echo # A prepared statement uses the GTT instance of the connection,
+--echo # also when another connection has changed the definition
+--echo #
+create global temporary table tmp_gtt_preserve (a int)
+  on commit preserve rows;
+insert into tmp_gtt_preserve values (1);
+--connection con1
+alter table tmp_gtt_preserve add b int;
+--connection default
+prepare stmt from 'select * from tmp_gtt_preserve';
+execute stmt;
+execute stmt;
+--echo # Without an instance, the statement is prepared again and uses
+--echo # an instance of the new definition
+truncate table tmp_gtt_preserve;
+execute stmt;
+insert into tmp_gtt_preserve values (2, 3);
+execute stmt;
+deallocate prepare stmt;
+drop table tmp_gtt_preserve;
 
 --disconnect con1
 --connection default

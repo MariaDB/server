@@ -2,6 +2,7 @@
 -- source include/master-slave.inc
 
 connection default;
+--let $gtt_check_replica= 1
 source main/global_temporary_table.test;
 sync_slave_with_master;
 connection master;
