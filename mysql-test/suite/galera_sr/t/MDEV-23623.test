@@ -16,6 +16,7 @@ INSERT INTO t1 (f2) VALUES ('c');
 --connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2
 --connection node_2a
 SET SESSION wsrep_sync_wait = 0;
+--let $bf_aborts_before = `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_bf_aborts'`
 --let $galera_sync_point = after_certify_apply_monitor_enter
 --source include/galera_set_sync_point.inc
 
@@ -35,6 +36,16 @@ SET SESSION wsrep_trx_fragment_size = 64;
 INSERT INTO t1 (f2) VALUES ('d'),('e');
 
 --connection node_2a
+#
+# Do not release the DELETE before node_2 has applied the INSERT above and
+# BF-aborted the DELETE, which is held at the sync point with its first,
+# non-commit, fragment. Otherwise, if the applier on node_2 is slow, the DELETE
+# can proceed to its final fragment before it is BF-aborted. A BF-aborted
+# final (commit) fragment is replayed and the DELETE succeeds instead of
+# failing with ER_LOCK_DEADLOCK.
+#
+--let $wait_condition = SELECT VARIABLE_VALUE > $bf_aborts_before FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_bf_aborts'
+--source include/wait_condition.inc
 --source include/galera_signal_sync_point.inc
 --source include/galera_clear_sync_point.inc
 
