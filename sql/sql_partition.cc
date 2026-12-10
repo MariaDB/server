@@ -2812,6 +2812,21 @@ bool partition_key_modified(TABLE *table, const MY_BITMAP *fields)
 }
 
 
+class Discard_overflow_error_handler : public Internal_error_handler
+{
+public:
+  bool handle_condition(THD *thd,
+                        uint sql_errno,
+                        const char* sqlstate,
+                        Sql_condition::enum_warning_level *level,
+                        const char* msg,
+                        Sql_condition ** cond_hdl) override
+  {
+    return sql_errno == ER_DATA_OVERFLOW; /* ignore this error */
+  }
+};
+
+
 /*
   A function to handle correct handling of NULL values in partition
   functions.
@@ -2833,9 +2848,29 @@ static inline int part_val_int(Item *item_expr, longlong *result)
   {
     my_decimal buf;
     my_decimal *val= item_expr->val_decimal(&buf);
-    if (val && my_decimal2int(E_DEC_FATAL_ERROR, val, item_expr->unsigned_flag,
-                              result, FLOOR) != E_DEC_OK)
-      return true;
+    if (val)
+    {
+      THD *thd= current_thd;
+      Discard_overflow_error_handler handler;
+      thd->push_internal_handler(&handler);
+      switch (my_decimal2int(E_DEC_FATAL_ERROR, val, item_expr->unsigned_flag,
+                              result, FLOOR))
+      {
+      case E_DEC_OK:
+        break;
+      case E_DEC_OVERFLOW:
+        if (buf.sign())
+          *result= LONGLONG_MIN;
+        else
+          *result= LONGLONG_MAX;
+        thd->pop_internal_handler();
+        return false;
+      default:
+        thd->pop_internal_handler();
+        return true;
+      }
+      thd->pop_internal_handler();
+    }
     break;
   }
   case INT_RESULT:
