@@ -1045,6 +1045,9 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
 #endif
 
 #ifdef _WIN32
+    /* A completed archived log file was made read-only
+    in write_checkpoint(). Reopening it for writing would fail. */
+    SetFileAttributesA(old_name, FILE_ATTRIBUTE_NORMAL);
     /* On Microsoft Windows, there must be no open file handles to a
     file that is being renamed. */
     if (const dberr_t err= log.close())
@@ -1057,6 +1060,17 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
       log.m_file= os_file_create_func(fail ? old_name : new_name,
                                       OS_FILE_OPEN, OS_LOG_FILE,
                                       false, &success);
+      if (log.m_file == OS_FILE_CLOSED && !fail)
+      {
+        /* Undo the rename and report an error. */
+        my_error(ER_CANT_OPEN_FILE, MYF(0), new_name, int(GetLastError()));
+        if (!my_rename(new_name, old_name, MY_SYNC_DIR))
+          log.m_file= os_file_create_func(old_name, OS_FILE_OPEN, OS_LOG_FILE,
+                                          false, &success);
+        ut_a(log.m_file != OS_FILE_CLOSED);
+        first_lsn= old_first_lsn;
+        break;
+      }
       ut_a(log.m_file != OS_FILE_CLOSED);
     }
 #endif
