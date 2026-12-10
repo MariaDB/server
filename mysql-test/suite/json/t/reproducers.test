@@ -121,3 +121,22 @@ CREATE VIEW v1 AS SELECT a, a MEMBER OF (j) m FROM t1 UNION ALL SELECT a, 1 FROM
 SELECT a FROM v1 WHERE m;
 DROP VIEW v1;
 DROP TABLE t1, t2;
+
+--echo #
+--echo # MDEV-42223 MEMBER OF with a non-utf8mb4 array is not matched to its
+--echo # GROUP BY expression: ER_WRONG_FIELD_WITH_GROUP
+--echo #
+SET @old_character_set_connection= @@character_set_connection;
+SET character_set_connection= latin1;
+CREATE TABLE t1 (a INT, b INT, c VARCHAR(20) CHARACTER SET latin1);
+INSERT INTO t1 VALUES (1,10,'[1]'),(1,20,'[1]'),(2,5,'[1]');
+SET sql_mode='ONLY_FULL_GROUP_BY';
+--sorted_result
+SELECT a MEMBER OF ('[1]') x, SUM(b) s FROM t1 GROUP BY a MEMBER OF ('[1]');
+--sorted_result
+SELECT a MEMBER OF (c) x, SUM(b) s FROM t1 GROUP BY a MEMBER OF (c);
+--sorted_result
+SELECT a NOT MEMBER OF (c) x, SUM(b) s FROM t1 GROUP BY a NOT MEMBER OF (c);
+SET sql_mode=DEFAULT;
+DROP TABLE t1;
+SET character_set_connection= @old_character_set_connection;
