@@ -40,11 +40,11 @@
 */
 
 static bool fk_info_append_fields(THD *thd, String *str,
-                                  List<LEX_CSTRING> *fields)
+                                  List<Lex_ident_column> *fields)
 {
   bool res= FALSE;
-  LEX_CSTRING *field;
-  List_iterator_fast<LEX_CSTRING> it(*fields);
+  Lex_cstring *field;
+  List_iterator_fast<Lex_ident_column> it(*fields);
 
   while ((field= it++))
   {
@@ -80,17 +80,17 @@ static const char *fk_info_str(THD *thd, FOREIGN_KEY_INFO *fk_info)
     `db`.`tbl`, CONSTRAINT `id` FOREIGN KEY (`fk`) REFERENCES `db`.`tbl` (`fk`)
   */
 
-  res|= append_identifier(thd, &str, fk_info->foreign_db);
+  res|= append_identifier(thd, &str, &fk_info->foreign_db);
   res|= str.append('.');
-  res|= append_identifier(thd, &str, fk_info->foreign_table);
+  res|= append_identifier(thd, &str, &fk_info->foreign_table);
   res|= str.append(STRING_WITH_LEN(", CONSTRAINT "));
-  res|= append_identifier(thd, &str, fk_info->foreign_id);
+  res|= append_identifier(thd, &str, &fk_info->name);
   res|= str.append(STRING_WITH_LEN(" FOREIGN KEY ("));
   res|= fk_info_append_fields(thd, &str, &fk_info->foreign_fields);
   res|= str.append(STRING_WITH_LEN(") REFERENCES "));
-  res|= append_identifier(thd, &str, fk_info->referenced_db);
+  res|= append_identifier(thd, &str, fk_info->ref_db_ptr());
   res|= str.append('.');
-  res|= append_identifier(thd, &str, fk_info->referenced_table);
+  res|= append_identifier(thd, &str, &fk_info->referenced_table);
   res|= str.append(STRING_WITH_LEN(" ("));
   res|= fk_info_append_fields(thd, &str, &fk_info->referenced_fields);
   res|= str.append(')');
@@ -121,49 +121,20 @@ static const char *fk_info_str(THD *thd, FOREIGN_KEY_INFO *fk_info)
 bool fk_truncate_illegal_if_parent(THD *thd, TABLE *table,
                                    const char *ddl, int err_code)
 {
-  FOREIGN_KEY_INFO *fk_info;
-  List<FOREIGN_KEY_INFO> fk_list;
-  List_iterator_fast<FOREIGN_KEY_INFO> it;
+  if (table->s->fk_resolve_hints(thd))
+    return TRUE;
 
   /*
-    Bail out early if the table is not referenced by a foreign key.
-    In this case, the table could only be, if at all, a child table.
+    A self-reference is kept only in foreign_keys: a referenced key is
+    always of another table
   */
-  if (! table->file->referenced_by_foreign_key())
+  if (table->s->referenced_keys.is_empty())
     return FALSE;
 
-  /*
-    This table _is_ referenced by a foreign key. At this point, only
-    self-referencing keys are acceptable. For this reason, get the list
-    of foreign keys referencing this table in order to check the name
-    of the child (dependent) tables.
-  */
-  table->file->get_parent_foreign_key_list(thd, &fk_list);
-
-  /* Out of memory when building list. */
-  if (unlikely(thd->is_error()))
-    return TRUE;
-
-  it.init(fk_list);
-
-  /* Loop over the set of foreign keys for which this table is a parent. */
-  while ((fk_info= it++))
-  {
-    if (!table->s->db.streq(*fk_info->referenced_db) ||
-        !table->s->table_name.streq(*fk_info->referenced_table) ||
-        !table->s->db.streq(*fk_info->foreign_db) ||
-        !table->s->table_name.streq(*fk_info->foreign_table))
-      break;
-  }
-
-  /* Table is parent in a non-self-referencing foreign key. */
-  if (fk_info)
-  {
-    my_error(err_code, MYF(0), ddl, fk_info_str(thd, fk_info));
-    return TRUE;
-  }
-
-  return FALSE;
+  DBUG_ASSERT(!table->s->referenced_keys.head()->self_ref());
+  my_error(err_code, MYF(0), ddl,
+           fk_info_str(thd, table->s->referenced_keys.head()));
+  return TRUE;
 }
 
 

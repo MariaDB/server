@@ -105,12 +105,10 @@ Warning	1033	Incorrect information in file: './test/t1.frm'
 create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
 flush tables;
 rename table t1 to t2;
-ERROR HY000: Incorrect information in file: './test/t2.frm'
+ERROR HY000: Incorrect information in file: './test/t1.frm'
 show warnings;
 Level	Code	Message
-Warning	1033	Incorrect information in file: './test/t1.frm'
-Error	1033	Incorrect information in file: './test/t2.frm'
-Error	1025	Error on rename of './test/t1' to './test/t2' (errno: 1 "Operation not permitted")
+Error	1033	Incorrect information in file: './test/t1.frm'
 t1#P#p0.MYD
 t1#P#p0.MYI
 t1#P#p1.MYD
@@ -120,6 +118,18 @@ t1.par
 drop table t1;
 Warnings:
 Warning	1033	Incorrect information in file: './test/t1.frm'
+#
+# MDEV-20865 RENAME TABLE of a table with corrupt extra2
+#
+create table t1 (a int) engine=myisam;
+flush tables;
+rename table t1 to t2;
+ERROR HY000: Incorrect information in file: './test/t1.frm'
+t1.MYD
+t1.MYI
+t1.frm
+t1.frm.orig
+drop table t1;
 #
 # MDEV-20865 DROP TABLE of a partitioned table with a malformed
 #            long-form extra2 length

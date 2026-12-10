@@ -83,3 +83,16 @@ select count(*) from t4;
 select count(*) from t5;
 set debug_dbug= @save_dbug;
 drop table t1, t3, t4, t5;
+
+--echo #
+--echo # MDEV-20865 A foreign key with a key number below -1 in the frm (only -1,
+--echo #            no key, is written) fails the open, here the one of CREATE
+--echo #
+create table p (id int primary key);
+set debug_dbug= '+d,fk_store_bad_key_num';
+--replace_result $MARIADB_DATADIR .
+--error ER_NOT_FORM_FILE
+create table c (a int, foreign key (a) references p (id));
+set debug_dbug= @save_dbug;
+show tables like 'c';
+drop table p;

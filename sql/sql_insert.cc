@@ -5805,6 +5805,8 @@ void select_create::abort_result_set()
     }
 
     debug_crash_here("ddl_log_create_before_open_table");
+    if (!tmp_table)
+      fk_drop_created_table(thd, table_list, table->s);
     drop_open_table(thd, table, &table_list->db, &table_list->table_name);
 
     /* Table is deleted. We don't have to delete it again */

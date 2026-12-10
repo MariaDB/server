@@ -1061,7 +1061,7 @@ static void __attribute__((noinline)) print_result()
     }
     if (status && changed)
       printf("%-50s %s\n", row[0], row[3]);
-    else if (!status && changed)
+    else if (!status)
     {
       /*
         If the error message includes REPAIR TABLE, we assume it means
@@ -1070,20 +1070,26 @@ static void __attribute__((noinline)) print_result()
         If the message includes ALTER TABLE then there is something wrong
         with the table definition and we have to run ALTER TABLE to fix it.
         Write also a nice error message for this case.
+        Every row of the table counts, not only the first one: CHECK TABLE
+        may send notes first. A pushed condition has the level name "Error"
+        or "Note".
       */
-      if (!strcmp(row[2],"error") && strstr(row[3],"REPAIR "))
-      {
-        printf("%-50s %s\n", row[0], "Needs upgrade with REPAIR");
+      const my_bool is_error= !my_strcasecmp_latin1(row[2], "error");
+      const my_bool needs_repair= is_error && strstr(row[3], "REPAIR ");
+      const my_bool needs_alter= is_error && strstr(row[3], "ALTER TABLE");
+      if (needs_repair)
         array4repair= strstr(row[3], "VIEW") ? &views4repair : &tables4repair;
-      }
-      else if (!strcmp(row[2],"error") && strstr(row[3],"ALTER TABLE"))
-      {
-        printf("%-50s %s\n", row[0], "Needs upgrade with ALTER TABLE FORCE");
+      else if (needs_alter)
         array4repair= &tables4rebuild;
-      }
+      if (!changed)
+        printf("%-9s: %s\n", row[2], row[3]);
+      else if (needs_repair)
+        printf("%-50s %s\n", row[0], "Needs upgrade with REPAIR");
+      else if (needs_alter)
+        printf("%-50s %s\n", row[0], "Needs upgrade with ALTER TABLE FORCE");
       else
         printf("%s\n%-9s: %s\n", row[0], row[2], row[3]);
-      if (strcmp(row[2],"note"))
+      if (my_strcasecmp_latin1(row[2], "note"))
       {
         found_error=1;
         if (strstr(row[3], "ALTER TABLE"))

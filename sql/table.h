@@ -16,6 +16,7 @@
    along with this program; if not, write to the Free Software
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
+#include "my_atomic_wrapper.h"
 #include "sql_plist.h"
 #include "sql_list.h"                           /* Sql_alloc */
 #include "mdl.h"
@@ -69,6 +70,9 @@ class ACL_internal_schema_access;
 class ACL_internal_table_access;
 class Field;
 class Copy_field;
+class FK_create_vector;
+class Table_name;
+struct FK_hint;
 class Table_statistics;
 class With_element;
 struct TDC_element;
@@ -86,6 +90,9 @@ class MYSQL_LOG;
 struct rpl_group_info;
 class Opt_hints_qb;
 class Opt_hints_table;
+class Share_acquire;
+struct Share_map;
+struct Table_name_lt;
 
 /*
   Used to identify NESTED_JOIN structures within a join (applicable only to
@@ -861,6 +868,63 @@ struct TABLE_SHARE
   Field **field;
   Field **found_next_number_field;
   KEY  *key_info;			/* data of keys in database */
+  FK_list foreign_keys;
+  FK_list referenced_keys;
+  /*
+    The tables named by the reference hints of the frm that did not exist
+    when the share was loaded. Their foreign keys are not in referenced_keys.
+    The list is kept to write these hints back into the frm.
+    fk_install_shadow_frm() removes a table that has a referenced key again.
+  */
+  List<Table_name> fk_missing_hints;
+  /*
+    The reference hints of the frm: the tables that reference this one.
+    Loading the share does not touch those tables, so referenced_keys is
+    empty while fk_unresolved is set. fk_resolve_hints() fills it from the
+    foreign keys of the hint tables, under their metadata locks. The hints
+    are not maintained after that.
+  */
+  List<FK_hint> fk_hints;
+  /* The number of referenced keys the frm had when it was written */
+  uint fk_hint_rk_count;
+  /*
+    Set when the share is loaded, cleared once under LOCK_share after
+    referenced_keys is filled. Read it with fk_is_unresolved(): a connection
+    that sees it cleared reads referenced_keys without the mutex, so the
+    load must not be reordered with the reads after it.
+  */
+  Atomic_relaxed<bool> fk_unresolved;
+  bool fk_is_unresolved() const
+  {
+    return fk_unresolved.load(std::memory_order_acquire);
+  }
+  bool fk_resolve_hints(THD *thd, bool if_locked= false);
+  bool fk_resolve_hints_locked(THD *thd);
+  Field *find_field_by_name(const Lex_ident_column n) const;
+  bool fk_handle_create(THD *thd, FK_create_vector &shares);
+  bool fk_check_consistency(THD *thd);
+  /*
+    While the hints are not resolved, a hint to a table that does not exist
+    also counts.
+  */
+  bool referenced_by_foreign_key() const
+  {
+    return fk_is_unresolved() ? !fk_hints.is_empty() :
+                                !referenced_keys.is_empty();
+  }
+  /*
+    A self-reference is kept only in foreign_keys, so
+    referenced_by_foreign_key() does not count it
+  */
+  bool fk_self_referenced() const;
+  int fk_write_shadow_frm(THD *thd);
+  bool fk_install_shadow_frm(THD *thd);
+  void fk_drop_shadow_frm(THD *thd);
+  bool fk_resolve_referenced_keys(THD *thd, TABLE_SHARE *from,
+                                  bool check_only= false);
+  bool fk_check_referenced_fields(THD *thd, TABLE_SHARE *from,
+                                  const FK_info &fk);
+
   Virtual_column_info **check_constraints;
   uint	*blob_field;			/* Index to blobs in Field arrray*/
   LEX_CUSTRING vcol_defs;               /* definitions of generated columns */
@@ -903,6 +967,16 @@ struct TABLE_SHARE
   Lex_ident_table table_name;            /* Table name (for open) */
   LEX_CSTRING path;                	/* Path to .frm file (from datadir) */
   LEX_CSTRING normalized_path;		/* unpack_filename(path) */
+
+  int cmp_db_table(const LEX_CSTRING &_db, const LEX_CSTRING &_table_name) const
+  {
+    int res= ::cmp_table(_db, db);
+    if (res)
+      return res;
+    return ::cmp_table(_table_name, table_name);
+  }
+
+  int cmp_db_table(const TABLE_LIST &tl) const;
 
   /* 
      Set of keys in use, implemented as a Bitmap.
@@ -1063,6 +1137,11 @@ struct TABLE_SHARE
 #ifdef HAVE_REPLICATION
   Cache_flip_event_log *online_alter_binlog;
 #endif
+
+  bool partitioned() const
+  {
+    return IF_PARTITIONING(partition_info_str != NULL, false);
+  }
 
   /**
     System versioning and application-time periods support.
@@ -1337,9 +1416,12 @@ struct TABLE_SHARE
 
   /*
     returns an frm image for this table.
-    the memory is allocated and must be freed later
+    the memory is allocated and must be freed later.
+    Returns 0 on success, otherwise the error code of readfrm(): 1 the frm
+    cannot be opened (also for a partitioned table), 2 it cannot be stat,
+    3 it cannot be read or there is no memory.
   */
-  bool read_frm_image(const uchar **frm_image, size_t *frm_length);
+  int read_frm_image(const uchar **frm_image, size_t *frm_length);
 
   /* frees the memory allocated in read_frm_image */
   void free_frm_image(const uchar *frm);
@@ -2236,93 +2318,96 @@ enum enum_schema_table_state
   PROCESSED_BY_JOIN_EXEC
 };
 
-enum enum_fk_option { FK_OPTION_UNDEF, FK_OPTION_RESTRICT, FK_OPTION_NO_ACTION,
+enum enum_fk_option { FK_OPTION_UNDEF= 0, FK_OPTION_RESTRICT, FK_OPTION_NO_ACTION,
   FK_OPTION_CASCADE, FK_OPTION_SET_NULL, FK_OPTION_SET_DEFAULT };
+class Foreign_key;
+class Table_name;
 
-typedef struct st_foreign_key_info
+class FK_info : public Sql_alloc
 {
-  LEX_CSTRING *foreign_id;
-  LEX_CSTRING *foreign_db;
-  LEX_CSTRING *foreign_table;
-  LEX_CSTRING *referenced_db;
-  LEX_CSTRING *referenced_table;
+public:
+  uchar uuid[MY_UUID_SIZE];
+  Lex_ident_column name;
+  // TODO: use Table_name
+  Lex_ident_db foreign_db;
+  Lex_ident_table foreign_table;
+  Lex_ident_db referenced_db;
+  Lex_ident_table referenced_table;
   enum_fk_option update_method;
   enum_fk_option delete_method;
-  LEX_CSTRING *referenced_key_name;
-  List<LEX_CSTRING> foreign_fields;
-  List<LEX_CSTRING> referenced_fields;
-private:
-  unsigned char *fields_nullable= nullptr;
-
-  /**
-    Get the number of fields exist in foreign key relationship
+  List<Lex_ident_column> foreign_fields;
+  List<Lex_ident_column> referenced_fields;
+  /*
+    The index of the foreign fields. The referenced index is not stored, use
+    find_referenced_idx() to find it.
   */
-  unsigned get_n_fields() const noexcept
+  KEY *foreign_idx;
+
+  FK_info() :
+    update_method(FK_OPTION_UNDEF),
+    delete_method(FK_OPTION_UNDEF),
+    foreign_idx(NULL)
+  {}
+
+  Lex_ident_db ref_db() const
   {
-    unsigned n_fields= foreign_fields.elements;
-    if (n_fields == 0)
-      n_fields= referenced_fields.elements;
-    return n_fields;
+    return referenced_db.str ? referenced_db : foreign_db;
   }
-
-  /**
-    Assign nullable field for referenced and foreign fields
-    based on number of fields. This nullable fields
-    should be allocated by engine for passing the
-    foreign key information
-    @param thd thread to allocate the memory
-    @param num_fields number of fields
-  */
-  void assign_nullable(THD *thd, unsigned num_fields) noexcept
+  Lex_ident_db* ref_db_ptr()
   {
-    fields_nullable=
-      (unsigned char *)thd_calloc(thd,
-                                  my_bits_in_bytes(2 * num_fields));
+    return referenced_db.str ? &referenced_db : &foreign_db;
   }
-
-public:
-  /**
-    Set nullable bit for the field in the given field
-    @param referenced set null bit for referenced column
-    @param field field number
-    @param n_fields number of fields
-  */
-  void set_nullable(THD *thd, bool referenced,
-                    unsigned field, unsigned n_fields) noexcept
+  bool self_ref() const
   {
-    if (!fields_nullable)
-      assign_nullable(thd, n_fields);
-    DBUG_ASSERT(fields_nullable);
-    DBUG_ASSERT(field < n_fields);
-    size_t bit= size_t{field} + referenced * n_fields;
-#if defined __GNUC__ && !defined __clang__ && __GNUC__ < 8
-# pragma GCC diagnostic push
-# pragma GCC diagnostic ignored "-Wconversion"
-#endif
-    fields_nullable[bit / 8]|= static_cast<unsigned char>(1 << (bit % 8));
-#if defined __GNUC__ && !defined __clang__ && __GNUC__ < 8
-# pragma GCC diagnostic pop
-#endif
-  }
-
-  /**
-    Check whether the given field_no in foreign key field or
-    referenced key field
-    @param referenced check referenced field nullable value
-    @param field  field number
-    @return true if the field is nullable or false if it is not
-  */
-  bool is_nullable(bool referenced, unsigned field) const noexcept
-  {
-    if (!fields_nullable)
+    if (referenced_db.length && 0 != cmp_table(referenced_db, foreign_db))
       return false;
-    unsigned n_field= get_n_fields();
-    DBUG_ASSERT(field < n_field);
-    size_t bit= size_t{field} + referenced * n_field;
-    return fields_nullable[bit / 8] & (1U << (bit % 8));
+    // TODO: keep NULL in referenced_table for self-refs
+    return 0 == cmp_table(referenced_table, foreign_table);
   }
+  bool fields_eq(/* const */ FK_info &fk) /* const */
+  {
+    if (foreign_fields.elements == 0 ||
+        foreign_fields.elements != referenced_fields.elements ||
+        fk.foreign_fields.elements != fk.referenced_fields.elements)
+    {
+      DBUG_ASSERT(0);
+      return false;
+    }
+    if (foreign_fields.elements != fk.foreign_fields.elements)
+      return false;
+    List_iterator_fast<Lex_ident_column> ff_it(foreign_fields);
+    List_iterator_fast<Lex_ident_column> ff_it2(fk.foreign_fields);
+    List_iterator_fast<Lex_ident_column> rf_it(referenced_fields);
+    List_iterator_fast<Lex_ident_column> rf_it2(fk.referenced_fields);
+    while (Lex_cstring *ff= ff_it++)
+    {
+      Lex_cstring *ff2= ff_it2++;
+      if (!ff2 || cmp(ff, ff2))
+        return false;
+      Lex_cstring *rf= rf_it++;
+      Lex_cstring *rf2= rf_it2++;
+      if (cmp(rf, rf2))
+        return false;
+    }
+    return true;
+  }
+  bool assign(Foreign_key &fk, Table_name table);
+  FK_info * clone(MEM_ROOT *mem_root) const;
+  Table_name for_table(MEM_ROOT *mem_root) const;
+  Table_name ref_table(MEM_ROOT *mem_root) const;
+  void print(String &out);
 
-} FOREIGN_KEY_INFO;
+  bool get_referenced_share(THD *thd, Share_map *ref_shares,
+                            bool resolve= true) const;
+  KEY * find_referenced_idx(KEY *key_info, uint keys, myf MyFlags) const;
+  KEY * find_referenced_idx(TABLE_SHARE *ref_share, myf MyFlags) const
+  {
+    return find_referenced_idx(ref_share->key_info, ref_share->keys, MyFlags);
+  }
+  KEY * find_idx(KEY *key_info, uint keys, bool foreign_idx);
+};
+
+typedef class FK_info FOREIGN_KEY_INFO;
 
 LEX_CSTRING *fk_option_name(enum_fk_option opt);
 static inline bool fk_modifies_child(enum_fk_option opt)
@@ -2733,6 +2818,14 @@ struct TABLE_LIST
     MDL_REQUEST_INIT(&mdl_request, MDL_key::TABLE, db.str, table_name.str,
                      mdl_type, MDL_TRANSACTION);
   }
+
+#ifndef DBUG_OFF
+  bool inited()
+  {
+    return db.length && db.str && table_name.length && table_name.str &&
+           mdl_request.type != MDL_NOT_INITIALIZED;
+  }
+#endif
 
   TABLE_LIST(const LEX_CSTRING *db_arg,
              const LEX_CSTRING *table_name_arg,

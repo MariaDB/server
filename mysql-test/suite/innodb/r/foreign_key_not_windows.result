@@ -18,7 +18,9 @@ CREATE TABLE `d255`.`d245` (x INT) ENGINE=InnoDB;
 DROP TABLE `d255`.`d250`;
 RENAME TABLE `d250#`.`d245` TO `d250#`.`d250`;
 RENAME TABLE `d255`.`d250` TO a;
-DROP TABLE a,t;
+DROP TABLE a;
+flush tables;
+drop table t;
 #
 # MDEV-29409 Buffer overflow in my_wc_mb_filename() on RENAME TABLE
 #
@@ -40,3 +42,23 @@ CREATE TABLE t1(f1 INT UNSIGNED,f2 INT UNSIGNED,
 FOREIGN KEY (f2)REFERENCES t2 (f1))ENGINE=InnoDB;
 ALTER TABLE t1 FORCE;
 DROP DATABASE `db_new..............................................end`;
+USE test;
+#
+# MDEV-20865 Store foreign key info in TABLE_SHARE
+#
+# The names of the referenced table and of the foreign table are too
+# long for the name of a shadow frm file
+create table `d250` (id int primary key) engine innodb;
+create table c (id int, foreign key (id) references `d250` (id))
+engine innodb;
+rename table c to c2, `d250` to p;
+rename table p to `d250`, c2 to `d245`;
+alter table `d245` rename to c;
+flush tables;
+check table c, `d250`;
+Table	Op	Msg_type	Msg_text
+test.c	check	Note	Found 1 foreign keys
+test.c	check	status	OK
+test.d250	check	Note	Found 1 referenced keys
+test.d250	check	status	OK
+drop table c, `d250`;

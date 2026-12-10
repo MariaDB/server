@@ -32,6 +32,8 @@
 #include "sql_class.h"                  // THD, Internal_error_handler
 #include "create_options.h"
 #include "discover.h"
+#include "datadict.h"
+#include "table_cache.h"                // Share_acquire
 #include <m_ctype.h>
 #include "strfunc.h"                            // typelib_with_0x00
 
@@ -161,10 +163,6 @@ class Field_data_type_info_image: public BinaryStringBuffer<512>
     memcpy(pos, str->ptr(), str->length());
     return pos + str->length();
   }
-  static uint store_length_required_length(ulonglong length)
-  {
-    return net_length_size(length);
-  }
 public:
   Field_data_type_info_image() { }
   bool append(uint fieldnr, const Column_definition &def)
@@ -176,8 +174,8 @@ public:
       return true; // Error
     if (!type_info.length())
       return false;
-    size_t need_length= store_length_required_length(fieldnr) +
-                        store_length_required_length(type_info.length()) +
+    size_t need_length= net_length_size(fieldnr) +
+                        net_length_size(type_info.length()) +
                         type_info.length();
     if (reserve(need_length))
       return true; // Error
@@ -220,9 +218,12 @@ public:
 */
 
 LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
-                              HA_CREATE_INFO *create_info,
-                              List<Create_field> &create_fields,
-                              uint keys, KEY *key_info, handler *db_file)
+                             HA_CREATE_INFO *create_info,
+                             List<Create_field> &create_fields,
+                             uint keys, KEY *key_info,  FK_list &foreign_keys,
+                             FK_list &referenced_keys,
+                             List<Table_name> *fk_missing_hints,
+                             handler *db_file)
 {
   LEX_CSTRING str_db_type;
   uint reclength, key_info_length, i;
@@ -244,6 +245,7 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
   LEX_CUSTRING frm= {0,0};
   StringBuffer<MAX_FIELD_WIDTH> vcols;
   Field_data_type_info_image field_data_type_info_image;
+  Foreign_key_io foreign_key_io(key_info);
   DBUG_ENTER("build_frm_image");
 
  /* If fixed row records, we need one bit to check for deleted rows */
@@ -301,6 +303,34 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
                     MYF(0), table.str);
     DBUG_RETURN(frm);
   }
+  if (field_data_type_info_image.length() > 0xffff - FRM_HEADER_SIZE - 8)
+  {
+    my_printf_error(ER_CANT_CREATE_TABLE,
+                    "Cannot create table %sQ: "
+                    "field data type info image is too large. "
+                    "Decrease the number of columns with "
+                    "extended data types.",
+                    MYF(0), table.str);
+    DBUG_RETURN(frm);
+  }
+  if (foreign_key_io.store(thd, foreign_keys, referenced_keys,
+                           fk_missing_hints))
+  {
+    my_printf_error(ER_CANT_CREATE_TABLE,
+                    "Cannot create table %sQ: "
+                    "Building the foreign key info image failed.",
+                    MYF(0), table.str);
+    DBUG_RETURN(frm);
+  }
+  if (foreign_key_io.length() > 0xffff - FRM_HEADER_SIZE - 8)
+  {
+    my_printf_error(ER_CANT_CREATE_TABLE,
+                    "Cannot create table %sQ: "
+                    "foreign key info image is too large.",
+                    MYF(0), table.str);
+    DBUG_RETURN(frm);
+  }
+
   DBUG_PRINT("info", ("Field data type info length: %u",
                       (uint) field_data_type_info_image.length()));
   DBUG_EXECUTE_IF("frm_data_type_info",
@@ -368,6 +398,9 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
     }
     extra2_size+= 1 + extra2_str_size(field_data_type_info_image.length());
   }
+
+  if (foreign_key_io.length())
+    extra2_size+= 1 + extra2_str_size(foreign_key_io.length());
 
   if (create_info->versioned())
   {
@@ -468,6 +501,24 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
     pos= extra2_write_str(pos + 1, &field_data_type_info_image);
   }
 
+  if (foreign_key_io.length())
+  {
+    *pos= EXTRA2_FOREIGN_KEY_INFO;
+    pos= extra2_write_str(pos + 1, foreign_key_io.lex_cstring());
+  }
+
+  if (create_info->versioned())
+  {
+    *pos++= EXTRA2_PERIOD_FOR_SYSTEM_TIME;
+    *pos++= 2 * frm_fieldno_size;
+    store_frm_fieldno(pos, get_fieldno_by_name(create_info, create_fields,
+                                       create_info->vers_info.as_row.start));
+    pos+= frm_fieldno_size;
+    store_frm_fieldno(pos, get_fieldno_by_name(create_info, create_fields,
+                                       create_info->vers_info.as_row.end));
+    pos+= frm_fieldno_size;
+  }
+
   // PERIOD
   if (create_info->period_info.is_set())
   {
@@ -495,18 +546,6 @@ LEX_CUSTRING build_frm_image(THD *thd, const LEX_CSTRING &table,
         pos+= frm_keyno_size;
       }
     }
-  }
-
-  if (create_info->versioned())
-  {
-    *pos++= EXTRA2_PERIOD_FOR_SYSTEM_TIME;
-    *pos++= 2 * frm_fieldno_size;
-    store_frm_fieldno(pos, get_fieldno_by_name(create_info, create_fields,
-                                       create_info->vers_info.as_row.start));
-    pos+= frm_fieldno_size;
-    store_frm_fieldno(pos, get_fieldno_by_name(create_info, create_fields,
-                                       create_info->vers_info.as_row.end));
-    pos+= frm_fieldno_size;
   }
 
   if (has_extra2_field_flags_)
@@ -1238,3 +1277,691 @@ static bool make_empty_rec(THD *thd, uchar *buff, uint table_options,
 err:
   DBUG_RETURN(error);
 } /* make_empty_rec */
+
+longlong Foreign_key_io::fk_key_num(const FK_info &fk) const
+{
+  longlong key_num= -1;
+  if (fk.foreign_idx)
+  {
+    DBUG_ASSERT(fk.foreign_idx >= key_info);
+    DBUG_ASSERT(fk.foreign_idx - key_info < INT_MAX32);
+    key_num= fk.foreign_idx - key_info;
+  }
+  DBUG_EXECUTE_IF("fk_store_bad_key_num", key_num= -2;);
+  return key_num;
+}
+
+ulonglong Foreign_key_io::fk_size(FK_info &fk)
+{
+  ulonglong store_size= 0;
+  store_size+= sizeof(fk.uuid);
+  store_size+= string_size(fk.name);
+  store_size+= string_size(fk.referenced_db);
+  store_size+= string_size(fk.referenced_table);
+  store_size+= net_length_size(fk.update_method);
+  store_size+= net_length_size(fk.delete_method);
+  store_size+= ll_size(fk_key_num(fk));
+  store_size+= net_length_size(fk.foreign_fields.elements);
+  DBUG_ASSERT(fk.foreign_fields.elements == fk.referenced_fields.elements);
+  List_iterator_fast<Lex_ident_column> ref_it(fk.referenced_fields);
+  for (auto &fcol: fk.foreign_fields)
+  {
+    store_size+= string_size(fcol);
+    auto *ref_col= ref_it++;
+    store_size+= string_size(*ref_col);
+  }
+  return store_size;
+}
+
+ulonglong Foreign_key_io::hint_size(FK_info &rk)
+{
+  ulonglong store_size= 0;
+  DBUG_ASSERT(rk.foreign_db.str);
+  DBUG_ASSERT(rk.foreign_table.str);
+  store_size+= string_size(rk.foreign_db);
+  store_size+= string_size(rk.foreign_table);
+  store_size+= 1; // flags
+  return store_size;
+}
+
+void Foreign_key_io::store_fk(FK_info &fk, uchar *&pos)
+{
+#ifndef DBUG_OFF
+  uchar *old_pos= pos;
+#endif
+  pos= store_uuid(pos, fk.uuid);
+  pos= store_string(pos, fk.name);
+  pos= store_string(pos, fk.referenced_db, true);
+  pos= store_string(pos, fk.referenced_table);
+  pos= store_length(pos, fk.update_method);
+  pos= store_length(pos, fk.delete_method);
+  pos= store_ll(pos, fk_key_num(fk));
+  pos= store_length(pos, fk.foreign_fields.elements);
+  DBUG_ASSERT(fk.foreign_fields.elements == fk.referenced_fields.elements);
+  List_iterator_fast<Lex_ident_column> ref_it(fk.referenced_fields);
+  for (auto &fcol: fk.foreign_fields)
+  {
+    pos= store_string(pos, fcol);
+    auto *ref_col= ref_it++;
+    pos= store_string(pos, *ref_col);
+  }
+  DBUG_ASSERT(pos - old_pos == (long int)fk_size(fk));
+}
+
+/*
+  The flags of the reference hint to the table: whether a referential action
+  of one of its foreign keys changes its rows. A table that has no
+  referenced key here is a missing one: nothing is known about its foreign
+  keys, so every action is assumed to change it.
+*/
+static uint8 fk_hint_flags(FK_list &referenced_keys, const Table_name &hint)
+{
+  uint8 flags= 0;
+  bool found= false;
+  for (const FK_info &rk: referenced_keys)
+  {
+    if (0 != cmp_table(rk.foreign_db, hint.db) ||
+        0 != cmp_table(rk.foreign_table, hint.name))
+      continue;
+    found= true;
+    if (fk_modifies_child(rk.delete_method))
+      flags|= FK_HINT_DELETE_MODIFIES;
+    if (fk_modifies_child(rk.update_method))
+      flags|= FK_HINT_UPDATE_MODIFIES;
+  }
+  return found ? flags : (uint8) FK_HINT_ALL;
+}
+
+
+bool Foreign_key_io::store(THD *thd, FK_list &foreign_keys,
+                           FK_list &referenced_keys,
+                           List<Table_name> *missing_hints)
+{
+  DBUG_EXECUTE_IF("fk_skip_store", return false;);
+
+  ulonglong fk_count= 0;
+  /* parse() takes one referenced key off the count for a missing table. */
+  ulonglong rk_count= referenced_keys.elements;
+  mbd::set<Table_name> hints;
+  mbd::set<uchar *, UUID_lt> ids;
+  bool inserted;
+
+  if (foreign_keys.is_empty() && referenced_keys.is_empty() &&
+      (!missing_hints || missing_hints->is_empty()))
+    return false;
+
+  ulonglong store_size= net_length_size(fk_io_version);
+  for (FK_info &fk: foreign_keys)
+  {
+    fk_count++;
+    store_size+= fk_size(fk);
+    if (!ids.insert(fk.uuid, &inserted))
+      return true;
+    if (!inserted)
+    {
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                          ER_CANNOT_ADD_FOREIGN, "Duplicate constraint name");
+    }
+  }
+  store_size+= net_length_size(fk_count);
+
+  for (FK_info &rk: referenced_keys)
+  {
+    // NB: we do not store hints on self-refs, they are stored from foreign_keys.
+    if (rk.self_ref())
+      continue;
+
+    if (!hints.insert(Table_name(rk.foreign_db, rk.foreign_table), &inserted))
+      return true;
+
+    if (!inserted)
+      continue;
+
+    store_size+= hint_size(rk);
+  }
+  if (missing_hints)
+  {
+    for (const Table_name &hint: *missing_hints)
+    {
+      if (!hints.insert(hint, &inserted))
+        return true;
+
+      /* The table exists again and has a referenced key. */
+      if (!inserted)
+        continue;
+
+      store_size+= string_size(hint.db) + string_size(hint.name) + 1;
+      rk_count++;
+    }
+  }
+  store_size+= net_length_size(rk_count);
+  store_size+= net_length_size(0); // Reserved: stored referenced keys count
+  store_size+= net_length_size(hints.size());
+
+  if (reserve(store_size))
+  {
+    my_error(ER_OUT_OF_RESOURCES, MYF(0));
+    return true;
+  }
+  uchar *pos= (uchar *) end();
+  pos= store_length(pos, fk_io_version);
+
+  pos= store_length(pos, fk_count);
+  for (FK_info &fk: foreign_keys)
+    store_fk(fk, pos);
+
+  pos= store_length(pos, rk_count);
+  pos= store_length(pos, 0); // Reserved: stored referenced keys count
+  pos= store_length(pos, hints.size());
+  for (const Table_name &hint: hints)
+  {
+    pos= store_string(pos, hint.db);
+    pos= store_string(pos, hint.name);
+    *pos++= fk_hint_flags(referenced_keys, hint);
+  }
+
+  size_t new_length= (char *) pos - ptr();
+  DBUG_ASSERT(new_length < alloced_length());
+  length((uint32) new_length);
+  return false;
+}
+
+bool Foreign_key_io::parse(THD *thd, LEX_CUSTRING& image)
+{
+  TABLE_SHARE *s= share;
+  Pos p(image);
+  size_t version, fk_count, rk_count, stored_rk_count, hint_count;
+  Lex_ident_db hint_db;
+  Lex_ident_table hint_table;
+  longlong key_num;
+
+  if (read_length(version, p))
+  {
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
+                        "Foreign_key_io failed to read binary data version");
+    return true;
+  }
+  if (read_length(fk_count, p))
+  {
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
+                        "Foreign_key_io failed to read foreign key count");
+    return true;
+  }
+  if (version > fk_io_version)
+  {
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
+                        "Foreign_key_io does not support %lu version of binary data", version);
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE, ER_CANNOT_ADD_FOREIGN,
+                        "Foreign_key_io max supported version is %llu", fk_io_version);
+    return true;
+  }
+
+  for (uint i= 0; i < fk_count; ++i)
+  {
+    FK_info *dst= new (&s->mem_root) FK_info();
+    if (!dst || s->foreign_keys.push_back(dst, &s->mem_root))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      return true;
+    }
+    if (read_uuid(dst->uuid, p))
+      return true;
+    if (read_string(dst->name, &s->mem_root, p))
+      return true;
+    dst->foreign_db= s->db;
+    dst->foreign_table= s->table_name;
+    if (read_string(dst->referenced_db, &s->mem_root, p))
+      return true;
+    if (!dst->referenced_db.length)
+      dst->referenced_db.strdup(&s->mem_root, s->db);
+    if (read_string(dst->referenced_table, &s->mem_root, p))
+      return true;
+    size_t update_method, delete_method;
+    if (read_length(update_method, p))
+      return true;
+    if (read_length(delete_method, p))
+      return true;
+    if (read_ll(key_num, p))
+      return true;
+    // TODO: put any warnings or debug messages on what was failed.
+    /* store() writes a key number or -1 for no index */
+    if (key_num < -1 || key_num >= s->keys)
+      return true;
+    if (key_num >= 0)
+      dst->foreign_idx= s->key_info + key_num;
+    if (update_method > FK_OPTION_SET_DEFAULT || delete_method > FK_OPTION_SET_DEFAULT)
+      return true;
+    dst->update_method= (enum_fk_option) update_method;
+    dst->delete_method= (enum_fk_option) delete_method;
+    size_t col_count;
+    if (read_length(col_count, p))
+      return true;
+    for (uint j= 0; j < col_count; ++j)
+    {
+      Lex_ident_column *field_name= new (&s->mem_root) Lex_ident_column;
+      if (!field_name ||
+          dst->foreign_fields.push_back(field_name, &s->mem_root))
+      {
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+        return true;
+      }
+      if (read_string(*field_name, &s->mem_root, p))
+        return true;
+      field_name= new (&s->mem_root) Lex_ident_column;
+      if (!field_name ||
+          dst->referenced_fields.push_back(field_name, &s->mem_root))
+      {
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+        return true;
+      }
+      if (read_string(*field_name, &s->mem_root, p))
+        return true;
+    }
+  }
+  if (read_length(rk_count, p))
+  {
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
+                        "Foreign_key_io failed to read referenced keys count");
+    return true;
+  }
+  if (read_length(stored_rk_count, p))
+  {
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
+                        "Foreign_key_io failed to read referenced keys count");
+    return true;
+  }
+  if (stored_rk_count > 0)
+  {
+    my_error(ER_NOT_SUPPORTED_YET, MYF(0), "stored referenced keys");
+    DBUG_ASSERT(0);
+    return true;
+  }
+  if (read_length(hint_count, p))
+  {
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_CANNOT_ADD_FOREIGN,
+                        "Foreign_key_io failed to read reference hints count");
+    return true;
+  }
+
+  const bool shallow_hints= s->tmp_table;
+
+  for (uint i= 0; i < hint_count; ++i)
+  {
+    uint8 hint_flags= FK_HINT_ALL;
+    if (read_string(hint_db, &s->mem_root, p))
+      return true;
+    if (read_string(hint_table, &s->mem_root, p))
+      return true;
+    if (version >= 1)
+    {
+      if (p.pos >= p.end)
+        return true;
+      hint_flags= *p.pos++;
+    }
+    /*
+      We do not store self-references into referenced hints. This is a hint
+      to a missing table, and this table was renamed to the name of that
+      table: RENAME TABLE opens the renamed frm before it installs the one
+      written without such hints (see fk_handle_rename()).
+    */
+    if (0 == cmp_table(hint_db, s->db) &&
+        0 == cmp_table(hint_table, s->table_name))
+    {
+      rk_count--;
+      continue;
+    }
+    if (shallow_hints)
+    {
+      /*
+        The copy of an altered table is opened as a temporary table. It does
+        not need the referenced keys resolved, only the tables that
+        reference it.
+      */
+      FK_info *dst= new (&s->mem_root) FK_info;
+      if (!dst)
+      {
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+        return true;
+      }
+      dst->foreign_db= hint_db;
+      dst->foreign_table= hint_table;
+      dst->referenced_db= s->db;
+      dst->referenced_table= s->table_name;
+      if (s->referenced_keys.push_back(dst, &s->mem_root))
+      {
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+        return true;
+      }
+      continue;
+    }
+    /*
+      The table of the hint is not touched here: that needs its metadata
+      lock, and a share is loaded without the locks of other tables. The
+      hint is resolved later by fk_resolve_hints().
+    */
+    FK_hint *hint= (FK_hint *) alloc_root(&s->mem_root, sizeof(FK_hint));
+    if (!hint || s->fk_hints.push_back(hint, &s->mem_root))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      return true;
+    }
+    new (hint) FK_hint(Table_name(hint_db, hint_table), hint_flags);
+  } // for (hint_count)
+  if (!s->fk_hints.is_empty())
+  {
+    s->fk_hint_rk_count= (uint) rk_count;
+    s->fk_unresolved.store(true, std::memory_order_relaxed);
+  }
+  return p.pos < p.end; // Error if some data is still left
+}
+
+
+/*
+  Fill referenced_keys from the foreign keys of the tables named by the
+  reference hints.
+
+  Every hint table is accessed under its metadata lock: a hint table this
+  connection has not locked gets a shared lock until its foreign keys are
+  copied, then the lock is released. The shares are acquired before
+  LOCK_share is taken, so nothing waits for a lock or reads a file under
+  the mutex. They are acquired unresolved: only their own foreign keys are
+  needed, so nothing nests.
+
+  @param if_locked  resolve only when this connection has metadata locks on
+                    all the hint tables already, and do nothing otherwise.
+                    A statement that prelocked them uses this: it must not
+                    wait for more locks after its tables are opened.
+
+  @return  true on error. The share stays unresolved then.
+*/
+/*
+  Takes the errors of the acquisition of a hint table and remembers the
+  first one: it is the cause, the frm loader adds its generic error after
+  it. Share_acquire::acquire() raises them under a temporary Warning_info
+  that drops their conditions, so the error is raised again after the
+  acquisition (raise()): once, through the handlers of the caller, into the
+  conditions of the statement.
+*/
+class First_error_handler: public Internal_error_handler
+{
+public:
+  uint sql_errno= 0;
+  char message[MYSQL_ERRMSG_SIZE];
+  bool handle_condition(THD *thd, uint errno_arg, const char *sqlstate_arg,
+                        Sql_condition::enum_warning_level *level,
+                        const char *msg, Sql_condition **cond_hdl) override
+  {
+    if (*level != Sql_condition::WARN_LEVEL_ERROR)
+      return false;
+    if (!sql_errno)
+    {
+      sql_errno= errno_arg;
+      strmake_buf(message, msg);
+    }
+    return true;
+  }
+  /*
+    @return  false when no error came here: the frm failed to load after
+             an earlier error of the statement, which suppresses its error,
+             or the error was fatal (out of memory), which skips the
+             handlers
+  */
+  bool raise(THD *thd)
+  {
+    if (!sql_errno)
+      return false;
+    my_message(sql_errno, message, MYF(0));
+    return true;
+  }
+};
+
+
+bool TABLE_SHARE::fk_resolve_hints(THD *thd, bool if_locked)
+{
+  if (!fk_is_unresolved())
+    return false;
+
+  if (if_locked)
+  {
+    for (const FK_hint &hint: fk_hints)
+    {
+      if (!thd->mdl_context.is_lock_owner(MDL_key::TABLE, hint.db.str,
+                                          hint.name.str, MDL_SHARED))
+        return false;
+    }
+  }
+
+  /*
+    The hint tables are locked from their acquisition to the end of the
+    copy of their foreign keys, then the locks are released: holding them to
+    the end of the statement would keep DDL on all of them waiting behind a
+    long statement on this table. A statement that has locked them already
+    (prelocking, DDL) keeps its locks.
+  */
+  MDL_savepoint mdl_sv= thd->mdl_context.mdl_savepoint();
+  MDL_request_list mdl_list;
+  for (const FK_hint &hint: fk_hints)
+  {
+    if (fk_add_lock_request(thd, &mdl_list, hint, MDL_SHARED_HIGH_PRIO))
+      return true;
+  }
+  if (!mdl_list.is_empty() &&
+      thd->mdl_context.acquire_locks(&mdl_list,
+                                     thd->variables.lock_wait_timeout))
+    return true;
+  bool error= fk_resolve_hints_locked(thd);
+  thd->mdl_context.rollback_to_savepoint(mdl_sv);
+  return error;
+}
+
+
+/* fk_resolve_hints() with the hint tables locked */
+bool TABLE_SHARE::fk_resolve_hints_locked(THD *thd)
+{
+  mbd::vector<Share_acquire> hint_shares;
+  if (hint_shares.reserve(fk_hints.elements))
+    return true;
+  for (const FK_hint &hint: fk_hints)
+  {
+    Table_name table(hint);
+    Share_acquire sa;
+    First_error_handler first_error;
+    /*
+      A hint to a missing table is skipped whatever foreign_key_checks is:
+      this table must stay usable.
+    */
+    thd->push_internal_handler(&first_error);
+    sa.acquire(thd, table, 0, Share_acquire::INEXISTENT_IGNORE, false);
+    thd->pop_internal_handler();
+    if (sa.error)
+    {
+      /* It says which table failed and why */
+      if (!first_error.raise(thd) && !thd->is_fatal_error)
+      {
+        char path[FN_REFLEN + 1];
+        build_table_filename(path, sizeof(path) - 1, hint.db.str,
+                             hint.name.str, reg_ext, 0);
+        my_error(ER_NOT_FORM_FILE, MYF(0), path);
+      }
+      return true;
+    }
+    /* A missing table gets an element without a share */
+    if (hint_shares.push_back(std::move(sa)))
+      return true;
+  }
+
+  bool error= false;
+  /*
+    The warnings below tell about the state of other tables. They must not
+    fail the statement that happens to resolve the hints.
+  */
+  Abort_on_warning_instant_set old_abort_on_warning(thd, 0);
+  mysql_mutex_lock(&LOCK_share);
+  /* Another connection may have resolved the hints meanwhile */
+  if (fk_unresolved.load(std::memory_order_relaxed))
+  {
+    /*
+      A foreign key that names a column this table does not have fails the
+      resolution every time. It is checked before anything is allocated on
+      the share, or every retry would take more memory of it.
+    */
+    for (Share_acquire &sa: hint_shares)
+    {
+      if (sa.share && fk_resolve_referenced_keys(thd, sa.share, true))
+      {
+        error= true;
+        break;
+      }
+    }
+  }
+  if (!error && fk_unresolved.load(std::memory_order_relaxed))
+  {
+    uint rk_count= fk_hint_rk_count;
+    auto sa_it= hint_shares.begin();
+    for (const FK_hint &hint: fk_hints)
+    {
+      TABLE_SHARE *fs= (sa_it++)->share;
+      if (!fs)
+      {
+        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                            ER_CANNOT_ADD_FOREIGN,
+                            "Reference hint to non-existent table `%s.%s` "
+                            "skipped", hint.db.str, hint.name.str);
+        /* The hint is kept: the next write of the frm stores it again. */
+        Table_name *missing= (Table_name *) alloc_root(&mem_root,
+                                                       sizeof(Table_name));
+        if (!missing || fk_missing_hints.push_back(missing, &mem_root))
+        {
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+          error= true;
+          break;
+        }
+        new (missing) Table_name(hint.db, hint.name);
+        rk_count--;
+        continue;
+      }
+      size_t refs_was= referenced_keys.elements;
+      if (fk_resolve_referenced_keys(thd, fs))
+      {
+        error= true;
+        break;
+      }
+      if (referenced_keys.elements == refs_was)
+      {
+        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                            ER_CANNOT_ADD_FOREIGN,
+                            "Table `%s.%s` has no foreign keys to `%s.%s`",
+                            hint.db.str, hint.name.str, db.str,
+                            table_name.str);
+      }
+    }
+    if (error)
+    {
+      /* Nothing half-resolved is left: the next user tries again */
+      referenced_keys.empty();
+      fk_missing_hints.empty();
+    }
+    else
+    {
+      if (referenced_keys.elements != rk_count)
+      {
+        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                            ER_CANNOT_ADD_FOREIGN,
+                            "Expected %u referenced keys but found %u",
+                            rk_count, referenced_keys.elements);
+      }
+      fk_unresolved.store(false, std::memory_order_release);
+    }
+  }
+  mysql_mutex_unlock(&LOCK_share);
+  return error;
+}
+
+
+/*
+  Check that this table has the columns a foreign key of the table from
+  refers to.
+
+  @return  true with an error that names the column when one is missing
+*/
+bool TABLE_SHARE::fk_check_referenced_fields(THD *thd, TABLE_SHARE *from,
+                                             const FK_info &fk)
+{
+  for (const Lex_ident_column &fld: fk.referenced_fields)
+  {
+    uint i;
+    for (i= 0; i < fields ; i++)
+    {
+      if (0 == cmp_ident(field[i]->field_name, fld))
+        break;
+    }
+    if (i == fields)
+    {
+      char reason[MYSQL_ERRMSG_SIZE];
+      my_snprintf(reason, sizeof(reason),
+                  "`%s.%s` refers to column `%s` that `%s.%s` does not have",
+                  from->db.str, from->table_name.str, fld.str, db.str,
+                  table_name.str);
+      my_error(ER_WRONG_FK_DEF, MYF(0), fk.name.str, reason);
+      return true;
+    }
+  }
+  return false;
+}
+
+
+/*
+  Add the foreign keys of the table from that refer to this one to
+  referenced_keys.
+
+  @param check_only  only check that they can be added: allocate nothing
+                     and raise nothing except the error of a missing
+                     column
+*/
+bool TABLE_SHARE::fk_resolve_referenced_keys(THD *thd, TABLE_SHARE *from,
+                                             bool check_only)
+{
+  UUID_set ids;
+  bool inserted;
+
+  for (FK_info &rk: referenced_keys)
+  {
+    DBUG_ASSERT(rk.name.length);
+    if (!ids.insert(rk.uuid, &inserted))
+      return true;
+
+    DBUG_ASSERT(inserted);
+  }
+
+  for (FK_info &fk: from->foreign_keys)
+  {
+    if (0 != cmp_db_table(fk.referenced_db, fk.referenced_table))
+      continue;
+
+    DBUG_ASSERT(fk.name.length);
+    if (!ids.insert(fk.uuid, &inserted))
+      return true;
+
+    if (!inserted)
+    {
+      if (!check_only)
+        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN, ER_DUP_CONSTRAINT_NAME,
+                            "Foreign UUID already exists for `%s`", fk.name.str);
+      continue;
+    }
+
+    if (check_only)
+    {
+      if (fk_check_referenced_fields(thd, from, fk))
+        return true;
+      continue;
+    }
+    FK_info *dst= fk.clone(&mem_root);
+    if (!dst || referenced_keys.push_back(dst, &mem_root))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      return true;
+    }
+  }
+  return false;
+}

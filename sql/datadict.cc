@@ -20,6 +20,8 @@
 #include "sql_class.h"
 #include "sql_table.h"
 #include "ha_sequence.h"
+#include "discover.h"
+#include <my_md5.h>
 
 static int read_string(File file, uchar**to, size_t length)
 {
@@ -208,7 +210,8 @@ bool dd_recreate_table(THD *thd, const char *db, const char *table_name)
   build_table_filename(path_buf, sizeof(path_buf) - 1,
                        db, table_name, "", 0);
   /* Attempt to reconstruct the table. */
-  DBUG_RETURN(ha_create_table(thd, path_buf, db, table_name, &create_info, 0, 0));
+  DBUG_RETURN(ha_create_table(thd, path_buf, db, table_name, &create_info, NULL,
+                              false, false));
 }
 
 
@@ -279,6 +282,9 @@ bool Extra2_info::read(const uchar *frm_image, size_t frm_size)
       case EXTRA2_INDEX_FLAGS:
         fail= read_once(&index_flags, pos, length);
         break;
+      case EXTRA2_FOREIGN_KEY_INFO:
+        fail= read_once(&foreign_key_info, pos, length);
+        break;
       default:
         /* abort frm parsing if it's an unknown but important extra2 value */
         if (type >= EXTRA2_ENGINE_IMPORTANT)
@@ -347,6 +353,9 @@ Extra2_info::write(uchar *frm_image)
   if (index_flags.length)
     pos= extra2_write(pos, EXTRA2_INDEX_FLAGS, index_flags);
 
+  if (foreign_key_info.length)
+    pos= extra2_write(pos, EXTRA2_FOREIGN_KEY_INFO, foreign_key_info);
+
   for (size_t i= 0; i < unknown.elements(); i++)
     pos= extra2_write(pos, unknown.at(i).type, unknown.at(i).value);
 
@@ -392,6 +401,7 @@ bool Extra2_info::check_rewrite()
     extra2_value_differs(copy.application_period, application_period) ||
     extra2_value_differs(copy.field_data_type_info, field_data_type_info) ||
     extra2_value_differs(copy.without_overlaps, without_overlaps) ||
+    extra2_value_differs(copy.foreign_key_info, foreign_key_info) ||
     extra2_value_differs(copy.index_flags, index_flags) ||
     copy.unknown.elements() != unknown.elements();
   for (size_t i= 0; !fail && i < unknown.elements(); i++)
@@ -402,3 +412,240 @@ bool Extra2_info::check_rewrite()
   return fail;
 }
 #endif
+
+
+/*
+  The longest encoded table name the name of a shadow frm file can have:
+  the file name also has the prefix, the thread id, the '-' after it and
+  the extension, and it must not exceed FN_LEN - 1. The terminating zeros
+  that sizeof() counts leave room for the '-'.
+*/
+static const size_t FK_SHADOW_NAME_MAX=
+  FN_LEN - 1 - sizeof("#sql-shadow-") - 2 * sizeof(ulong) - sizeof(".frm");
+
+/*
+  Build the name of the shadow frm file of the table. The table name is
+  encoded like in the name of the frm file, so it may have any character.
+  A name that looks like a temporary one (#sql...) is encoded as well: the
+  shadow name has its own prefix. An encoded name that is too long for the
+  shadow name is replaced by its MD5 after '#'. The encoding turns '#' into
+  @0023, so only a #mysql50# name, which is not encoded, can have '#'.
+*/
+static void fk_shadow_frm_name(THD *thd, char *buff, size_t bufflen,
+                               const Table_name &table)
+{
+  char name[FN_REFLEN];
+  char shadow_path[FN_REFLEN + 1];
+  size_t length= tablename_to_filename_internal(table.name.str, name,
+                                                sizeof(name));
+  if (length > FK_SHADOW_NAME_MAX)
+  {
+    uchar digest[MD5_HASH_SIZE];
+    my_md5(digest, name, length);
+    name[0]= '#';
+    array_to_hex(name + 1, digest, sizeof(digest));
+    name[1 + 2 * sizeof(digest)]= 0;
+  }
+  build_table_shadow_filename(thd, shadow_path, sizeof(shadow_path) - 1,
+                              table.db.str, name);
+  strxnmov(buff, bufflen, shadow_path, reg_ext, NullS);
+}
+
+
+int TABLE_SHARE::fk_write_shadow_frm(THD *thd)
+{
+  /* The hints are written from the referenced keys */
+  DBUG_ASSERT(!fk_is_unresolved());
+  const uchar * frm_src;
+  uchar * frm_dst;
+  uchar * pos;
+  size_t frm_size;
+  Extra2_info extra2;
+  Foreign_key_io foreign_key_io(this);
+
+  int err= read_frm_image(&frm_src, &frm_size);
+  if (err)
+  {
+    char path[FN_REFLEN + 1];
+    strxmov(path, normalized_path.str, reg_ext, NullS);
+    switch (err)
+    {
+    case 1:
+      my_error(ER_CANT_OPEN_FILE, MYF(0), path, my_errno);
+      break;
+    case 2:
+      my_error(ER_FILE_NOT_FOUND, MYF(0), path, my_errno);
+      break;
+    default:
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      break;
+    }
+    return err;
+  }
+
+  Scope_malloc frm_src_freer(frm_src); // read_frm_image() passed ownership to us
+
+  if (frm_size < FRM_HEADER_SIZE + FRM_FORMINFO_SIZE)
+  {
+frm_err:
+    char path[FN_REFLEN + 1];
+    strxmov(path, normalized_path.str, reg_ext, NullS);
+    my_error(ER_NOT_FORM_FILE, MYF(0), path);
+    return 10;
+  }
+
+  if (!is_binary_frm_header(frm_src))
+    goto frm_err;
+
+  if (extra2.read(frm_src, frm_size))
+  {
+    my_printf_error(ER_CANT_CREATE_TABLE,
+                    "Cannot create table %sQ: "
+                    "Read of extra2 section failed.",
+                    MYF(0), table_name.str);
+    return 10;
+  }
+
+  const uchar * const rest_src= frm_src + FRM_HEADER_SIZE + extra2.read_size;
+  const size_t rest_size= frm_size - FRM_HEADER_SIZE - extra2.read_size;
+  size_t forminfo_off= uint4korr(rest_src);
+
+  if (foreign_key_io.store(thd, foreign_keys, referenced_keys,
+                           &fk_missing_hints))
+  {
+frm_err2:
+    my_printf_error(ER_CANT_CREATE_TABLE,
+                    "Cannot create table %sQ: "
+                    "Building the foreign key info image failed.",
+                    MYF(0), table_name.str);
+    return 10;
+  }
+  extra2.foreign_key_info= foreign_key_io.lex_custring();
+  if (!extra2.foreign_key_info.length)
+    extra2.foreign_key_info.str= NULL;
+  else if (extra2.foreign_key_info.length > 0xffff - FRM_HEADER_SIZE - 8)
+    goto frm_err2;
+
+  const longlong extra2_delta= extra2.store_size() - extra2.read_size;
+  frm_size+= extra2_delta;
+
+  if (extra2.store_size() > FRM_EXTRA2_MAX_SIZE || frm_size > FRM_MAX_SIZE)
+  {
+    my_error(ER_TABLE_DEFINITION_TOO_BIG, MYF(0), table_name.str);
+    return 10;
+  }
+
+  Scope_malloc frm_dst_freer(frm_dst, frm_size, MY_WME);
+  if (!frm_dst)
+    return 10;
+
+  memcpy((void *)frm_dst, (void *)frm_src, FRM_HEADER_SIZE);
+
+  if (!(pos= extra2.write(frm_dst)))
+  {
+    my_printf_error(ER_CANT_CREATE_TABLE,
+                    "Cannot create table %sQ: "
+                    "Write of extra2 section failed.",
+                    MYF(0), table_name.str);
+    return 10;
+  }
+
+  forminfo_off+= extra2_delta;
+  int4store(pos, forminfo_off);
+  pos+= 4;
+  int2store(frm_dst + 6, FRM_HEADER_SIZE + extra2.write_size + 4); // Position to key information
+  int4store(frm_dst + 10, frm_size);
+  memcpy((void *)pos, rest_src + 4, rest_size - 4);
+
+  char shadow_frm_name[FN_REFLEN + 1];
+  fk_shadow_frm_name(thd, shadow_frm_name, sizeof(shadow_frm_name),
+                     {db, table_name});
+  if (writefile(shadow_frm_name, db.str, table_name.str, false, frm_dst, frm_size))
+    return 10;
+
+  return 0;
+}
+
+bool fk_install_shadow_frm(THD *thd, Table_name table)
+{
+  char path[FN_REFLEN];
+  char shadow_frm_name[FN_REFLEN + 1];
+  char frm_name[FN_REFLEN + 1];
+  MY_STAT stat_info;
+  fk_shadow_frm_name(thd, shadow_frm_name, sizeof(shadow_frm_name), table);
+  build_table_filename(path, sizeof(path), table.db.str, table.name.str, "",
+                       0);
+  strxnmov(frm_name, sizeof(frm_name), path, reg_ext, NullS);
+  if (!mysql_file_stat(key_file_frm, shadow_frm_name, &stat_info, MYF(MY_WME)))
+    return true;
+  // TODO: MDEV-21053 Crash safety of foreign key DDL
+  if (mysql_file_delete(key_file_frm, frm_name, MYF(MY_WME)))
+    return true;
+  if (mysql_file_rename(key_file_frm, shadow_frm_name, frm_name, MYF(MY_WME)))
+    return true;
+  return false;
+}
+
+bool TABLE_SHARE::fk_install_shadow_frm(THD *thd)
+{
+  if (::fk_install_shadow_frm(thd, {db, table_name}))
+    return true;
+  /*
+    A table that was missing exists again when it has a referenced key. It
+    must not be kept as missing, or its hint would stay after the table is
+    dropped. This is done only now: if the statement had failed, the
+    referenced key would have been removed again.
+  */
+  List_iterator<Table_name> hint_it(fk_missing_hints);
+  while (Table_name *hint= hint_it++)
+  {
+    for (const FK_info &rk: referenced_keys)
+    {
+      if (0 == cmp_table(rk.foreign_db, hint->db) &&
+          0 == cmp_table(rk.foreign_table, hint->name))
+      {
+        hint_it.remove();
+        break;
+      }
+    }
+  }
+  return false;
+}
+
+void fk_drop_shadow_frm(THD *thd, Table_name table)
+{
+  char shadow_frm_name[FN_REFLEN+1];
+  fk_shadow_frm_name(thd, shadow_frm_name, sizeof(shadow_frm_name), table);
+  mysql_file_delete(key_file_frm, shadow_frm_name, MYF(0));
+}
+
+void TABLE_SHARE::fk_drop_shadow_frm(THD *thd)
+{
+  ::fk_drop_shadow_frm(thd, {db, table_name});
+}
+
+/*
+  The table is about to be renamed: its shadow frm follows it, so that the
+  old name is free for the shadow frm of another table. A failure is
+  reported as a failed rename of the table: the user does not know the
+  shadow files.
+*/
+bool fk_rename_shadow_frm(THD *thd, Table_name old_name, Table_name new_name)
+{
+  char old_frm_name[FN_REFLEN + 1];
+  char new_frm_name[FN_REFLEN + 1];
+  fk_shadow_frm_name(thd, old_frm_name, sizeof(old_frm_name), old_name);
+  fk_shadow_frm_name(thd, new_frm_name, sizeof(new_frm_name), new_name);
+  if (mysql_file_rename(key_file_frm, old_frm_name, new_frm_name, MYF(0)))
+  {
+    char old_path[FN_REFLEN];
+    char new_path[FN_REFLEN];
+    build_table_filename(old_path, sizeof(old_path), old_name.db.str,
+                         old_name.name.str, "", 0);
+    build_table_filename(new_path, sizeof(new_path), new_name.db.str,
+                         new_name.name.str, "", 0);
+    my_error(ER_ERROR_ON_RENAME, MYF(0), old_path, new_path, my_errno);
+    return true;
+  }
+  return false;
+}

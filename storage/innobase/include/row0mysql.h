@@ -380,6 +380,18 @@ enum rename_fk {
   RENAME_ALTER_COPY
 };
 
+/** Rename the FOREIGN KEY constraints of a table in SYS_FOREIGN and
+SYS_FOREIGN_COLS. The constraints of old_name become the constraints of
+new_name, and the constraints that refer to old_name refer to new_name.
+The dictionary cache is not changed.
+@param old_name  table name
+@param new_name  new table name
+@param trx       data dictionary transaction, holding dict_sys.latch
+@return error code or DB_SUCCESS */
+dberr_t
+row_rename_constraints(const char *old_name, const char *new_name, trx_t *trx)
+	MY_ATTRIBUTE((nonnull, warn_unused_result));
+
 /*********************************************************************//**
 Renames a table for MySQL.
 @return error code or DB_SUCCESS */

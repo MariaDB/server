@@ -53,8 +53,9 @@ eval DROP TABLE `$d255`.`$d250`;
 eval RENAME TABLE `$d255`.`$d245` TO `$d255`.`$d250`;
 --replace_result $d250 d250 $d255 d255
 eval RENAME TABLE `$d255`.`$d250` TO a;
---replace_result $d255 d255
-DROP TABLE a,t;
+DROP TABLE a;
+flush tables;
+drop table t;
 
 --echo #
 --echo # MDEV-29409 Buffer overflow in my_wc_mb_filename() on RENAME TABLE
@@ -87,3 +88,28 @@ CREATE TABLE t1(f1 INT UNSIGNED,f2 INT UNSIGNED,
                FOREIGN KEY (f2)REFERENCES t2 (f1))ENGINE=InnoDB;
 ALTER TABLE t1 FORCE;
 DROP DATABASE `db_new..............................................end`;
+USE test;
+
+--echo #
+--echo # MDEV-20865 Store foreign key info in TABLE_SHARE
+--echo #
+--echo # The names of the referenced table and of the foreign table are too
+--echo # long for the name of a shadow frm file
+--replace_result $d250 d250
+eval create table `$d250` (id int primary key) engine innodb;
+--replace_result $d250 d250
+eval create table c (id int, foreign key (id) references `$d250` (id))
+engine innodb;
+--replace_result $d250 d250
+eval rename table c to c2, `$d250` to p;
+--replace_result $d250 d250 $d245 d245
+eval rename table p to `$d250`, c2 to `$d245`;
+--replace_result $d250 d250 $d245 d245
+eval alter table `$d245` rename to c;
+--let $datadir= `select @@datadir`
+--list_files $datadir/test #sql-shadow*
+flush tables;
+--replace_result $d250 d250
+eval check table c, `$d250`;
+--replace_result $d250 d250
+eval drop table c, `$d250`;
