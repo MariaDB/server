@@ -5631,7 +5631,13 @@ JSON_SCHEMA_VALID (@schema,'{"key1":"val0","key2":0,"I_int":0,"S_":"abc","prop0"
 SET @@sql_mode= @old_sql_mode;
 SET @property_names='{ "PropertyNames":{ "pattern": "^I_" } }';
 SET GLOBAL sql_mode=17179869183;
+Warnings:
+Warning	1287	'MYSQL323' is deprecated and will be removed in a future release
+Warning	1287	'MYSQL40' is deprecated and will be removed in a future release
 SET @@sql_mode=DEFAULT;
+Warnings:
+Warning	1287	'MYSQL323' is deprecated and will be removed in a future release
+Warning	1287	'MYSQL40' is deprecated and will be removed in a future release
 SELECT JSON_SCHEMA_VALID(@property_names, '{"I_int1":3, "I_ob1":{"key1":"val1"}}');
 JSON_SCHEMA_VALID(@property_names, '{"I_int1":3, "I_ob1":{"key1":"val1"}}')
 1
