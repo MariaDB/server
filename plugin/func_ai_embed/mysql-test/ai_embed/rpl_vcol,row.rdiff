@@ -1,0 +1,20 @@
+--- rpl_vcol.result
++++ rpl_vcol,row.reject
+@@ -36,7 +36,7 @@
+ 1	a	bc	mock/small	0000004000004040
+ select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+ calls
+-2
++3
+ connection master;
+ update t1 set idx=2;
+ select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+@@ -51,7 +51,7 @@
+ 2	a	bc	mock/small	0000004000004040
+ select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+ calls
+-2
++5
+ connection master;
+ drop table t1;
+ connection slave;

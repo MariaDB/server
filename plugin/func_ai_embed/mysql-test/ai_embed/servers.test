@@ -1,0 +1,273 @@
+--echo # Server selection
+--error ER_UNKNOWN_ERROR
+select ai_embed('abc', NULL);
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('abc');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('abc', 'missing');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('abc', '');
+
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', concat('mock/ada', char(0), 'suffix'));
+
+# Convert unknown server names and their diagnostics between character sets.
+set @saved_character_set_results=@@character_set_results;
+set character_set_results=ascii;
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', convert(_utf8mb4 0xc3a9737566666978 using utf16));
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', convert(_utf8mb4 0xc3a9f09f9880737566666978 using utf16));
+set character_set_results=@saved_character_set_results;
+
+# The session default may refer to a server created later.
+set session ai_embed_default_server='mock/ada';
+--error ER_UNKNOWN_ERROR
+select ai_embed('a');
+
+source mock_servers.inc;
+select hex(ai_embed('a'));
+
+# Server names follow CREATE SERVER identifier comparison rules.
+create table t1 (id int primary key, doc varchar(20) character set utf8mb4,
+                 server_name varchar(20) character set utf8mb4);
+insert t1 values (1, 'a', 'mock/ada'), (2, 'a', 'MOCK/ADA'),
+                 (3, 'a', NULL), (4, NULL, 'mock/ada');
+select id, hex(ai_embed(doc, server_name)) from t1 order by id;
+drop table t1;
+
+# Omitted and NULL server names use the default.
+select hex(ai_embed('a'));
+select hex(ai_embed('a', NULL));
+
+# Argument errors must not be treated as NULL or use the default.
+--error ER_SUBQUERY_NO_1_ROW
+select ai_embed('a', (select 'mock/ada' union all select 'mock/ada'));
+
+--error ER_SUBQUERY_NO_1_ROW
+select ai_embed((select 'a' union all select 'a'), NULL);
+
+# Wrapper names are case-insensitive.
+evalp CREATE SERVER s1 FOREIGN DATA WRAPPER OpenAI OPTIONS
+  (model 'text-embedding-ada-002',
+   url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+select hex(ai_embed('a', 's1'));
+DROP SERVER s1;
+
+
+--echo # Authorization and response limits
+ALTER SERVER `mock/small` OPTIONS
+  (api_key 'Az09-._~+/==', max_response_size '29');
+create table t1 (id int primary key, source varchar(20),
+                 server_name varchar(20));
+insert t1 values (1, 'abc', 'mock/small'), (2, 'a', 'mock/ada'),
+                 (3, 'abc', 'mock/small');
+select id, hex(ai_embed(source, server_name)) from t1 order by id;
+drop table t1;
+
+
+--echo # Server limits
+# Source limits count input bytes before conversion to UTF-8.
+let $model_name= `SELECT 0xe9`;
+evalp ALTER SERVER `mock/ada` OPTIONS
+  (model '$model_name', max_source_size '1');
+select hex(ai_embed(_latin1 0xe9, 'mock/ada'));
+--error ER_UNKNOWN_ERROR
+select hex(ai_embed(_utf8mb4 0xc3a9, 'mock/ada'));
+
+ALTER SERVER `mock/ada` OPTIONS
+  (model 'text-embedding-ada-002', max_source_size '2', max_response_size '33');
+--error ER_UNKNOWN_ERROR
+select ai_embed('abc', 'mock/ada');
+
+# The response for 'a' is exactly 33 bytes.
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS
+  (max_source_size '0', max_response_size '0', request_timeout '0');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '1');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+# Accept the upper boundaries without allocating large buffers or waiting.
+ALTER SERVER `mock/ada` OPTIONS
+  (max_source_size '4294967295', max_response_size '2147483647',
+   request_timeout '2147482');
+select hex(ai_embed('a', 'mock/ada'));
+
+# Numeric options use table-option parsing.
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '1.5');
+select hex(ai_embed('a', 'mock/ada'));
+
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '1e0');
+select hex(ai_embed('a', 'mock/ada'));
+
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+# Option names are case-insensitive; the last duplicate value wins.
+ALTER SERVER `mock/ada` OPTIONS
+  (model 'wrong-model-name', MODEL 'text-embedding-ada-002',
+   max_source_size '-1', MAX_SOURCE_SIZE '1');
+select hex(ai_embed('a', 'mock/ada'));
+
+
+--echo # Prepared statements
+ALTER SERVER `mock/ada` OPTIONS
+  (max_source_size '1', max_response_size '34');
+prepare stmt from 'select hex(ai_embed(?, ?))';
+execute stmt using 'a', NULL;
+execute stmt using 'a', 'mock/small';
+
+--error ER_UNKNOWN_ERROR
+execute stmt using 'ab', 'mock/ada';
+
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '2');
+execute stmt using 'ab', 'mock/ada';
+deallocate prepare stmt;
+
+# Each execution uses the current session default server.
+ALTER SERVER `mock/ada` OPTIONS (max_response_size '33');
+prepare stmt from 'select hex(ai_embed(?))';
+set session ai_embed_default_server='mock/small';
+execute stmt using 'a';
+
+set session ai_embed_default_server='mock/ada';
+--error ER_UNKNOWN_ERROR
+execute stmt using 'a';
+
+set session ai_embed_default_server='missing';
+--error ER_UNKNOWN_ERROR
+execute stmt using 'a';
+deallocate prepare stmt;
+
+# Constant server names also refresh their options after PREPARE.
+ALTER SERVER `mock/ada` OPTIONS (max_response_size '34');
+prepare stmt from 'select hex(ai_embed(''a'', ''mock/ada''))';
+ALTER SERVER `mock/ada` OPTIONS (max_response_size '33');
+--error ER_UNKNOWN_ERROR
+execute stmt;
+
+ALTER SERVER `mock/ada` OPTIONS (max_response_size '34');
+execute stmt;
+
+ALTER SERVER `mock/ada` OPTIONS
+  (max_response_size '1024', model 'wrong-model-name');
+--error ER_UNKNOWN_ERROR
+execute stmt;
+
+ALTER SERVER `mock/ada` OPTIONS (model 'text-embedding-ada-002');
+execute stmt;
+
+DROP SERVER `mock/ada`;
+
+--error ER_UNKNOWN_ERROR
+execute stmt;
+
+evalp CREATE SERVER `mock/ada` FOREIGN DATA WRAPPER openai OPTIONS
+  (model 'text-embedding-ada-002',
+   url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+execute stmt;
+deallocate prepare stmt;
+
+
+--echo # Invalid server configuration
+# CREATE SERVER is generic; AI_EMBED validates its options at evaluation.
+CREATE SERVER s1 FOREIGN DATA WRAPPER mysql OPTIONS
+  (HOST 'localhost');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 's1');
+DROP SERVER s1;
+
+# A model must be specified.
+CREATE SERVER s1 FOREIGN DATA WRAPPER openai OPTIONS
+  (max_source_size '0');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 's1');
+DROP SERVER s1;
+
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '-1');
+--error ER_BAD_OPTION_VALUE
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '4294967296');
+--error ER_BAD_OPTION_VALUE
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '18446744073709551616');
+--error ER_BAD_OPTION_VALUE
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS
+  (max_source_size '0', max_response_size '2147483648');
+--error ER_BAD_OPTION_VALUE
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (max_response_size '4294967296');
+--error ER_BAD_OPTION_VALUE
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS
+  (max_response_size '31', request_timeout '-1');
+--error ER_BAD_OPTION_VALUE
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (request_timeout '2147483');
+--error ER_BAD_OPTION_VALUE
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (request_timeout '4294967296');
+--error ER_BAD_OPTION_VALUE
+select ai_embed('a', 'mock/ada');
+
+# API keys must be non-empty Bearer tokens, without embedded controls.
+ALTER SERVER `mock/ada` OPTIONS
+  (request_timeout '0', api_key 'key value');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (api_key 'key\tvalue');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (api_key '');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (api_key 'key\rInjected');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (api_key 'key\nInjected');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (api_key 'é');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (api_key 'key=tail');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS (api_key '=');
+--error ER_UNKNOWN_ERROR
+select ai_embed('a', 'mock/ada');
+
+ALTER SERVER `mock/ada` OPTIONS
+  (api_key 'Az09-._~+/==', unknown_option '1');
+--error ER_UNKNOWN_OPTION
+select ai_embed('a', 'mock/ada');
+
+# An unrelated invalid server must not prevent use of a valid server.
+select hex(ai_embed('a', 'mock/small'));
+
+source drop_servers.inc;

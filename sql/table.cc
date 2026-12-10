@@ -4175,7 +4175,7 @@ bool Virtual_column_info::fix_and_check_expr(THD *thd, TABLE *table)
     Walk through the Item tree checking if all items are valid
     to be part of the virtual column
   */
-  Item::vcol_func_processor_result res;
+  Item::vcol_func_processor_result res(vcol_type);
 
   int error= expr->walk(&Item::check_vcol_func_processor, &res, 0);
   if (unlikely(error || (res.errors & VCOL_IMPOSSIBLE)))
@@ -8142,6 +8142,8 @@ void TABLE::mark_columns_needed_for_delete()
     bitmap_set_bit(read_set, s->vers.start_fieldno);
     bitmap_set_bit(read_set, s->vers.end_fieldno);
     bitmap_set_bit(write_set, s->vers.end_fieldno);
+    if (vfield)
+      mark_virtual_columns_for_write(false);
     need_signal= true;
   }
 #ifdef HAVE_REPLICATION
@@ -8189,6 +8191,18 @@ void TABLE::mark_columns_needed_for_update()
     triggers->mark_fields_used(TRG_EVENT_UPDATE);
   if (default_field)
     mark_default_fields_for_write(FALSE);
+  /* Mark system fields before checking generated-column dependencies. */
+  if (s->versioned)
+  {
+    bitmap_set_bit(write_set, s->vers.start_fieldno);
+    bitmap_set_bit(write_set, s->vers.end_fieldno);
+    /*
+      For System Versioning we have to read all columns since we store
+      a copy of previous row with modified row_end back to a table.
+    */
+    bitmap_set_all(read_set);
+    need_signal= true;
+  }
   if (vfield)
     need_signal|= mark_virtual_columns_for_write(FALSE);
   if (file->ha_table_flags() & HA_REQUIRES_KEY_COLUMNS_FOR_DELETE)
@@ -8232,17 +8246,6 @@ void TABLE::mark_columns_needed_for_update()
       mark_index_columns_for_read(s->primary_key);
       need_signal= true;
     }
-  }
-  if (s->versioned)
-  {
-    bitmap_set_bit(write_set, s->vers.start_fieldno);
-    bitmap_set_bit(write_set, s->vers.end_fieldno);
-    /*
-      For System Versioning we have to read all columns since we store
-      a copy of previous row with modified row_end back to a table.
-    */
-    bitmap_set_all(read_set);
-    need_signal= true;
   }
 #ifdef HAVE_REPLICATION
   if (s->online_alter_binlog)
@@ -9678,12 +9681,19 @@ int TABLE::update_virtual_fields(handler *h, enum_vcol_update_mode update_mode)
       swap_values= 1;
       break;
     case VCOL_UPDATE_FOR_DELETE:
+      /* STORED values belong to the old row and are already available. */
+      update= bitmap_is_set(read_set, vf->field_index) &&
+              !vcol_info->is_stored();
+      break;
     case VCOL_UPDATE_FOR_WRITE:
-      update= bitmap_is_set(read_set, vf->field_index);
+      /* Keep existing STORED values unless their dependencies are written. */
+      update= bitmap_is_set(read_set, vf->field_index) &&
+              (!vcol_info->is_stored() ||
+               bitmap_is_set(write_set, vf->field_index));
       break;
     case VCOL_UPDATE_FOR_REPLACE:
-      update= ((!vcol_info->is_stored() &&
-                (vf->flags & (PART_KEY_FLAG | PART_INDIRECT_KEY_FLAG)) &&
+      update= !vcol_info->is_stored() &&
+              (((vf->flags & (PART_KEY_FLAG | PART_INDIRECT_KEY_FLAG)) &&
                 bitmap_is_set(read_set, vf->field_index)) ||
                update_all_columns);
       if (update && (vf->flags & BLOB_FLAG))

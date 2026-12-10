@@ -11041,7 +11041,7 @@ bool check_expression(Virtual_column_info *vcol, const Lex_ident_column &name,
                       enum_vcol_info_type type, Alter_info *alter_info)
 {
   bool ret;
-  Item::vcol_func_processor_result res;
+  Item::vcol_func_processor_result res(type);
   res.alter_info= alter_info;
 
   if (!vcol->name.length)
@@ -11585,7 +11585,8 @@ bool Column_definition::check_vcol_for_key(THD *thd) const
   if (vcol_info && (vcol_info->flags & VCOL_NOT_STRICTLY_DETERMINISTIC))
   {
     /* use check_expression() to report an error */
-    check_expression(vcol_info, field_name, VCOL_GENERATED_STORED);
+    check_expression(vcol_info, field_name, vcol_info->is_stored()
+                     ? VCOL_GENERATED_STORED : VCOL_GENERATED_VIRTUAL_INDEXED);
     DBUG_ASSERT(thd->is_error());
     return true;
   }
