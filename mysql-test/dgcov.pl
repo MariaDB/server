@@ -164,16 +164,10 @@ sub gcov_one_file {
     system($cmd)==0 or die "system($cmd): $? $!";
   }
 
-  (my $filename = $_)=~ s/\.[^.]+$//; # remove extension
-  my $gcov_file_path= $File::Find::dir."/$filename.gcov";
-  if (! -f $gcov_file_path)
-  {
-    return;
-  }
   # now, read the generated file
   if ($gcc_version <9){
     for my $gcov_file (<$_*.gcov>) {
-      open FH, '<', "$gcov_file_path" or die "open(<$gcov_file_path): $!";
+      open FH, '<', "$gcov_file" or die "open(<$gcov_file): $!";
       my $fname;
       while (<FH>) {
         chomp;
@@ -186,7 +180,7 @@ sub gcov_one_file {
         }
         next if /^lcount:\d+,-\d+/; # whatever that means
         unless (/^lcount:(\d+),(\d+)/ and $fname) {
-          warn "unknown line '$_' in $gcov_file_path";
+          warn "unknown line '$_' in $gcov_file";
           next;
         }
         $cov{$fname}->{$1}+=$2;
