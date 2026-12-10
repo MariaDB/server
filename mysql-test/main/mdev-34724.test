@@ -366,4 +366,40 @@ SELECT * FROM t1;
 --echo # Clean up
 DROP TABLE t1;
 
+--echo #
+--echo # MDEV-42135 REPLACE deletes a conflicting row despite a BEFORE DELETE 02TRG skip signal
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT);
+INSERT INTO t1 VALUES (1,10),(2,20);
+--delimiter $
+CREATE TRIGGER t1_bd BEFORE DELETE ON t1 FOR EACH ROW
+BEGIN
+  SET @bd= @bd + 1;
+  IF OLD.a = 1 THEN
+    SIGNAL SQLSTATE '02TRG';
+  END IF;
+END
+$
+--delimiter ;
+CREATE TRIGGER t1_ad AFTER DELETE ON t1 FOR EACH ROW SET @ad= @ad + 1;
+CREATE TRIGGER t1_ai AFTER INSERT ON t1 FOR EACH ROW SET @ai= @ai + 1;
+SET @bd= 0, @ad= 0, @ai= 0;
+REPLACE INTO t1 VALUES (1,11),(2,21),(3,31);
+SELECT @bd, @ad, @ai;
+SELECT * FROM t1 ORDER BY a;
+REPLACE INTO t1 SELECT 1, 12;
+SELECT * FROM t1 ORDER BY a;
+DROP TABLE t1;
+
+--echo # A skipped row must not use up an auto-increment value
+CREATE TABLE t1 (a INT AUTO_INCREMENT PRIMARY KEY, b INT UNIQUE);
+INSERT INTO t1 (b) VALUES (1);
+CREATE TRIGGER t1_bd BEFORE DELETE ON t1 FOR EACH ROW SIGNAL SQLSTATE '02TRG';
+REPLACE INTO t1 (b) VALUES (1),(2);
+SELECT LAST_INSERT_ID();
+INSERT INTO t1 (b) VALUES (3);
+SELECT * FROM t1 ORDER BY a;
+DROP TABLE t1;
+
 --echo # End of 11.8 tests
