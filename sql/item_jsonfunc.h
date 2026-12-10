@@ -1180,6 +1180,7 @@ class Item_func_member_of : public Item_func_opt_neg
 {
   Item_func_json_quote *json_quote_item;
   Item_func_json_contains *json_contains_item;
+  bool create_helpers(THD *thd);
 public:
   Item_func_member_of(THD *thd, Item *a, Item *b):
     Item_func_opt_neg(thd, a, b), json_quote_item(NULL), json_contains_item(NULL)
@@ -1199,6 +1200,7 @@ public:
   {
     return get_item_copy<Item_func_member_of>(thd, this);
   }
+  Item *deep_copy(THD *thd) const override;
 
   bool walk(Item_processor processor, void *arg, item_walk_flags flags) override;
   Item *transform(THD *thd, Item_transformer transformer, uchar *arg) override;

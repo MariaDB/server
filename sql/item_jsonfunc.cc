@@ -6980,7 +6980,17 @@ bool Item_func_member_of::fix_length_and_dec(THD *thd)
       thd->change_item_tree(&args[1], conv);
     }
   }
+  return create_helpers(thd);
+}
 
+
+/*
+  Build the hidden JSON_QUOTE(args[0]) and JSON_CONTAINS(args[1], ...)
+  items that val_bool() evaluates.  They are not in args[], so each copy
+  of this item needs its own (see deep_copy()).
+*/
+bool Item_func_member_of::create_helpers(THD *thd)
+{
   List<Item> contains_args;
   if (contains_args.push_back(args[1], thd->mem_root))
     return true;
@@ -7014,6 +7024,23 @@ bool Item_func_member_of::fix_length_and_dec(THD *thd)
   json_contains_item= jc;
 
   return false;
+}
+
+
+/*
+  The copy gets its own helper items, built from its own copied arguments,
+  like Item_func_in::deep_copy() does for its comparators.  With shared
+  helpers, walk() on the copy reached the original's arguments: condition
+  pushdown into a derived table cleans up the pushed copy, and that also
+  cleaned up the original select-list columns.
+*/
+Item *Item_func_member_of::deep_copy(THD *thd) const
+{
+  Item_func_member_of *copy=
+    static_cast<Item_func_member_of *>(Item_func_opt_neg::deep_copy(thd));
+  if (copy && copy->create_helpers(thd))
+    return nullptr;
+  return copy;
 }
 
 
