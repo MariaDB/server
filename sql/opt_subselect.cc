@@ -759,7 +759,8 @@ int check_and_do_in_subquery_rewrites(JOIN *join)
            select_lex->outer_select()->join->select_options)          // 10
           & SELECT_STRAIGHT_JOIN) &&                                  // 10
         select_lex->first_cond_optimization &&                        // 11
-        !(select_lex->uncacheable & UNCACHEABLE_RAND))                // 13
+        !(select_lex->uncacheable & UNCACHEABLE_RAND) &&                // 13
+      (!select_lex->where || !(select_lex->where->used_tables() & RAND_TABLE_BIT)))
     {
       DBUG_PRINT("info", ("Subquery is semi-join conversion candidate"));
 
