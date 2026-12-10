@@ -1180,10 +1180,12 @@ class Item_func_member_of : public Item_func_opt_neg
 {
   Item_func_json_quote *json_quote_item;
   Item_func_json_contains *json_contains_item;
+  Item_func *container_conv;    /* args[1] converted to utf8mb4, or NULL */
   bool create_helpers(THD *thd);
 public:
   Item_func_member_of(THD *thd, Item *a, Item *b):
-    Item_func_opt_neg(thd, a, b), json_quote_item(NULL), json_contains_item(NULL)
+    Item_func_opt_neg(thd, a, b), json_quote_item(NULL), json_contains_item(NULL),
+    container_conv(NULL)
     {}
 
   bool val_bool() override;
