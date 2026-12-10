@@ -1216,13 +1216,24 @@ SELECT * FROM INFORMATION_SCHEMA.SESSION_STATUS
 WHERE VARIABLE_NAME LIKE 'HANDLER_%' AND VARIABLE_VALUE > 0;
 VARIABLE_NAME	VARIABLE_VALUE
 HANDLER_COMMIT	1
-HANDLER_READ_RND_NEXT	3
+HANDLER_READ_RND_NEXT	8
 HANDLER_TMP_WRITE	24
 # 12 locks (3 in t1, 1 in t3, 2 in t2) x 2 (lock + unlock)
 # 1 read first (first rnd_next in t2)
 # 4 read key (1 innodb_get_index in rnd_init in t2 + index read in t2
 #             + 2 innodb_get_index in index_init in t1)
 # 3 read rnd next (3 rnd next in t2, 2 rows + 1 empty) 
+# Multi table update with the join of the delete above
+FLUSH STATUS;
+UPDATE t1 PARTITION (pNeg), t3, t2 PARTITION (subp3)
+SET t1.b = concat(t1.b, ', Updated'), t2.b = concat(t2.b, ', Updated')
+WHERE t1.a = t3.a AND t3.b = 'subp3' AND t3.a = t2.a;
+SELECT * FROM INFORMATION_SCHEMA.SESSION_STATUS
+WHERE VARIABLE_NAME LIKE 'HANDLER_%' AND VARIABLE_VALUE > 0;
+VARIABLE_NAME	VARIABLE_VALUE
+HANDLER_COMMIT	1
+HANDLER_READ_RND_NEXT	8
+HANDLER_TMP_WRITE	24
 # Multi table delete matching all rows in subp3 (2 rows in per table)
 FLUSH STATUS;
 DELETE FROM t2, t3 USING t2 PARTITION (`p0-9`), t3, t1 PARTITION (subp3)
