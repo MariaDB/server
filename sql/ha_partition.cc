@@ -9940,6 +9940,7 @@ IO_AND_CPU_COST ha_partition::scan_time()
 {
   IO_AND_CPU_COST scan_time= {0,0};
   uint i;
+  uint partitions= bitmap_bits_set(&m_part_info->read_partitions);
   DBUG_ENTER("ha_partition::scan_time");
 
   for (i= bitmap_get_first_set(&m_part_info->read_partitions);
@@ -9950,13 +9951,17 @@ IO_AND_CPU_COST ha_partition::scan_time()
     scan_time.io+=  cost.io;
     scan_time.cpu+= cost.cpu;
   }
-  if (m_tot_parts)
+  /*
+    A scan of one read partition costs the same as a scan of an
+    unpartitioned table with the same rows.
+  */
+  if (partitions > 1)
   {
     /*
-      Add TABLE_SCAN_SETUP_COST for partitions to make cost similar to
-      in ha_scan_time()
+      ha_scan_time() adds TABLE_SCAN_SETUP_COST once for the table, so
+      we add it here for the other partitions.
     */
-    scan_time.cpu+= TABLE_SCAN_SETUP_COST * (m_tot_parts - 1);
+    scan_time.cpu+= TABLE_SCAN_SETUP_COST * (partitions - 1);
   }
   DBUG_RETURN(scan_time);
 }
