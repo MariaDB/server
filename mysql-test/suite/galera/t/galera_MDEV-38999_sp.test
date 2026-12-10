@@ -76,3 +76,5 @@ SET DEBUG_SYNC = "RESET";
 DROP PROCEDURE p;
 
 --source include/galera_mdev38999_cleanup.inc
+
+--source include/galera_end.inc

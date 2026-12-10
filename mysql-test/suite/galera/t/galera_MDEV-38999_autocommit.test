@@ -41,6 +41,12 @@ UPDATE t1 SET f1=f1+1 WHERE id=1;
 # galera_MDEV-38999.test. A tolerant assertion here couldn't tell a working
 # reset_error() from a broken one on this specific (autocommit=0) path.
 ROLLBACK;
+# Restore autocommit: under autocommit=0 the wait_condition.inc poll below
+# would open one REPEATABLE READ transaction on its first SELECT and keep
+# that same snapshot for every later poll in the loop (nothing commits
+# between them), so a resumed applier commit landing after that first poll
+# would never become visible before the loop times out (MDEV-42946).
+SET SESSION autocommit = 1;
 
 --source include/galera_mdev38999_resume_applier.inc
 
@@ -49,3 +55,5 @@ ROLLBACK;
 --source include/wait_condition.inc
 
 --source include/galera_mdev38999_cleanup.inc
+
+--source include/galera_end.inc
