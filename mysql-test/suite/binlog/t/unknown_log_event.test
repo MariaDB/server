@@ -30,8 +30,10 @@ FLUSH BINARY LOGS;
 
 # Test checksum failure
 #
-# Only test the first event since the rest of the binlog is unreadable
-# without a valid Format Description, which is typically the first event.
---echo #mariadb_binlog --debug=d,simulate_checksum_test_failure --stop-position=5 #binlog_file 2>&1
---exec $mariadb_binlog --debug=d,simulate_checksum_test_failure --stop-position=5 $binlog_file 2>&1
+# A Format_description event that fails its checksum is still decoded
+# (MDEV-40759), so the events after it remain reachable.  Every event fails
+# its checksum here, and every event other than the Format_description is
+# still reported as an Unknown event.
+--echo #mariadb_binlog --debug=d,simulate_checksum_test_failure --stop-position=#binlog_start #binlog_file 2>&1
+--exec $mariadb_binlog --debug=d,simulate_checksum_test_failure --stop-position=$binlog_start $binlog_file 2>&1
 --source include/search_pattern_in_file.inc
