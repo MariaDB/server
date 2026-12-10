@@ -87,7 +87,7 @@ SELECT DISTINCT TABLE_SCHEMA FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql';
 
 --echo #
---echo # Test 8: HAVING clause - should use fallback path
+--echo # Test 8: HAVING without GROUP BY - fast path
 --echo #
 --replace_regex /`tables`/`TABLES`/ /"tables"/"TABLES"/
 EXPLAIN FORMAT=JSON SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
@@ -107,31 +107,25 @@ SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' AND TABLE_CATALOG = 'nope';
 
 --echo #
---echo # Test 10: LIMIT n > 1 without ORDER BY - not the single-row early-exit
---echo # case, so is_simple_is_query() rejects it -> fallback path
+--echo # Test 10: LIMIT n > 1 without ORDER BY - fast path
 --echo #
 --replace_regex /`tables`/`TABLES`/ /"tables"/"TABLES"/
 EXPLAIN FORMAT=JSON SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' LIMIT 3;
-SELECT COUNT(*) FROM (
+--sorted_result
 SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
-WHERE TABLE_SCHEMA = 'mysql' LIMIT 3
-) t;
+WHERE TABLE_SCHEMA = 'mysql' LIMIT 3;
 
---echo # Test 11: LIMIT 1 OFFSET 1 - offset_limit set -> fallback path
---echo # (regression coverage: fast path must not skip the offset row)
+--echo # Test 11: LIMIT with OFFSET - fast path
 --echo #
 --replace_regex /`tables`/`TABLES`/ /"tables"/"TABLES"/
 EXPLAIN FORMAT=JSON SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' LIMIT 1 OFFSET 1;
-SELECT COUNT(*) FROM (
+--sorted_result
 SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
-WHERE TABLE_SCHEMA = 'mysql' LIMIT 1 OFFSET 1
-) t;
+WHERE TABLE_SCHEMA = 'mysql' LIMIT 1 OFFSET 1;
 
---echo # Test 12: SQL_CALC_FOUND_ROWS - OPTION_FOUND_ROWS set -> fallback path
---echo # (regression coverage: fast path must not short-circuit the full scan
---echo # needed for an accurate FOUND_ROWS() count)
+--echo # Test 12: SQL_CALC_FOUND_ROWS on the fast path
 --echo #
 --disable_ps_protocol
 --disable_view_protocol
@@ -148,7 +142,7 @@ SELECT FOUND_ROWS();
 --enable_ps_protocol
 
 --echo #
---echo # Test 13: SELECT * - non-field item shape rejected -> fallback path
+--echo # Test 13: SELECT * - fast path
 --echo #
 --replace_regex /`tables`/`TABLES`/ /"tables"/"TABLES"/
 EXPLAIN FORMAT=JSON SELECT * FROM INFORMATION_SCHEMA.TABLES
@@ -551,5 +545,14 @@ TRUNCATE mysql.slow_log;
 --enable_view_protocol
 --enable_ps_protocol
 DROP TABLE t1, t2, t3;
+
+--echo #
+--echo # MDEV-42161: projections and constants on the fast path
+--echo #
+--replace_regex /`tables`/`TABLES`/ /"tables"/"TABLES"/
+EXPLAIN FORMAT=JSON SELECT TABLE_NAME, 'x' AS tag FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'user';
+SELECT TABLE_NAME, 'x' AS tag FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'user';
 
 --echo # End of 13.2 tests
