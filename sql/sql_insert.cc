@@ -4604,7 +4604,20 @@ bool select_insert::prepare_eof(bool in_create_table)
     }
     binary_logged= res == 0 || !table->s->tmp_table;
     if (binary_logged)
-      table->s->table_creation_was_logged= 1;
+    {
+      if (in_create_table)
+        table->s->table_creation_was_logged= 1;
+    }
+    else if (changed && thd->is_current_stmt_binlog_format_row())
+    {
+      /*
+        binary_logged is only false for a temporary table. The statement
+        was logged in row format, but row events are not written for
+        temporary tables. Mark the table as not logged, so that later
+        statements using it are logged in row format.
+      */
+      table->mark_as_not_binlogged();
+    }
   }
   else if (changed)
     table->mark_as_not_binlogged();
@@ -5021,8 +5034,8 @@ TABLE *select_create::create_table_from_items(THD *thd, List<Item> *items,
   table->reginfo.lock_type=TL_WRITE;
 
   /*
-    Ensure that decide_logging_format(), called by mysql_lock_tables(), works
-    with temporary tables that will be logged later if needed.
+    Ensure that decide_logging_format(), called by postlock() below,
+    works with temporary tables that will be logged later if needed.
   */
   save_table_creation_was_logged= table->s->table_creation_was_logged;
   table->s->table_creation_was_logged= !table->s->global_tmp_table() ? 1 : 2;
@@ -5111,10 +5124,11 @@ int select_create::postlock(THD *thd, TABLE **tables)
   */
 
   /*
-    We have to re-test decide_logging_format() as the previous
-    test was not using the final tables. For example we could
-    replace a GTT table with a normal one, in which case the
-    binlog format could change back to statement.
+    decide_logging_format() is not called when the tables are opened
+    (MYSQL_OPEN_IGNORE_LOGGING_FORMAT), as the table to create may then
+    still be a GTT that CREATE OR REPLACE replaces, which would force
+    row format. Decide the format here, with the final tables, before
+    any rows are read.
   */
   int error;
   TABLE_LIST *save_next_global= table_list->next_global;

@@ -1,0 +1,95 @@
+#
+# MDEV-43055 INSERT ... SELECT into a logged temporary table under
+# row logging leaves the table marked as logged
+#
+# A logged temporary table that is changed by a statement logged in
+# row format is marked as not logged. Row events are not written for
+# temporary tables, so later statements using the table must not be
+# logged as statements.
+#
+set @save_create_tmp_table_binlog_formats= @@create_tmp_table_binlog_formats;
+set @@create_tmp_table_binlog_formats= "MIXED,STATEMENT";
+create temporary table tmp_local_not_logged (a int);
+insert into tmp_local_not_logged values (1);
+# An unsafe statement is logged in row format, which marks
+# tmp_local_not_logged as not logged
+insert into tmp_local_not_logged values (uuid_short() mod 1);
+reset master;
+# INSERT ... SELECT
+create temporary table tmp_local_insert_select (a int);
+insert into tmp_local_insert_select values (2);
+insert into tmp_local_insert_select select * from tmp_local_not_logged;
+insert into tmp_local_insert_select values (3);
+# REPLACE ... SELECT
+create temporary table tmp_local_replace_select (a int);
+insert into tmp_local_replace_select values (2);
+replace into tmp_local_replace_select select * from tmp_local_not_logged;
+insert into tmp_local_replace_select values (3);
+# UPDATE and DELETE with a subquery
+create temporary table tmp_local_update (a int);
+insert into tmp_local_update values (0), (1);
+update tmp_local_update set a= a + 10
+where a in (select a from tmp_local_not_logged);
+insert into tmp_local_update values (3);
+create temporary table tmp_local_delete (a int);
+insert into tmp_local_delete values (0), (1);
+delete from tmp_local_delete where a in (select a from tmp_local_not_logged);
+insert into tmp_local_delete values (3);
+# Multi-table UPDATE and DELETE
+create temporary table tmp_local_multi_update (a int);
+insert into tmp_local_multi_update values (0), (1);
+update tmp_local_multi_update, tmp_local_not_logged
+set tmp_local_multi_update.a= tmp_local_multi_update.a + 10
+where tmp_local_multi_update.a = tmp_local_not_logged.a;
+insert into tmp_local_multi_update values (3);
+create temporary table tmp_local_multi_delete (a int);
+insert into tmp_local_multi_delete values (0), (1);
+delete tmp_local_multi_delete from tmp_local_multi_delete,
+tmp_local_not_logged
+where tmp_local_multi_delete.a = tmp_local_not_logged.a;
+insert into tmp_local_multi_delete values (3);
+# INSERT with a subquery
+create temporary table tmp_local_insert_subquery (a int);
+insert into tmp_local_insert_subquery
+values ((select max(a) from tmp_local_not_logged));
+insert into tmp_local_insert_subquery values (3);
+# No statement after the row logged changes may be logged
+include/show_binlog_events.inc
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create temporary table tmp_local_insert_select (a int)
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; insert into tmp_local_insert_select values (2)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create temporary table tmp_local_replace_select (a int)
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; insert into tmp_local_replace_select values (2)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create temporary table tmp_local_update (a int)
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; insert into tmp_local_update values (0), (1)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create temporary table tmp_local_delete (a int)
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; insert into tmp_local_delete values (0), (1)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create temporary table tmp_local_multi_update (a int)
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; insert into tmp_local_multi_update values (0), (1)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create temporary table tmp_local_multi_delete (a int)
+master-bin.000001	#	Gtid	#	#	BEGIN GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; insert into tmp_local_multi_delete values (0), (1)
+master-bin.000001	#	Query	#	#	COMMIT
+master-bin.000001	#	Gtid	#	#	GTID #-#-#
+master-bin.000001	#	Query	#	#	use `test`; create temporary table tmp_local_insert_subquery (a int)
+drop temporary table tmp_local_not_logged, tmp_local_insert_select,
+tmp_local_replace_select, tmp_local_update, tmp_local_delete,
+tmp_local_multi_update, tmp_local_multi_delete,
+tmp_local_insert_subquery;
+set @@create_tmp_table_binlog_formats= @save_create_tmp_table_binlog_formats;
