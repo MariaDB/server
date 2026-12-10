@@ -2288,6 +2288,7 @@ Func_handler_bit_op2_bin_to_bin::fix_length_and_dec(Item_handled_func *item)
 {
   item->max_length= MY_MAX(item->arguments()[0]->max_length,
                            item->arguments()[1]->max_length);
+  item->set_maybe_null(); /* under ER_INVALID_BITWISE_OPERANDS_SIZE */
   return item->Type_std_attributes::agg_arg_charsets_for_string_result(
            item->collation, item->func_name_cstring(),
            item->arguments(), 2, 1);
