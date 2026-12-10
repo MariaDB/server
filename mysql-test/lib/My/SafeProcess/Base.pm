@@ -100,11 +100,17 @@ my $win32_spawn_lock :shared;
 sub read_last_line {
   my ($file)= @_;
   lock($win32_spawn_lock);
-  open(my $fh, "<", $file) or return undef;
-  my ($line, $last);
-  $last= $line while defined($line= <$fh>);
+  open(my $fh, "<:raw", $file) or return undef;
+  # Read in one go. The test truncates and rewrites the file in place
+  # (--write_line), and reading line by line could continue at the old
+  # offset and return only the tail of the new content ("rt: ..." instead
+  # of "restart: ...").
+  my $n= sysread($fh, my $buf, 65536);
   close $fh;
-  return $last;
+  return undef unless $n;
+  $buf =~ s/\r\n/\n/g;
+  my @lines= split(/^/, $buf);
+  return $lines[-1];
 }
 
 #
