@@ -1,0 +1,71 @@
+--source include/have_innodb.inc
+--source include/have_geometry.inc
+
+--echo #
+--echo # UPDATE of a geometry column to an empty value is refused by InnoDB
+--echo # in calc_row_difference(), which assigns NULL to trx->error_info
+--echo # when the column has no SPATIAL index and ULINT_UNDEFINED to
+--echo # trx->err_key_num, which is converted to
+--echo # ER_CANT_CREATE_GEOMETRY_OBJECT
+--echo #
+CREATE TABLE t1 (id INT PRIMARY KEY, g GEOMETRY NOT NULL) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, POINT(1,1));
+UPDATE IGNORE t1 SET g = NULL;
+SET @save_sql_mode= @@sql_mode;
+SET sql_mode= '';
+--error ER_CANT_CREATE_GEOMETRY_OBJECT
+UPDATE t1 SET g = NULL;
+SET sql_mode= @save_sql_mode;
+SELECT id, ST_AsText(g) FROM t1;
+DROP TABLE t1;
+
+--echo # same with a two-column PRIMARY KEY
+CREATE TABLE t2 (a INT, b INT, g GEOMETRY NOT NULL, PRIMARY KEY (a, b))
+  ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1, 2, POINT(1,1));
+UPDATE IGNORE t2 SET g = NULL;
+SET sql_mode= '';
+--error ER_CANT_CREATE_GEOMETRY_OBJECT
+UPDATE t2 SET g = NULL;
+SET sql_mode= @save_sql_mode;
+SELECT a, b, ST_AsText(g) FROM t2;
+DROP TABLE t2;
+
+--echo # An ARRAY index error must not leave its key number in
+--echo # handler::lookup_errkey for a later, unrelated error on the same table
+CREATE TABLE t3 (
+  id INT PRIMARY KEY,
+  tags JSON NOT NULL,
+  g GEOMETRY NOT NULL,
+  INDEX arr_idx (CAST(tags AS UNSIGNED ARRAY))
+) ENGINE=InnoDB;
+INSERT INTO t3 VALUES (1, '[1]', POINT(1,1));
+SET @save_check_constraint= @@check_constraint_checks;
+SET check_constraint_checks= 0;
+INSERT IGNORE INTO t3 VALUES (2, 'not json', POINT(2,2));
+SET check_constraint_checks= @save_check_constraint;
+SET sql_mode= '';
+--error ER_CANT_CREATE_GEOMETRY_OBJECT
+UPDATE t3 SET g = NULL WHERE id = 1;
+SET sql_mode= @save_sql_mode;
+SELECT id, tags, ST_AsText(g) FROM t3 ORDER BY id;
+DROP TABLE t3;
+
+--echo # UPDATE a geometry column with a SPATIAL key
+CREATE TABLE t4 (id INT PRIMARY KEY, g GEOMETRY NOT NULL, SPATIAL KEY (g))
+  ENGINE=InnoDB;
+INSERT INTO t4 VALUES (1, POINT(1,1));
+UPDATE IGNORE t4 SET g = NULL;
+SET sql_mode= '';
+--error ER_TRUNCATED_WRONG_VALUE_FOR_FIELD
+UPDATE t4 SET g = NULL;
+SET sql_mode= @save_sql_mode;
+SELECT id, ST_AsText(g) FROM t4;
+
+--echo # an INSERT of an empty geometry fails while building the spatial
+--echo # index entry instead, so InnoDB reports the spatial index
+INSERT IGNORE INTO t4 VALUES (2, NULL);
+SELECT id, ST_AsText(g) FROM t4 ORDER BY id;
+DROP TABLE t4;
+
+--echo # End of 13.3 tests

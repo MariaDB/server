@@ -8632,8 +8632,18 @@ calc_row_difference(
 			this object is invalid geometry object, we need
 			to block it. */
 			if (DATA_GEOMETRY_MTYPE(col_type)
-			    && o_len != 0 && n_len == 0) {
-				trx->error_info = clust_index;
+					&& o_len != 0 && n_len == 0) {
+				trx->error_info = nullptr;
+				for (const dict_index_t* index
+							 = dict_table_get_next_index(clust_index);
+						 index; index = dict_table_get_next_index(index)) {
+					if (dict_index_is_spatial(index)
+							&& dict_index_get_nth_col(index, 0) == col) {
+						trx->error_info = index;
+						break;
+					}
+				}
+				trx->error_key_num = ULINT_UNDEFINED;
 				return(DB_CANT_CREATE_GEOMETRY_OBJECT);
 			}
 
