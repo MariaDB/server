@@ -2958,6 +2958,7 @@ Item_sum_bit::Item_sum_bit(THD *thd, Item_sum_bit *item):
   m_binary_length(item->m_binary_length),
   m_value_length(item->m_value_length),
   direct_binary_length(item->direct_binary_length),
+  m_value_length_seen(item->m_value_length_seen),
   as_window_function(item->as_window_function),
   m_binary_mode(item->m_binary_mode),
   direct_added(item->direct_added),
@@ -3015,7 +3016,10 @@ bool Item_sum_bit::direct_add(const String &add_str)
 void Item_sum_bit::clear()
 {
   if (m_binary_mode)
+  {
     reset_binary_accumulator();
+    m_value_length_seen= FALSE;
+  }
   else
     bits= reset_bits;
   if (as_window_function)
@@ -3046,7 +3050,6 @@ String *Item_sum_bit::val_str(String *str)
 
 void Item_sum_bit::reset_binary_accumulator()
 {
-  m_value_length= 0;
   memset(m_binary_value, binary_neutral_byte(), m_binary_length);
 }
 
@@ -3092,9 +3095,16 @@ bool Item_sum_bit::is_binary_neutral(const uchar *ptr, size_t length) const
 
 bool Item_sum_bit::check_binary_value_length(size_t length)
 {
-  if (m_value_length == 0)
+  if (length > MAX_BITWISE_AGGREGATE_BINARY_LENGTH)
   {
-    DBUG_ASSERT(length <= m_binary_length);
+    my_error(ER_INVALID_BITWISE_AGGREGATE_OPERANDS_SIZE, MYF(0),
+             length);
+    return true;
+  }
+
+  if (!m_value_length_seen)
+  {
+    m_value_length_seen= true;
     m_value_length= (uint) length;
     return false;
   }
@@ -3114,7 +3124,7 @@ bool Item_sum_bit::add_binary(const uchar *ptr, size_t length)
     return true;
   if (m_binary_bit_counters)
     return add_binary_as_window(ptr);
-  binary_combine(m_binary_value, ptr, m_value_length);
+  binary_combine(m_binary_value, ptr, m_value_length_seen ? m_value_length : 0);
   return false;
 }
 
@@ -3130,9 +3140,11 @@ bool Item_sum_bit::add()
         return false;                           /* Nothing to combine */
       return add_binary(direct_binary_value, direct_binary_length);
     }
+    if (!filter_passed())
+      return false;
     StringBuffer<MAX_BITWISE_AGGREGATE_BINARY_LENGTH> arg_buf;
     String *arg= args[0]->val_str(&arg_buf);
-    if (!arg || args[0]->null_value || !filter_passed())
+    if (!arg || args[0]->null_value)
       return false;
     return add_binary((const uchar*) arg->ptr(), arg->length());
   }
@@ -3180,7 +3192,7 @@ bool Item_sum_bit::clear_as_window()
   {
     if (m_binary_bit_counters)
       memset(m_binary_bit_counters, 0, m_binary_length * 8 * sizeof(uint32));
-    m_value_length= 0;
+    m_value_length_seen= FALSE;
   }
   else
     memset(bit_counters, 0, sizeof(bit_counters));
@@ -3210,7 +3222,7 @@ bool Item_sum_bit::add_binary_as_window(const uchar *val_ptr)
 {
   DBUG_ASSERT(as_window_function);
 
-  for (uint b_idx= 0; b_idx < m_value_length; ++b_idx)
+  for (uint b_idx= 0; m_value_length_seen && b_idx < m_value_length; ++b_idx)
   {
     uchar byte_val= val_ptr[b_idx];
     for (int bit= 0; bit < 8; ++bit)
@@ -3231,11 +3243,13 @@ bool Item_sum_bit::remove_binary_as_window(const String &value)
   if (num_values_added == 0 || !filter_passed())
     return 0;                                   /* Nothing to remove */
   DBUG_ASSERT(m_binary_bit_counters);
-  /* add_binary() does not let values of different lengths in */
-  DBUG_ASSERT(value.length() == m_value_length);
+  /*
+    add_binary() does not let values of different lengths in, however non may
+    have entered yet.
+  */
 
   const uchar *val_ptr= (const uchar*) value.ptr();
-  for (uint b_idx= 0; b_idx < m_value_length; ++b_idx)
+  for (uint b_idx= 0; m_value_length_seen && b_idx < m_value_length; ++b_idx)
   {
     uchar byte_val= val_ptr[b_idx];
     for (int bit= 0; bit < 8; ++bit)
@@ -3664,7 +3678,7 @@ void Item_sum_bit::update_field()
     }
     if (add_binary(value, value_length))
       return;
-    result_field->store((const char*) m_binary_value, m_value_length,
+    result_field->store((const char*) m_binary_value, m_value_length_seen ? m_value_length : 0,
                         &my_charset_bin);
     return;
   }
