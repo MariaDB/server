@@ -100,11 +100,15 @@ my $win32_spawn_lock :shared;
 sub read_last_line {
   my ($file)= @_;
   lock($win32_spawn_lock);
-  open(my $fh, "<", $file) or return undef;
-  my ($line, $last);
-  $last= $line while defined($line= <$fh>);
+  open(my $fh, "<:raw", $file) or return undef;
+  # One read, the file can be rewritten concurrently
+  my $n= sysread($fh, my $buf, 65536);
   close $fh;
-  return $last;
+  return undef unless $n;
+  croak("$file is too large") if $n >= 65536;
+  $buf =~ s/\r\n/\n/g;
+  my @lines= split(/^/, $buf);
+  return $lines[-1];
 }
 
 #
