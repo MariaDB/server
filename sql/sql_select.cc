@@ -13971,6 +13971,7 @@ static bool create_ref_for_key(JOIN *join, JOIN_TAB *j,
   }
   else
   {
+    uint found_part_ref_or_null= 0;
     uint i;
     for (i=0 ; i < keyparts ; keyuse++,i++)
     {
@@ -13981,8 +13982,12 @@ static bool create_ref_for_key(JOIN *join, JOIN_TAB *j,
 	     (keyuse->keypart != 
               (is_hash_join_key_no(key) ?
                  keyinfo->key_part[i].field->field_index : i)) || 
-             !are_tables_local(j, keyuse->val->used_tables())) 
+             !are_tables_local(j, keyuse->val->used_tables()) ||
+             (!is_hash_join_key_no(key) &&
+              (found_part_ref_or_null & keyuse->optimize)))
 	 keyuse++;                              	/* Skip other parts */ 
+
+      found_part_ref_or_null|= keyuse->optimize & ~KEY_OPTIMIZE_EQ;
 
       uint maybe_null= MY_TEST(keyinfo->key_part[i].null_bit);
       j->ref.items[i]=keyuse->val;		// Save for cond removal
