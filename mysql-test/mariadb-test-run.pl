@@ -39,14 +39,14 @@ BEGIN {
   {
     print "**** ERROR **** ",
       "You must start mysql-test-run from the mysql-test/ directory\n";
-    exit(1);
+    exit(101);
   }
   # Check that lib exist
   unless ( -d "lib/" )
   {
     print "**** ERROR **** ",
       "Could not find the lib/ directory \n";
-    exit(1);
+    exit(102);
   }
 
   # Check backward compatibility support
@@ -70,7 +70,7 @@ BEGIN {
   else
   {
     print "ERROR: Version $version of mariadb-test-run does not exist!\n";
-    exit(1);
+    exit(103);
   }
 }
 
@@ -115,6 +115,11 @@ my $valgrind_reports= 0;
 
 $SIG{INT}= sub { mtr_error("Got ^C signal"); };
 $SIG{HUP}= sub { mtr_error("Hangup detected on controlling terminal"); };
+# An uncaught die outside of eval: say where, and exit with a distinct code
+$SIG{__DIE__}= sub {
+  return if $^S or !defined $^S;
+  mtr_exit(118, "uncaught die: $_[0]");
+};
 
 our $mysql_version_id;
 my $mysql_version_extra;
@@ -501,7 +506,7 @@ sub main {
 
       init_timers();
       run_worker($server_port, $child_num);
-      exit(1);
+      mtr_exit(104, "worker $child_num returned");
     }
 
     $children{$child_pid}= 1;
@@ -994,8 +999,8 @@ package main;
 sub run_worker ($) {
   my ($server_port, $thread_num)= @_;
 
-  $SIG{INT}= sub { exit(1); };
-  $SIG{HUP}= sub { exit(1); };
+  $SIG{INT}= sub { mtr_exit(105, "worker $thread_num got SIGINT"); };
+  $SIG{HUP}= sub { mtr_exit(106, "worker $thread_num got SIGHUP"); };
 
   # Connect to server
   my $server = new IO::Socket::INET
@@ -1076,7 +1081,7 @@ sub run_worker ($) {
         stop_servers(reverse all_servers());
         if(check_warnings_post_shutdown($server)) {
           # Warnings appeared in log file(s) during final server shutdown.
-          exit(1);
+          mtr_exit(107, "worker $thread_num: warnings during final shutdown");
         }
       }
       else {
@@ -1102,7 +1107,7 @@ sub run_worker ($) {
 
   stop_all_servers();
 
-  exit(1);
+  mtr_exit(108, "worker $thread_num: the manager connection ended without BYE");
 }
 
 
@@ -4075,17 +4080,17 @@ sub run_testcase ($$) {
     if ( $opt_wait_all ) {
       My::SafeProcess->wait_all();
       mtr_print( "All servers exited" );
-      exit(1);
+      mtr_exit(109, "all servers exited");
     }
     else {
       my $proc= My::SafeProcess->wait_any();
       if ( grep($proc eq $_, started(all_servers())) )
       {
         mtr_print("Server $proc died");
-        exit(1);
+        mtr_exit(110, "server $proc died");
       }
       mtr_print("Unknown process $proc died");
-      exit(1);
+      mtr_exit(111, "unknown process $proc died");
     }
   }
 
@@ -6004,7 +6009,7 @@ sub usage ($) {
   {
     print STDERR "$message\n";
     print STDERR "For full list of options, use $0 --help\n";
-    exit(1);
+    exit(112);
   }
 
   local $"= ','; # for @DEFAULT_SUITES below
@@ -6236,7 +6241,7 @@ can be turned off by prepending 'no' to the option, e.g. --notimer.
 This applies to reorder, timer, check-testcases and warnings.
 
 HERE
-  exit(1);
+  exit(113);
 
 }
 
@@ -6249,5 +6254,5 @@ sub list_options ($) {
     print "--$_\n";
   }
 
-  exit(1);
+  exit(114);
 }

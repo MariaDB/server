@@ -30,7 +30,7 @@ our @EXPORT= qw(report_option mtr_print_line mtr_print_thick_line
 		mtr_warning mtr_error mtr_debug mtr_verbose mtr_verbose2
 		mtr_verbose_restart mtr_report_test_passed
 		mtr_report_test_skipped mtr_print
-		mtr_report_test isotime);
+		mtr_report_test isotime mtr_exit);
 
 use mtr_match;
 use My::Platform;
@@ -706,6 +706,18 @@ sub mtr_warning (@) {
   flush_out();
   print STDERR _name(). _timestamp().
     "mysql-test-run: WARNING: ". join(" ", @_). "\n";
+}
+
+
+# Say why and exit with a code that identifies the place of the exit.
+# Exit codes of mysql-test-run itself are 101 and above (see the callers),
+# so that they are distinguishable from 1, which is "tests failed".
+sub mtr_exit ($$) {
+  my ($code, $reason)= @_;
+  flush_out();
+  print STDERR _name(). _timestamp().
+    "mysql-test-run: exiting with code $code: $reason\n";
+  exit($code);
 }
 
 
