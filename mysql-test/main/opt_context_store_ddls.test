@@ -327,6 +327,25 @@ explain select * from seq_1_to_10;
 explain select * from seq_1_to_15_step_2 where seq = 5;
 --source include/opt_context_list_tables_ddls.inc
 
+--echo #
+--echo # MDEV-42281: crash in ha_myisammrg::append_create_info
+--echo #
+SET optimizer_record_context=1;
+CREATE TEMPORARY TABLE t1 (c1 INT) ENGINE=MyISAM;
+CREATE TEMPORARY TABLE t2 (c1 INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1),(2);
+INSERT INTO t2 VALUES (3),(4);
+CREATE TEMPORARY TABLE tm1 (c1 INT) ENGINE=MRG_MYISAM UNION=(t1,t2) INSERT_METHOD=FIRST;
+CREATE FUNCTION f1() RETURNS INT RETURN (SELECT MAX(c1) FROM tm1);
+SELECT f1() FROM (SELECT 1) AS c1;
+--echo # The shared .inc only matches CREATE TABLE, so print the temporary DDL
+select REGEXP_SUBSTR(context, 'CREATE TEMPORARY TABLE[^;]*') as tm1_ddl
+  from information_schema.optimizer_context;
+--source include/opt_context_list_tables_ddls.inc
+DROP FUNCTION f1;
+DROP TEMPORARY TABLE tm1, t1, t2;
+SET optimizer_record_context=DEFAULT;
+
 --echo # End of 13.1 tests
 
 drop database db1;
