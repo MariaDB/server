@@ -1,0 +1,104 @@
+--source include/have_debug.inc
+--source include/have_csv.inc
+
+--echo #
+--echo # MDEV-42539 UPDATE of a CSV row to over 2 GB fails with Errcode 14,
+--echo # and the row is lost
+--echo #
+
+--echo # The failed write is injected, it is a real "Error writing file"
+--echo # error (number 3), as the one from the file layer.
+
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES ('1','1'),('2','2'),('3','3');
+
+SET @save_debug_dbug= @@debug_dbug;
+SET debug_dbug= '+d,csv_update_row_partial_write';
+--error 3
+UPDATE t1 SET a= REPEAT('a',100), b= REPEAT('b',100) WHERE a= '2';
+SET debug_dbug= @save_debug_dbug;
+
+# Neither the row nor the table may be damaged by the failed write
+SELECT a, b FROM t1 ORDER BY a;
+CHECK TABLE t1;
+
+# A later UPDATE must still work
+UPDATE t1 SET a= 'x' WHERE a= '2';
+SELECT a, b FROM t1 ORDER BY a;
+CHECK TABLE t1;
+
+DROP TABLE t1;
+
+--echo #
+--echo # The second row of the statement fails to be written, the first row
+--echo # has been written before: it stays updated, the other rows are not
+--echo # touched, and no part of the failed row is left in the table.
+--echo #
+
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES (1,1),(2,2),(3,3),(4,4);
+--delimiter |
+CREATE TRIGGER tr BEFORE UPDATE ON t1 FOR EACH ROW
+BEGIN
+  SET @n= @n + 1;
+  IF @n = 2 THEN SET SESSION debug_dbug= "+d,csv_update_row_partial_write"; END IF;
+END|
+--delimiter ;
+
+SET @n= 0;
+--error 3
+UPDATE t1 SET b= REPEAT("z",50);
+SET debug_dbug= @save_debug_dbug;
+SELECT a, b FROM t1 ORDER BY a;
+CHECK TABLE t1;
+INSERT INTO t1 VALUES (5,5);
+UPDATE t1 SET b= 'u' WHERE a= 4;
+SELECT a, b FROM t1 ORDER BY a;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo #
+--echo # The same, but the failed row can not be removed from the temporary
+--echo # file either. Then the whole statement is dropped, and the table
+--echo # keeps the rows it had before it.
+--echo #
+
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES (1,1),(2,2),(3,3),(4,4);
+--delimiter |
+CREATE TRIGGER tr BEFORE UPDATE ON t1 FOR EACH ROW
+BEGIN
+  SET @n= @n + 1;
+  IF @n = 2 THEN
+    SET SESSION debug_dbug= "+d,csv_update_row_partial_write,csv_update_row_truncate_fail";
+  END IF;
+END|
+--delimiter ;
+
+SET @n= 0;
+--error 3
+UPDATE t1 SET b= REPEAT("z",50);
+SET debug_dbug= @save_debug_dbug;
+SELECT a, b FROM t1 ORDER BY a;
+CHECK TABLE t1;
+INSERT INTO t1 VALUES (5,5);
+UPDATE t1 SET b= 'u' WHERE a= 4;
+SELECT a, b FROM t1 ORDER BY a;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # The only row fails and the temporary file can not be cleaned
+CREATE TABLE t1 (a LONGBLOB NOT NULL, b LONGBLOB NOT NULL) ENGINE=CSV;
+INSERT INTO t1 VALUES (1,1),(2,2),(3,3);
+SET debug_dbug= '+d,csv_update_row_partial_write,csv_update_row_truncate_fail';
+--error 3
+UPDATE t1 SET b= REPEAT('z',50) WHERE a= 2;
+SET debug_dbug= @save_debug_dbug;
+SELECT a, b FROM t1 ORDER BY a;
+CHECK TABLE t1;
+UPDATE t1 SET b= 'u' WHERE a= 2;
+SELECT a, b FROM t1 ORDER BY a;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+--echo # End of 10.11 tests
