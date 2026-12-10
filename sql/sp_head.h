@@ -416,7 +416,8 @@ public:
                              uint arg_count) const;
 
   bool
-  execute_procedure(THD *thd, List<Item> *args);
+  execute_procedure(THD *thd, List<Item> *args,
+                    const Lex_ident_column *arg_names= nullptr);
 
   static void
   show_create_routine_get_fields(THD *thd, const Sp_handler *sph,

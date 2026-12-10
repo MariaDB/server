@@ -3574,12 +3574,16 @@ sp_cparam:
           expr
         | ident ARROW_SYM expr
           {
-            $3->set_named_argument(thd, $1);
+            if (unlikely(Lex->add_named_arg(thd, $3, $1)))
+              MYSQL_YYABORT;
+            $3->set_named_argument();
             $$= $3;
           }
         | expr AS ident
           {
-            $1->set_named_argument(thd, $3);
+            if (unlikely(Lex->add_named_arg(thd, $1, $3)))
+              MYSQL_YYABORT;
+            $1->set_named_argument();
             $$= $1;
           }
         ;
@@ -11625,7 +11629,10 @@ function_call_generic:
               udf_func *udf= $<generic_function>3.udf;
 
               if (udf)
+              {
+                Lex->set_udf_arg_names(thd, $5);
                 item= Create_udf_func::s_singleton.create(thd, udf, $5);
+              }
               else
 #endif
               {
@@ -11814,6 +11821,13 @@ udf_expr:
             */
             if ($4.str)
             {
+              /*
+                For a stored function the name is a parameter name, and
+                the argument gets its own name back,
+                see sp_head::collect_named_args().
+              */
+              if (unlikely(Lex->add_named_arg(thd, $2, $4)))
+                MYSQL_YYABORT;
               $2->base_flags|= item_base_t::IS_EXPLICIT_NAME;
               $2->set_name(thd, $4);
             }
@@ -11838,7 +11852,9 @@ udf_expr:
         */
         | remember_name ident ARROW_SYM expr
           {
-            $4->set_named_argument(thd, $2);
+            if (unlikely(Lex->add_named_arg(thd, $4, $2)))
+              MYSQL_YYABORT;
+            $4->set_named_argument();
             $$= $4;
           }
         ;
@@ -20924,6 +20940,8 @@ named_expr:
           {
             if ($1.str)
             {
+              if (unlikely(Lex->add_named_arg(thd, $3, $1)))
+                MYSQL_YYABORT;
               $3->base_flags|= item_base_t::IS_EXPLICIT_NAME;
               $3->set_name(thd, $1);
             }

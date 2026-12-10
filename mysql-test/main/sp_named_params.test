@@ -530,4 +530,110 @@ DEALLOCATE PREPARE stmt;
 DROP FUNCTION agg1;
 DROP TABLE t1;
 
+--echo #
+--echo # MDEV-43025 Calls that differ only in the argument names are not equal
+--echo #
+CREATE TABLE t1 (c1 INT, c2 INT);
+INSERT INTO t1 VALUES (1,10),(1,20),(2,10),(3,10);
+CREATE FUNCTION f1(a INT, b INT) RETURNS INT DETERMINISTIC RETURN a;
+SELECT c1, c2 FROM t1 WHERE f1(a => c1, b => c2) <> f1(b => c1, a => c2);
+SELECT c1 FROM t1 WHERE f1(a => c1, b => c2) <=> f1(b => c1, a => c2);
+SELECT COUNT(*) FROM t1 GROUP BY f1(b => c1, a => c2) ORDER BY 1;
+SELECT COUNT(*) FROM t1 GROUP BY f1(c1, c2) ORDER BY 1;
+--error ER_WRONG_FIELD_WITH_GROUP
+SET STATEMENT sql_mode='ONLY_FULL_GROUP_BY' FOR
+SELECT f1(a => c1, b => c2) FROM t1 GROUP BY f1(b => c1, a => c2);
+--error ER_WRONG_FIELD_WITH_GROUP
+SET STATEMENT sql_mode='ONLY_FULL_GROUP_BY' FOR
+SELECT f1(c1, c2) FROM t1 GROUP BY f1(b => c1, a => c2);
+SET STATEMENT sql_mode='ONLY_FULL_GROUP_BY' FOR
+SELECT f1(b => c2, a => c1) AS x FROM t1 GROUP BY f1(b => c2, a => c1)
+ORDER BY x;
+DROP FUNCTION f1;
+
+--echo #
+--echo # MDEV-43028 A named column argument is not renamed to the parameter
+--echo #
+CREATE FUNCTION f1(c1 INT, c2 INT DEFAULT 5) RETURNS INT DETERMINISTIC
+  RETURN c1 * 1000 + c2;
+SELECT COUNT(*) FROM (SELECT f1(c1 => c2) AS y FROM t1 GROUP BY f1(c1)) d;
+SET STATEMENT sql_mode='ONLY_FULL_GROUP_BY' FOR
+SELECT f1(c1 => c2) AS y FROM t1 GROUP BY f1(c1 => c2) ORDER BY y;
+--error ER_WRONG_FIELD_WITH_GROUP
+SET STATEMENT sql_mode='ONLY_FULL_GROUP_BY' FOR
+SELECT f1(c2 AS c1) AS y FROM t1 GROUP BY f1(c1);
+DROP FUNCTION f1;
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-43029 A named column or alias argument is resolved by its own
+--echo # name, not by the parameter name
+--echo #
+CREATE TABLE t1 (c1 INT, c2 INT);
+INSERT INTO t1 VALUES (1,2),(3,4),(5,6);
+CREATE FUNCTION f1(x INT DEFAULT 10, y INT DEFAULT 20) RETURNS INT
+  DETERMINISTIC RETURN x * 100 + y;
+CREATE FUNCTION f2(s VARCHAR(64) DEFAULT 'd', n INT DEFAULT 0)
+  RETURNS VARCHAR(80) DETERMINISTIC RETURN CONCAT(s, n);
+SELECT c1+0 AS x, c2+0 AS y FROM t1 HAVING f1(x => y, y => 0) = 200;
+SELECT c1+0 AS x, -c2 AS y, (SELECT f1(x => y, y => 0)) AS q FROM t1;
+CREATE VIEW v1 AS
+  SELECT c1+0 AS x, c2+0 AS y FROM t1 HAVING f1(x => y, y => 0) = 200;
+SHOW CREATE VIEW v1;
+SELECT * FROM v1;
+DROP VIEW v1;
+SELECT c1 AS k, SUM(c2) AS sm FROM t1 GROUP BY c1 HAVING f1(x => sm) > 200;
+SELECT c1 AS k, c2+0 AS sm FROM t1 ORDER BY f1(x => sm) DESC;
+SELECT COUNT(*) AS cnt, c2 MOD 4 AS sm FROM t1 GROUP BY f1(x => sm);
+SELECT c1 AS k, c2+0 AS sm, (SELECT f1(x => sm)) AS q FROM t1;
+SHOW TABLES WHERE f2(s => Tables_in_test) = 't10';
+SHOW COLUMNS FROM t1 WHERE f2(s => Field) = 'c10';
+DROP FUNCTION f1;
+DROP FUNCTION f2;
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-43031 A prepared CALL keeps the names of subquery arguments
+--echo #
+CREATE PROCEDURE p1(a INT, b INT) SELECT a, b;
+CREATE PROCEDURE p2(a INT, b INT DEFAULT 20, c INT DEFAULT 30) SELECT a, b, c;
+PREPARE stmt FROM 'CALL p1(b => (SELECT 2), a => (SELECT 1))';
+EXECUTE stmt;
+EXECUTE stmt;
+PREPARE stmt FROM 'CALL p2(c => (SELECT 3), a => (SELECT 1))';
+EXECUTE stmt;
+PREPARE stmt FROM 'CALL p1(a => 1, b => (SELECT 2))';
+EXECUTE stmt;
+PREPARE stmt FROM 'CALL p1(b => (SELECT 2), a => 1)';
+EXECUTE stmt;
+PREPARE stmt FROM 'CALL p2(c => (SELECT 3))';
+--error ER_SP_WRONG_NO_OF_ARGS
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+EXECUTE IMMEDIATE 'CALL p1(a => 1, b => (SELECT 2))';
+CREATE PROCEDURE p3() CALL p1(b => (SELECT 2), a => (SELECT 1));
+CALL p3();
+CALL p3();
+DROP PROCEDURE p3;
+DROP PROCEDURE p2;
+DROP PROCEDURE p1;
+
+--echo #
+--echo # MDEV-43035 A parameter name with a leading space or 256 characters
+--echo #
+CREATE PROCEDURE p1(` a` INT DEFAULT 0, b INT DEFAULT 0) SELECT ` a` AS sa, b;
+CREATE FUNCTION f1(` a` INT DEFAULT 0) RETURNS INT RETURN ` a`;
+CALL p1(` a` => 1);
+CALL p1(2 AS ` a`);
+SELECT f1(` a` => 3) AS r;
+DROP FUNCTION f1;
+DROP PROCEDURE p1;
+--let $name= `SELECT REPEAT('y', 256)`
+--disable_query_log
+eval CREATE PROCEDURE p1($name INT) SELECT $name AS r;
+--echo CALL p1(<256 x y> => 8);
+eval CALL p1($name => 8);
+--enable_query_log
+DROP PROCEDURE p1;
+
 --echo # End of 13.3 tests

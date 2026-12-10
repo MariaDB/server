@@ -606,4 +606,175 @@ agg1
 DEALLOCATE PREPARE stmt;
 DROP FUNCTION agg1;
 DROP TABLE t1;
+#
+# MDEV-43025 Calls that differ only in the argument names are not equal
+#
+CREATE TABLE t1 (c1 INT, c2 INT);
+INSERT INTO t1 VALUES (1,10),(1,20),(2,10),(3,10);
+CREATE FUNCTION f1(a INT, b INT) RETURNS INT DETERMINISTIC RETURN a;
+SELECT c1, c2 FROM t1 WHERE f1(a => c1, b => c2) <> f1(b => c1, a => c2);
+c1	c2
+1	10
+1	20
+2	10
+3	10
+SELECT c1 FROM t1 WHERE f1(a => c1, b => c2) <=> f1(b => c1, a => c2);
+c1
+SELECT COUNT(*) FROM t1 GROUP BY f1(b => c1, a => c2) ORDER BY 1;
+COUNT(*)
+1
+3
+SELECT COUNT(*) FROM t1 GROUP BY f1(c1, c2) ORDER BY 1;
+COUNT(*)
+1
+1
+2
+SET STATEMENT sql_mode='ONLY_FULL_GROUP_BY' FOR
+SELECT f1(a => c1, b => c2) FROM t1 GROUP BY f1(b => c1, a => c2);
+ERROR 42000: 'test.t1.c1' isn't in GROUP BY
+SET STATEMENT sql_mode='ONLY_FULL_GROUP_BY' FOR
+SELECT f1(c1, c2) FROM t1 GROUP BY f1(b => c1, a => c2);
+ERROR 42000: 'test.t1.c1' isn't in GROUP BY
+SET STATEMENT sql_mode='ONLY_FULL_GROUP_BY' FOR
+SELECT f1(b => c2, a => c1) AS x FROM t1 GROUP BY f1(b => c2, a => c1)
+ORDER BY x;
+x
+1
+2
+3
+DROP FUNCTION f1;
+#
+# MDEV-43028 A named column argument is not renamed to the parameter
+#
+CREATE FUNCTION f1(c1 INT, c2 INT DEFAULT 5) RETURNS INT DETERMINISTIC
+RETURN c1 * 1000 + c2;
+SELECT COUNT(*) FROM (SELECT f1(c1 => c2) AS y FROM t1 GROUP BY f1(c1)) d;
+COUNT(*)
+3
+SET STATEMENT sql_mode='ONLY_FULL_GROUP_BY' FOR
+SELECT f1(c1 => c2) AS y FROM t1 GROUP BY f1(c1 => c2) ORDER BY y;
+y
+10005
+20005
+SET STATEMENT sql_mode='ONLY_FULL_GROUP_BY' FOR
+SELECT f1(c2 AS c1) AS y FROM t1 GROUP BY f1(c1);
+ERROR 42000: 'test.t1.c2' isn't in GROUP BY
+DROP FUNCTION f1;
+DROP TABLE t1;
+#
+# MDEV-43029 A named column or alias argument is resolved by its own
+# name, not by the parameter name
+#
+CREATE TABLE t1 (c1 INT, c2 INT);
+INSERT INTO t1 VALUES (1,2),(3,4),(5,6);
+CREATE FUNCTION f1(x INT DEFAULT 10, y INT DEFAULT 20) RETURNS INT
+DETERMINISTIC RETURN x * 100 + y;
+CREATE FUNCTION f2(s VARCHAR(64) DEFAULT 'd', n INT DEFAULT 0)
+RETURNS VARCHAR(80) DETERMINISTIC RETURN CONCAT(s, n);
+SELECT c1+0 AS x, c2+0 AS y FROM t1 HAVING f1(x => y, y => 0) = 200;
+x	y
+1	2
+SELECT c1+0 AS x, -c2 AS y, (SELECT f1(x => y, y => 0)) AS q FROM t1;
+x	y	q
+1	-2	-200
+3	-4	-400
+5	-6	-600
+CREATE VIEW v1 AS
+SELECT c1+0 AS x, c2+0 AS y FROM t1 HAVING f1(x => y, y => 0) = 200;
+SHOW CREATE VIEW v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select `t1`.`c1` + 0 AS `x`,`t1`.`c2` + 0 AS `y` from `t1` having `f1`(`x` => `y`,`y` => 0) = 200	latin1	latin1_swedish_ci
+SELECT * FROM v1;
+x	y
+1	2
+DROP VIEW v1;
+SELECT c1 AS k, SUM(c2) AS sm FROM t1 GROUP BY c1 HAVING f1(x => sm) > 200;
+k	sm
+1	2
+3	4
+5	6
+SELECT c1 AS k, c2+0 AS sm FROM t1 ORDER BY f1(x => sm) DESC;
+k	sm
+5	6
+3	4
+1	2
+SELECT COUNT(*) AS cnt, c2 MOD 4 AS sm FROM t1 GROUP BY f1(x => sm);
+cnt	sm
+1	0
+2	2
+SELECT c1 AS k, c2+0 AS sm, (SELECT f1(x => sm)) AS q FROM t1;
+k	sm	q
+1	2	220
+3	4	420
+5	6	620
+SHOW TABLES WHERE f2(s => Tables_in_test) = 't10';
+Tables_in_test
+t1
+SHOW COLUMNS FROM t1 WHERE f2(s => Field) = 'c10';
+Field	Type	Null	Key	Default	Extra
+c1	int(11)	YES		NULL	
+DROP FUNCTION f1;
+DROP FUNCTION f2;
+DROP TABLE t1;
+#
+# MDEV-43031 A prepared CALL keeps the names of subquery arguments
+#
+CREATE PROCEDURE p1(a INT, b INT) SELECT a, b;
+CREATE PROCEDURE p2(a INT, b INT DEFAULT 20, c INT DEFAULT 30) SELECT a, b, c;
+PREPARE stmt FROM 'CALL p1(b => (SELECT 2), a => (SELECT 1))';
+EXECUTE stmt;
+a	b
+1	2
+EXECUTE stmt;
+a	b
+1	2
+PREPARE stmt FROM 'CALL p2(c => (SELECT 3), a => (SELECT 1))';
+EXECUTE stmt;
+a	b	c
+1	20	3
+PREPARE stmt FROM 'CALL p1(a => 1, b => (SELECT 2))';
+EXECUTE stmt;
+a	b
+1	2
+PREPARE stmt FROM 'CALL p1(b => (SELECT 2), a => 1)';
+EXECUTE stmt;
+a	b
+1	2
+PREPARE stmt FROM 'CALL p2(c => (SELECT 3))';
+EXECUTE stmt;
+ERROR 42000: Incorrect number of arguments for PROCEDURE test.p2; expected 3, got 1
+DEALLOCATE PREPARE stmt;
+EXECUTE IMMEDIATE 'CALL p1(a => 1, b => (SELECT 2))';
+a	b
+1	2
+CREATE PROCEDURE p3() CALL p1(b => (SELECT 2), a => (SELECT 1));
+CALL p3();
+a	b
+1	2
+CALL p3();
+a	b
+1	2
+DROP PROCEDURE p3;
+DROP PROCEDURE p2;
+DROP PROCEDURE p1;
+#
+# MDEV-43035 A parameter name with a leading space or 256 characters
+#
+CREATE PROCEDURE p1(` a` INT DEFAULT 0, b INT DEFAULT 0) SELECT ` a` AS sa, b;
+CREATE FUNCTION f1(` a` INT DEFAULT 0) RETURNS INT RETURN ` a`;
+CALL p1(` a` => 1);
+sa	b
+1	0
+CALL p1(2 AS ` a`);
+sa	b
+2	0
+SELECT f1(` a` => 3) AS r;
+r
+3
+DROP FUNCTION f1;
+DROP PROCEDURE p1;
+CALL p1(<256 x y> => 8);
+r
+8
+DROP PROCEDURE p1;
 # End of 13.3 tests
