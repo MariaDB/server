@@ -6330,14 +6330,10 @@ static int replace_db_table(const User_table &user_table, TABLE *table,
   else if (rights)
   {
     /*
-       If we did not have an already existing row, for users, we must always
-       insert an ACL_DB entry. For roles however, it is possible that one was
-       already created when DB privileges were propagated from other granted
-       roles onto the current role. For this case, first try to update the
-       existing entry, otherwise insert a new one.
+       No mysql.db row, but an ACL_DB entry can exist anyway: from a DENY, or
+       for roles, from propagated privileges. Update it, else insert.
     */
-    if (!combo.is_role() ||
-        !acl_update_db(combo.user.str, combo.host.str, db, access_t(rights), false))
+    if (!acl_update_db(combo.user.str, combo.host.str, db, access_t(rights), false))
     {
       acl_insert_db(combo.user.str,combo.host.str,db, access_t(rights));
     }
