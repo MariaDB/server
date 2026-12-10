@@ -6745,6 +6745,19 @@ Item_func_sp::func_name_cstring() const
                                     m_handler == &sp_handler_package_function);
 }
 
+
+/*
+  f(a => x, b => y) and f(b => x, a => y) have the same arguments in the
+  same order, but they are different calls.
+*/
+bool Item_func_sp::eq(const Item *item, const Eq_config &config) const
+{
+  if (!Item_func::eq(item, config))
+    return false;
+  // Item_func::eq() checked that item is a stored function call
+  return eq_arg_names(static_cast<const Item_func_sp*>(item), arg_count);
+}
+
 void
 Item_func_sp::print(String *str, enum_query_type query_type)
 {

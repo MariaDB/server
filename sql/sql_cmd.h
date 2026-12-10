@@ -340,9 +340,15 @@ class Sql_cmd_call : public Sql_cmd
 public:
   class sp_name *m_name;
   const class Sp_handler *m_handler;
+  /*
+    The names of the arguments, see sp_head::collect_named_args().
+    NULL if all arguments are positional.
+  */
+  const class Lex_ident_column *m_arg_names;
   Sql_cmd_call(class sp_name *name, const class Sp_handler *handler)
    :m_name(name),
-    m_handler(handler)
+    m_handler(handler),
+    m_arg_names(nullptr)
   {}
 
   virtual ~Sql_cmd_call() = default;

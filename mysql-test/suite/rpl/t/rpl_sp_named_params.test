@@ -1,0 +1,41 @@
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # MDEV-38329: Named Parameters in Invocation of Stored Routines
+--echo #
+
+--echo #
+--echo # MDEV-43034 The binary log writes the parameter names of a function
+--echo # call in the character set of the client
+--echo #
+SET NAMES utf8mb4;
+CREATE TABLE t1 (v INT);
+delimiter $$;
+CREATE FUNCTION f1(a INT DEFAULT 1, `ñ` INT DEFAULT 2) RETURNS INT
+BEGIN
+  INSERT INTO t1 VALUES (`ñ`);
+  RETURN 1;
+END;
+$$
+delimiter ;$$
+
+# A latin1 client names the parameter with the latin1 byte 0xF1 (n tilde).
+# The parameter a is not passed, so the call is logged with the name.
+SET NAMES latin1;
+--let $name= `SELECT 0xF1`
+--disable_query_log
+--echo SELECT f1(<n tilde in latin1> => 20) AS r;
+eval SELECT f1(`$name` => 20) AS r;
+--enable_query_log
+SET NAMES utf8mb4;
+SELECT * FROM t1;
+--sync_slave_with_master
+SELECT * FROM t1;
+
+--connection master
+DROP FUNCTION f1;
+DROP TABLE t1;
+
+--echo # End of 13.3 tests
+--source include/rpl_end.inc

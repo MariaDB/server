@@ -1089,12 +1089,23 @@ public:
     routines and UDFs accept: name => expr, or expr AS name in a CALL
     argument list. Other callees reject it, see LEX::reject_named_args().
     It is also an explicit name, so native functions reject it too.
+    The name itself is in LEX::named_args, Item::name does not change.
   */
-  void set_named_argument(THD *thd, const LEX_CSTRING &arg_name)
+  void set_named_argument()
   {
     base_flags|= item_base_t::IS_EXPLICIT_NAME |
                  item_base_t::IS_NAMED_ARGUMENT;
-    set_name(thd, arg_name);
+  }
+  /*
+    The call has taken the name of this argument, see
+    sp_head::collect_named_args(): the item is an expression again,
+    with its own name, e.g. the name of a column.
+  */
+  void unset_named_argument(const Lex_ident_column &item_name)
+  {
+    base_flags&= ~(item_base_t::IS_EXPLICIT_NAME |
+                   item_base_t::IS_NAMED_ARGUMENT);
+    name= item_name;
   }
   inline bool is_in_with_cycle() const
   { return (bool) (base_flags & item_base_t::IS_IN_WITH_CYCLE); }
@@ -6368,6 +6379,7 @@ public:
   bool init_result_field(THD *thd, uint max_length, uint maybe_null,
                          bool *null_value, LEX_CSTRING *name);
   bool map_named_args(THD *thd, uint arg_count);
+  bool eq_arg_names(const Item_sp *other, uint arg_count) const;
   void print_call_args(String *str, enum_query_type query_type,
                        Item **args, uint arg_count) const;
   void process_error(THD *thd)

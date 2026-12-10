@@ -4243,6 +4243,8 @@ public:
 
   LEX_CSTRING func_name_cstring() const override;
 
+  bool eq(const Item *item, const Eq_config &config) const override;
+
   const Type_handler *type_handler() const override;
 
   uint cols() const override

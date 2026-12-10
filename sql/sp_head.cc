@@ -1741,6 +1741,23 @@ sp_rcontext *sp_head::rcontext_create(THD *thd, Field *ret_value,
 
 
 /*
+  Append a quoted parameter name to the binlog query of a function call.
+  The query is read in the character set of the client, the name is in
+  the system character set: convert it.
+*/
+static bool append_param_name(THD *thd, String *to, const LEX_CSTRING &name)
+{
+  StringBuffer<SAFE_NAME_LEN + 2> quoted(system_charset_info);
+  String converted;
+  uint errors;
+  return append_identifier(thd, &quoted, &name) ||
+         converted.copy(quoted.ptr(), quoted.length(), system_charset_info,
+                        thd->charset(), &errors) ||
+         to->append(converted);
+}
+
+
+/*
   The position of the formal parameter that the i-th actual argument is
   passed to. actual_to_formal is NULL if all arguments are positional.
 */
@@ -1786,15 +1803,20 @@ sp_rcontext *sp_head::rcontext_create(THD *thd, Field *ret_value,
   follow a named one. The call is checked when it is parsed, so the error
   is reported e.g. by CREATE PROCEDURE.
 
+  The names are taken from LEX::named_args, and the arguments get their
+  own names back: in f(c1 => c2) the column c2 is not renamed to c1.
+  The names are kept by the call, so they are not lost if an argument
+  is replaced later, e.g. a subquery by its value.
+
   @param thd             Thread handle
   @param args            Arguments of the call, can be NULL
   @param err             The error to report: ER_WRONG_PARAMETERS_TO_PROCEDURE
                          or ER_WRONG_PARAMETERS_TO_STORED_FCT
   @param routine         The routine name for the error message
-  @param[out] arg_names  If not NULL: NULL if no argument is named.
-                         Otherwise an array allocated on thd->mem_root,
-                         with an element per argument: its name, or a
-                         null name if the argument is positional.
+  @param[out] arg_names  NULL if no argument is named. Otherwise an array
+                         allocated on thd->mem_root, with an element per
+                         argument: its name, or a null name if the
+                         argument is positional.
   @retval false          OK
   @retval true           Error
 */
@@ -1804,9 +1826,7 @@ bool sp_head::collect_named_args(THD *thd, List<Item> *args, uint err,
                                  const Lex_ident_column **arg_names)
 {
   Lex_ident_column *names= NULL;
-  bool named= false;
-  if (arg_names)
-    *arg_names= NULL;
+  *arg_names= NULL;
   if (!args)
     return false;
   List_iterator_fast<Item> it(*args);
@@ -1815,22 +1835,27 @@ bool sp_head::collect_named_args(THD *thd, List<Item> *args, uint err,
   {
     if (!arg->is_explicit_name())
     {
-      if (named)
+      if (names)
       {
         my_error(err, MYF(0), routine);
         return true;
       }
       continue;
     }
-    named= true;
-    if (!arg_names)
-      continue;
     if (!names && !(names= thd->calloc<Lex_ident_column>(args->elements)))
       return true;
-    names[i]= arg->name;
+    /* Every grammar rule that names an argument remembers the name */
+    const Named_arg *named= thd->lex->find_named_arg(arg);
+    DBUG_ASSERT(named);
+    if (named)
+    {
+      names[i]= named->name;
+      arg->unset_named_argument(named->item_name);
+    }
+    else
+      names[i]= arg->name;
   }
-  if (arg_names)
-    *arg_names= names;
+  *arg_names= names;
   return false;
 }
 
@@ -2297,8 +2322,8 @@ sp_head::execute_function(THD *thd, Item **argp, uint argcount,
       first= false;
       if (named)
       {
-        append_identifier(thd, &binlog_buf,
-                          &m_pcont->get_context_variable(arg_no)->name);
+        append_param_name(thd, &binlog_buf,
+                          m_pcont->get_context_variable(arg_no)->name);
         binlog_buf.append(STRING_WITH_LEN(" => "));
       }
 
@@ -2461,8 +2486,10 @@ err_with_cleanup:
    - copy back values of INOUT and OUT parameters
    - restores security context
 
-  @param thd    Thread handle
-  @param args   List of values passed as arguments.
+  @param thd        Thread handle
+  @param args       List of values passed as arguments.
+  @param arg_names  The names of the arguments, NULL if all arguments are
+                    positional, see collect_named_args().
 
   @retval
     FALSE  on success
@@ -2471,7 +2498,8 @@ err_with_cleanup:
 */
 
 bool
-sp_head::execute_procedure(THD *thd, List<Item> *args)
+sp_head::execute_procedure(THD *thd, List<Item> *args,
+                           const Lex_ident_column *arg_names)
 {
   bool err_status= FALSE;
   uint params = m_pcont->context_var_count();
@@ -2494,11 +2522,7 @@ sp_head::execute_procedure(THD *thd, List<Item> *args)
     argument. The parameters that are not passed get their default values
     inside the procedure, see sp_instr_set_default_param.
   */
-  const Lex_ident_column *arg_names;
   const uint *actual_to_formal= NULL;
-  if (collect_named_args(thd, args, ER_WRONG_PARAMETERS_TO_PROCEDURE,
-                         m_name.str, &arg_names))
-    DBUG_RETURN(TRUE);
   if (arg_names)
   {
     if (!(actual_to_formal= map_named_args(thd, arg_names, args->elements)))
