@@ -2529,6 +2529,7 @@ struct Table_scope_and_contents_source_pod_st // For trivial members
   enum_stats_auto_recalc stats_auto_recalc;
   bool varchar;                         ///< 1 if table has a VARCHAR
   bool sequence;                        // If SEQUENCE=1 was used
+  bool org_tmp_table_dropped;
   /*
     True if we are using OPTIMIZE TABLE, REPAIR TABLE or ALTER TABLE FORCE
     in which case the 'new' table should have identical storage layout

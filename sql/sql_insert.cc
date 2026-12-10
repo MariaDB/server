@@ -90,6 +90,10 @@
 #include "wsrep_trans_observer.h" /* wsrep_start_transction() */
 #endif /* WITH_WSREP */
 
+const LEX_CSTRING generated_for_hidden_create=
+{ STRING_WITH_LEN(" /* generated to handle hidden create */") };
+
+
 #ifndef EMBEDDED_LIBRARY
 static bool delayed_get_table(THD *thd, MDL_ticket *grl_protection_ticket,
                               TABLE_LIST *table_list);
@@ -4762,7 +4766,7 @@ bool select_insert::store_values(List<Item> &values, bool *trg_skip_row)
   DBUG_RETURN(error);
 }
 
-bool select_insert::prepare_eof()
+bool select_insert::prepare_eof(bool in_create_table, bool org_table_dropped)
 {
   int error;
   // make sure any ROW format pending event is logged in the same binlog cache
@@ -4868,27 +4872,51 @@ bool select_insert::prepare_eof()
                            thd->query(), thd->query_length(),
                            trans_table, FALSE, FALSE, errcode);
     if (res > 0)
+      goto error_with_cleanup;
+
+    if ((binary_logged= res == 0 || !table->s->tmp_table))
     {
-      table->file->ha_release_auto_increment();
-      DBUG_RETURN(true);
+      if (in_create_table)
+        table->s->table_creation_was_logged= 1;
     }
-    binary_logged= res == 0 || !table->s->tmp_table;
-    if (binary_logged)
-      table->s->table_creation_was_logged= 1;
+    else if (changed && thd->is_current_stmt_binlog_format_row())
+    {
+      /*
+        binary_logged is only false for a temporary table. The statement
+        was logged in row format, but row events are not written for
+        temporary tables. In effect, the table creation was not logged
+        and no rows were logged.
+        Mark the table as not logged, so that later statements using it
+        in combination with other tables are logged in row format.
+      */
+      table->mark_as_not_binlogged();
+    }
   }
   else if (changed)
     table->mark_as_not_binlogged();
 
-  table->file->ha_release_auto_increment();
-
-  if (unlikely(error))
+  if (org_table_dropped && !binary_logged && likely(!error))
   {
-    table->file->print_error(error,MYF(0));
-    DBUG_RETURN(true);
+    /*
+      CREATE OR REPLACE dropped a logged temporary table and the new table
+      was not logged. Log the drop of the old table.
+    */
+    if (binlog_drop_replaced_tmp_table(thd, table))
+      goto error_with_cleanup;
   }
 
-  DBUG_RETURN(false);
+  if (likely(!error))
+  {
+    table->file->ha_release_auto_increment();
+    DBUG_RETURN(false);                         // All good
+  }
+
+  table->file->print_error(error, MYF(0));
+error_with_cleanup:
+  table->file->ha_release_auto_increment();
+  DBUG_RETURN(true);                            // Fatal error
 }
+
 
 bool select_insert::send_ok_packet() {
   char  message[160];                           /* status message */
@@ -4931,7 +4959,7 @@ bool select_insert::send_eof()
 {
   bool res;
   DBUG_ENTER("select_insert::send_eof");
-  res= (prepare_eof() || (!suppress_my_ok && send_ok_packet()));
+  res= (prepare_eof(0,0) || (!suppress_my_ok && send_ok_packet()));
   DBUG_RETURN(res);
 }
 
@@ -5295,8 +5323,8 @@ TABLE *select_create::create_table_from_items(THD *thd, List<Item> *items,
   table->reginfo.lock_type=TL_WRITE;
 
   /*
-    Ensure that decide_logging_format(), called by mysql_lock_tables(), works
-    with temporary tables that will be logged later if needed.
+    Ensure that decide_logging_format(), called by postlock() below,
+    works with temporary tables that will be logged later if needed.
   */
   save_table_creation_was_logged= table->s->table_creation_was_logged;
   table->s->table_creation_was_logged= !table->s->is_gtt() ? 1 : 0;
@@ -5374,10 +5402,11 @@ int select_create::postlock(THD *thd, TABLE **tables)
   */
 
   /*
-    We have to re-test decide_logging_format() as the previous
-    test was not using the final tables. For example we could
-    replace a GTT table with a normal one, in which case the
-    binlog format could change back to statement.
+    decide_logging_format() is not called when the tables are opened
+    (MYSQL_OPEN_IGNORE_LOGGING_FORMAT), as the table to create may then
+    still be a GTT that CREATE OR REPLACE replaces, which would force
+    row format. Decide the format here, with the final tables, before
+    any rows are read.
   */
   int error;
   TABLE_LIST *save_next_global= table_list->next_global;
@@ -5619,18 +5648,21 @@ bool binlog_create_table(THD *thd, TABLE *table, bool replace)
 /**
    Log DROP TABLE to binary log
 
-   @param thd   Thread handler
-   @param table Log create statement for this table
+   @param thd     Thread handler
+   @param table   Log drop statement for this table
+   @param comment Optional comment to add to the logged statement
+   @param force   Log the drop even if the table creation was not logged
 
    This function is called from ALTER TABLE for a shared table converted
-   to a not shared table.
+   to a not shared table and from binlog_drop_replaced_tmp_table().
 */
 
-bool binlog_drop_table(THD *thd, TABLE *table)
+bool binlog_drop_table(THD *thd, TABLE *table, const LEX_CSTRING &comment,
+                       bool force)
 {
   StringBuffer<2048> query(system_charset_info);
   /* Don't log temporary tables if creation was not logged */
-  if (!table->s->table_creation_was_logged)
+  if (!table->s->table_creation_was_logged && !force)
     return 0;
   if (!thd->binlog_table_should_be_logged(&table->s->db))
     return 0;
@@ -5642,6 +5674,8 @@ bool binlog_drop_table(THD *thd, TABLE *table)
   append_identifier(thd, &query, &table->s->db);
   query.append('.');
   append_identifier(thd, &query, &table->s->table_name);
+  if (comment.str)
+    query.append(comment);
 
   return thd->binlog_query(THD::STMT_QUERY_TYPE,
                            query.ptr(), query.length(),
@@ -5649,6 +5683,25 @@ bool binlog_drop_table(THD *thd, TABLE *table)
                            /* direct */ FALSE,
                            /* suppress_use */ TRUE,
                            0) > 0;
+}
+
+
+/**
+   Log the drop of a logged temporary table that was replaced by
+   CREATE OR REPLACE TEMPORARY TABLE with a table that is not logged
+
+   @param thd     Thread handler
+   @param table   The new table. It has the name of the dropped table.
+
+   The creation of the old table was logged, so the replica has it.
+   The new table is not logged, so the drop of the old table is logged
+   to remove the old table on the replica.
+*/
+
+bool binlog_drop_replaced_tmp_table(THD *thd, TABLE *table)
+{
+  DBUG_ASSERT(table);
+  return binlog_drop_table(thd, table, generated_for_hidden_create, true);
 }
 
 
@@ -5695,7 +5748,7 @@ bool select_create::send_eof()
   }
 
   debug_crash_here("ddl_log_create_before_prepare_eof");
-  if (prepare_eof())
+  if (prepare_eof(1, create_info->org_tmp_table_dropped))
   {
     abort_result_set();
     DBUG_RETURN(true);
