@@ -1572,7 +1572,6 @@ void ha_myisammrg::append_create_info(String *packet)
   const char *current_db;
   size_t db_length;
   THD *thd= current_thd;
-  TABLE_LIST *open_table, *first;
 
   if (file->merge_insert_method != MERGE_INSERT_DISABLED)
   {
@@ -1585,31 +1584,35 @@ void ha_myisammrg::append_create_info(String *packet)
     There is no sence adding UNION clause in case there is no underlying
     tables specified.
   */
-  if (file->open_tables == file->end_table)
+  if (child_def_list.is_empty())
     return;
   packet->append(STRING_WITH_LEN(" UNION=("));
 
   current_db= table->s->db.str;
   db_length=  table->s->db.length;
 
-  for (first= open_table= children_l;;
-       open_table= open_table->next_global)
+  /*
+    Use child_def_list, not children_l: the latter is NULL while the children
+    are detached (e.g. after a statement inside a stored function has closed
+    its tables), but child_def_list is kept for the lifetime of the handler.
+  */
+  List_iterator_fast<Mrg_child_def> it(child_def_list);
+  Mrg_child_def *child;
+  bool first= true;
+  while ((child= it++))
   {
-    LEX_CSTRING db= open_table->db;
-
-    if (open_table != first)
+    if (!first)
       packet->append(',');
+    first= false;
     /* Report database for mapped table if it isn't in current database */
-    if (db.length &&
-	(db_length != db.length ||
-	 strncmp(current_db, db.str, db.length)))
+    if (child->db.length &&
+        (db_length != child->db.length ||
+         strncmp(current_db, child->db.str, child->db.length)))
     {
-      append_identifier(thd, packet, db.str, db.length);
+      append_identifier(thd, packet, child->db.str, child->db.length);
       packet->append('.');
     }
-    append_identifier(thd, packet, &open_table->table_name);
-    if (&open_table->next_global == children_last_l)
-      break;
+    append_identifier(thd, packet, child->name.str, child->name.length);
   }
   packet->append(')');
 }
@@ -1658,6 +1661,12 @@ int ha_myisammrg::check(THD* thd, HA_CHECK_OPT* check_opt)
 
 ha_rows ha_myisammrg::records()
 {
+  /*
+    Detached children have their MYRG_TABLE entries zeroed, so cannot be summed.
+    Fall back to the last count cached by info(); it is not an exact count.
+  */
+  if (!file->children_attached)
+    return stats.records;
   return myrg_records(file);
 }
 

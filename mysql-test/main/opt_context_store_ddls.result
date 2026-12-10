@@ -570,5 +570,34 @@ CREATE TABLE IF NOT EXISTS `seq_1_to_15_step_2` (
 ) ENGINE=SEQUENCE DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
 
 
+#
+# MDEV-42281: crash in ha_myisammrg::append_create_info
+#
+SET optimizer_record_context=1;
+CREATE TEMPORARY TABLE t1 (c1 INT) ENGINE=MyISAM;
+CREATE TEMPORARY TABLE t2 (c1 INT) ENGINE=MyISAM;
+INSERT INTO t1 VALUES (1),(2);
+INSERT INTO t2 VALUES (3),(4);
+CREATE TEMPORARY TABLE tm1 (c1 INT) ENGINE=MRG_MYISAM UNION=(t1,t2) INSERT_METHOD=FIRST;
+CREATE FUNCTION f1() RETURNS INT RETURN (SELECT MAX(c1) FROM tm1);
+SELECT f1() FROM (SELECT 1) AS c1;
+f1()
+4
+# The shared .inc only matches CREATE TABLE, so print the temporary DDL
+select REGEXP_SUBSTR(context, 'CREATE TEMPORARY TABLE[^;]*') as tm1_ddl
+from information_schema.optimizer_context;
+tm1_ddl
+CREATE TEMPORARY TABLE IF NOT EXISTS `tm1` (
+  `c1` int(11) DEFAULT NULL
+) ENGINE=MRG_MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci INSERT_METHOD=FIRST UNION=(`t1`,`t2`)
+# == Optimizer Context Tables
+name
+db1.tm1
+# === Optimizer Context DDLs
+@ddls
+
+DROP FUNCTION f1;
+DROP TEMPORARY TABLE tm1, t1, t2;
+SET optimizer_record_context=DEFAULT;
 # End of 13.1 tests
 drop database db1;
