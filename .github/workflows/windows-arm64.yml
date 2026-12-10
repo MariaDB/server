@@ -7,6 +7,7 @@ on:
       - 'bb-*'
       - '[0-9]+.[0-9]+'
       - '*wlad*'
+      - 'arm64-diag-*'
   pull_request:
 
 jobs:
