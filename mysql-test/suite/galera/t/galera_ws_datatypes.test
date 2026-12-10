@@ -172,9 +172,17 @@ UPDATE p SET d = 20 WHERE a = @v AND b = @v AND c = @v2;
 --source include/galera_clear_sync_point.inc
 
 --connection node_1
+--let $replicated = `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_replicated'`
 --send COMMIT
 
 --connection node_1a
+# COMMIT was sent asynchronously. Do not let the write set from node_2 go
+# before the write set of the COMMIT has been replicated, otherwise node_1
+# has seen it by then and the commit is not in conflict. The write set counts
+# as replicated once it has been given its place in the total order, and it
+# then waits for the write set from node_2 in front of the local monitor.
+--let $wait_condition = SELECT VARIABLE_VALUE > $replicated FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_replicated'
+--source include/wait_condition.inc
 --let $galera_sync_point = local_monitor_slave_enter_sync
 --source include/galera_signal_sync_point.inc
 
