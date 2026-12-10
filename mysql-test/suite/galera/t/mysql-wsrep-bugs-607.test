@@ -67,6 +67,13 @@ set session wsrep_retry_autocommit=0;
 SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
 
 SET GLOBAL debug_dbug = "";
+
+# Wait until the applier has woken up and consumed the signal. RESET clears
+# the global signal set, and if it runs before the applier has noticed the
+# signal, the applier waits again for debug_sync_timeout (300 s by default),
+# and the local UPDATE below is stuck behind it.
+--let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE STATE LIKE 'debug sync point%'
+--source include/wait_condition.inc
 SET DEBUG_SYNC = "RESET";
 
 --connection node_2
@@ -82,3 +89,5 @@ select * from t1;
 --connection node_1
 DROP TABLE t1;
 
+--connection node_2
+CALL mtr.add_suppression("WSREP: Refusing exit for the last slave thread");
