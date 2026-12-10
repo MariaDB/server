@@ -625,5 +625,15 @@ FROM t1 WHERE g < 3 GROUP BY g WITH ROLLUP;
 DROP TABLE t1;
 
 --echo #
---echo # End of 13.2 tests
+--echo # MDEV-42940 Assertion `0' failed in Type_handler_string_result::make_sort_key_part on ORDER BY of a bitwise operator with binary string operands of different lengths
+--echo #
+CREATE TABLE t (c BINARY(2) NOT NULL, d BINARY(3) NOT NULL);
+INSERT INTO t VALUES (x'0102',x'010203'),(x'0102',x'010203');
+--echo # BUG if 0: the value is NULL
+SELECT (c&d) IS NULL FROM t;
+SELECT HEX(c) AS h FROM t ORDER BY c&d;
+DROP TABLE t;
+
+--echo #
+--echo # End of 13.3 tests
 --echo #

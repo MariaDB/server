@@ -835,5 +835,26 @@ g	o	ow	x	xw
 NULL	FFF0	FFF0	0	1
 DROP TABLE t1;
 #
-# End of 13.2 tests
+# MDEV-42940 Assertion `0' failed in Type_handler_string_result::make_sort_key_part on ORDER BY of a bitwise operator with binary string operands of different lengths
+#
+CREATE TABLE t (c BINARY(2) NOT NULL, d BINARY(3) NOT NULL);
+INSERT INTO t VALUES (x'0102',x'010203'),(x'0102',x'010203');
+# BUG if 0: the value is NULL
+SELECT (c&d) IS NULL FROM t;
+(c&d) IS NULL
+1
+1
+Warnings:
+Warning	4283	Mismatched length of operands for bitwise operator: 2 and 3
+Warning	4283	Mismatched length of operands for bitwise operator: 2 and 3
+SELECT HEX(c) AS h FROM t ORDER BY c&d;
+h
+0102
+0102
+Warnings:
+Warning	4283	Mismatched length of operands for bitwise operator: 2 and 3
+Warning	4283	Mismatched length of operands for bitwise operator: 2 and 3
+DROP TABLE t;
+#
+# End of 13.3 tests
 #
