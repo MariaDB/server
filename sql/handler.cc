@@ -8691,6 +8691,7 @@ int handler::ha_write_row(const uchar *buf)
   DBUG_ASSERT(table_share->tmp_table || m_lock_type == F_WRLCK);
   DBUG_ASSERT(buf == table->record[0]);
 
+  lookup_errkey= (uint) -1;
   if (!(ha_table_flags() & HA_CHECK_UNIQUE_AFTER_WRITE) &&
       (error= ha_check_inserver_constraints(NULL, buf)))
     goto err;
