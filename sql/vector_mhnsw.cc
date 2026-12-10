@@ -1303,12 +1303,55 @@ static inline float lenient_furthest(const Queue<Visited> &q, float maxd, float 
 }
 
 /*
+  search with ef=1: move to the closest neighbor while it is closer than
+  the current node.
+
+  The distance to target strictly decreases, the walk never returns to
+  a node it has left, so there is no visited set.
+
+  @param[in/out] inout    in: the start node, out: the result node
+*/
+static int greedy_search_layer(MHNSW_param *p, const FVector *target,
+                               Neighborhood *inout)
+{
+  DBUG_ASSERT(inout->num == 1);
+
+  FVectorNode *cur= inout->links[0];
+  float cur_distance= cur->distance_to(target);
+  p->acc.diameter= std::max(p->acc.diameter, cur_distance);
+
+  for (FVectorNode *prev= nullptr; prev != cur; )
+  {
+    prev= cur;
+    const Neighborhood &neighbors= prev->neighbors[p->layer];
+    for (size_t i= 0; i < neighbors.num; i++)
+    {
+      FVectorNode *link= neighbors.links[i];
+      if (int err= link->load(p->graph))
+        return err;
+      float d= link->distance_greater_than(target, cur_distance, p->mode,
+                                           &p->acc);
+      if (d < cur_distance)
+      {
+        cur= link;
+        cur_distance= d;
+      }
+    }
+  }
+
+  inout->links[0]= cur;
+  return 0;
+}
+
+
+/*
   @param[in/out] inout    in: start nodes, out: result nodes
 */
 static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
                         uint result_size, Neighborhood *inout, bool construction)
 {
   DBUG_ASSERT(inout->num > 0);
+  DBUG_ASSERT(result_size > 1 || p->layer == 0); // or greedy_search_layer()
 
   MEM_ROOT * const root= p->graph->in_use->mem_root;
   Queue<Visited> candidates, best;
@@ -1318,14 +1361,12 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
   if (construction)
   {
     skip_deleted= false;
-    if (ef > 1)
-      ef= std::max(ef_construction, ef);
+    ef= std::max(ef_construction, ef);
   }
   else
   {
     skip_deleted= p->layer == 0;
-    if (ef > 1 || p->layer == 0)
-      ef= std::max(THDVAR(p->graph->in_use, ef_search), ef);
+    ef= std::max(THDVAR(p->graph->in_use, ef_search), ef);
   }
 
   // WARNING! heuristic here
@@ -1503,7 +1544,7 @@ int mhnsw_insert(TABLE *table, KEY *keyinfo)
 
   for (; p.layer > target_layer; p.layer--)
   {
-    if (int err= search_layer(&p, target->vec, NEAREST, 1, &candidates, false))
+    if (int err= greedy_search_layer(&p, target->vec, &candidates))
       return err;
   }
 
@@ -1601,7 +1642,7 @@ int mhnsw_read_first(TABLE *table, KEY *keyinfo, Item *dist, ulonglong limit)
 
   for (; p.layer > 0; p.layer--)
   {
-    if (int err= search_layer(&p, target, NEAREST, 1, &candidates, false))
+    if (int err= greedy_search_layer(&p, target, &candidates))
     {
       graph->file->ha_rnd_end();
       return err;
