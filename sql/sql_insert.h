@@ -44,11 +44,15 @@ bool delayed_needs_normal_insert(THD *thd, TABLE_LIST *tables);
 bool binlog_create_table(THD *thd, TABLE *table, bool replace);
 int binlog_show_create_table(THD *thd, TABLE *table,
                              Table_specification_st *create_info);
-bool binlog_drop_table(THD *thd, TABLE *table);
+bool binlog_drop_table(THD *thd, TABLE *table, const LEX_CSTRING &comment,
+                       bool force);
 int prepare_for_replace(TABLE *table, enum_duplicates handle_duplicates,
                         bool ignore);
 int finalize_replace(TABLE *table, enum_duplicates handle_duplicates,
                      bool ignore);
+bool binlog_drop_replaced_tmp_table(THD *thd, TABLE *table);
+
+
 static inline void restore_default_record_for_insert(TABLE *t)
 {
   restore_record(t,s->default_values);
