@@ -1415,15 +1415,16 @@ multi_delete::~multi_delete()
     if (!table)
       continue;
     /*
-      no_keyread was set before optimization on the table rows are
-      deleted from, which for a VIEW target is the base table of the
-      VIEW.  walk->table of a VIEW target points to the VIEW's
-      internal temporary table until the second optimization stage.
-      An error raised earlier, such as ER_SUBQUERY_NO_1_ROW, ends the
-      statement with walk->table still pointing there.  no_keyread
-      persists on the cached TABLE across statements, so a flag left
-      on the base table makes later statements on it choose a full
-      table scan over a covering index scan.
+      no_keyread was set during prepare_to_read_rows on tables that
+      could correspond to VIEWs.  walk->table for a VIEW points to the
+      VIEW's internal temporary table.  An error, such as
+      ER_SUBQUERY_NO_1_ROW, ends the statement with walk->table still
+      pointing to that temp table.  no_keyread persists on the cached
+      TABLE across statements, so the changed flag persists on the
+      base table and makes later statements hoose a full table scan
+      instead of a covering index scan.
+
+      Bottom line: clear the flag here to avoid that problem.
     */
     walk->correspondent_table->find_table_for_update()->table->no_keyread= 0;
     table->no_cache= 0;
