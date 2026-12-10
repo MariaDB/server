@@ -118,10 +118,17 @@ SHOW WARNINGS;
 # Unblock the background INSERT and remove the sync point.
 SET GLOBAL debug_dbug = @orig_debug;
 
-SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
-SET debug_sync='RESET';
-
+# The causal wait is not needed any more, and must not be in effect for the
+# wait condition below.
 SET SESSION wsrep_sync_wait = default;
+
+SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
+# Wait until the applier has woken up and consumed the signal. RESET clears
+# the global signal set, and if it runs before the applier has noticed the
+# signal, the applier waits again for debug_sync_timeout (300 s by default).
+--let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE STATE LIKE 'debug sync point%'
+--source include/wait_condition.inc
+SET debug_sync='RESET';
 
 # This will wait for the background INSERT to complete before we quit
 # from the test.
