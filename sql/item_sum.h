@@ -1403,7 +1403,7 @@ public:
     Item_sum_int(thd, item_par), reset_bits(reset_arg), bits(reset_arg),
     num_values_added(0), direct_bits(0), m_binary_bit_counters(nullptr),
     m_binary_length(0), m_value_length(0), direct_binary_length(0),
-    as_window_function(FALSE), m_binary_mode(FALSE),
+    m_value_length_seen(FALSE), as_window_function(FALSE), m_binary_mode(FALSE),
     direct_added(FALSE), direct_reseted_field(FALSE) {}
   Item_sum_bit(THD *thd, Item_sum_bit *item);
   enum Sumfunctype sum_func () const override { return SUM_BIT_FUNC;}
@@ -1500,6 +1500,8 @@ protected:
   /* Partial result set by direct_add() */
   uchar direct_binary_value[MAX_BITWISE_AGGREGATE_BINARY_LENGTH];
 
+  /* m_value_length_seen - if the m_value_length has been seen */
+  bool m_value_length_seen;
   /*
     Marks whether the function is to be computed as a window function.
   */
@@ -1522,10 +1524,10 @@ protected:
   void reset_binary_accumulator();
   /*
     Byte length of the result: the length of the values aggregated so
-    far, or the declared length if there are no values yet.
+    far.
   */
   uint binary_result_length() const
-  { return m_value_length ? m_value_length : m_binary_length; }
+  { return m_value_length ; }
   bool is_binary_neutral(const uchar *ptr, size_t length) const;
   bool check_binary_value_length(size_t length);
   bool add_binary(const uchar *ptr, size_t length);
