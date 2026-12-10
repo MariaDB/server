@@ -1,0 +1,327 @@
+--source include/have_binlog_format_mixed.inc
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+--source include/master-slave.inc
+
+--echo #
+--echo # Replication of temporary tables that are not logged
+--echo #
+--echo # suite/rpl/include/rpl_tmp_table_compare.inc compares each
+--echo # temporary table on the primary and the replica, drops it, and
+--echo # creates and drops a table with the same name. The replica runs
+--echo # with slave_ddl_exec_mode=STRICT, so the create fails there if
+--echo # the replica still has a copy of the table.
+--echo #
+
+connection slave;
+set @save_slave_ddl_exec_mode= @@global.slave_ddl_exec_mode;
+set @@global.slave_ddl_exec_mode= STRICT;
+--source include/stop_slave.inc
+--source include/start_slave.inc
+
+connection master1;
+set @@create_tmp_table_binlog_formats= "MIXED,STATEMENT";
+connection master;
+set @@create_tmp_table_binlog_formats= "MIXED,STATEMENT";
+
+--echo #
+--echo # MDEV-43055 INSERT ... SELECT into a logged temporary table under
+--echo # row logging leaves the table marked as logged
+--echo #
+--echo # A logged temporary table that is changed by a statement logged in
+--echo # row format is marked as not logged. Row events are not written for
+--echo # temporary tables, so later statements using the table must not be
+--echo # logged as statements.
+--echo #
+
+create temporary table tmp_local_not_logged (a int);
+insert into tmp_local_not_logged values (1);
+--echo # An unsafe statement is logged in row format, which marks
+--echo # tmp_local_not_logged as not logged
+insert into tmp_local_not_logged values (uuid_short() mod 1);
+
+--echo # INSERT ... SELECT
+create temporary table tmp_local_insert_select (a int);
+insert into tmp_local_insert_select values (2);
+insert into tmp_local_insert_select select * from tmp_local_not_logged;
+insert into tmp_local_insert_select values (3);
+--let $tmp_table= tmp_local_insert_select
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # REPLACE ... SELECT
+create temporary table tmp_local_replace_select (a int);
+insert into tmp_local_replace_select values (2);
+replace into tmp_local_replace_select select * from tmp_local_not_logged;
+insert into tmp_local_replace_select values (3);
+--let $tmp_table= tmp_local_replace_select
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # UPDATE and DELETE with a subquery
+create temporary table tmp_local_update (a int);
+insert into tmp_local_update values (0), (1);
+update tmp_local_update set a= a + 10
+  where a in (select a from tmp_local_not_logged);
+insert into tmp_local_update values (3);
+--let $tmp_table= tmp_local_update
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+create temporary table tmp_local_delete (a int);
+insert into tmp_local_delete values (0), (1);
+delete from tmp_local_delete where a in (select a from tmp_local_not_logged);
+insert into tmp_local_delete values (3);
+--let $tmp_table= tmp_local_delete
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # Multi-table UPDATE and DELETE
+create temporary table tmp_local_multi_update (a int);
+insert into tmp_local_multi_update values (0), (1);
+update tmp_local_multi_update, tmp_local_not_logged
+  set tmp_local_multi_update.a= tmp_local_multi_update.a + 10
+  where tmp_local_multi_update.a = tmp_local_not_logged.a;
+insert into tmp_local_multi_update values (3);
+--let $tmp_table= tmp_local_multi_update
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+create temporary table tmp_local_multi_delete (a int);
+insert into tmp_local_multi_delete values (0), (1);
+delete tmp_local_multi_delete from tmp_local_multi_delete,
+  tmp_local_not_logged
+  where tmp_local_multi_delete.a = tmp_local_not_logged.a;
+insert into tmp_local_multi_delete values (3);
+--let $tmp_table= tmp_local_multi_delete
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # INSERT with a subquery
+create temporary table tmp_local_insert_subquery (a int);
+insert into tmp_local_insert_subquery
+  values ((select max(a) from tmp_local_not_logged));
+insert into tmp_local_insert_subquery values (3);
+--let $tmp_table= tmp_local_insert_subquery
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo #
+--echo # MDEV-43062 CREATE OR REPLACE TEMPORARY TABLE leaves the old
+--echo # table on the replica when the new table is not logged
+--echo #
+--echo # When CREATE OR REPLACE TEMPORARY TABLE replaces a logged
+--echo # temporary table with a table that is not logged, a DROP
+--echo # TEMPORARY TABLE IF EXISTS is logged so that the old table is
+--echo # removed on the replica. Nothing is logged if no logged temporary
+--echo # table was dropped.
+--echo #
+
+create table base_1 (a int);
+insert into base_1 values (1), (2);
+
+--echo # Replace a logged table, with a failing and a successful CTAS
+create temporary table tmp_local_dst (a int);
+insert into tmp_local_dst values (8);
+--error ER_DUP_ENTRY
+create or replace temporary table tmp_local_dst (a int primary key)
+  select 1 as a from seq_1_to_2;
+create or replace temporary table tmp_local_dst (b int);
+create or replace temporary table tmp_local_dst (c int)
+  select a as c from tmp_local_not_logged;
+insert into tmp_local_dst values (9);
+create or replace temporary table tmp_local_dst (d int);
+insert into tmp_local_dst values (10);
+--let $tmp_table= tmp_local_dst
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # Plain, LIKE and CTAS, in ROW and MIXED format, replacing a
+--echo # logged table and a table that is not logged
+let $old_table_logged= 2;
+while ($old_table_logged)
+{
+  dec $old_table_logged;
+  let $variant= 4;
+  while ($variant)
+  {
+    if ($variant == 4)
+    {
+      let $stmt= create or replace temporary table tmp_local_1 (b int);
+    }
+    if ($variant == 3)
+    {
+      let $stmt= create or replace temporary table tmp_local_1 like base_1;
+    }
+    if ($variant == 2)
+    {
+      let $stmt= create or replace temporary table tmp_local_1
+                   select 1 as b;
+    }
+    if ($variant == 1)
+    {
+      let $stmt= create or replace temporary table tmp_local_1
+                   select * from tmp_local_not_logged;
+    }
+    dec $variant;
+    let $format= 2;
+    while ($format)
+    {
+      if ($format == 2)
+      {
+        let $binlog_format= row;
+      }
+      if ($format == 1)
+      {
+        let $binlog_format= mixed;
+      }
+      dec $format;
+      if (!$old_table_logged)
+      {
+        set @@binlog_format= row;
+      }
+      create temporary table tmp_local_1 (a int);
+      eval set @@binlog_format= $binlog_format;
+      eval $stmt;
+      set @@binlog_format= mixed;
+      --let $tmp_table= tmp_local_1
+      --source suite/rpl/include/rpl_tmp_table_compare.inc
+    }
+  }
+}
+
+--echo # CTAS that inserts no rows
+create temporary table tmp_local_zero_rows (a int);
+create or replace temporary table tmp_local_zero_rows (c int)
+  select a as c from tmp_local_not_logged where a < 0;
+--let $tmp_table= tmp_local_zero_rows
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # No old table
+create temporary table tmp_local_no_old (c int)
+  select a as c from tmp_local_not_logged;
+--let $tmp_table= tmp_local_no_old
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+create or replace temporary table tmp_local_no_old (c int)
+  select a as c from tmp_local_not_logged;
+--let $tmp_table= tmp_local_no_old
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # Old table logged, later changes not logged
+create temporary table tmp_local_old_marked (a int);
+insert into tmp_local_old_marked values (uuid_short() mod 1);
+create or replace temporary table tmp_local_old_marked (c int)
+  select a as c from tmp_local_not_logged;
+--let $tmp_table= tmp_local_old_marked
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # Row format forced by an unsafe function
+create temporary table tmp_local_unsafe (a int);
+create or replace temporary table tmp_local_unsafe (a bigint)
+  select uuid_short() as a;
+--let $tmp_table= tmp_local_unsafe
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # IGNORE with duplicate rows
+create temporary table tmp_local_ignore (a int);
+create or replace temporary table tmp_local_ignore (a int primary key)
+  ignore select 1 as a from tmp_local_not_logged;
+--let $tmp_table= tmp_local_ignore
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # IF NOT EXISTS on an existing logged table
+create temporary table tmp_local_if_not_exists (a int);
+create temporary table if not exists tmp_local_if_not_exists (c int)
+  select a as c from tmp_local_not_logged;
+--let $tmp_table= tmp_local_if_not_exists
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # Transaction with COMMIT and ROLLBACK, in ROW and MIXED format
+let $format= 2;
+while ($format)
+{
+  if ($format == 2)
+  {
+    let $binlog_format= row;
+  }
+  if ($format == 1)
+  {
+    let $binlog_format= mixed;
+  }
+  dec $format;
+  create temporary table tmp_local_trans (a int) engine=innodb;
+  eval set @@binlog_format= $binlog_format;
+  begin;
+  create or replace temporary table tmp_local_trans (c int) engine=innodb
+    select a as c from tmp_local_not_logged;
+  commit;
+  set @@binlog_format= mixed;
+  --let $tmp_table= tmp_local_trans
+  --source suite/rpl/include/rpl_tmp_table_compare.inc
+  create temporary table tmp_local_trans (a int) engine=innodb;
+  eval set @@binlog_format= $binlog_format;
+  begin;
+  create or replace temporary table tmp_local_trans (c int) engine=innodb;
+  rollback;
+  set @@binlog_format= mixed;
+  --let $tmp_table= tmp_local_trans
+  --source suite/rpl/include/rpl_tmp_table_compare.inc
+}
+
+--echo # Prepared statement, executed again after the old table was dropped
+create temporary table tmp_local_ps (a int);
+prepare stmt from "create or replace temporary table tmp_local_ps (c int)
+  select a as c from tmp_local_not_logged";
+execute stmt;
+drop temporary table tmp_local_ps;
+execute stmt;
+execute stmt;
+deallocate prepare stmt;
+--let $tmp_table= tmp_local_ps
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # Stored procedure, called again after the old table was dropped
+create temporary table tmp_local_sp (a int);
+create procedure p1()
+  create or replace temporary table tmp_local_sp (c int)
+    select a as c from tmp_local_not_logged;
+call p1();
+drop temporary table tmp_local_sp;
+call p1();
+drop procedure p1;
+--let $tmp_table= tmp_local_sp
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+
+--echo # Replacing a GTT instance. GTT instances are never logged.
+create global temporary table tmp_gtt_preserve (a int)
+  on commit preserve rows;
+insert into tmp_gtt_preserve values (1);
+create or replace temporary table tmp_gtt_preserve (c int)
+  select a as c from tmp_local_not_logged;
+--let $tmp_table= tmp_gtt_preserve
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+drop table tmp_gtt_preserve;
+
+--echo # Two connections with logged tables of the same name. Only the
+--echo # table of the connection that replaces it is dropped.
+connection master1;
+create temporary table tmp_local_two_con (a int);
+insert into tmp_local_two_con values (1);
+connection master;
+create temporary table tmp_local_two_con (a int);
+insert into tmp_local_two_con values (2);
+set @@binlog_format= row;
+create or replace temporary table tmp_local_two_con (c int);
+set @@binlog_format= mixed;
+--let $tmp_table= tmp_local_two_con
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+connection master1;
+insert into tmp_local_two_con values (3);
+--let $tmp_table= tmp_local_two_con
+--source suite/rpl/include/rpl_tmp_table_compare.inc
+connection master;
+
+drop temporary table tmp_local_not_logged;
+drop table base_1;
+--sync_slave_with_master
+--echo # The replica must not have any temporary tables left
+--let $open_tmp= query_get_value(show global status like 'Slave_open_temp_tables', Value, 1)
+--echo Slave_open_temp_tables: $open_tmp
+
+connection master;
+--source include/show_binlog_events.inc
+
+connection slave;
+set @@global.slave_ddl_exec_mode= @save_slave_ddl_exec_mode;
+connection master;
+--source include/rpl_end.inc

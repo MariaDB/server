@@ -6651,7 +6651,7 @@ class select_insert :public select_result_interceptor {
   int send_data(List<Item> &items) override;
   virtual bool store_values(List<Item> &values, bool *trg_skip_row);
   virtual bool can_rollback_data() { return 0; }
-  bool prepare_eof(bool using_create);
+  bool prepare_eof(bool using_create, bool tmp_table_dropped);
   bool send_ok_packet();
   bool send_eof() override;
   void abort_result_set() override;

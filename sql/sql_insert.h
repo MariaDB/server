@@ -46,7 +46,9 @@ int write_record(THD *thd, TABLE *table, COPY_INFO *info,
 void kill_delayed_threads(void);
 bool delayed_needs_normal_insert(THD *thd, TABLE_LIST *tables);
 bool binlog_create_table(THD *thd, TABLE *table, bool replace);
-bool binlog_drop_table(THD *thd, TABLE *table);
+bool binlog_drop_table(THD *thd, TABLE *table, const LEX_CSTRING &comment,
+                       bool force);
+bool binlog_drop_replaced_tmp_table(THD *thd, TABLE *table);
 
 static inline void restore_default_record_for_insert(TABLE *t)
 {
