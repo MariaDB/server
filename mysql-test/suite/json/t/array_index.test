@@ -8,3 +8,30 @@ CREATE TABLE t (a JSON, b INT, INDEX (CAST(a AS CHAR(32) ARRAY)));
 --error ER_NOT_SUPPORTED_YET
 ALTER TABLE t ADD INDEX ic (CAST(a AS CHAR(32) ARRAY));
 DROP TABLE t;
+
+--source include/have_innodb.inc
+--echo # No stale lookup_errkey
+CREATE TABLE t5 (id INT PRIMARY KEY, tags JSON NOT NULL,
+                 INDEX a (CAST(tags AS UNSIGNED ARRAY))) engine=innodb;
+INSERT INTO t5 VALUES (1,'[1]'),(2,'[2]');
+SET check_constraint_checks= 0;
+UPDATE IGNORE t5 SET tags= 'not json' WHERE id = 1;  # no print_error
+SET check_constraint_checks= 1;
+--error ER_DUP_ENTRY
+INSERT INTO t5 VALUES (2,'[3]');
+REPLACE INTO t5 VALUES (2,'[4]');
+SELECT * FROM t5 ORDER BY id;
+DROP TABLE t5;
+
+CREATE TABLE t (id INT PRIMARY KEY, tags JSON NOT NULL,
+                INDEX a (CAST(tags AS UNSIGNED ARRAY))) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,'[1]'),(2,'[2]');
+SET @save_old_mode= @@old_mode;
+SET old_mode= 'NO_DUP_KEY_WARNINGS_WITH_IGNORE';
+SET check_constraint_checks= 0;
+INSERT IGNORE INTO t VALUES (1,'not json'),(2,'[7]')
+  ON DUPLICATE KEY UPDATE tags= VALUES(tags);
+SET check_constraint_checks= 1;
+SET old_mode= @save_old_mode;
+SELECT * FROM t ORDER BY id;
+DROP TABLE t;

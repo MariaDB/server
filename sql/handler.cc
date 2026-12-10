@@ -5185,7 +5185,7 @@ void handler::print_error(int error, myf errflag)
   }
   case HA_ERR_BAD_FIELD_VALUE:
   {
-    uint key_nr= get_dup_key(error);
+    uint key_nr= get_bad_value_key();
     if (key_nr < MAX_KEY)
     {
       KEY *keyinfo= table->key_info + key_nr;
@@ -5650,12 +5650,28 @@ uint handler::get_dup_key(int error)
   if (error == HA_ERR_FOUND_DUPP_KEY ||
       error == HA_ERR_FOREIGN_DUPLICATE_KEY ||
       error == HA_ERR_FOUND_DUPP_UNIQUE ||
-      error == HA_ERR_DROP_INDEX_FK ||
-      error == HA_ERR_BAD_FIELD_VALUE)
+      error == HA_ERR_DROP_INDEX_FK)
     info(HA_STATUS_ERRKEY | HA_STATUS_NO_LOCK);
   DBUG_RETURN(errkey);
 }
 
+/**
+  @return
+    the key whose index rejected the field value (HA_ERR_BAD_FIELD_VALUE),
+    or (uint)-1 if not known
+*/
+uint handler::get_bad_value_key()
+{
+  if (lookup_errkey != (uint) -1)              // set by the server (hlindex)
+  {
+    uint key= lookup_errkey;
+    lookup_errkey= (uint) -1;
+    return key;
+  }
+  errkey= (uint) -1;
+  info(HA_STATUS_ERRKEY | HA_STATUS_NO_LOCK);
+  return errkey >= table->s->keys ? (uint) -1 : errkey;
+}
 
 /**
   Delete all files with extension from bas_ext().
@@ -8675,6 +8691,7 @@ int handler::ha_write_row(const uchar *buf)
   DBUG_ASSERT(table_share->tmp_table || m_lock_type == F_WRLCK);
   DBUG_ASSERT(buf == table->record[0]);
 
+  lookup_errkey= (uint) -1;
   if (!(ha_table_flags() & HA_CHECK_UNIQUE_AFTER_WRITE) &&
       (error= ha_check_inserver_constraints(NULL, buf)))
     goto err;
