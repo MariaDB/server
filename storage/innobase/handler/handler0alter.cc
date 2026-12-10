@@ -8827,14 +8827,6 @@ ok_exit:
 		DBUG_RETURN(false);
 	}
 
-	if ((ha_alter_info->handler_flags & ~(INNOBASE_INPLACE_IGNORE
-					      | INNOBASE_ALTER_NOCREATE
-					      | INNOBASE_ALTER_INSTANT))
-	    == ALTER_OPTIONS
-	    && !alter_options_need_rebuild(ha_alter_info, *option_struct)) {
-		goto ok_exit;
-	}
-
 	ha_innobase_inplace_ctx*	ctx
 		= static_cast<ha_innobase_inplace_ctx*>
 		(ha_alter_info->handler_ctx);
@@ -8842,6 +8834,16 @@ ok_exit:
 	DBUG_ASSERT(ctx);
 	DBUG_ASSERT(ctx->trx);
 	DBUG_ASSERT(ctx->prebuilt == m_prebuilt);
+
+	if ((ha_alter_info->handler_flags & ~(INNOBASE_INPLACE_IGNORE
+					      | INNOBASE_ALTER_NOCREATE
+					      | INNOBASE_ALTER_INSTANT))
+	    != ALTER_OPTIONS) {
+	} else if (!alter_options_need_rebuild(ha_alter_info, *option_struct)) {
+		goto ok_exit;
+	} else {
+		ut_ad(ctx->need_rebuild());
+	}
 
 	if (ctx->is_instant()) goto ok_exit;
 
