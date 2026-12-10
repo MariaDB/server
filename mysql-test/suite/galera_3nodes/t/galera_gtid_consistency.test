@@ -2,6 +2,10 @@
 --source include/big_test.inc
 --source include/force_restart.inc
 
+# Make sure that the test is operating on the right version of galera library.
+--let $galera_version=26.4.30
+source ../wsrep/include/check_galera_version.inc;
+
 #
 # Testing gtid consistency in 3 node cluster when nodes drop
 # and join back to cluster.

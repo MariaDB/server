@@ -40,6 +40,7 @@ SET(all_files README bench-count-distinct.sh bench-init.pl.sh
   innotest2.sh innotest2a.sh innotest2b.sh myisam.cnf pwd.bat
   run-all-tests.sh server-cfg.sh test-ATIS.sh test-alter-table.sh
   test-big-tables.sh test-connect.sh test-create.sh test-insert.sh
+  test-json.sh
   test-select.sh test-table-elimination.sh test-transactions.sh
   test-wisconsin.sh uname.bat
   )
