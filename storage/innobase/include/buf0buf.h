@@ -1710,6 +1710,11 @@ public:
   @param for_LRU  whether to wake up for LRU eviction */
   void page_cleaner_wakeup(bool for_LRU= false) noexcept;
 
+  /** Wake up the idle page cleaner if the redo log age exceeds
+  innodb_adaptive_flushing_lwm. Invoked once per second by
+  srv_master_callback(). */
+  void page_cleaner_wake_if_lwm() noexcept;
+
   /** Register whether an explicit wakeup of the page cleaner is needed */
   void page_cleaner_set_idle(bool deep_sleep) noexcept
   {
