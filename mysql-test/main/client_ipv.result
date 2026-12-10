@@ -1,0 +1,10 @@
+#
+# MDEV-41422: -4 and -6 restrict the address family
+#
+# both flags
+CLIENT: --ipv4 and --ipv6 are mutually exclusive
+# IPv6 lookup of an IPv4 literal
+ERROR 2005 (HY000): Unknown server host '127.0.0.1' (NN)
+# IPv4 lookup reaches the server
+1
+1
