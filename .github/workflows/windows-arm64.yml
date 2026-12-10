@@ -11,8 +11,13 @@ on:
 
 jobs:
   build:
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: [1, 2, 3]
+
     concurrency:
-      group: ${{ github.workflow }}-${{ github.ref }}
+      group: ${{ github.workflow }}-${{ github.ref }}-${{ matrix.attempt }}
       cancel-in-progress: true
 
     runs-on: windows-11-arm
@@ -49,12 +54,69 @@ jobs:
           key: ${{ steps.bison.outputs.key }}
           fresh: ${{ steps.bison.outputs.fresh }}
 
-      - name: Test MTR
+      # Diagnostic: MTR sometimes exits with 1 and no output in the middle of
+      # the run. Run only the tests that were running at those moments.
+      - name: Test MTR (suspect tests, repeated)
         run: |
           $env:PATH = "C:\Strawberry\perl\bin;$env:PATH;C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64"
-          $parallel = 2
           # create case-sensitive directory to run tests in
           $cidir = "$env:RUNNER_TEMP/ci" -replace '\\','/'
           mkdir $cidir
           fsutil file setCaseSensitiveInfo $cidir enable
-          perl bld\mysql-test\mysql-test-run.pl --force --parallel=$parallel --suite=main,innodb,parts --vardir=$cidir/var --skip-rpl --mysqld=--lower-case-table-names=0  --mysqld=--loose-innodb-flush-log-at-trx-commit=2 --mysqld=--debug-no-sync --skip-test=innodb-virtual-columns
+          $tests = @(
+            'innodb.alter_kill', 'innodb.blob-crash', 'innodb.log_file_size_online',
+            'innodb.encryption_threads_shutdown', 'innodb.corrupted_during_recovery',
+            'innodb.stats_external_pages', 'innodb.deadlock_detect', 'innodb.undo_upgrade',
+            'innodb.undo_truncate', 'innodb.import_no_cfg', 'innodb.instant_alter_import',
+            'main.plugin_innodb')
+          perl bld\mysql-test\mysql-test-run.pl --force --verbose --parallel=2 --repeat=5 `
+            --vardir=$cidir/var1 --mysqld=--lower-case-table-names=0 `
+            --mysqld=--loose-innodb-flush-log-at-trx-commit=2 --mysqld=--debug-no-sync `
+            $tests 2>&1 | Tee-Object -FilePath "$cidir/mtr1.out"
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0 -and -not (Select-String -Path "$cidir/mtr1.out" -Pattern '^Completed:' -Quiet)) {
+            Write-Host "::error::MTR exited with $rc and no summary (silent death)"
+          }
+          exit $rc
+
+      - name: Test MTR (each test alone, 2 workers)
+        if: always()
+        run: |
+          $env:PATH = "C:\Strawberry\perl\bin;$env:PATH;C:\Program Files (x86)\Windows Kits\10\Debuggers\arm64"
+          $cidir = "$env:RUNNER_TEMP/ci" -replace '\\','/'
+          $tests = @(
+            'innodb.alter_kill', 'innodb.blob-crash', 'innodb.log_file_size_online',
+            'innodb.encryption_threads_shutdown', 'innodb.corrupted_during_recovery',
+            'innodb.stats_external_pages', 'innodb.deadlock_detect', 'innodb.undo_upgrade',
+            'innodb.undo_truncate', 'innodb.import_no_cfg', 'innodb.instant_alter_import',
+            'main.plugin_innodb')
+          $bad = 0
+          foreach ($t in $tests) {
+            Write-Host "::group::$t"
+            $out = "$cidir/each-$t.out"
+            perl bld\mysql-test\mysql-test-run.pl --force --verbose --parallel=2 --repeat=10 `
+              --vardir=$cidir/var-$t --mysqld=--lower-case-table-names=0 `
+              --mysqld=--loose-innodb-flush-log-at-trx-commit=2 --mysqld=--debug-no-sync `
+              $t 2>&1 | Tee-Object -FilePath $out
+            $rc = $LASTEXITCODE
+            Write-Host "::endgroup::"
+            $summary = Select-String -Path $out -Pattern '^Completed:' -Quiet
+            if ($rc -ne 0 -and -not $summary) {
+              Write-Host "::error::$t : exit $rc and no summary (silent death)"
+              $bad++
+            } else {
+              Write-Host "$t : exit $rc, summary printed=$summary"
+            }
+          }
+          if ($bad) { exit 1 }
+
+      - name: Upload MTR logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mtr-logs-${{ matrix.attempt }}
+          path: |
+            ${{ runner.temp }}/ci/*.out
+            ${{ runner.temp }}/ci/var*/log
+          if-no-files-found: ignore
+          retention-days: 5
