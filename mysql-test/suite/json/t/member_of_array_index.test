@@ -941,4 +941,136 @@ SELECT id, other FROM t23 ORDER BY id;
 FLUSH TABLES;
 DROP TABLE t23;
 
+create table t3 (
+  pk int primary key,
+  js json,
+  index i1(cast(js as unsigned array))
+);
+
+insert into t3 select seq, concat('["value-', seq, '"]') from seq_1_to_200;
+
+let $q=
+select * from t3 FORCE INDEX (i1)
+where
+  'value-100' member of (js) or
+  'value-101' member of (js) or
+  'value-102' member of (js) or
+  'value-103' member of (js) or
+  'value-104' member of (js) or
+  'value-105' member of (js) or
+  'value-106' member of (js) or
+  'value-107' member of (js) or
+  'value-108' member of (js);
+--source include/explain-no-costs.inc
+eval explain format=json $q;
+eval $q;
+
+DROP TABLE t3;
+
+--echo # IS [NOT] NULL
+create table t1 (
+  pk int primary key,
+  js json,
+  index i1(cast(js as char(30) array))
+);
+insert into t1 values (1, '["a", "b"]'), (2, '["b"]'), (4, '["a"]');
+insert into t1 select seq, concat('["v', seq, '"]') from seq_100_to_300;
+
+--echo # IS [NOT] NULL builds no range on the ARRAY key part, so ANDing
+--echo # it with MEMBER OF keeps the range on i1
+let $cond= js is not null and 'a' member of (js);
+--replace_column 9 #
+eval explain select pk from t1 where $cond;
+--sorted_result
+eval select pk from t1 where $cond;
+--sorted_result
+eval select pk from t1 ignore index(i1) where $cond;
+
+let $cond= 'a' member of (js) and js is not null;
+--replace_column 9 #
+eval explain select pk from t1 where $cond;
+
+let $cond= js is null and 'a' member of (js);
+--replace_column 9 #
+eval explain select pk from t1 where $cond;
+eval select pk from t1 where $cond;
+
+--echo # IS NULL alone: no range on i1, correct rows
+--replace_column 9 #
+explain select pk from t1 where js is null;
+select pk from t1 where js is null;
+select pk from t1 where js is not null and pk < 5;
+
+drop table t1;
+
+--echo #
+--echo # 24. MEMBER OF with an array or object candidate matches an equal
+--echo # array element / an object element containing it.
+--echo #
+CREATE TABLE t24 (
+  id INT PRIMARY KEY,
+  j JSON NOT NULL,
+  INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t24 VALUES
+  (1, '[[1, 2], 3]'),
+  (2, '[{"a": 1}, 4]'),
+  (3, '[1, 2]'),
+  (4, '[[], 5]'),
+  (5, '[[1, [2]], 3]'),
+  (6, '[1, [2]]'),
+  (7, '[null, 6]');
+
+--echo # array candidate: an element equal to [1, 2] (row 1 only)
+--replace_column 9 #
+EXPLAIN SELECT id FROM t24 WHERE JSON_ARRAY(1, 2) MEMBER OF (j);
+SELECT id FROM t24 WHERE JSON_ARRAY(1, 2) MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_ARRAY(1, 2) MEMBER OF (j);
+
+EXPLAIN SELECT id FROM t24 WHERE JSON_ARRAY(1, JSON_ARRAY(2)) MEMBER OF (j);
+SELECT id FROM t24 WHERE JSON_ARRAY(1, JSON_ARRAY(2)) MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_ARRAY(1, JSON_ARRAY(2)) MEMBER OF (j);
+
+--echo # object candidate: an element containing {"a": 1} (row 2)
+SELECT id FROM t24 WHERE JSON_OBJECT('a', 1) MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_OBJECT('a', 1) MEMBER OF (j);
+
+--echo # empty array candidate (row 4)
+SELECT id FROM t24 WHERE JSON_ARRAY() MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_ARRAY() MEMBER OF (j);
+
+--echo # the array branch of an OR must not be dropped (rows 1, 7)
+--sorted_result
+SELECT id FROM t24 WHERE 6 MEMBER OF (j) OR JSON_ARRAY(1, 2) MEMBER OF (j);
+--sorted_result
+SELECT id FROM t24 IGNORE INDEX (arr_idx)
+  WHERE 6 MEMBER OF (j) OR JSON_ARRAY(1, 2) MEMBER OF (j);
+
+--echo # an array candidate ANDed with a scalar one (row 1)
+SELECT id FROM t24 WHERE 3 MEMBER OF (j) AND JSON_ARRAY(1, 2) MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx)
+  WHERE 3 MEMBER OF (j) AND JSON_ARRAY(1, 2) MEMBER OF (j);
+
+--echo # SQL NULL candidate is rendered as JSON null (row 7)
+SELECT id FROM t24 WHERE NULL MEMBER OF (j);
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE NULL MEMBER OF (j);
+
+--echo # JSON_OVERLAPS / JSON_CONTAINS with non-scalar elements: no range
+explain SELECT id FROM t24 WHERE JSON_OVERLAPS(j, '[[1, 2], 6]');
+--sorted_result
+SELECT id FROM t24 WHERE JSON_OVERLAPS(j, '[[1, 2], 6]');
+--sorted_result
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[[1, 2], 6]');
+explain SELECT id FROM t24 WHERE JSON_CONTAINS(j, '[[1, 2]]');
+--sorted_result
+SELECT id FROM t24 WHERE JSON_CONTAINS(j, '[[1, 2]]');
+--sorted_result
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_CONTAINS(j, '[[1, 2]]');
+explain SELECT id FROM t24 WHERE JSON_CONTAINS(j, '{"a": 1}');
+--sorted_result
+SELECT id FROM t24 WHERE JSON_CONTAINS(j, '{"a": 1}');
+--sorted_result
+SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_CONTAINS(j, '{"a": 1}');
+DROP TABLE t24;
+
 --echo # End of 13.3 tests

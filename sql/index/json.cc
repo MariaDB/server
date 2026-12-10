@@ -41,21 +41,44 @@ st_plugin_int *json_index_plugin;
 
 enum Json_index_fields { FIELD_TYP, FIELD_VALUE, FIELD_TREF };
 
+/*
+  For maintaining a secondary table that stores type, encoded json
+  scalar value at any array depth and reference to the base table with
+  a json index.
+*/
 class json_index : public hlindex
 {
   int parse_array_first(TABLE *tbl, const uchar *rec, json_engine_t *je,
                         String *str);
   int parse_array_next(json_engine_t *je);
   int parse_value(json_engine_t *je);
-  uchar match_key[JSON_INDEX_KEY_MAX_LEN];
-  uint match_key_len;
+  /* All the points concatenated */
+  const uchar *match_keys;
+  /* Number of points; current point index */
+  uint n_keys, cur_key;
   bool match_started;
+  /* A hash of trefs for deduplication during access */
+  HASH seen;
+  MEM_ROOT seen_root;
   /* A second handler to do deletes during the read_next scan */
   handler *delete_handler;
+  void free_seen()
+  {
+    if (my_hash_inited(&seen))
+      my_hash_free(&seen);
+    free_root(&seen_root, MYF(0));
+  }
 public:
   json_index(TABLE *t) :hlindex(t), match_started(false), delete_handler(0)
-  {}
-  ~json_index() { DBUG_ASSERT(!delete_handler); }
+  {
+    my_hash_clear(&seen);
+    init_alloc_root(PSI_INSTRUMENT_ME, &seen_root, 1024, 0, MYF(0));
+  }
+  ~json_index()
+  {
+    DBUG_ASSERT(!delete_handler);
+    free_seen();
+  }
   int insert_row(TABLE *tbl, KEY *keyinfo) override;
   int read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
                  size_t value_len, ulonglong limit) override;
@@ -72,6 +95,12 @@ public:
 };
 
 
+/*
+  Start parsing a given json document and encode the first scalar
+  value in the array, if any. If the whole document is a scalar value,
+  encode that instead (boxing), otherwise scalars are found at any
+  array depth (flattening).
+*/
 int json_index::parse_array_first(TABLE *tbl, const uchar *rec,
                                   json_engine_t *je, String *str)
 {
@@ -182,6 +211,10 @@ static int json_index_next_value(json_engine_t *je)
   return 0;
 }
 
+/*
+  Continue parsing the given json document and encode the next scalar
+  value in the array
+*/
 int json_index::parse_array_next(json_engine_t *je)
 {
   int err;
@@ -268,6 +301,7 @@ static bool json_index_encode_value(THD *thd, Item *value, Field *typ_field,
   return false;
 }
 
+/* Encode value and make a key for table index access */
 bool json_index::make_key(THD *thd, Item *value, uchar *key_buf)
 {
   if (json_index_encode_value(thd, value, table->field[FIELD_TYP],
@@ -287,6 +321,7 @@ bool json_index::make_key(THD *thd, Item *value, uchar *key_buf)
   return false;
 }
 
+/* Print key into out for EXPLAIN and the optimizer trace */
 void json_index::print_key(String *out, const uchar *key, size_t key_len)
 {
   DBUG_ASSERT(key_len == JSON_INDEX_KEY_MAX_LEN);
@@ -323,6 +358,11 @@ void json_index::print_key(String *out, const uchar *key, size_t key_len)
   }
 }
 
+/*
+  Call records_in_range of table to get estimate of number of rows
+  matching a point (`value`), and compute costs of table index scan
+  and base table tbl access
+*/
 ha_rows json_index::records_in_range(TABLE *tbl, KEY *keyinfo,
                                      const uchar *value, size_t value_len,
                                      Cost_estimate *cost)
@@ -350,6 +390,10 @@ ha_rows json_index::records_in_range(TABLE *tbl, KEY *keyinfo,
   return rows;
 }
 
+/*
+  Parse a json document, encode scalar values and insert them into the
+  table. A NULL document inserts nothing.
+*/
 int json_index::insert_row(TABLE *tbl, KEY *keyinfo)
 {
   MY_BITMAP *old_map= dbug_tmp_use_all_columns(tbl, &tbl->read_set);
@@ -386,6 +430,11 @@ int json_index::insert_row(TABLE *tbl, KEY *keyinfo)
   return err;
 }
 
+/*
+  Delete all rows in table matching a base table tbl record rec.
+  Deletes through a clone handler (delete_handler) if an index scan is
+  in progress
+*/
 int json_index::delete_row(TABLE *tbl, const uchar *rec, KEY *keyinfo)
 {
   MY_BITMAP *old_map= dbug_tmp_use_all_columns(tbl, &tbl->read_set);
@@ -469,6 +518,7 @@ ret:
   return err;
 }
 
+/* Delete all rows in table */
 int json_index::delete_all(TABLE *tbl, KEY *keyinfo, bool truncate)
 {
   DBUG_ASSERT(keyinfo->algorithm == HA_KEY_ALG_ARRAY);
@@ -476,23 +526,35 @@ int json_index::delete_all(TABLE *tbl, KEY *keyinfo, bool truncate)
   return truncate ? table->file->truncate() : table->file->delete_all_rows();
 }
 
+/*
+  Start a read and read the first row in base table tbl matching a
+  point in `value`
+*/
 int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
                            size_t value_len, ulonglong limit)
 {
   DBUG_ASSERT(keyinfo->algorithm == HA_KEY_ALG_ARRAY);
   DBUG_ASSERT(keyinfo->usable_key_parts == 1);
-  DBUG_ASSERT(value && value_len == JSON_INDEX_KEY_MAX_LEN);
+  DBUG_ASSERT(value && value_len && value_len % JSON_INDEX_KEY_MAX_LEN == 0);
 
   match_started= false;
 
   /*
-    "value" is already the key_copy()-formatted lookup key -- built once by
-    Item_func_member_of::get_mm_leaf() (sql/item_jsonfunc.cc) via
-    make_key(), and carried here as QUICK_RANGE::min_key/min_length -- so
-    there is nothing left to encode.
+    "value" is already the key_copy()-formatted lookup points -- built
+    once by json_array_point_leaf() (sql/item_jsonfunc.cc) via
+    make_key(), and carried here as
+    QUICK_RANGE_SELECT_ARRAY::points/points_length -- so there is
+    nothing left to encode.
   */
-  memcpy(match_key, value, value_len);
-  match_key_len= (uint) value_len;
+  match_keys= value;
+  n_keys= (uint) (value_len / JSON_INDEX_KEY_MAX_LEN);
+  cur_key= 0;
+
+  free_seen();
+  if (n_keys > 1 &&
+      my_hash_init(PSI_INSTRUMENT_ME, &seen, &my_charset_bin, 32, 0,
+                   table->field[FIELD_TREF]->field_length, 0, 0, HASH_UNIQUE))
+    return HA_ERR_OUT_OF_MEM;
 
   /*
     (typ,value,tref) is the whole table -- all three columns are in the
@@ -508,25 +570,60 @@ int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
   return read_next(tbl);
 }
 
+/*
+  Read the next row in base table tbl matching the current or a
+  subsequent point (key)
+*/
 int json_index::read_next(TABLE *tbl)
 {
-  int err= match_started
-    ? table->file->ha_index_next_same(table->record[0], match_key,
-                                      match_key_len)
-    : table->file->ha_index_read_map(table->record[0], match_key,
-                                     (key_part_map) 3 /* typ,value */,
-                                     HA_READ_KEY_EXACT);
-  match_started= true;
-  if (err)
-    return err == HA_ERR_KEY_NOT_FOUND ? HA_ERR_END_OF_FILE : err;
+  for (;;)
+  {
+    const uchar *key= match_keys + cur_key * JSON_INDEX_KEY_MAX_LEN;
+    int err= match_started
+      ? table->file->ha_index_next_same(table->record[0], key,
+                                        JSON_INDEX_KEY_MAX_LEN)
+      : table->file->ha_index_read_map(table->record[0], key,
+                                       (key_part_map) 3 /* typ,value */,
+                                       HA_READ_KEY_EXACT);
+    match_started= true;
+    /* Try the next point */
+    if (err == HA_ERR_KEY_NOT_FOUND || err == HA_ERR_END_OF_FILE)
+    {
+      if (++cur_key == n_keys)
+        return HA_ERR_END_OF_FILE;
+      match_started= false;
+      continue;
+    }
+    if (err)
+      return err;
 
-  StringBuffer<64> tref_buf;
-  String *tref= table->field[FIELD_TREF]->val_str(&tref_buf);
-  return tbl->file->ha_rnd_pos(tbl->record[0], (uchar*) tref->ptr());
+    StringBuffer<64> tref_buf;
+    String *tref= table->field[FIELD_TREF]->val_str(&tref_buf);
+    if (n_keys > 1)
+    {
+      /*
+        The hash was created with field_length, so assert before
+        search for duplicates.
+      */
+      DBUG_ASSERT(tref->length() == table->field[FIELD_TREF]->field_length);
+      if (my_hash_search(&seen, (const uchar*) tref->ptr(), tref->length()))
+        continue;
+      uchar *copy= (uchar*) memdup_root(&seen_root, tref->ptr(),
+                                        tref->length());
+      if (!copy || my_hash_insert(&seen, copy))
+        return HA_ERR_OUT_OF_MEM;
+    }
+    return tbl->file->ha_rnd_pos(tbl->record[0], (uchar*) tref->ptr());
+  }
 }
 
+/*
+  Finish the read of both table and base table tbl, and clean up
+  delete_handler
+*/
 int json_index::read_end(TABLE *tbl)
 {
+  free_seen();
   if (table->file->inited == handler::INDEX)
     table->file->ha_index_end();
   table->file->ha_end_keyread();
