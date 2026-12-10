@@ -68,7 +68,7 @@ jobs:
             'innodb.encryption_threads_shutdown', 'innodb.corrupted_during_recovery',
             'innodb.stats_external_pages', 'innodb.deadlock_detect', 'innodb.undo_upgrade',
             'innodb.undo_truncate', 'innodb.import_no_cfg', 'innodb.instant_alter_import',
-            'main.plugin_innodb')
+            'main.plugin_innodb', 'innodb.log_archive', 'innodb.log_archive_overwrite', 'innodb.log_archive_recovery')
           perl bld\mysql-test\mysql-test-run.pl --force --verbose --parallel=2 --repeat=5 `
             --vardir=$cidir/var1 --mysqld=--lower-case-table-names=0 `
             --mysqld=--loose-innodb-flush-log-at-trx-commit=2 --mysqld=--debug-no-sync `
@@ -89,7 +89,7 @@ jobs:
             'innodb.encryption_threads_shutdown', 'innodb.corrupted_during_recovery',
             'innodb.stats_external_pages', 'innodb.deadlock_detect', 'innodb.undo_upgrade',
             'innodb.undo_truncate', 'innodb.import_no_cfg', 'innodb.instant_alter_import',
-            'main.plugin_innodb')
+            'main.plugin_innodb', 'innodb.log_archive', 'innodb.log_archive_overwrite', 'innodb.log_archive_recovery')
           $bad = 0
           foreach ($t in $tests) {
             Write-Host "::group::$t"
