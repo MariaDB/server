@@ -723,18 +723,24 @@ sub mtr_exit ($$) {
 
 # Print error to screen and then exit
 sub mtr_error (@) {
+  my $msg= join(" ", @_);
+  # 1 means "tests failed", 115 is any other error of mysql-test-run itself
+  my $code= $msg =~ /^there were failing test cases/ ? 1 : 115;
   flush_out();
   print STDERR _name(). _timestamp().
-    "mysql-test-run: *** ERROR: ". join(" ", @_). "\n";
+    "mysql-test-run: *** ERROR: $msg\n";
   if (IS_WINDOWS)
   {
-    POSIX::_exit(1);
+    # _exit() does not flush, and the message must not get lost
+    STDERR->flush();
+    STDOUT->flush();
+    POSIX::_exit($code);
   }
   else
   {
     use Carp qw(cluck);
     cluck "Error happened" if $verbose > 0;
-    exit(1);
+    exit($code);
   }
 }
 
