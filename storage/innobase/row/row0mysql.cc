@@ -2492,6 +2492,7 @@ rollback:
   trx->commit(deleted);
   const auto space_id= table->space_id;
   pfs_os_file_t d= fil_delete_tablespace(space_id);
+  const lsn_t lsn{log_sys.get_flushed_lsn()};
   DBUG_EXECUTE_IF("ib_discard_after_commit_crash", DBUG_SUICIDE(););
   row_mysql_unlock_data_dictionary(trx);
 
@@ -2514,6 +2515,11 @@ rollback:
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     buf_flush_discarded_space_id= 0;);
   buf_flush_remove_pages(space_id);
+
+  /* Make the FILE_DELETE record of fil_delete_tablespace() disappear
+  during recovery because a possible subsequent row_import_for_mysql()
+  on the same tablespace ID will not write a FILE_CREATE record. */
+  buf_flush_sync_batch(lsn, true);
   trx->op_info= "";
   return err;
 }

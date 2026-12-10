@@ -634,7 +634,6 @@ struct file_name_t {
 	std::string	name;
 	/** Tablespace object (NULL if not valid or not found) */
 	fil_space_t*	space = nullptr;
-
 	/** Tablespace status. */
 	enum fil_status {
 		/** Normal tablespace */
@@ -646,7 +645,7 @@ struct file_name_t {
 	};
 
 	/** Status of the tablespace */
-	fil_status	status;
+	fil_status	status = NORMAL;
 
 	/** Log sequence number of a FILE_CREATE record, or 0 */
 	lsn_t		create_lsn = 0;
@@ -666,8 +665,7 @@ struct file_name_t {
 	uint32_t	flags = initial_flags;
 
 	/** Constructor */
-	file_name_t(std::string name_, bool deleted)
-		: name(std::move(name_)), status(deleted ? DELETED: NORMAL) {}
+	file_name_t(std::string name_) : name(std::move(name_)) {}
 
   /** Add the freed pages */
   void add_freed_page(uint32_t page_no) { freed_ranges.add_value(page_no); }
@@ -688,6 +686,20 @@ typedef std::map<
 	ut_allocator<std::pair<const uint32_t, file_name_t> > >	recv_spaces_t;
 
 static recv_spaces_t	recv_spaces;
+
+/** Order file_name_t objects by name */
+struct file_name_less
+{
+  bool operator()(const file_name_t *a, const file_name_t *b) const noexcept
+  { return a->name < b->name; }
+};
+
+/** The recv_spaces entries of the files that FILE_DELETE records
+refer to, and that the server was killed before deleting.
+A FILE_CREATE or FILE_RENAME with the same file name removes
+the entry. The file_name_t::name of an entry must not be modified
+while the entry is in this set. */
+static std::set<const file_name_t*, file_name_less> orphan_files;
 
 /** A parsed FILE_RENAME record */
 struct recv_rename
@@ -1256,6 +1268,86 @@ inline size_t recv_sys_t::files_size()
   return files.size();
 }
 
+/** Check if the file of a deleted tablespace was left behind
+by a server that was killed after FILE_DELETE had been made durable.
+This must be called while recovery is active, because only then
+can an unflushed first page of a file be recognized as FIL_LOAD_DEFER.
+@param fname     FILE_DELETE name
+@param id        tablespace identifier
+@param deferred  whether the first page of the tablespace was not valid
+                 when FILE_CREATE was parsed
+@return whether the file is to be deleted */
+static bool file_delete_leftover(const file_name_t &fname, uint32_t id,
+                                 bool deferred)
+{
+  if (srv_operation != SRV_OPERATION_NORMAL || srv_force_recovery ||
+      srv_read_only_mode)
+    return false;
+
+  fil_space_t *space;
+  switch (fil_ibd_load(id, fname.name.c_str(), space)) {
+  case FIL_LOAD_OK:
+    /* The first page carries the tablespace identifier. */
+    fil_space_free(id, false);
+    return true;
+  case FIL_LOAD_DEFER:
+    /* Only a FILE_CREATE record proves that the unwritten file was
+    created for this tablespace. */
+    return deferred;
+  default:
+    return false;
+  }
+}
+
+/** Process a FILE_DELETE record. FILE_DELETE records are rare,
+and we want FILE_MODIFY records to be processed as efficiently as possible.
+@param fname     FILE_DELETE name
+@param space_id  the tablespace ID
+@return the file name mapping */
+ATTRIBUTE_COLD ATTRIBUTE_NOINLINE
+static file_name_t &
+file_delete_process(file_name_t &fname, uint32_t space_id)
+{
+  fname.status= file_name_t::DELETED;
+  std::pair<recv_spaces_t::iterator,bool> p=
+    recv_spaces.emplace(space_id, fname);
+  ut_ad(p.first->first == space_id);
+
+  file_name_t &f{p.first->second};
+  ut_ad(!f.space || f.space->id == space_id);
+  if (!p.second)
+    /* This tablespace was previously encountered, possibly with a
+    different name.  Because orphan_files points to the recv_spaces
+    entry f, we must replace the FILE_DELETE name. */
+    f.name= fname.name;
+  auto d= deferred_spaces.find(space_id);
+  if (d)
+    d->deleted= true;
+  if (!p.second && f.status != file_name_t::DELETED)
+  {
+    f.status= file_name_t::DELETED;
+    if (f.space)
+    {
+      fil_space_free(space_id, false);
+      f.space= nullptr;
+    }
+  }
+
+  ut_ad(!f.space);
+  f.create_lsn= 0;
+  if (file_delete_leftover(fname, space_id, d != nullptr))
+    orphan_files.emplace(&f);
+  return f;
+}
+
+/** Delete the orphan_files at the end of recv_sys_t::apply(true). */
+static void recv_delete_orphan_files() noexcept
+{
+  for (const file_name_t *f : orphan_files)
+    os_file_delete_if_exists(innodb_data_file_key, f->name.c_str(), nullptr);
+  orphan_files.clear();
+}
+
 /** Process a file name from a FILE_* record.
 @param[in]	name		file name
 @param[in]	len		length of the file name
@@ -1272,12 +1364,21 @@ fil_name_process(const char *name, ulint len, uint32_t space_id,
 	      || srv_operation == SRV_OPERATION_RESTORE
 	      || srv_operation == SRV_OPERATION_RESTORE_EXPORT);
 
-	/* We will also insert space=NULL into the map, so that
+	file_name_t fname{std::string{name, len}};
+	if (UNIV_LIKELY(ftype == FILE_MODIFY)) {
+	} else if (UNIV_UNLIKELY(ftype == FILE_DELETE)) {
+		return file_delete_process(fname, space_id);
+	} else {
+		/* A FILE_CREATE or FILE_RENAME may make the file name
+		of a FILE_DELETE belong to another tablespace. FILE_MODIFY
+		(also for the source of FILE_RENAME) cannot, because the
+		name must have been occupied by one of those records. */
+		orphan_files.erase(&fname);
+	}
+
+	/* We will also emplace fname.space=nullptr into the map, so that
 	further checks can ensure that a FILE_MODIFY record was
 	scanned before applying any page records for the space_id. */
-
-	const bool deleted{ftype == FILE_DELETE};
-	const file_name_t fname(std::string(name, len), deleted);
 	std::pair<recv_spaces_t::iterator,bool> p = recv_spaces.emplace(
 		space_id, fname);
 	ut_ad(p.first->first == space_id);
@@ -1286,23 +1387,8 @@ fil_name_process(const char *name, ulint len, uint32_t space_id,
 	ut_ad(!f.space || f.space->id == space_id);
 	auto d = deferred_spaces.find(space_id);
 
-	if (deleted) {
-		/* Got FILE_DELETE */
-		if (d) {
-			d->deleted = true;
-		}
-		if (!p.second && f.status != file_name_t::DELETED) {
-			f.status = file_name_t::DELETED;
-			if (f.space != NULL) {
-				fil_space_free(space_id, false);
-				f.space = NULL;
-			}
-		}
-
-		ut_ad(f.space == NULL);
-		f.create_lsn = 0;
-	} else if (d || p.second /* the first FILE_MODIFY or FILE_RENAME */
-		   || f.name != fname.name) {
+	if (d || p.second /* the first FILE_MODIFY or FILE_RENAME */
+	    || f.name != fname.name) {
 		if (f.name.size() == 0) {
 			/* Augment the recv_spaces.emplace_hint() for the
 			FILE_MODIFY record that had been added by
@@ -1464,6 +1550,7 @@ void recv_sys_t::close()
   }
 
   recv_spaces.clear();
+  orphan_files.clear();
   renamed_spaces.clear();
   mlog_init.clear();
   close_files();
@@ -2898,7 +2985,7 @@ log_page_modify(uint32_t space_id, uint32_t page_no) noexcept
     /* We have not seen all records between the checkpoint and
     FILE_CHECKPOINT. There should be a FILE_DELETE or FILE_MODIFY
     for this tablespace later, to be handled in fil_name_process(). */
-    recv_spaces.emplace_hint(i, space_id, file_name_t("", false));
+    recv_spaces.emplace_hint(i, space_id, file_name_t{""});
   else
   {
     if (!srv_force_recovery)
@@ -4225,15 +4312,19 @@ void recv_sys_t::apply(bool last_batch)
     in ascending order of buf_page_t::oldest_modification. */
     log_sort_flush_list();
 
-#ifdef HAVE_PMEM
-  if (last_batch && log_sys.is_mmap() && !log_sys.is_opened())
-    mprotect(log_sys.buf, len, PROT_READ | PROT_WRITE);
-#endif
-
   mysql_mutex_lock(&mutex);
 
   ut_d(after_apply= true);
   clear();
+
+  if (last_batch)
+  {
+#ifdef HAVE_PMEM
+    if (log_sys.is_mmap() && !log_sys.is_opened())
+      mprotect(log_sys.buf, len, PROT_READ | PROT_WRITE);
+#endif
+    recv_delete_orphan_files();
+  }
 }
 
 /** Scan log and store records to the parsing buffer.
