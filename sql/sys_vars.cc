@@ -4243,8 +4243,8 @@ static Sys_var_set Sys_old_behavior(
 */
 static const char *new_mode_all_names[]=
 {
-  "REORDER_EXPENSIVE_CONDS",
-  "FIX_DISK_TMPTABLE_COSTS",        // Default from here, See NEW_MODE_MAX
+  "REORDER_EXPENSIVE_CONDS",        // Default from here, See NEW_MODE_MAX
+  "FIX_DISK_TMPTABLE_COSTS",
   "FIX_INDEX_STATS_FOR_ALL_NULLS",
   "FIX_INDEX_LOOKUP_COST",
   "TEST_WARNING1",
@@ -4254,6 +4254,7 @@ static const char *new_mode_all_names[]=
 
 static int new_mode_hidden_names[] =
 {
+  0,  // REORDER_EXPENSIVE_CONDS
   1,  // FIX_DISK_TMPTABLE_COSTS
   2,  // FIX_INDEX_STATS_FOR_ALL_NULLS
   3,  // FIX_INDEX_LOOKUP_COST
