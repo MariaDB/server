@@ -23,9 +23,37 @@
 #include <scope.h>
 #include <my_atomic_wrapper.h>
 #include <my_cpu.h>                            // my_prefetch()
-#include "bloom_filters.h"
 #include "sql_show.h"                           // get_all_tables, etc
 #include "sql_acl.h"                            // get_column_grant
+
+/*
+  Use gcc function multiversioning to optimize for a specific CPU with run-time
+  detection. Works only for x86, for other architectures we provide only one
+  implementation for now.
+*/
+#define DEFAULT_IMPLEMENTATION
+#if __GNUC__ > 7 && defined(__GLIBC__)
+#ifdef __x86_64__
+#ifdef HAVE_IMMINTRIN_H
+#include <immintrin.h>
+#undef DEFAULT_IMPLEMENTATION
+#define DEFAULT_IMPLEMENTATION    __attribute__ ((target ("default")))
+#define AVX2_IMPLEMENTATION __attribute__ ((target ("avx2,avx,fma")))
+#if __GNUC__ > 9
+#define AVX512_IMPLEMENTATION __attribute__ ((target ("avx512f,avx512bw")))
+#endif
+#endif
+#endif
+#ifdef __aarch64__
+#include <arm_neon.h>
+#undef DEFAULT_IMPLEMENTATION
+#define NEON_IMPLEMENTATION
+#endif
+#endif
+#if defined __powerpc64__ && defined __VSX__
+#include <altivec.h>
+#define POWER_IMPLEMENTATION
+#endif
 
 // distance can be a little bit < 0 because of fast math
 static constexpr float NEAREST = -1.0f;
@@ -87,9 +115,7 @@ struct stats_collector
 */
 struct Stats
 {
-  double ef_power= 0.6;         // for the bloom filter size heuristic
   float diameter= 0;
-  size_t graph_size= 0;
   stats_collector subdist;
 };
 
@@ -389,8 +415,6 @@ struct FVector
   An array is fixed size, 2*M for the zero layer, M for other layers
   see MHNSW_Share::max_neighbors().
 
-  Number of neighbors is zero-padded to multiples of 8 (for SIMD Bloom filter).
-
   Also used as a simply array of nodes in search_layer, the array size
   then is defined by ef or efConstruction.
 */
@@ -402,8 +426,6 @@ struct Neighborhood: public Sql_alloc
   {
     num= 0;
     links= ptr;
-    n= MY_ALIGN(n, 8);
-    bzero(ptr, n*sizeof(*ptr));
     return ptr + n;
   }
 };
@@ -645,7 +667,7 @@ public:
   {
     mysql_mutex_lock(&cache_lock);
     auto p= alloc_root(&root, sizeof(Neighborhood)*(max_layer+1) +
-             sizeof(FVectorNode*)*(MY_ALIGN(M, 4)*2 + MY_ALIGN(M,8)*max_layer));
+             sizeof(FVectorNode*)*M*(max_layer + 2));
     mysql_mutex_unlock(&cache_lock);
     return p;
   }
@@ -666,19 +688,10 @@ public:
     return NOSTAT_NOSUBDIST;
   }
 
-  void set_stats(size_t graph_size)
-  {
-    mysql_mutex_lock(&cache_lock);
-    stats.graph_size= graph_size;
-    mysql_mutex_unlock(&cache_lock);
-  }
-
   void add_to_stats(const Stats &addend)
   {
     mysql_mutex_lock(&cache_lock);
-    stats.graph_size+= addend.graph_size;
     stats.diameter= std::max(stats.diameter, addend.diameter);
-    stats.ef_power= std::max(stats.ef_power, addend.ef_power);
     stats.subdist.add(addend.subdist);
     mysql_mutex_unlock(&cache_lock);
   }
@@ -905,10 +918,6 @@ int MHNSW_Share::acquire(MHNSW_Share **ctx, TABLE *table, bool for_update)
   graph->file->position(graph->record[0]);
   (*ctx)->set_lengths(FVector::data_to_value_size(graph->field[FIELD_VEC]->value_length()));
 
-  if (int err= graph->file->info(HA_STATUS_VARIABLE))
-    return err;
-  (*ctx)->set_stats(graph->file->stats.records);
-
   auto node= (*ctx)->get_node(graph->file->ref);
   if ((err= node->load_from_record(graph)))
     return err;
@@ -1098,15 +1107,12 @@ struct MHNSW_param
   int layer;
   Stats acc;
   dgt_mode mode;
-  double max_est_size;
   MHNSW_param(MHNSW_Share *ctx, TABLE *graph, int layer)
     : ctx(ctx), graph(graph), layer(layer)
   {
     Stats stats;
     mode= ctx->read_stats(&stats);
-    max_est_size= stats.graph_size/1.3;
     acc.diameter= stats.diameter;
-    acc.ef_power= stats.ef_power;
   }
 };
 
@@ -1126,32 +1132,69 @@ struct Visited : public Sql_alloc
 };
 
 /*
-  a factory to keep track of already seen nodes
+  nodes already seen during the search
 
-  note that PatternedSimdBloomFilter works in blocks of 8 elements,
-  so on insert they're accumulated in nodes[], on search the caller
-  provides 8 addresses at once. we record 0x0 as "seen" so that
-  the caller could pad the input with nullptr's
+  Open addressing with linear probing, nullptr marks an empty slot.
+  Insert only, reserve() keeps the load factor at or below 1/2, so
+  insert() always finds an empty slot.
+  Tables are allocated on a MEM_ROOT, when the set grows the old table
+  stays there until the MEM_ROOT is freed.
 */
-class VisitedSet
+class Visited_set
 {
-  PatternedSimdBloomFilter<FVectorNode> map;
-  const FVectorNode *nodes[8]= {0,0,0,0,0,0,0,0};
-  size_t idx= 1; // to record 0 in the filter
-  public:
-  uint count= 0;
-  VisitedSet(uint size) : map(size, 0.01f) {}
-  void insert(const FVectorNode *n)
+  MEM_ROOT *root;
+  const FVectorNode **slots= nullptr;
+  size_t capacity= 0, count= 0;
+  uint shift;
+
+  /* fibonacci hashing, the high bits of the product are the best mixed */
+  size_t home(const FVectorNode *n) const
+  { return (size_t)(((ulonglong)(intptr)n * 0x9E3779B97F4A7C15ULL) >> shift); }
+
+public:
+  Visited_set(MEM_ROOT *root) : root(root) {}
+
+  /* make room for n more nodes, returns true on out-of-memory */
+  bool reserve(size_t n)
   {
-    count++;
-    nodes[idx++]= n;
-    if (idx == 8) flush();
+    size_t need= (count + n) * 2, new_capacity= capacity ? capacity : 16;
+    if (need <= capacity)
+      return false;
+    while (new_capacity < need)
+      new_capacity*= 2;
+
+    const FVectorNode **old_slots= slots;
+    const size_t old_capacity= capacity;
+    if (!(slots= (const FVectorNode **)alloc_root(root,
+                                      new_capacity * sizeof(*slots))))
+      return true;
+    bzero(slots, new_capacity * sizeof(*slots));
+    capacity= new_capacity;
+    shift= 64 - my_bit_log2_uint64(capacity);
+    count= 0;
+    for (size_t i= 0; i < old_capacity; i++)
+      if (old_slots[i])
+        insert(old_slots[i]);
+    return false;
   }
-  void flush() {
-    if (idx) map.Insert(nodes);
-    idx=0;
+
+  /* returns true if the node was not in the set */
+  bool insert(const FVectorNode *n)
+  {
+    DBUG_ASSERT(n);
+    DBUG_ASSERT(count < capacity / 2);
+    for (size_t i= home(n);; i= (i + 1) & (capacity - 1))
+    {
+      if (slots[i] == n)
+        return false;
+      if (!slots[i])
+      {
+        slots[i]= n;
+        count++;
+        return true;
+      }
+    }
   }
-  uint8_t seen(FVectorNode **nodes) { return map.Query(nodes); }
 };
 
 
@@ -1369,11 +1412,13 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
     ef= std::max(THDVAR(p->graph->in_use, ef_search), ef);
   }
 
-  // WARNING! heuristic here
-  const double est_heuristic= 8 * std::sqrt(p->ctx->max_neighbors(p->layer));
-  double est_size= est_heuristic * std::pow(ef, p->acc.ef_power);
-  est_size= std::min(est_size, p->max_est_size);
-  VisitedSet visited(static_cast<uint>(est_size));
+  Visited_set visited(root);
+  if (visited.reserve(ef))
+    return my_errno= HA_ERR_OUT_OF_MEM;
+  FVectorNode **unseen= p->graph->in_use->alloc<FVectorNode*>(
+                                         p->ctx->max_neighbors(p->layer));
+  if (!unseen)
+    return my_errno= HA_ERR_OUT_OF_MEM;
 
   candidates.init(max_ef, false, Visited::cmp);
   best.init(ef, true, Visited::cmp);
@@ -1399,72 +1444,60 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
     if (cur.distance_to_target > furthest_best && best.is_full())
       break; // All possible candidates are worse than what we have
 
-    visited.flush();
-
-    Neighborhood &neighbors= cur.node->neighbors[p->layer];
-    FVectorNode **links= neighbors.links, **end= links + neighbors.num;
-    for (; links < end; links+= 8)
+    /*
+      A node and its vector share one allocation. Prefetch unseen nodes before
+      computing distances so later loads can overlap with work on earlier ones.
+    */
+    const Neighborhood &neighbors= cur.node->neighbors[p->layer];
+    if (visited.reserve(neighbors.num))
+      return my_errno= HA_ERR_OUT_OF_MEM;
+    size_t unseen_num= 0;
+    for (size_t i= 0; i < neighbors.num; i++)
     {
-      uint8_t res= visited.seen(links);
-      if (res == 0xff)
+      FVectorNode *link= neighbors.links[i];
+      if (!visited.insert(link))
         continue;
+      my_prefetch(link);
+      my_prefetch(reinterpret_cast<const char*>(link)
+                  + CPU_LEVEL1_DCACHE_LINESIZE);
+      unseen[unseen_num++]= link;
+    }
 
-      // A node and its vector share one allocation. Prefetch unseen nodes before
-      // computing distances so later loads can overlap with work on earlier ones.
-      for (size_t i= 0; i < 8; i++)
+    for (size_t i= 0; i < unseen_num; i++)
+    {
+      FVectorNode *link= unseen[i];
+      if (int err= link->load(p->graph))
+        return err;
+      if (!best.is_full())
       {
-        FVectorNode *link= links[i];
-        if (!(res & (1 << i)) && link)
-        {
-          my_prefetch(link);
-          my_prefetch(reinterpret_cast<const char*>(link)
-                      + CPU_LEVEL1_DCACHE_LINESIZE);
-        }
-      }
-
-      for (size_t i= 0; i < 8; i++)
-      {
-        if (res & (1 << i))
+        float distance= link->distance_to(target);
+        if (distance <= threshold)
           continue;
-        if (int err= links[i]->load(p->graph))
-          return err;
-        visited.insert(links[i]);
-        if (!best.is_full())
+        p->acc.diameter= std::max(p->acc.diameter, distance);
+        Visited *v= new (root) Visited(link, distance);
+        candidates.safe_push(v);
+        if (skip_deleted && v->node->deleted)
+          continue;
+        best.push(v);
+        furthest_best= lenient_furthest(best, p->acc.diameter, leniency);
+      }
+      else
+      {
+        float distance= link->distance_greater_than(target, furthest_best,
+                                                    p->mode, &p->acc);
+        if (distance <= threshold || distance >= furthest_best)
+          continue;
+        Visited *v= new (root) Visited(link, distance);
+        candidates.safe_push(v);
+        if (skip_deleted && v->node->deleted)
+          continue;
+        if (distance < best.top()->distance_to_target)
         {
-          float distance= links[i]->distance_to(target);
-          if (distance <= threshold)
-            continue;
-          p->acc.diameter= std::max(p->acc.diameter, distance);
-          Visited *v= new (root) Visited(links[i], distance);
-          candidates.safe_push(v);
-          if (skip_deleted && v->node->deleted)
-            continue;
-          best.push(v);
+          best.replace_top(v);
           furthest_best= lenient_furthest(best, p->acc.diameter, leniency);
-        }
-        else
-        {
-          float distance= links[i]->distance_greater_than(target, furthest_best,
-                                                          p->mode, &p->acc);
-          if (distance <= threshold || distance >= furthest_best)
-            continue;
-          Visited *v= new (root) Visited(links[i], distance);
-          candidates.safe_push(v);
-          if (skip_deleted && v->node->deleted)
-            continue;
-          if (distance < best.top()->distance_to_target)
-          {
-            best.replace_top(v);
-            furthest_best= lenient_furthest(best, p->acc.diameter, leniency);
-          }
         }
       }
     }
-  }
-  if (ef > 1 && visited.count > est_size)
-  {
-    double ef_power= std::log(visited.count/est_heuristic) / std::log(ef);
-    p->acc.ef_power= std::max(p->acc.ef_power, ef_power);
   }
 
   while (best.elements() > result_size)
@@ -1524,7 +1557,7 @@ int mhnsw_insert(TABLE *table, KEY *keyinfo)
 
   const size_t max_found= ctx->max_neighbors(0);
   Neighborhood candidates;
-  candidates.init(thd->alloc<FVectorNode*>(max_found + 7), max_found);
+  candidates.init(thd->alloc<FVectorNode*>(max_found), max_found);
   candidates.links[candidates.num++]= ctx->start;
 
   const double NORMALIZATION_FACTOR= 1 / std::log(ctx->M);
@@ -1540,7 +1573,6 @@ int mhnsw_insert(TABLE *table, KEY *keyinfo)
   SCOPE_EXIT([graph](){ graph->file->ha_rnd_end(); });
 
   MHNSW_param p(ctx, graph, max_layer);
-  p.acc.graph_size= 1; // we're adding one node to the graph
 
   for (; p.layer > target_layer; p.layer--)
   {
@@ -1612,7 +1644,7 @@ int mhnsw_read_first(TABLE *table, KEY *keyinfo, Item *dist, ulonglong limit)
     return err;
 
   Neighborhood candidates;
-  candidates.init(thd->alloc<FVectorNode*>(limit + 7), limit);
+  candidates.init(thd->alloc<FVectorNode*>(limit), limit);
 
   // one could put all max_layer nodes in candidates
   // but it has no effect on the recall or speed
