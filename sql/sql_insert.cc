@@ -4728,7 +4728,20 @@ bool select_insert::prepare_eof(bool in_create_table)
     }
     binary_logged= res == 0 || !table->s->tmp_table;
     if (binary_logged)
-      table->s->table_creation_was_logged= 1;
+    {
+      if (in_create_table)
+        table->s->table_creation_was_logged= 1;
+    }
+    else if (changed && thd->is_current_stmt_binlog_format_row())
+    {
+      /*
+        binary_logged is only false for a temporary table. The statement
+        was logged in row format, but row events are not written for
+        temporary tables. Mark the table as not logged, so that later
+        statements using it are logged in row format.
+      */
+      table->mark_as_not_binlogged();
+    }
   }
   else if (changed)
     table->mark_as_not_binlogged();
