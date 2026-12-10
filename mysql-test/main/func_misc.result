@@ -1772,3 +1772,57 @@ Warning	1958	Bad base64 data as position 0
 #
 # End of 10.5 tests
 #
+#
+# MDEV-42603: Incorrect result with LEFT JOIN and non-null-rejecting functions
+#
+CREATE TABLE t1 (a INT);
+CREATE TABLE t2 (b INT);
+INSERT INTO t1 VALUES (1), (2);
+INSERT INTO t2 VALUES (1);
+SELECT t1.a, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.b WHERE FIELD(t2.b, 1) = 0;
+a	b
+2	NULL
+SELECT t1.a, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.b WHERE INTERVAL(t2.b, 1) = -1;
+a	b
+2	NULL
+SELECT t1.a, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.b WHERE NVL2(t2.b, 0, 1) = 1;
+a	b
+2	NULL
+SELECT t1.a, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.b WHERE IS_IPV4(t2.b) = 0;
+a	b
+1	1
+2	NULL
+SELECT t1.a, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.b WHERE IS_IPV6(t2.b) = 0;
+a	b
+1	1
+2	NULL
+SELECT t1.a, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.b WHERE IS_IPV4_COMPAT(t2.b) = 0;
+a	b
+1	1
+2	NULL
+Warnings:
+Warning	1292	Incorrect inet6 value: '1'
+SELECT t1.a, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.b WHERE IS_IPV4_MAPPED(t2.b) = 0;
+a	b
+1	1
+2	NULL
+Warnings:
+Warning	1292	Incorrect inet6 value: '1'
+SELECT t1.a, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.b WHERE JSON_ARRAY(t2.b) IS NOT NULL;
+a	b
+1	1
+2	NULL
+SELECT t1.a, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.b WHERE JSON_OBJECT(t2.b, 1) IS NOT NULL;
+a	b
+1	1
+2	NULL
+SELECT t1.a, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.b WHERE COALESCE(JSON_MERGE_PATCH(t2.b, 1), 'x') = 'x';
+a	b
+SELECT t1.a, t2.b FROM t1 LEFT JOIN t2 ON t1.a = t2.b WHERE COLUMN_CREATE(1, t2.b) IS NOT NULL;
+a	b
+1	1
+2	NULL
+DROP TABLE t1, t2;
+#
+# End of 10.11 tests
+#
