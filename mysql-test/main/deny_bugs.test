@@ -157,3 +157,31 @@ DROP ROLE IF EXISTS r2;
 SHOW GRANTS FOR r1;
 DROP ROLE r1;
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-43006 GRANT on a database after DENY on the same database
+--echo # has no effect until FLUSH PRIVILEGES
+--echo #
+CREATE DATABASE d2;
+CREATE TABLE d2.t (a INT);
+INSERT INTO d2.t VALUES (1);
+CREATE USER u@localhost;
+DENY INSERT ON d2.* TO u@localhost;
+GRANT SELECT ON d2.* TO u@localhost;
+SHOW GRANTS FOR u@localhost;
+connect (c,localhost,u,,);
+SELECT * FROM d2.t;
+--error ER_TABLEACCESS_DENIED_ERROR
+INSERT INTO d2.t VALUES (2);
+disconnect c;
+connection default;
+FLUSH PRIVILEGES;
+SHOW GRANTS FOR u@localhost;
+connect (c,localhost,u,,);
+SELECT * FROM d2.t;
+--error ER_TABLEACCESS_DENIED_ERROR
+INSERT INTO d2.t VALUES (2);
+disconnect c;
+connection default;
+DROP DATABASE d2;
+DROP USER u@localhost;

@@ -164,3 +164,42 @@ GRANT USAGE ON *.* TO `r1`
 DENY SELECT (`c2`) ON `test`.`t1` TO `r1`
 DROP ROLE r1;
 DROP TABLE t1;
+#
+# MDEV-43006 GRANT on a database after DENY on the same database
+# has no effect until FLUSH PRIVILEGES
+#
+CREATE DATABASE d2;
+CREATE TABLE d2.t (a INT);
+INSERT INTO d2.t VALUES (1);
+CREATE USER u@localhost;
+DENY INSERT ON d2.* TO u@localhost;
+GRANT SELECT ON d2.* TO u@localhost;
+SHOW GRANTS FOR u@localhost;
+Grants for u@localhost
+GRANT USAGE ON *.* TO `u`@`localhost`
+GRANT SELECT ON `d2`.* TO `u`@`localhost`
+DENY INSERT ON `d2`.* TO `u`@`localhost`
+connect  c,localhost,u,,;
+SELECT * FROM d2.t;
+a
+1
+INSERT INTO d2.t VALUES (2);
+ERROR 42000: INSERT command denied to user 'u'@'localhost' for table `d2`.`t`
+disconnect c;
+connection default;
+FLUSH PRIVILEGES;
+SHOW GRANTS FOR u@localhost;
+Grants for u@localhost
+GRANT USAGE ON *.* TO `u`@`localhost`
+GRANT SELECT ON `d2`.* TO `u`@`localhost`
+DENY INSERT ON `d2`.* TO `u`@`localhost`
+connect  c,localhost,u,,;
+SELECT * FROM d2.t;
+a
+1
+INSERT INTO d2.t VALUES (2);
+ERROR 42000: INSERT command denied to user 'u'@'localhost' for table `d2`.`t`
+disconnect c;
+connection default;
+DROP DATABASE d2;
+DROP USER u@localhost;
