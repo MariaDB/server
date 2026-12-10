@@ -2082,7 +2082,13 @@ void st_select_lex_unit::optimize_bag_operation(bool is_outer_distinct)
     if (sl->is_unit_nest() &&
         sl->first_inner_unit() &&
         !sl->first_inner_unit()->bag_set_op_optimized)
-      sl->first_inner_unit()->optimize_bag_operation(sl->distinct);
+    {
+      /* The first select has no operator of its own: use the next one's */
+      bool outer_distinct= sl != first_select() ? sl->distinct :
+                           sl->next_select() ? sl->next_select()->distinct :
+                           is_outer_distinct;
+      sl->first_inner_unit()->optimize_bag_operation(outer_distinct);
+    }
   }
 
   /* mark as optimized */

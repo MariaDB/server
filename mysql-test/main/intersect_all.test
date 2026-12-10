@@ -528,3 +528,32 @@ SELECT i FROM t1 INTERSECT ALL SELECT i FROM t2 INTERSECT SELECT i FROM t3
 DROP TABLE t1,t2,t3;
 
 --echo # End of 10.6 tests
+
+--echo # MDEV-42997 Parenthesized INTERSECT ALL as the first operand of UNION ALL loses duplicate rows
+
+create table t0 (x int);
+create table t1 (x int);
+create table t2 (x int);
+create table t3 (x int);
+insert into t0 values (1),(2),(3);
+insert into t1 values (1),(1),(2);
+insert into t2 values (1),(1),(3);
+insert into t3 values (1);
+
+--sorted_result
+(select x from t1 intersect all select x from t1) union all select 3;
+--sorted_result
+((select x from t1 intersect all select x from t1)) union all select 3;
+
+explain extended (select x from t1 intersect all select x from t1) union all select 3;
+
+--sorted_result
+select x from t0 where x in ((select x from t1 intersect all select x from t2) except all select x from t3);
+--sorted_result
+select x from t0 where x not in ((select x from t1 intersect all select x from t2) except all select x from t3);
+delete from t0 where x not in ((select x from t1 intersect all select x from t2) except all select x from t3);
+select x from t0;
+
+drop tables t0,t1,t2,t3;
+
+--echo # End of 10.11 tests
