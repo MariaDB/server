@@ -1295,6 +1295,29 @@ dispatch_command_return do_command(THD *thd, bool blocking)
 		       net->error,
 		       vio_description(net->vio)));
 
+    DEBUG_SYNC(thd, "do_command_net_read_error");
+
+#ifdef WITH_WSREP
+    /*
+      A BF abort may have handed this idle THD to the background
+      rollbacker, which resets the diagnostics area and the thread
+      globals of the THD. Wait for the rollback to complete and take
+      the THD back before it is used, as wsrep_before_command() does
+      after a successful read. The rollback may have cleared the read
+      error, so set it again.
+    */
+    bool wsrep_owned= false;
+    if (unlikely(wsrep_service_started) &&
+        thd->wsrep_cs().state() == wsrep::client_state::s_idle)
+    {
+      thd->wsrep_cs().wait_rollback_complete_and_acquire_ownership();
+      wsrep_owned= true;
+      wsrep_store_threadvars(thd);
+      if (!thd->is_error())
+        my_error(net->last_errno, MYF(0));
+    }
+#endif /* WITH_WSREP */
+
     /* Instrument this broken statement as "statement/com/error" */
     thd->m_statement_psi= MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
                                                  com_statement_info[COM_END].
@@ -1311,6 +1334,20 @@ dispatch_command_return do_command(THD *thd, bool blocking)
     MYSQL_END_STATEMENT(thd->m_statement_psi, thd->get_stmt_da());
     thd->m_statement_psi= NULL;
     thd->m_digest= NULL;
+
+#ifdef WITH_WSREP
+    /*
+      Make the THD idle again, as after a command. If the connection
+      stays open, a BF abort before the next command is then handled
+      by the background rollbacker. If it closes, it closes from the
+      same state as when no rollback was waited for.
+    */
+    if (wsrep_owned)
+    {
+      wsrep_after_command_before_result(thd);
+      wsrep_after_command_after_result(thd);
+    }
+#endif /* WITH_WSREP */
 
     if (net->error != 3)
     {
