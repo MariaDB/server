@@ -48,3 +48,94 @@ select * from t1;
 ERROR HY000: Incorrect information in file: './test/t1.frm'
 drop table t1;
 # End of 10.11 tests
+#
+# MDEV-20865 extra2 short-form length beyond the segment end
+#
+create table t1 (a int) engine=myisam;
+flush tables;
+show create table t1;
+ERROR HY000: Incorrect information in file: './test/t1.frm'
+drop table t1;
+#
+# MDEV-20865 application period name length beyond the value end,
+#            the rest of the value still consistent
+#
+create table t1 (s date, e date, period for p(s, e)) engine=myisam;
+flush tables;
+show create table t1;
+ERROR HY000: Incorrect information in file: './test/t1.frm'
+drop table t1;
+#
+# MDEV-20865 application period constraint name length beyond the
+#            value end, the rest of the value still consistent
+#
+create table t1 (s date, e date, period for p(s, e)) engine=myisam;
+flush tables;
+show create table t1;
+ERROR HY000: Incorrect information in file: './test/t1.frm'
+drop table t1;
+#
+# MDEV-20865 application period name takes the whole value
+#
+create table t1 (s date, e date, period for p(s, e)) engine=myisam;
+flush tables;
+show create table t1;
+ERROR HY000: Incorrect information in file: './test/t1.frm'
+drop table t1;
+#
+# MDEV-20865 extra2 segment leaves no room for the forminfo offset
+#
+create table t1 (a int) engine=myisam;
+flush tables;
+show create table t1;
+ERROR HY000: Incorrect information in file: './test/t1.frm'
+drop table t1;
+#
+# MDEV-20865 DROP TABLE of a partitioned table with corrupt extra2
+#            falls back to the engine in the .par file
+#
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+drop table t1;
+Warnings:
+Warning	1033	Incorrect information in file: './test/t1.frm'
+#
+# MDEV-20865 RENAME TABLE of a partitioned table with corrupt extra2
+#
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+rename table t1 to t2;
+ERROR HY000: Incorrect information in file: './test/t2.frm'
+show warnings;
+Level	Code	Message
+Warning	1033	Incorrect information in file: './test/t1.frm'
+Error	1033	Incorrect information in file: './test/t2.frm'
+Error	1025	Error on rename of './test/t1' to './test/t2' (errno: 1 "Operation not permitted")
+t1#P#p0.MYD
+t1#P#p0.MYI
+t1#P#p1.MYD
+t1#P#p1.MYI
+t1.frm
+t1.par
+drop table t1;
+Warnings:
+Warning	1033	Incorrect information in file: './test/t1.frm'
+#
+# MDEV-20865 DROP TABLE of a partitioned table with a malformed
+#            long-form extra2 length
+#
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+drop table t1;
+Warnings:
+Warning	1033	Incorrect information in file: './test/t1.frm'
+#
+# MDEV-20865 DROP TABLE of a partitioned table with the extra2 segment
+#            past the end of the frm
+#
+create table t1 (a int) engine=myisam partition by hash(a) partitions 2;
+flush tables;
+drop table t1;
+Warnings:
+Warning	1033	Incorrect information in file: './test/t1.frm'
+# End of 13.3 tests

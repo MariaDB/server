@@ -306,3 +306,17 @@ create_options
 `opt`='two words' `opt1`='*/ oops1 '
 drop table t1;
 # End of 10.6 tests
+#
+# MDEV-42662 CREATE TABLE with extra2 data over 64K hits assertion in
+#            extra2_write_len()
+#
+set sql_mode='ignore_bad_table_options';
+set @s= concat('create table t1 (a int) o1=''', repeat('x', 30000),
+''' o2=''', repeat('x', 30000),
+''' o3=''', repeat('x', 30000), '''');
+prepare stmt from @s;
+execute stmt;
+ERROR HY000: The definition for table `t1` is too big
+deallocate prepare stmt;
+set sql_mode=default;
+# End of 10.11 tests
