@@ -3198,6 +3198,27 @@ bool Item_sp::map_named_args(THD *thd, uint arg_count)
 
 
 /**
+  Check that every argument of two calls of the same routine is passed
+  by the same name, or by position in both calls.
+*/
+
+bool Item_sp::eq_arg_names(const Item_sp *other, uint arg_count) const
+{
+  if (!m_arg_names || !other->m_arg_names)
+    return !m_arg_names && !other->m_arg_names;
+  for (uint i= 0; i < arg_count; i++)
+  {
+    const Lex_ident_column &name= m_arg_names[i];
+    const Lex_ident_column &other_name= other->m_arg_names[i];
+    if (!name.str != !other_name.str ||
+        (name.str && !name.streq(other_name)))
+      return false;
+  }
+  return true;
+}
+
+
+/**
   Print the arguments of the call in their actual positions, i.e. in the
   order the caller wrote them, the named ones as "name => value". E.g.
   f(c => 3, a => 1) is printed as `f`(`c` => 3,`a` => 1), not reordered
