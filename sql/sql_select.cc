@@ -4399,6 +4399,9 @@ bool JOIN::make_aggr_tables_info()
   fields= curr_fields_list;
   // Reset before execution
   set_items_ref_array(items0);
+  /* Must be done before setup_end_select_func(), which uses the result */
+  if (setup_having_shortcut_conds())
+    DBUG_RETURN(true);
   if (join_tab)
     join_tab[exec_join_tab_cnt() + aggr_tables - 1].next_select=
       setup_end_select_func(this);
@@ -8680,6 +8683,7 @@ static const char *dbug_next_select_func_name(Next_select_func func)
   if (func == sub_select_postjoin_aggr)   return "sub_select_postjoin_aggr";
   if (func == end_send)                   return "end_send";
   if (func == end_send_group)             return "end_send_group";
+  if (func == check_having_shortcut_conds)return "check_having_shortcut_conds";
   if (func == end_write)                  return "end_write";
   if (func == end_write_group)            return "end_write_group";
   if (func == end_update)                 return "end_update";
@@ -24866,6 +24870,12 @@ Next_select_func setup_end_select_func(JOIN *join)
    */
   if (join->sort_and_group && !tmp_tbl->precomputed_group_by)
   {
+    if (!join->having_shortcut_conds.is_empty())
+    {
+      /* Calls end_send_group() and may short-cut the execution */
+      DBUG_PRINT("info",("Using check_having_shortcut_conds"));
+      return check_having_shortcut_conds;
+    }
     DBUG_PRINT("info",("Using end_send_group"));
     return end_send_group;
   }
@@ -32666,6 +32676,7 @@ int JOIN::save_explain_data_intern(Explain_query *output,
     else
       xpl_sel->having= having;
     xpl_sel->having_value= having_value;
+    xpl_sel->having_shortcut= !having_shortcut_conds.is_empty();
 
     JOIN_TAB* const first_top_tab= join->first_breadth_first_tab();
     JOIN_TAB* prev_bush_root_tab= NULL;
