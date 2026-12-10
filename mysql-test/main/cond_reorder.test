@@ -29,22 +29,12 @@ INSERT INTO t_one VALUES (1);
 
 SET @save_optimizer_switch= @@optimizer_switch;
 SET optimizer_switch='subquery_cache=off';
-SET @save_new_mode= @@new_mode;
 
 # Equality propagation puts equalities like b = 1 before the other
 # conditions anyway, so the cheap conditions below are not equalities,
 # except for outer references, which it does not handle
 
 --disable_ps2_protocol
---echo # Without REORDER_EXPENSIVE_CONDS in @@new_mode the order is kept:
---echo # f() is called for all 10 rows
-SET new_mode= '';
-SET @calls= 0;
-SELECT COUNT(*) FROM t1 WHERE f(a) > 0 AND b > 3;
-SELECT @calls;
-
-SET new_mode= 'REORDER_EXPENSIVE_CONDS';
-
 --echo # AND: f() is called only for the 2 rows with b > 3
 SET @calls= 0;
 SELECT COUNT(*) FROM t1 WHERE f(a) > 0 AND b > 3;
@@ -129,17 +119,6 @@ SELECT @calls;
 SET @calls= 0;
 EXECUTE st;
 SELECT @calls;
-
---echo # Prepared statement: the order of the previous execution is not
---echo # kept when @@new_mode changes, f() is called for all 10 rows
-SET new_mode= '';
-SET @calls= 0;
-EXECUTE st;
-SELECT @calls;
-SET new_mode= 'REORDER_EXPENSIVE_CONDS';
-SET @calls= 0;
-EXECUTE st;
-SELECT @calls;
 DEALLOCATE PREPARE st;
 
 CREATE TABLE t4 AS SELECT * FROM t1;
@@ -149,17 +128,15 @@ SET @calls= 0;
 UPDATE t4 SET a= a + 0 WHERE f(a) > 0 AND b > 3;
 SELECT @calls;
 
---echo # Prepared single-table UPDATE, executed with and without
---echo # REORDER_EXPENSIVE_CONDS: f() is called for 2 rows, then for 10
+--echo # Prepared single-table UPDATE: f() is called only for the 2 rows
+--echo # with b > 3 in every execution
 PREPARE st FROM 'UPDATE t4 SET a= a + 0 WHERE f(a) > 0 AND b > 3';
 SET @calls= 0;
 EXECUTE st;
 SELECT @calls;
-SET new_mode= '';
 SET @calls= 0;
 EXECUTE st;
 SELECT @calls;
-SET new_mode= 'REORDER_EXPENSIVE_CONDS';
 DEALLOCATE PREPARE st;
 
 --echo # Single-table DELETE: f() is called only for the 2 rows where
@@ -191,7 +168,6 @@ SELECT * FROM t1
 WHERE t1.a >= (SELECT MAX(t2.k) FROM t2 WHERE t2.k = t1.b) AND RAND() < 0.5;
 
 SET optimizer_switch= @save_optimizer_switch;
-SET new_mode= @save_new_mode;
 DROP FUNCTION f;
 DROP TABLE t1, t2, t3, t4, t_one;
 
