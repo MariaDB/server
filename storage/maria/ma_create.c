@@ -1472,6 +1472,7 @@ int _ma_update_state_lsns_sub(MARIA_SHARE *share, LSN lsn, TrID create_trid,
   {
     int res;
     LEX_CUSTRING log_array[TRANSLOG_INTERNAL_PARTS + 1];
+    DBUG_EXECUTE_IF("maria_fail_imported_table_log", DBUG_RETURN(1););
     /* table name is logged only for information */
     log_array[TRANSLOG_INTERNAL_PARTS + 0].str=
       (uchar *)(share->open_file_name.str);

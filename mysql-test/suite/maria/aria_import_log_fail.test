@@ -1,0 +1,65 @@
+--source include/have_maria.inc
+--source include/have_debug.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-43171 Aria: after a log write error, recovery can apply old log
+--echo # records to a table repaired with aria_chk
+--echo #
+
+--let $datadir= `SELECT @@datadir`
+--let ARIA_CHK_OUT= $MYSQLTEST_VARDIR/tmp/aria_import.txt
+
+--echo # SQL layer: open after aria_chk -rq
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=Aria TRANSACTIONAL=1;
+INSERT INTO t1 VALUES (1),(2);
+--source include/shutdown_mysqld.inc
+--exec $MARIA_CHK --datadir=$datadir -rq $datadir/test/t1 > $ARIA_CHK_OUT 2>&1
+--source include/start_mysqld.inc
+
+SET @save_dbug= @@debug_dbug;
+SET debug_dbug= '+d,maria_fail_imported_table_log';
+--disable_view_protocol
+--error ER_GET_ERRNO
+SELECT * FROM t1;
+--enable_view_protocol
+SET debug_dbug= @save_dbug;
+SELECT * FROM t1;
+FLUSH TABLE t1;
+
+--exec $MARIA_CHK -dv --ignore-control-file $datadir/test/t1 > $ARIA_CHK_OUT
+perl;
+  my $f= $ENV{ARIA_CHK_OUT};
+  open(F, '<', $f) or die "open $f: $!";
+  my ($l)= grep(/^LSNs:/, <F>);
+  close F;
+  die "no LSNs line in $f" unless $l;
+  $l =~ s/\([1-9]\d*,0x[0-9a-f]+\)/(LSN)/g;
+  $l =~ s/ +/ /g;
+  print $l;
+EOF
+DROP TABLE t1;
+
+--echo # Recovery: open after a crash and aria_chk -r
+--let $save_global_dbug= `SELECT @@global.debug_dbug`
+SET GLOBAL aria_checkpoint_interval= 0;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=Aria TRANSACTIONAL=1;
+INSERT INTO t1 VALUES (1);
+INSERT INTO t1 VALUES (2);
+FLUSH TABLE t1;
+--source include/kill_mysqld.inc
+--exec $MARIA_CHK --datadir=$datadir -r $datadir/test/t1 > $ARIA_CHK_OUT 2>&1
+--let $restart_parameters= --debug-dbug=+d,maria_fail_imported_table_log
+--source include/start_mysqld.inc
+--disable_query_log
+--eval SET GLOBAL debug_dbug= "$save_global_dbug"
+--enable_query_log
+
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err
+--let SEARCH_PATTERN= t1 could not be opened: Error: 168
+--source include/search_pattern_in_file.inc
+SELECT * FROM t1;
+--remove_file $ARIA_CHK_OUT
+DROP TABLE t1;
+
+--echo # End of 10.11 tests
