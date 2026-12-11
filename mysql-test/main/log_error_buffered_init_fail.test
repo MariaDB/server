@@ -1,0 +1,19 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+--source include/have_debug.inc
+
+--echo #
+--echo # MDEV-43146 Buffered error log crashes on a library thread
+--echo #
+
+--echo # A failed allocation of the error log buffer is reported
+--let $out= $MYSQLTEST_VARDIR/tmp/log_error_buffered_init_fail.out
+--error 1
+--exec $MYSQLD --no-defaults --debug-dbug=d,error_log_buffer_alloc_fail --datadir=$MYSQLTEST_VARDIR/tmp/no_such_datadir --skip-networking --socket=$MYSQLTEST_VARDIR/tmp/log_error_buffered_init_fail.sock --loose-skip-innodb 2> $out
+
+--let SEARCH_FILE= $out
+--let SEARCH_PATTERN= \[ERROR\] Could not allocate the error log buffer
+--source include/search_pattern_in_file.inc
+--remove_file $out
+
+--echo # End of 13.3 tests

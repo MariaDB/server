@@ -1,0 +1,11 @@
+#
+# MDEV-43146 Buffered error log crashes on a library thread
+#
+SET @saved_dbug= @@SESSION.debug_dbug;
+SET debug_dbug= '+d,error_log_library_thread';
+FLUSH ERROR LOGS;
+SET debug_dbug= @saved_dbug;
+message from the library thread: 1
+it comes after the message that waited in the buffer: 1
+crash reports: 0
+# End of 13.3 tests

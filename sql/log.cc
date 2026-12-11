@@ -79,10 +79,7 @@
 
 /* Size of the general log message buffer */
 #define MAX_LOG_BUFFER_SIZE 1024
-/*
-  The error log message buffer starts with this size plus one byte, and
-  grows by this size
-*/
+/* The first size of the error log message buffer */
 #define MAX_ERROR_LOG_BUFFER_SIZE 4096
 /* Longest message written to the error log */
 #define MAX_LOG_MESSAGE_SIZE (1024*1024)
@@ -11977,10 +11974,41 @@ static void unlock_error_log()
 
   @return true on error. The error is reported with my_error().
 */
+#ifndef DBUG_OFF
+/* For a test: a message from a thread that has no mysys thread data */
+static void *error_log_library_thread(void *)
+{
+  sql_print_information("MDEV-43146 message from a library thread");
+  return NULL;
+}
+#endif
+
+
 bool flush_error_log()
 {
   bool result= 0, logger_failed= 0;
   int error= 0;
+  DBUG_EXECUTE_IF("error_log_message_over_limit",
+  {
+    /*
+      Longer than MAX_LOG_MESSAGE_SIZE, so the message is cut. One %s
+      prints at most 65535 bytes.
+    */
+    static char text[60000 + 1];
+    memset(text, 'z', sizeof text - 1);
+    sql_print_information("MDEV-43146 long message: %s%s%s%s%s%s%s%s%s"
+                          "%s%s%s%s%s%s%s%s%s", text, text, text, text,
+                          text, text, text, text, text, text, text, text,
+                          text, text, text, text, text, text);
+  });
+  DBUG_EXECUTE_IF("error_log_library_thread",
+  {
+    /* It waits in the buffer when the library thread writes */
+    sql_print_information("MDEV-43146 message before the library thread");
+    pthread_t thread;
+    if (!pthread_create(&thread, NULL, error_log_library_thread, NULL))
+      pthread_join(thread, NULL);
+  });
   if (opt_error_log)
   {
     lock_error_log();
@@ -12077,142 +12105,228 @@ static void print_buffer_to_nt_eventlog(enum loglevel level, char *buff,
 
 
 #ifndef EMBEDDED_LIBRARY
-
-
-/**
-  Write the message to stderr without the prefix, cut at 511 bytes.
-  Used for a message logged while this thread holds LOCK_error_log.
-*/
-static void print_msg_to_stderr(enum loglevel level, const char *format,
-                                va_list args)
-{
-  char buf[512];
-  size_t length= my_vsnprintf(buf, sizeof(buf), format, args);
-  buf[length]= '\n';
-  fwrite(buf, 1, length + 1, stderr);
-  fflush(stderr);
-#ifdef _WIN32
-  print_buffer_to_nt_eventlog(level, buf, length, sizeof(buf));
-#endif
-}
-
-
 /*
-  Message buffer of print_buffer_to_file(). Protected by LOCK_error_log.
-  Allocated on first use with MAX_ERROR_LOG_BUFFER_SIZE+1 bytes, grown by
-  MAX_ERROR_LOG_BUFFER_SIZE when a message does not fit and freed at
-  shutdown by free_error_log_buffer().
+  Message buffer of the error log, protected by LOCK_error_log. It holds
+  the line prefix (time, thread id, level, connection tag) and the message.
+  Allocated with MAX_ERROR_LOG_BUFFER_SIZE bytes at startup by
+  init_error_log_buffer(). When a message does not fit, my_realloc()
+  grows the buffer until the message part has MAX_LOG_MESSAGE_SIZE bytes.
+  The grown buffer is kept for later messages and freed at shutdown by
+  free_error_log_buffer().
 */
 static char *error_log_buf= NULL;
 static size_t error_log_buf_size= 0;
 
-/** Free the message buffer. Called at shutdown, when no thread logs. */
+/*
+  Mysys thread data for a thread that has none. Such a thread is created
+  by a library, for example a RocksDB background thread or a Galera
+  provider thread, and writes to the error log through a callback.
+  Formatting and writing the message read my_thread_var, so such a thread
+  uses this one while it holds LOCK_error_log.
+*/
+static st_my_thread_var *error_log_thread_var= NULL;
+
+
+/**
+  Allocate the message buffer and create error_log_thread_var.
+  Called once at startup, in the main thread, before other threads log.
+
+  The buffer is allocated here and not on first use: my_malloc() adds
+  my_global_flags, and with MY_WME an allocation error would log again
+  while LOCK_error_log is held.
+
+  @return false on success, true on error
+*/
+bool init_error_log_buffer()
+{
+  if (DBUG_IF("error_log_buffer_alloc_fail") ||
+      !(error_log_buf= static_cast<char*>(
+          my_malloc(PSI_NOT_INSTRUMENTED, MAX_ERROR_LOG_BUFFER_SIZE,
+                    MYF(0)))))
+  {
+    sql_print_error("Could not allocate the error log buffer");
+    return true;
+  }
+  error_log_buf_size= MAX_ERROR_LOG_BUFFER_SIZE;
+
+  st_my_thread_var *own= my_thread_var;
+  /* my_thread_init() creates the data of the calling thread */
+  set_mysys_var(NULL);
+  if (!my_thread_init())
+    error_log_thread_var= my_thread_var;
+  set_mysys_var(own);
+  if (!error_log_thread_var)
+  {
+    sql_print_error("Could not create the thread data of the error log");
+    return true;
+  }
+  return false;
+}
+
+
+/**
+  Free the message buffer and error_log_thread_var.
+  Called at shutdown, in the main thread.
+*/
 void free_error_log_buffer()
 {
+  lock_error_log();
   my_free(error_log_buf);
   error_log_buf= NULL;
   error_log_buf_size= 0;
+
+  if (st_my_thread_var *var= error_log_thread_var)
+  {
+    st_my_thread_var *own= my_thread_var;
+#ifdef HAVE_PSI_THREAD_INTERFACE
+    /* my_thread_end() deletes the instrumentation of the calling thread */
+    PSI_thread *psi= PSI_CALL_get_thread();
+    PSI_CALL_set_thread(NULL);
+#endif
+    error_log_thread_var= NULL;
+    set_mysys_var(var);
+    my_thread_end();
+    set_mysys_var(own);
+#ifdef HAVE_PSI_THREAD_INTERFACE
+    PSI_CALL_set_thread(psi);
+#endif
+  }
+  unlock_error_log();
 }
 
-static void print_buffer_to_file(enum loglevel level, const char *buffer,
-                                 size_t length)
+
+/**
+  Grow the message buffer to size bytes and keep its content.
+
+  @return false on success, true when the buffer could not grow
+*/
+static bool grow_error_log_buf(size_t size)
 {
-  time_t skr;
-  struct tm tm_tmp;
-  struct tm *start;
-  THD *thd= 0;
-  size_t tag_length= 0;
+  /*
+    my_realloc() sets my_errno when it fails. It does not add
+    my_global_flags to an existing block, so it does not log.
+  */
+  if (!error_log_buf || !my_thread_var)
+    return true;
+  DBUG_EXECUTE_IF("error_log_buf_grow_fail", return true;);
+  char *buf= static_cast<char*>(my_realloc(PSI_NOT_INSTRUMENTED,
+                                           error_log_buf, size, MYF(0)));
+  if (!buf)
+    return true;
+  error_log_buf= buf;
+  error_log_buf_size= size;
+  return false;
+}
+
+
+
+/** The prefix of an error log line */
+struct Error_log_prefix
+{
+  enum loglevel level;
+  time_t time;
+  THD *thd= NULL;
+  /* The connection name of a replica */
   char tag[NAME_LEN];
+  size_t tag_length= 0;
 
-  DBUG_ENTER("print_buffer_to_file");
-  DBUG_PRINT("enter",("buffer: %s", buffer));
-
-  if (mysqld_server_initialized && (thd= current_thd))
+  Error_log_prefix(enum loglevel level) : level(level), time(my_time(0))
   {
-    if (thd->connection_name.length)
+    if (mysqld_server_initialized && (thd= current_thd))
     {
-      /*
-        Add tag for slaves so that the user can see from which connection
-        the error originates.
-      */
-      tag_length= my_snprintf(tag, sizeof(tag),
-                              ER_THD(thd, ER_MASTER_LOG_PREFIX),
-                              (int) thd->connection_name.length,
-                              thd->connection_name.str);
+      if (thd->connection_name.length)
+      {
+        /*
+          Add tag for slaves so that the user can see from which connection
+          the error originates.
+        */
+        tag_length= my_snprintf(tag, sizeof(tag),
+                                ER_THD(thd, ER_MASTER_LOG_PREFIX),
+                                (int) thd->connection_name.length,
+                                thd->connection_name.str);
+      }
     }
   }
 
-  lock_error_log();
-
-  skr= my_time(0);
-  localtime_r(&skr, &tm_tmp);
-  start=&tm_tmp;
-
-  DBUG_ASSERT(level <= INFORMATION_LEVEL);
-  const char* level_msg[] =
-    { "ERROR", "Warning", "Note" };
-
-  if (!error_log_buf)
+  /**
+    Format the prefix into buf.
+    @return the length of the prefix, 0 on error
+  */
+  size_t format(char *buf, size_t size) const
   {
-    if (!(error_log_buf= static_cast<char*>(
-            my_malloc(PSI_NOT_INSTRUMENTED, MAX_ERROR_LOG_BUFFER_SIZE + 1,
-                      MYF(0)))))
-    {
-      /* No memory for the buffer, write the bare message */
-      fprintf(stderr, "%.*s\n", (int) length, buffer);
-      fflush(stderr);
-      unlock_error_log();
-      DBUG_VOID_RETURN;
-    }
-    error_log_buf_size= MAX_ERROR_LOG_BUFFER_SIZE + 1;
-  }
-
-  size_t len= 0;
-  for (int pass= 0; pass < 2; pass++)
-  {
-    int res= snprintf(error_log_buf, error_log_buf_size,
-                      "%d-%02d-%02d %2d:%02d:%02d %lu [%s] %.*s%.*s\n",
-                      start->tm_year + 1900,
-                      start->tm_mon+1,
-                      start->tm_mday,
-                      start->tm_hour,
-                      start->tm_min,
-                      start->tm_sec,
+    static const char *const level_msg[]=
+      { "ERROR", "Warning", "Note" };
+    struct tm tm_tmp;
+    localtime_r(&time, &tm_tmp);
+    int res= snprintf(buf, size, "%d-%02d-%02d %2d:%02d:%02d %lu [%s] %.*s",
+                      tm_tmp.tm_year + 1900,
+                      tm_tmp.tm_mon + 1,
+                      tm_tmp.tm_mday,
+                      tm_tmp.tm_hour,
+                      tm_tmp.tm_min,
+                      tm_tmp.tm_sec,
                       (unsigned long) (thd ? thd->thread_id : 0),
                       level_msg[level],
-                      (int) tag_length, tag,
-                      (int) length, buffer);
-    if (res < 0)
-    {
-      unlock_error_log();
-      DBUG_VOID_RETURN;
-    }
-    len= size_t(res);
-    if (len < error_log_buf_size)
-      break;
-    /* Message did not fit: grow once in MAX_ERROR_LOG_BUFFER_SIZE steps */
-    size_t new_size= error_log_buf_size;
-    while (new_size <= len)
-      new_size+= MAX_ERROR_LOG_BUFFER_SIZE;
-    char *new_buf= pass ? NULL
-                        : (char*) my_realloc(PSI_NOT_INSTRUMENTED,
-                                             error_log_buf, new_size, MYF(0));
-    if (!new_buf)
-    {
-      /* Write the truncated message, keep the line ending */
-      len= error_log_buf_size - 1;
-      error_log_buf[len - 1]= '\n';
-      break;
-    }
-    error_log_buf= new_buf;
-    error_log_buf_size= new_size;
+                      (int) tag_length, tag);
+    DBUG_ASSERT(res > 0 && size_t(res) < size);
+    /* On a snprintf() error, the message is written without the prefix */
+    return res > 0 && size_t(res) < size ? size_t(res) : 0;
   }
+};
+
+
+/**
+  Write the message to stderr, cut at 511 bytes.
+  Used when error_log_buf cannot be used: before init_error_log_buffer(),
+  after free_error_log_buffer(), and for a message logged while this
+  thread holds LOCK_error_log.
+*/
+static void print_msg_to_stderr(enum loglevel level, const char *format,
+                                va_list args)
+{
+  char buf[NAME_LEN + 64 + 512];
+  const size_t prefix= Error_log_prefix(level).format(buf, sizeof buf - 512);
+  char *msg= buf + prefix;
+  size_t length= my_vsnprintf(msg, 512, format, args);
+  msg[length]= '\n';
+  fwrite(buf, 1, prefix + length + 1, stderr);
+  fflush(stderr);
+#ifdef _WIN32
+  print_buffer_to_nt_eventlog(level, msg, length, 512);
+#endif
+}
+
+
+/**
+  Write a line to the error log, to the wsrep status file and, on Windows,
+  to the event log. The caller holds LOCK_error_log.
+
+  @param p         the prefix of the line
+  @param line      the prefix, the message and a line end
+  @param prefix    the length of the prefix
+  @param length    the length of the message
+  @param msg_size  the size of the buffer after the prefix
+*/
+static void write_msg_to_log(enum loglevel level, const Error_log_prefix &p,
+                             char *line, size_t prefix, size_t length,
+                             size_t msg_size)
+{
+  DBUG_ENTER("write_msg_to_log");
+  mysql_mutex_assert_owner(&LOCK_error_log);
+  char *msg= line + prefix;
+  const size_t len= prefix + length + 1;
+  DBUG_PRINT("enter", ("message: %.*s", int(length), msg));
 
   LOGGER_HANDLE *log= error_logger;
-  /* Without the buffered writer, or when it fails, write to stderr */
-  if (!log || logger_write(log, error_log_buf, len) != (int) len)
+  /*
+    Without the buffered writer, or when it fails, write to stderr.
+    The buffered writer needs mysys thread data, which a thread without
+    its own lacks when error_log_thread_var is NULL.
+  */
+  if (!log || !my_thread_var ||
+      logger_write(log, line, len) != (int) len)
   {
-    fwrite(error_log_buf, 1, len, stderr);
+    fwrite(line, 1, len, stderr);
     fflush(stderr);
   }
 
@@ -12222,11 +12336,75 @@ static void print_buffer_to_file(enum loglevel level, const char *buffer,
     wsrep::reporter::log_level const lvl = (level <= ERROR_LEVEL ?
                                             wsrep::reporter::error :
                                             wsrep::reporter::warning);
-    Wsrep_status::report_log_msg(lvl, tag, tag_length, buffer, length, skr);
+    Wsrep_status::report_log_msg(lvl, p.tag, p.tag_length, msg, length,
+                                 p.time);
   }
 #endif /* WITH_WSREP */
 
-  unlock_error_log();
+#ifdef _WIN32
+  /* Last: it replaces the line end */
+  print_buffer_to_nt_eventlog(level, msg, length, msg_size);
+#endif
+
+  DBUG_VOID_RETURN;
+}
+
+
+/**
+  Format the message with its line prefix into error_log_buf, which grows
+  for a long message, and write it with write_msg_to_log().
+  The caller holds LOCK_error_log.
+*/
+static void print_msg_to_log(enum loglevel level, const char *format,
+                             va_list args)
+{
+  DBUG_ENTER("print_msg_to_log");
+  mysql_mutex_assert_owner(&LOCK_error_log);
+  DBUG_ASSERT(level <= INFORMATION_LEVEL);
+
+  if (!error_log_buf)
+  {
+    print_msg_to_stderr(level, format, args);
+    DBUG_VOID_RETURN;
+  }
+
+  Error_log_prefix p(level);
+  /*
+    The prefix fits: the buffer has at least MAX_ERROR_LOG_BUFFER_SIZE
+    bytes
+  */
+  const size_t prefix= p.format(error_log_buf, error_log_buf_size);
+
+  /*
+    my_vsnprintf() truncates, so a message that fills the space after the
+    prefix may be cut. Grow the buffer and format again, until the message
+    part has MAX_LOG_MESSAGE_SIZE bytes. The terminating NUL byte is
+    replaced by the line end.
+  */
+  char *msg;
+  size_t msg_size, length;
+  for (;;)
+  {
+    va_list args_copy;
+    msg= error_log_buf + prefix;
+    msg_size= error_log_buf_size - prefix;
+    va_copy(args_copy, args);
+    length= my_vsnprintf(msg, msg_size, format, args_copy);
+    va_end(args_copy);
+    if (length < msg_size - 1 || msg_size >= MAX_LOG_MESSAGE_SIZE ||
+        grow_error_log_buf(prefix + MY_MIN(msg_size * 4,
+                                           MAX_LOG_MESSAGE_SIZE)))
+      break;
+  }
+  /*
+    A full buffer here means that the message was cut, at
+    MAX_LOG_MESSAGE_SIZE or because the buffer could not grow. The cut
+    message ends in "...".
+  */
+  if (length == msg_size - 1 && length >= 3)
+    memcpy(msg + length - 3, "...", 3);
+  msg[length]= '\n';
+  write_msg_to_log(level, p, error_log_buf, prefix, length, msg_size);
   DBUG_VOID_RETURN;
 }
 
@@ -12234,11 +12412,9 @@ static void print_buffer_to_file(enum loglevel level, const char *buffer,
   Prints a printf style message to the error log and, under NT, to the
   Windows event log.
 
-  This function prints the message into a buffer and then sends that buffer
-  to other functions to write that message to other logging sources.
-
   Takes LOCK_error_log. A message logged while this thread holds the lock
-  goes to stderr.
+  goes to stderr. A thread without mysys thread data uses
+  error_log_thread_var while it holds the lock.
 
   @param level          The level of the msg significance
   @param format         Printf style format of message
@@ -12251,11 +12427,7 @@ static void print_buffer_to_file(enum loglevel level, const char *buffer,
 */
 int vprint_msg_to_log(enum loglevel level, const char *format, va_list args)
 {
-  char   stack_buff[1024];
-  char   *buff= stack_buff;
-  size_t buff_size= sizeof(stack_buff);
-  size_t length;
-  va_list args_copy;
+  /* DBUG does nothing in a thread without mysys thread data */
   DBUG_ENTER("vprint_msg_to_log");
 
   /*
@@ -12272,38 +12444,55 @@ int vprint_msg_to_log(enum loglevel level, const char *format, va_list args)
     DBUG_RETURN(0);
   }
 
-  va_copy(args_copy, args);
-  length= my_vsnprintf(buff, buff_size, format, args);
-
   /*
-    my_vsnprintf() truncates, so a result that fills the buffer may be cut.
-    Format again into a larger buffer, up to MAX_LOG_MESSAGE_SIZE.
+    A thread with mysys thread data formats the line before it takes
+    LOCK_error_log, so that the threads that log do not wait for the
+    formatting of each other. A longer message, or the message of a thread
+    without mysys thread data, is formatted under the lock.
   */
-  while (length >= buff_size - 1 && buff_size < MAX_LOG_MESSAGE_SIZE)
+  if (my_thread_var)
   {
-    size_t new_size= MY_MIN(buff_size * 4, MAX_LOG_MESSAGE_SIZE);
-    char *new_buff= (char*) my_malloc(PSI_NOT_INSTRUMENTED, new_size, MYF(0));
-    va_list retry_args;
-    if (!new_buff)
-      break;
-    if (buff != stack_buff)
-      my_free(buff);
-    buff= new_buff;
-    buff_size= new_size;
-    va_copy(retry_args, args_copy);
-    length= my_vsnprintf(buff, buff_size, format, retry_args);
-    va_end(retry_args);
+    char line[MAX_ERROR_LOG_BUFFER_SIZE];
+    Error_log_prefix p(level);
+    const size_t prefix= p.format(line, sizeof line);
+    const size_t msg_size= sizeof line - prefix;
+    va_list args_copy;
+    va_copy(args_copy, args);
+    const size_t length= my_vsnprintf(line + prefix, msg_size, format,
+                                      args_copy);
+    va_end(args_copy);
+    /* my_vsnprintf() truncates: a message that fills the buffer may be cut */
+    if (length < msg_size - 1)
+    {
+      line[prefix + length]= '\n';
+      lock_error_log();
+      /*
+        The time of a line is taken under the lock, so that the lines are
+        in the order of their times. Only the time changes in the prefix,
+        and its fields have a fixed width.
+      */
+      const time_t now= my_time(0);
+      if (now != p.time)
+      {
+        char new_prefix[128 + sizeof p.tag];
+        p.time= now;
+        if (p.format(new_prefix, sizeof new_prefix) == prefix)
+          memcpy(line, new_prefix, prefix);
+      }
+      write_msg_to_log(level, p, line, prefix, length, msg_size);
+      unlock_error_log();
+      DBUG_RETURN(0);
+    }
   }
-  va_end(args_copy);
 
-  print_buffer_to_file(level, buff, length);
-
-#ifdef _WIN32
-  print_buffer_to_nt_eventlog(level, buff, length, buff_size);
-#endif
-
-  if (buff != stack_buff)
-    my_free(buff);
+  lock_error_log();
+  const bool borrow= !my_thread_var;
+  if (borrow)
+    set_mysys_var(error_log_thread_var);
+  print_msg_to_log(level, format, args);
+  if (borrow)
+    set_mysys_var(NULL);
+  unlock_error_log();
   DBUG_RETURN(0);
 }
 #endif /* EMBEDDED_LIBRARY */
