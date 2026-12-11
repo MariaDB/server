@@ -31,6 +31,8 @@
 #else
 #include <signal.h>
 #include <sys/resource.h>
+#include <sys/ioctl.h>
+#include <fcntl.h>
 #endif
 
 #define FULL_DEVICE "/dev/full"
@@ -105,7 +107,7 @@ static void tmp_log_name(char *buf, size_t size, const char *suffix)
 static void remove_logs()
 {
   char name[FN_REFLEN];
-  static const char *const suffix[]= { "", ".1", ".2" };
+  static const char *const suffix[]= { "", ".1", ".2", ".stderr" };
   uint i;
   for (i= 0; i < array_elements(suffix); i++)
   {
@@ -146,6 +148,39 @@ static long long file_size(const char *suffix)
   if (!my_stat(name, &st, MYF(0)) || !MY_S_ISREG(st.st_mode))
     return -1;
   return (long long) st.st_size;
+}
+
+
+/*
+  A buffer size that cannot be allocated with the header of the buffer
+  is an error, at the open and at a resize.
+*/
+static void test_huge_buffer()
+{
+  char path[FN_REFLEN];
+  const int len= (int) sizeof(LINE) - 1;
+  LOGGER_HANDLE *log;
+  int resize_result= 0, write_result= 0;
+
+  remove_logs();
+  tmp_log_name(path, sizeof(path), "");
+  log= logger_open(path, 0, 0, SIZE_T_MAX);
+  ok(log == NULL, "huge buffer: logger_open() fails");
+  if (log)
+    (void) logger_close(log);
+  log= logger_open(path, 0, 0, 1024);
+  if (log)
+  {
+    resize_result= logger_resize_buffer(log, SIZE_T_MAX);
+    write_result= logger_write(log, LINE, len);
+    (void) logger_close(log);
+  }
+  ok(log != NULL && resize_result != 0 && write_result == len &&
+     file_size("") == len,
+     "huge buffer: logger_resize_buffer() fails, and the log is written "
+     "(resize: %d, write: %d, size: %lld)", resize_result, write_result,
+     file_size(""));
+  remove_logs();
 }
 
 
@@ -476,11 +511,231 @@ static void test_close_unwritten(my_bool can_open)
 #endif
 
 
+#ifndef DBUG_OFF
+#define CRASH_LINES 20
+
+extern void (*logger_crash_write_hook)(LOGGER_HANDLE *log);
+static int grow_result;
+
+/* Grow the buffer while its data cannot be written, as another thread */
+static void grow_buffer(LOGGER_HANDLE *log)
+{
+  DBUG_PUSH("d,simulate_file_write_error");
+  grow_result= logger_resize_buffer(log, 65536);
+  DBUG_POP();
+}
+
+
+/*
+  The buffer grows in another thread while logger_write_buffer_on_crash()
+  writes it. The crash write must write the data, and not memory that the
+  growth released.
+*/
+static void test_crash_write_grow()
+{
+  char path[FN_REFLEN], data[CRASH_LINES * (sizeof(LINE) - 1) + 1];
+  LOGGER_HANDLE *log;
+  FILE *f;
+  size_t n= 0;
+  int i, matches= 1;
+
+  remove_logs();
+  tmp_log_name(path, sizeof(path), "");
+  log= logger_open(path, 0, 0, 1024);
+  ok(log != NULL, "crash write grow: logger_open() of %s", path);
+  if (!log)
+  {
+    skip(2, "no logger");
+    return;
+  }
+  for (i= 0; i < CRASH_LINES; i++)
+    (void) logger_write(log, LINE, sizeof(LINE) - 1);
+  grow_result= -1;
+  logger_crash_write_hook= grow_buffer;
+  logger_write_buffer_on_crash(log);
+  logger_crash_write_hook= NULL;
+  ok(grow_result == 0, "crash write grow: the buffer grew");
+
+  if ((f= fopen(path, "r")))
+  {
+    n= fread(data, 1, sizeof(data), f);
+    fclose(f);
+  }
+  for (i= 0; i < CRASH_LINES && matches; i++)
+    matches= !memcmp(data + i * (sizeof(LINE) - 1), LINE, sizeof(LINE) - 1);
+  ok(n == CRASH_LINES * (sizeof(LINE) - 1) && matches,
+     "crash write grow: the file has the %d lines (%zu bytes, %s)",
+     CRASH_LINES, n, matches ? "as written" : "other data");
+  (void) logger_close(log);
+  remove_logs();
+}
+
+
+/*
+  The log file cannot be opened after an error, so the buffered line goes
+  to stderr at a crash.
+*/
+static void test_crash_write_stderr()
+{
+  char path[FN_REFLEN], name[FN_REFLEN], data[sizeof(LINE)];
+  LOGGER_HANDLE *log;
+  FILE *f;
+  size_t n= 0;
+  int saved_fd, reopen_result;
+
+  remove_logs();
+  tmp_log_name(path, sizeof(path), "");
+  tmp_log_name(name, sizeof(name), ".stderr");
+  log= logger_open(path, 0, 0, 1024);
+  ok(log != NULL, "crash write stderr: logger_open() of %s", path);
+  if (!log)
+  {
+    skip(2, "no logger");
+    return;
+  }
+  (void) logger_write(log, LINE, sizeof(LINE) - 1);
+  /* The line stays in the buffer, and the file is not open after it */
+  DBUG_PUSH("d,simulate_file_write_error,logger_open_file_fail");
+  reopen_result= logger_reopen(log);
+  DBUG_POP();
+  ok(reopen_result != 0, "crash write stderr: logger_reopen() fails");
+
+  fflush(stderr);
+  saved_fd= dup(2);
+  if (saved_fd >= 0 && (f= fopen(name, "w")))
+  {
+    if (dup2(fileno(f), 2) >= 0)
+    {
+      logger_write_buffer_on_crash(log);
+      (void) dup2(saved_fd, 2);
+    }
+    fclose(f);
+  }
+  if (saved_fd >= 0)
+    close(saved_fd);
+  if ((f= fopen(name, "r")))
+  {
+    n= fread(data, 1, sizeof(data), f);
+    fclose(f);
+  }
+  ok(n == sizeof(LINE) - 1 && !memcmp(data, LINE, n),
+     "crash write stderr: stderr has the line (%zu bytes)", n);
+  (void) logger_close(log);
+  remove_logs();
+}
+
+
+#ifdef F_GETPIPE_SZ
+#define PIPE_DATA (256 * 1024)
+static int pipe_fds[2], pipe_log_fd;
+static pthread_t pipe_writer;
+static size_t pipe_read;
+
+static void pipe_interrupt(int sig __attribute__((unused)))
+{
+}
+
+
+/* The descriptor of the open file with the given name */
+static int open_fd(const char *path)
+{
+  struct stat st, fst;
+  int fd;
+  if (stat(path, &st))
+    return -1;
+  for (fd= 3; fd < 1024; fd++)
+    if (!fstat(fd, &fst) && fst.st_dev == st.st_dev && fst.st_ino == st.st_ino)
+      return fd;
+  return -1;
+}
+
+
+/*
+  When the pipe is full, the crash write waits in write(). A signal then
+  ends the write() after a part of the data. Read the pipe to its end.
+*/
+static void *pipe_reader(void *arg __attribute__((unused)))
+{
+  static char buf[65536];
+  int size= fcntl(pipe_fds[0], F_GETPIPE_SZ), queued= 0;
+  ssize_t n;
+  while (!ioctl(pipe_fds[0], FIONREAD, &queued) && queued < size)
+    my_sleep(1000);
+  pthread_kill(pipe_writer, SIGUSR2);
+  while ((n= read(pipe_fds[0], buf, sizeof(buf))) > 0)
+    pipe_read+= (size_t) n;
+  return NULL;
+}
+
+
+/* As the crash write takes the descriptor of the log, make it the pipe */
+static void use_pipe(LOGGER_HANDLE *log __attribute__((unused)))
+{
+  (void) dup2(pipe_fds[1], pipe_log_fd);
+}
+
+
+/*
+  A signal ends the write() of logger_write_buffer_on_crash() after a part
+  of the data. The rest is written too.
+*/
+static void test_crash_write_partial()
+{
+  char path[FN_REFLEN];
+  LOGGER_HANDLE *log;
+  struct sigaction sa, old_sa;
+  pthread_t reader;
+  int i, saved_fd= -1;
+
+  remove_logs();
+  tmp_log_name(path, sizeof(path), "");
+  log= logger_open(path, 0, 0, 2 * PIPE_DATA);
+  pipe_log_fd= open_fd(path);
+  ok(log != NULL && pipe_log_fd >= 0 && !pipe(pipe_fds),
+     "crash write partial: logger_open() of %s", path);
+  if (!log || pipe_log_fd < 0)
+  {
+    skip(1, "no logger");
+    if (log)
+      (void) logger_close(log);
+    remove_logs();
+    return;
+  }
+  for (i= 0; i < PIPE_DATA / (int) (sizeof(LINE) - 1); i++)
+    (void) logger_write(log, LINE, sizeof(LINE) - 1);
+
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler= pipe_interrupt;  /* no SA_RESTART */
+  sigaction(SIGUSR2, &sa, &old_sa);
+  saved_fd= dup(pipe_log_fd);
+  pipe_writer= pthread_self();
+  pipe_read= 0;
+  pthread_create(&reader, NULL, pipe_reader, NULL);
+  logger_crash_write_hook= use_pipe;
+  logger_write_buffer_on_crash(log);
+  logger_crash_write_hook= NULL;
+  (void) dup2(saved_fd, pipe_log_fd);
+  close(saved_fd);
+  close(pipe_fds[1]);
+  pthread_join(reader, NULL);
+  close(pipe_fds[0]);
+  sigaction(SIGUSR2, &old_sa, NULL);
+
+  ok(pipe_read == (size_t) i * (sizeof(LINE) - 1),
+     "crash write partial: every byte is written (%zu of %zu)",
+     pipe_read, (size_t) i * (sizeof(LINE) - 1));
+  (void) logger_close(log);
+  remove_logs();
+}
+#endif
+#endif
+
+
 int main(int argc __attribute__((unused)), char *argv[])
 {
   MY_INIT(argv[0]);
 
-  plan(37);
+  plan(47);
   error_handler_hook= count_error;
 
   if (access(FULL_DEVICE, W_OK))
@@ -490,6 +745,7 @@ int main(int argc __attribute__((unused)), char *argv[])
     test_write_error(0);
     test_write_error(1024);
   }
+  test_huge_buffer();
   test_rotate_error();
   test_rotate_rename_current();
   test_rotate_error_default();
@@ -505,6 +761,17 @@ int main(int argc __attribute__((unused)), char *argv[])
   test_write_retry(3000, 40, 19000);
   test_close_unwritten(TRUE);
   test_close_unwritten(FALSE);
+#endif
+#ifdef DBUG_OFF
+  skip(6, "no debug build");
+#else
+  test_crash_write_grow();
+  test_crash_write_stderr();
+#endif
+#if defined(DBUG_OFF) || !defined(F_GETPIPE_SZ)
+  skip(2, "no debug build, or no pipe size");
+#else
+  test_crash_write_partial();
 #endif
 
   my_end(0);

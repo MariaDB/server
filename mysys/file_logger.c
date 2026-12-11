@@ -20,6 +20,7 @@
 #include <m_string.h>
 #include <mysql/service_logger.h>
 #include <my_pthread.h>
+#include <my_atomic.h>
 #ifdef _WIN32
 #include "mysys_priv.h"
 #endif
@@ -33,22 +34,52 @@ static PSI_mutex_info mutex_list[]=
 #endif
 
 typedef struct logger_handle_st {
+  /*
+    Odd while the fields that logger_write_buffer_on_crash() reads (file,
+    buffer, buffer_start, buffer_used and the write_ fields) or the data
+    in the buffer are changed, see begin_change(). Changed only with the
+    lock.
+  */
+  volatile int32 change_count;
   /* -1 when the file is not open */
   File file;
   /*
     The data that is not yet written to the file. NULL when buffer_size is
     0. Data that a write could not write stays here and is written at the
     next flush, also to a file opened again after rotation or
-    logger_reopen().
+    logger_reopen(). The memory begins with a BUFFER_HEADER, see
+    alloc_buffer().
   */
   uchar *buffer;
-  /* Bytes of data in buffer. More than buffer_size after a large write */
-  size_t buffer_used;
+  /*
+    The data is buffer[buffer_start .. buffer_used). flush_buffer() moves
+    buffer_start after each write(), and compact_buffer() moves the data
+    to the start of the buffer only before more is added, and when the
+    buffer is resized. buffer_used can be more than buffer_size after a
+    large write.
+  */
+  volatile size_t buffer_start, buffer_used;
   /*
     Bytes allocated for buffer. More than buffer_size while it holds the
     rest of a write larger than buffer_size.
   */
   size_t buffer_alloc;
+  /*
+    The write() that flush_buffer() runs, for
+    logger_write_buffer_on_crash(): write_size bytes from write_start in
+    the buffer, to a file of write_base bytes, by write_thread. write_size
+    is 0 when no write() runs.
+  */
+  volatile size_t write_start, write_size;
+  volatile my_off_t write_base;
+  pthread_t write_thread;
+  /*
+    Set by logger_write_buffer_on_crash(). After that alloc_buffer() does
+    not release a buffer, which the crash write can still use, and keeps
+    it in kept_buffers until logger_close().
+  */
+  volatile int32 crash_write;
+  uchar *kept_buffers;
   char path[FN_REFLEN];
   unsigned long long size_limit;
   unsigned int rotations;
@@ -77,6 +108,23 @@ typedef struct logger_handle_st {
 
 #define LOG_FLAGS (O_APPEND | O_CREAT | O_WRONLY)
 
+
+/*
+  begin_change() and end_change() enclose a change of the fields that
+  logger_write_buffer_on_crash() reads, so that it reads them again when
+  they changed while it read them. The atomic increments order the
+  changes after the first one and before the second one.
+*/
+static void begin_change(LOGGER_HANDLE *log)
+{
+  my_atomic_add32(&log->change_count, 1);
+}
+
+static void end_change(LOGGER_HANDLE *log)
+{
+  my_atomic_add32(&log->change_count, 1);
+}
+
 static unsigned int n_dig(unsigned int i)
 {
   return (i == 0) ? 0 : ((i < 10) ? 1 : ((i < 100) ? 2 : 3));
@@ -100,61 +148,159 @@ static char *log_base_name(LOGGER_HANDLE *log, char *buf)
 static int open_file(LOGGER_HANDLE *log)
 {
   char name[FN_REFLEN];
+  File file;
 
-  if ((log->file= my_open(log_base_name(log, name), LOG_FLAGS, MYF(0))) < 0)
+  DBUG_EXECUTE_IF("logger_open_file_fail",
+                  { my_errno= errno= EACCES; return -1; });
+  if ((file= my_open(log_base_name(log, name), LOG_FLAGS, MYF(0))) < 0)
     return -1;
+  begin_change(log);
+  log->file= file;
+  end_change(log);
   log->filesize= my_seek(log->file, 0L, MY_SEEK_END, MYF(0));
   if (log->filesize == MY_FILEPOS_ERROR)
     log->filesize= 0;
   /* The data in the buffer is counted in the size of the file */
-  log->filesize+= log->buffer_used;
+  log->filesize+= log->buffer_used - log->buffer_start;
+  return 0;
+}
+
+
+/* The size of the open file, or MY_FILEPOS_ERROR. Async-signal-safe */
+static my_off_t file_size(File file)
+{
+#ifdef _WIN32
+  MY_STAT stat;
+  return my_fstat(file, &stat, MYF(0)) ? MY_FILEPOS_ERROR :
+                                         (my_off_t) stat.st_size;
+#else
+  struct stat stat;
+  return fstat(file, &stat) ? MY_FILEPOS_ERROR : (my_off_t) stat.st_size;
+#endif
+}
+
+
+/*
+  Write the data in the buffer to file, as much as possible. Not
+  my_write(): it does not return the number of bytes written when a write
+  fails after a part of the data. buffer_start moves after each write(),
+  so that the data that was written is not written again.
+
+  @return 0 on success, -1 on error with my_errno set
+*/
+#if !defined(DBUG_OFF) && !defined(_WIN32)
+#include <signal.h>
+/* For a test: a crash in a thread that does not write the log */
+static void *crash_thread(void *arg __attribute__((unused)))
+{
+  raise(SIGSEGV);
+  return NULL;
+}
+#endif
+
+
+static int write_buffer(LOGGER_HANDLE *log, File file)
+{
+  /* Same keyword and errno as the simulated error in my_write() */
+  DBUG_EXECUTE_IF("simulate_file_write_error",
+                  { my_errno= errno= ENOSPC; return -1; });
+  while (log->buffer_start < log->buffer_used)
+  {
+    size_t start= log->buffer_start, size= log->buffer_used - start;
+    /* A write of a regular file does not give 0. Treat it as a full disk */
+    int error= ENOSPC;
+#ifdef _WIN32
+    size_t n;
+#else
+    ssize_t n;
+#endif
+    begin_change(log);
+    log->write_start= start;
+    log->write_base= file_size(file);
+    log->write_thread= pthread_self();
+    log->write_size= size;
+    end_change(log);
+#ifdef _WIN32
+    n= my_win_write(file, log->buffer + start, size);
+    if (n == (size_t) -1)
+    {
+      error= errno;
+      n= 0;
+    }
+#else
+    n= write(file, log->buffer + start, size);
+    if (n < 0)
+    {
+      error= errno;
+      n= 0;
+    }
+#ifndef DBUG_OFF
+    /*
+      For a test of logger_write_buffer_on_crash(): a crash after the write
+      and before buffer_start moves, in this thread or in another thread
+    */
+    DBUG_EXECUTE_IF("logger_crash_after_write", raise(SIGSEGV););
+    DBUG_EXECUTE_IF("logger_crash_in_other_thread_after_write",
+                    {
+                      pthread_t thread;
+                      if (!pthread_create(&thread, NULL, crash_thread, NULL))
+                        pthread_join(thread, NULL);
+                    });
+#endif
+#endif
+    begin_change(log);
+    log->buffer_start= start + (size_t) n;
+    log->write_size= 0;
+    end_change(log);
+    if (!n)
+    {
+#ifndef _WIN32
+      if (error == EINTR)
+        continue;
+#endif
+      my_errno= errno= error;
+      return -1;
+    }
+  }
   return 0;
 }
 
 
 /*
-  Write data to the file, as much as possible. Not my_write(): it does
-  not return the number of bytes written when a write fails after a part
-  of the data.
-
-  @return 0 on success, -1 on error with my_errno set. *written is the
-  number of bytes written, also on error.
+  Move the data to the start of the buffer, so that buffer_used is the
+  size of the data
 */
-static int write_data(File file, const uchar *data, size_t size,
-                      size_t *written)
+static void compact_buffer(LOGGER_HANDLE *log)
 {
-  *written= 0;
-  /* Same keyword and errno as the simulated error in my_write() */
-  DBUG_EXECUTE_IF("simulate_file_write_error",
-                  { my_errno= errno= ENOSPC; return -1; });
-  while (*written < size)
-  {
-#ifdef _WIN32
-    size_t n= my_win_write(file, data + *written, size - *written);
-    if (n == (size_t) -1)
-    {
-      my_errno= errno;
-      return -1;
-    }
-#else
-    ssize_t n= write(file, data + *written, size - *written);
-    if (n < 0)
-    {
-      if (errno == EINTR)
-        continue;
-      my_errno= errno;
-      return -1;
-    }
-#endif
-    if (n == 0)
-    {
-      /* A write of a regular file does not give 0. Treat it as a full disk */
-      my_errno= ENOSPC;
-      return -1;
-    }
-    *written+= (size_t) n;
-  }
-  return 0;
+  size_t start= log->buffer_start, used= log->buffer_used;
+  if (!start)
+    return;
+  begin_change(log);
+  memmove(log->buffer, log->buffer + start, used - start);
+  log->buffer_used= used - start;
+  log->buffer_start= 0;
+  end_change(log);
+}
+
+
+/* The memory of a buffer begins with this header */
+typedef struct buffer_header_st {
+  /* The size of the buffer, for logger_write_buffer_on_crash() */
+  size_t size;
+  /* The next buffer in kept_buffers */
+  uchar *next_kept;
+} BUFFER_HEADER;
+
+static BUFFER_HEADER *buffer_header(const uchar *buffer)
+{
+  return (BUFFER_HEADER *) (buffer - sizeof(BUFFER_HEADER));
+}
+
+
+static void release_buffer(uchar *buffer)
+{
+  if (buffer)
+    my_free(buffer_header(buffer));
 }
 
 
@@ -162,29 +308,50 @@ static int write_data(File file, const uchar *data, size_t size,
   Allocate size bytes for the buffer and keep its data, which must fit.
   Size 0 frees the buffer.
 
-  @return 0 on success, -1 when the allocation fails. The buffer is not
-  changed on error.
+  The data is copied to the new buffer before the new buffer is set, and
+  the old buffer is released after. A crash write in another thread takes
+  the old buffer or the new one. When the crash write began, the old
+  buffer is kept until logger_close(): the crash write can still use it.
+
+  @return 0 on success, -1 with my_errno ENOMEM when the allocation
+  fails, or when the size with the header is more than SIZE_T_MAX. The
+  buffer is not changed on error.
 */
 static int alloc_buffer(LOGGER_HANDLE *log, size_t size)
 {
-  uchar *buf;
+  uchar *old= log->buffer, *buf= NULL;
 
-  DBUG_ASSERT(size >= log->buffer_used);
+  DBUG_ASSERT(!log->buffer_start && size >= log->buffer_used);
   if (size == log->buffer_alloc)
     return 0;
-  if (!size)
+  if (size)
   {
-    my_free(log->buffer);
-    log->buffer= NULL;
-    log->buffer_alloc= 0;
-    return 0;
+    BUFFER_HEADER *header= NULL;
+    if (size <= SIZE_T_MAX - sizeof(BUFFER_HEADER))
+      header= (BUFFER_HEADER *)
+        my_malloc(PSI_INSTRUMENT_ME, sizeof(BUFFER_HEADER) + size, MYF(0));
+    if (!header)
+    {
+      my_errno= ENOMEM;
+      return -1;
+    }
+    header->size= size;
+    header->next_kept= NULL;
+    buf= (uchar *) (header + 1);
+    if (log->buffer_used)
+      memcpy(buf, old, log->buffer_used);
   }
-  /* my_realloc() of NULL allocates */
-  if (!(buf= (uchar *) my_realloc(PSI_INSTRUMENT_ME, log->buffer, size,
-                                  MYF(MY_ALLOW_ZERO_PTR))))
-    return -1;
-  log->buffer= buf;
+  begin_change(log);
+  my_atomic_storeptr((void * volatile *) &log->buffer, buf);
+  end_change(log);
   log->buffer_alloc= size;
+  if (!my_atomic_load32(&log->crash_write))
+    release_buffer(old);
+  else if (old)
+  {
+    buffer_header(old)->next_kept= log->kept_buffers;
+    log->kept_buffers= old;
+  }
   return 0;
 }
 
@@ -199,25 +366,26 @@ static int alloc_buffer(LOGGER_HANDLE *log, size_t size)
 */
 static int flush_buffer(LOGGER_HANDLE *log)
 {
-  size_t written;
   int result;
 
-  if (!log->buffer_used)
+  if (log->buffer_start == log->buffer_used)
     return 0;
   if (log->file < 0)
   {
     my_errno= EBADF;
     return -1;
   }
-  result= write_data(log->file, log->buffer, log->buffer_used, &written);
-  if (written)
+  result= write_buffer(log, log->file);
+  if (log->buffer_start == log->buffer_used)
   {
-    memmove(log->buffer, log->buffer + written, log->buffer_used - written);
-    log->buffer_used-= written;
+    begin_change(log);
+    log->buffer_used= 0;
+    log->buffer_start= 0;
+    end_change(log);
+    /* A failed allocation keeps the larger buffer, which is not an error */
+    if (log->buffer_alloc > log->buffer_size)
+      (void) alloc_buffer(log, log->buffer_size);
   }
-  /* A failed allocation keeps the larger buffer, which is not an error */
-  if (!log->buffer_used && log->buffer_alloc > log->buffer_size)
-    (void) alloc_buffer(log, log->buffer_size);
   return result;
 }
 
@@ -231,14 +399,22 @@ static int flush_buffer(LOGGER_HANDLE *log)
 static int close_file(LOGGER_HANDLE *log)
 {
   int result= 0;
+  File file;
 
   if (log->file < 0)
     return 0;
   if (flush_buffer(log))
     result= -1;
-  if (my_close(log->file, MYF(0)))
-    result= -1;
+  /*
+    -1 before the close: another file opened after it can get the same
+    number, and logger_write_buffer_on_crash() must not write to it
+  */
+  file= log->file;
+  begin_change(log);
   log->file= -1;
+  end_change(log);
+  if (my_close(file, MYF(0)))
+    result= -1;
   return result;
 }
 
@@ -252,19 +428,22 @@ static int close_file(LOGGER_HANDLE *log)
 */
 static int write_buffer_to_err_stream(LOGGER_HANDLE *log)
 {
-  size_t written;
-  if (!log->buffer_used)
-    return 0;
-  if (log->file >= 0 || !log->err_stream || fflush(log->err_stream))
-    return -1;
-  (void) write_data(my_fileno(log->err_stream), log->buffer,
-                    log->buffer_used, &written);
-  if (written)
+  int result= 0;
+  if (log->buffer_start < log->buffer_used)
   {
-    memmove(log->buffer, log->buffer + written, log->buffer_used - written);
-    log->buffer_used-= written;
+    if (log->file >= 0 || !log->err_stream || fflush(log->err_stream) ||
+        write_buffer(log, my_fileno(log->err_stream)))
+      result= -1;
+    if (log->buffer_start == log->buffer_used)
+    {
+      begin_change(log);
+      log->buffer_used= 0;
+      log->buffer_start= 0;
+      end_change(log);
+      result= 0;
+    }
   }
-  return log->buffer_used ? -1 : 0;
+  return result;
 }
 
 
@@ -344,9 +523,16 @@ LOGGER_HANDLE *logger_open(const char *path,
     return 0;
   }
   new_log.buffer_size= buffer_size;
+  new_log.change_count= 0;
+  new_log.file= -1;
   new_log.buffer= NULL;
-  new_log.buffer_used= 0;
+  new_log.buffer_start= new_log.buffer_used= 0;
   new_log.buffer_alloc= 0;
+  new_log.write_start= new_log.write_size= 0;
+  new_log.write_base= 0;
+  new_log.write_thread= pthread_self();
+  new_log.crash_write= 0;
+  new_log.kept_buffers= NULL;
   new_log.out_stream= new_log.err_stream= NULL;
   new_log.report_rotate_errors= FALSE;
   clear_rotate_error(&new_log);
@@ -359,7 +545,7 @@ LOGGER_HANDLE *logger_open(const char *path,
   if (alloc_buffer(l_perm, buffer_size) || open_file(l_perm))
   {
     int error= my_errno;
-    my_free(l_perm->buffer);
+    release_buffer(l_perm->buffer);
     my_free(l_perm);
     /* Check errno for the cause */
     errno= error;
@@ -376,7 +562,8 @@ int logger_close(LOGGER_HANDLE *log)
   int result= 0;
   mysql_mutex_destroy(&log->lock);
   /* The file is not open after an error: open it to write the buffer */
-  if (log->file < 0 && log->buffer_used && open_file(log))
+  if (log->file < 0 && log->buffer_start < log->buffer_used &&
+      open_file(log))
     result= -1;
   if (close_file(log))
     result= -1;
@@ -387,7 +574,13 @@ int logger_close(LOGGER_HANDLE *log)
     (void) write_buffer_to_err_stream(log);
     errno= error;
   }
-  my_free(log->buffer);
+  release_buffer(log->buffer);
+  while (log->kept_buffers)
+  {
+    uchar *next= buffer_header(log->kept_buffers)->next_kept;
+    release_buffer(log->kept_buffers);
+    log->kept_buffers= next;
+  }
   my_free(log);
   return result;
 }
@@ -542,14 +735,21 @@ int logger_write(LOGGER_HANDLE *log, const void *buffer, size_t size)
       into the empty buffer, which grows for it, and is written at once.
       The data that could not be written stays in the buffer.
     */
-    if (log->buffer_used + size > log->buffer_size &&
-        flush_buffer(log) && log->buffer_used + size > log->buffer_size)
-      goto err;
+    compact_buffer(log);
+    if (log->buffer_used + size > log->buffer_size)
+    {
+      int error= flush_buffer(log);
+      compact_buffer(log);
+      if (error && log->buffer_used + size > log->buffer_size)
+        goto err;
+    }
     if (size > log->buffer_alloc - log->buffer_used &&
-        alloc_buffer(log, size))
+        alloc_buffer(log, log->buffer_used + size))
       goto err;
+    begin_change(log);
     memcpy(log->buffer + log->buffer_used, buffer, size);
     log->buffer_used+= size;
+    end_change(log);
     if (log->buffer_used > log->buffer_size)
       (void) flush_buffer(log);
     result= (int) size;
@@ -623,6 +823,7 @@ int logger_resize_buffer(LOGGER_HANDLE *log, size_t new_buffer_size)
     in the buffer and is written at the next flush.
   */
   (void) flush_buffer(log);
+  compact_buffer(log);
 
   /* The data that could not be written must fit in the new buffer */
   if (new_buffer_size < log->buffer_used ||
@@ -697,24 +898,104 @@ int logger_reopen(LOGGER_HANDLE *log)
 }
 
 
+#ifndef DBUG_OFF
+/*
+  For the unit test: logger_write_buffer_on_crash() calls it after it took
+  the buffer, as another thread that changes the buffer at that time
+*/
+void (*logger_crash_write_hook)(LOGGER_HANDLE *log)= NULL;
+#endif
+
+
 /*
   Write the data in the buffer to the log file, or to stderr when the file
-  is not open after an error. For the fatal signal handler of the server
-  error log only, whose stderr is the same file: it takes no lock and frees
-  nothing. A thread that writes to the log at the same time can make the
-  written data incomplete.
+  is not open after an error. For the signal handlers of the server error
+  log only, whose stderr is the same file: it takes no lock and frees
+  nothing.
+
+  The fields are read again while another thread changes them, see
+  begin_change(). When the signal interrupted a change in this thread, or
+  the change does not end soon, the data is written as it is, which can
+  be incomplete or in part twice.
+
+  When a write() of flush_buffer() runs in another thread, that write()
+  finishes its data, and only the data after it is written here. When the
+  signal interrupted the write() of this thread, the part it wrote is
+  taken from the size of the file, and the rest is written here. The
+  buffer that is written is not released by a growth of the buffer in
+  another thread, see alloc_buffer().
 */
 void logger_write_buffer_on_crash(LOGGER_HANDLE *log)
 {
-  /* 2 is stderr */
-  File file= log->file >= 0 ? log->file : 2;
-  if (!log->buffer_used)
+  File file;
+  size_t start, used, size, write_start;
+  my_off_t write_base;
+  pthread_t write_thread;
+  const uchar *buffer;
+  unsigned long tries;
+
+  /* Before the buffer is taken: alloc_buffer() does not release it after */
+  my_atomic_store32(&log->crash_write, 1);
+  for (tries= 0;; tries++)
+  {
+    int32 count= my_atomic_load32(&log->change_count);
+    file= log->file;
+    buffer= (const uchar *) my_atomic_loadptr((void * volatile *) &log->buffer);
+#ifndef DBUG_OFF
+    if (logger_crash_write_hook && !tries)
+      logger_crash_write_hook(log);
+#endif
+    start= log->buffer_start;
+    used= log->buffer_used;
+    size= log->write_size;
+    write_start= log->write_start;
+    write_base= log->write_base;
+    write_thread= log->write_thread;
+    /* The atomic add of 0 orders the reads before it */
+    if (!(count & 1) && my_atomic_add32(&log->change_count, 0) == count)
+      break;
+    if (tries == 100000000)
+      break;
+  }
+  if (!buffer)
+    return;
+  if (size)
+  {
+    my_off_t now;
+    start= write_start;
+    if (!pthread_equal(pthread_self(), write_thread))
+      start+= size;
+    else if (file >= 0 && write_base != MY_FILEPOS_ERROR &&
+             (now= file_size(file)) != MY_FILEPOS_ERROR && now > write_base)
+      start+= (size_t) MY_MIN(now - write_base, (my_off_t) size);
+  }
+  /* Do not read past the end of the buffer, when the fields are not valid */
+  used= MY_MIN(used, buffer_header(buffer)->size);
+  if (start >= used)
     return;
 #ifdef _WIN32
-  (void) my_write(file, log->buffer, log->buffer_used, MYF(0));
-#else
-  (void) !write(file, log->buffer, log->buffer_used);
+  /*
+    The log file is a file of mysys, which my_write() takes. stderr is a
+    file of the C library, which my_write() does not take.
+  */
+  if (file >= 0)
+  {
+    (void) my_write(file, buffer + start, used - start, MYF(0));
+    return;
+  }
 #endif
+  if (file < 0)
+    file= 2; /* stderr */
+  /* Go on after a partial write, or a signal before any data */
+  while (start < used)
+  {
+    ssize_t written= write(file, buffer + start,
+                           (unsigned int) MY_MIN(used - start, INT_MAX));
+    if (written > 0)
+      start+= (size_t) written;
+    else if (written == 0 || errno != EINTR)
+      break;
+  }
 }
 
 
