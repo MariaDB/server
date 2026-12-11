@@ -28,6 +28,7 @@
 #include "mariadb.h"		/* NO_EMBEDDED_ACCESS_CHECKS */
 #include "sql_priv.h"
 #include "log.h"
+#include <my_stacktrace.h>
 #include "sql_base.h"                           // open_log_table
 #include "sql_repl.h"
 #include "sql_delete.h"                         // mysql_truncate
@@ -79,7 +80,10 @@
 
 /* Size of the general log message buffer */
 #define MAX_LOG_BUFFER_SIZE 1024
-/* The first size of the error log message buffer */
+/*
+  The first size of the error log message buffer, and the size of the
+  buffer of a redirected stream
+*/
 #define MAX_ERROR_LOG_BUFFER_SIZE 4096
 /* Longest message written to the error log */
 #define MAX_LOG_MESSAGE_SIZE (1024*1024)
@@ -11932,16 +11936,88 @@ bool reopen_fstreams(const char *filename, FILE *outstream, FILE *errstream)
 }
 
 
+#ifndef EMBEDDED_LIBRARY
+/*
+  stdout and stderr as they were before
+  redirect_std_streams_to_error_logger(), open on the error log file.
+  NULL while stdout and stderr are not redirected.
+*/
+static FILE *error_log_stdout= NULL, *error_log_stderr= NULL;
+#endif
+
+/* The stream that writes to the error log file directly */
+static FILE *direct_stderr()
+{
+#ifndef EMBEDDED_LIBRARY
+  if (FILE *f= error_log_stderr)
+    return f;
+#endif
+  return stderr;
+}
+
+static FILE *direct_stdout()
+{
+#ifndef EMBEDDED_LIBRARY
+  if (FILE *f= error_log_stdout)
+    return f;
+#endif
+  return stdout;
+}
+
+
+#ifndef EMBEDDED_LIBRARY
+/*
+  The end of the text written to a redirected stdout or stderr after its
+  last line end, protected by LOCK_error_log. See error_log_stream_write().
+*/
+struct Error_log_stream
+{
+  char rest[MAX_ERROR_LOG_BUFFER_SIZE];
+  size_t length;
+};
+static Error_log_stream error_log_stream_out, error_log_stream_err;
+/* What write_error_log() found, for report_error_log_problems() */
+struct Error_log_problems
+{
+  /* Messages lost before these writes, and the errno of the first one */
+  size_t lost= 0;
+  int lost_errno= 0;
+  /* A failed rotation, from logger_rotate_error() */
+  logger_rotate_step rotate_step= LOGGER_ROTATE_NONE;
+  int rotate_error= 0;
+};
+static void write_error_log_stream_rest(Error_log_problems *problems);
+static void report_error_log_problems(const Error_log_problems &problems);
+
+
+/**
+  Point stdout and stderr at the error log file again, after
+  redirect_std_streams_to_error_logger(). Text that waits in the
+  redirected streams is not written. Async-signal-safe, for the signal
+  handlers; close_error_logger() flushes the streams first.
+*/
+void error_log_direct_std_streams()
+{
+#ifdef __GLIBC__
+  if (FILE *f= error_log_stdout)
+    stdout= f;
+  if (FILE *f= error_log_stderr)
+    stderr= f;
+#endif
+}
+#endif
+
+
 /*
   Unfortunately, there seems to be no good way
   to restore the original streams upon failure.
 */
 static bool redirect_std_streams(const char *file)
 {
-  if (reopen_fstreams(file, stdout, stderr))
+  if (reopen_fstreams(file, direct_stdout(), direct_stderr()))
     return TRUE;
 
-  setbuf(stderr, NULL);
+  setbuf(direct_stderr(), NULL);
   return FALSE;
 }
 
@@ -12008,6 +12084,41 @@ bool flush_error_log()
     pthread_t thread;
     if (!pthread_create(&thread, NULL, error_log_library_thread, NULL))
       pthread_join(thread, NULL);
+  });
+  DBUG_EXECUTE_IF("error_log_stderr_long_write",
+  {
+    /*
+      One write of a line of 4097 bytes and a line of 15000 bytes: stdio
+      gives error_log_stream_write() a part with the first line end and
+      more than MAX_ERROR_LOG_BUFFER_SIZE bytes after it
+    */
+    static char text[4097 + 1 + 15000 + 1];
+    memset(text, 'x', 4097);
+    text[4097]= '\n';
+    memset(text + 4098, 'y', 15000);
+    text[sizeof text - 1]= '\n';
+    fwrite(text, 1, sizeof text, stderr);
+    fflush(stderr);
+  });
+  DBUG_EXECUTE_IF("error_log_stderr_partial_line",
+  {
+    /* A message comes while the start of a stderr line waits */
+    fputs("MDEV-43161 start of a line, ", stderr);
+    fflush(stderr);
+    sql_print_information("MDEV-43161 message between");
+    fputs("end of the line\n", stderr);
+    fflush(stderr);
+  });
+  DBUG_EXECUTE_IF("error_log_stderr_no_line_end",
+  {
+    /* close_error_logger() adds the line end */
+    fputs("MDEV-43161 no line end", stderr);
+    fflush(stderr);
+  });
+  DBUG_EXECUTE_IF("error_log_stderr_line_end",
+  {
+    fputs("\n", stderr);
+    fflush(stderr);
   });
   if (opt_error_log)
   {
@@ -12231,7 +12342,18 @@ void close_error_logger()
   size_t lost= 0;
   if (!error_logger)
     return;
+  /* Write the text that waits in the redirected stdout and stderr */
+  fflush(stdout);
+  fflush(stderr);
+  error_log_direct_std_streams();
   lock_error_log();
+  {
+    Error_log_thread_var_guard guard;
+    Error_log_problems problems;
+    write_error_log_stream_rest(&problems);
+    /* Into the buffer, which logger_close() writes */
+    report_error_log_problems(problems);
+  }
   if (LOGGER_HANDLE *log= error_logger.exchange(nullptr))
   {
     Error_log_thread_var_guard guard;
@@ -12348,8 +12470,8 @@ static void print_msg_to_stderr(enum loglevel level, const char *format,
   char *msg= buf + prefix;
   size_t length= my_vsnprintf(msg, 512, format, args);
   msg[length]= '\n';
-  fwrite(buf, 1, prefix + length + 1, stderr);
-  fflush(stderr);
+  fwrite(buf, 1, prefix + length + 1, direct_stderr());
+  fflush(direct_stderr());
 #ifdef _WIN32
   print_buffer_to_nt_eventlog(level, msg, length, 512);
 #endif
@@ -12359,6 +12481,123 @@ static void print_msg_to_stderr(enum loglevel level, const char *format,
 static void print_msg_to_log_fmt(enum loglevel level, const char *format, ...)
   ATTRIBUTE_FORMAT(printf, 2, 3);
 static void print_rotate_error(logger_rotate_step step, int error);
+
+
+
+/**
+  Write a text to the error log: through the buffered error log writer,
+  or to the file directly when it is not used. A text the writer refuses
+  goes to the file directly when no data waits in the writer's buffer,
+  else it is counted in error_log_lost.
+  The text is whole lines, except for the parts of a line that
+  error_log_stream_write() and write_error_log_stream_rest() write
+  separately. The caller holds LOCK_error_log.
+
+  @param buf       the text
+  @param len       its length
+  @param problems  what is to be logged after the text
+*/
+static void write_error_log(const char *buf, size_t len,
+                            Error_log_problems *problems)
+{
+  mysql_mutex_assert_owner(&LOCK_error_log);
+  LOGGER_HANDLE *log= error_logger;
+  /*
+    Without the buffered writer, write to the file directly. The buffered
+    writer needs mysys thread data, which a thread without its own lacks
+    when error_log_thread_var is NULL.
+  */
+  if (!log || !my_thread_var)
+  {
+    fwrite(buf, 1, len, direct_stderr());
+    fflush(direct_stderr());
+    return;
+  }
+  if (logger_write(log, buf, len) == int(len))
+  {
+    /* Added: one caller can write several texts before its report */
+    if (error_log_lost && !problems->lost)
+      problems->lost_errno= error_log_lost_errno;
+    problems->lost+= error_log_lost;
+    error_log_lost= 0;
+    error_log_lost_errno= 0;
+  }
+  else
+  {
+    int write_errno= errno;
+    /*
+      The writer takes a text whole or not at all, so with no data in its
+      buffer the file ends where the last text that it took ends (a whole
+      line, apart from the parts above), and a direct write keeps the
+      order. With data in the buffer, the file can end in a part of a
+      buffered line: a direct write would join that line and put the text
+      before older ones. When the file cannot be opened, the data in the
+      buffer goes to stderr first.
+    */
+    bool written= false;
+    if (!logger_write_buffer_to_err_stream(log))
+    {
+      written= fwrite(buf, 1, len, direct_stderr()) == len &&
+               !fflush(direct_stderr());
+      if (!written)
+        write_errno= errno;
+    }
+    if (!written && !error_log_lost++)
+      error_log_lost_errno= write_errno;
+  }
+  int rotate_error;
+  logger_rotate_step rotate_step= logger_rotate_error(log, &rotate_error);
+  if (rotate_step != LOGGER_ROTATE_NONE)
+  {
+    problems->rotate_step= rotate_step;
+    problems->rotate_error= rotate_error;
+  }
+}
+
+
+/**
+  Log what write_error_log() found. A call does not report the same
+  again: logger_rotate_error() gives an error once, and error_log_lost was
+  cleared. The caller holds LOCK_error_log.
+*/
+static void report_error_log_problems(const Error_log_problems &problems)
+{
+  if (problems.lost)
+  {
+    print_msg_to_log_fmt(ERROR_LEVEL, "%zu error log messages could not "
+                         "be written to '%s' (errno: %iE)", problems.lost,
+                         log_error_file, problems.lost_errno);
+    /*
+      The report was refused, and counted as one lost message. Count the
+      messages it reports instead.
+    */
+    if (error_log_lost)
+    {
+      error_log_lost+= problems.lost - 1;
+      error_log_lost_errno= problems.lost_errno;
+    }
+  }
+  if (problems.rotate_step != LOGGER_ROTATE_NONE)
+    print_rotate_error(problems.rotate_step, problems.rotate_error);
+}
+
+
+/**
+  Write the text that waits in the Error_log_streams, with a line end.
+  Called by close_error_logger(), which holds LOCK_error_log.
+*/
+static void write_error_log_stream_rest(Error_log_problems *problems)
+{
+  for (Error_log_stream *stream : {&error_log_stream_out,
+                                   &error_log_stream_err})
+    if (stream->length)
+    {
+      write_error_log(stream->rest, stream->length, problems);
+      write_error_log("\n", 1, problems);
+      stream->length= 0;
+    }
+}
+
 
 /**
   Write a line to the error log, to the wsrep status file and, on Windows,
@@ -12380,52 +12619,8 @@ static void write_msg_to_log(enum loglevel level, const Error_log_prefix &p,
   const size_t len= prefix + length + 1;
   DBUG_PRINT("enter", ("message: %.*s", int(length), msg));
 
-  int rotate_error= 0;
-  logger_rotate_step rotate_step= LOGGER_ROTATE_NONE;
-  size_t lost= 0;
-  int lost_errno= 0;
-  LOGGER_HANDLE *log= error_logger;
-  /*
-    Without the buffered writer, write to stderr. The buffered writer
-    needs mysys thread data, which a thread without its own lacks when
-    error_log_thread_var is NULL.
-  */
-  if (!log || !my_thread_var)
-  {
-    fwrite(line, 1, len, stderr);
-    fflush(stderr);
-  }
-  else if (logger_write(log, line, len) == (int) len)
-  {
-    lost= error_log_lost;
-    lost_errno= error_log_lost_errno;
-    error_log_lost= 0;
-    error_log_lost_errno= 0;
-  }
-  else
-  {
-    int write_errno= errno;
-    /*
-      The writer takes a line whole or not at all, so with no data in
-      its buffer the file ends in a whole line, and stderr keeps the
-      order. With data in the buffer, the file can end in a part of a
-      buffered line: a write to stderr would join that line and put the
-      message before older ones. When the file cannot be opened, the
-      data in the buffer goes to stderr first.
-    */
-    bool written= false;
-    if (!logger_write_buffer_to_err_stream(log))
-    {
-      written= fwrite(line, 1, len, stderr) == len &&
-               !fflush(stderr);
-      if (!written)
-        write_errno= errno;
-    }
-    if (!written && !error_log_lost++)
-      error_log_lost_errno= write_errno;
-  }
-  if (log && my_thread_var)
-    rotate_step= logger_rotate_error(log, &rotate_error);
+  Error_log_problems problems;
+  write_error_log(line, len, &problems);
 
 #ifdef WITH_WSREP
   if (level <= WARNING_LEVEL)
@@ -12443,28 +12638,8 @@ static void write_msg_to_log(enum loglevel level, const Error_log_prefix &p,
   print_buffer_to_nt_eventlog(level, msg, length, msg_size);
 #endif
 
-  /*
-    Last: they format a new message into line. A call does not
-    report the same again: logger_rotate_error() gives an error once, and
-    error_log_lost was cleared.
-  */
-  if (lost)
-  {
-    print_msg_to_log_fmt(ERROR_LEVEL, "%zu error log messages could not "
-                         "be written to '%s' (errno: %iE)", lost,
-                         log_error_file, lost_errno);
-    /*
-      The report was refused, and counted as one lost message. Count the
-      messages it reports instead.
-    */
-    if (error_log_lost)
-    {
-      error_log_lost+= lost - 1;
-      error_log_lost_errno= lost_errno;
-    }
-  }
-  if (rotate_step != LOGGER_ROTATE_NONE)
-    print_rotate_error(rotate_step, rotate_error);
+  /* Last: it formats a new message into error_log_buf */
+  report_error_log_problems(problems);
 
   DBUG_VOID_RETURN;
 }
@@ -12659,6 +12834,114 @@ int vprint_msg_to_log(enum loglevel level, const char *format, va_list args)
   }
   unlock_error_log();
   DBUG_RETURN(0);
+}
+
+
+#ifdef __GLIBC__
+/**
+  The write function of the redirected stdout and stderr: write the text
+  to the error log in order with the messages of the buffered writer.
+  stdio gives the text in parts that need not end in a line end: the end
+  of the text after its last line end waits in the stream's
+  Error_log_stream until its line end comes, so that no message is put
+  into the middle of the line. A thread that holds LOCK_error_log, and
+  every thread once error_logger is NULL, write to the file directly.
+*/
+static ssize_t error_log_stream_write(void *cookie, const char *buf,
+                                      size_t size)
+{
+  Error_log_stream *stream= static_cast<Error_log_stream*>(cookie);
+  if (error_log_locked || !error_logger)
+  {
+    /* A failure is counted under the lock only, which protects the count */
+    if ((fwrite(buf, 1, size, direct_stderr()) != size ||
+         fflush(direct_stderr())) && error_log_locked && !error_log_lost++)
+      error_log_lost_errno= errno;
+    return ssize_t(size);
+  }
+  Error_log_problems problems;
+  lock_error_log();
+  {
+    Error_log_thread_var_guard guard;
+    const char *end= static_cast<const char*>(memrchr(buf, '\n', size));
+    /* The whole lines, after the start of the first one that waited */
+    size_t lines= end ? size_t(end - buf) + 1 : 0;
+    /*
+      close_error_logger() ran after the test above, and nothing writes
+      the text that waits in stream->rest later: write all of it now
+    */
+    if (!error_logger)
+      lines= size;
+    if (lines || stream->length + size > sizeof(stream->rest))
+    {
+      /*
+        A line longer than Error_log_stream::rest is written in parts: also
+        the text after the last line end, when it does not fit
+      */
+      if (!lines || size - lines > sizeof(stream->rest))
+        lines= size;
+      if (stream->length)
+      {
+        write_error_log(stream->rest, stream->length, &problems);
+        stream->length= 0;
+      }
+      write_error_log(buf, lines, &problems);
+    }
+    if (size_t rest= size - lines)
+    {
+      DBUG_ASSERT(stream->length + rest <= sizeof(stream->rest));
+      memcpy(stream->rest + stream->length, buf + lines, rest);
+      stream->length+= rest;
+    }
+    report_error_log_problems(problems);
+  }
+  unlock_error_log();
+  return ssize_t(size);
+}
+#endif
+
+
+/**
+  Make stdout and stderr write through the buffered error log writer, so
+  that text that code writes to them directly is in order with the other
+  messages. The streams are line buffered, so a line written with several
+  calls stays whole. Writes to the file descriptors of the original
+  streams, for example by the fatal signal handler or a child process,
+  still go to the file directly. Only with the GNU C library: elsewhere
+  stdout and stderr cannot be replaced. The streams are never closed:
+  another thread can still use them after close_error_logger().
+*/
+void redirect_std_streams_to_error_logger()
+{
+#ifdef __GLIBC__
+  static cookie_io_functions_t functions= {NULL, error_log_stream_write,
+                                           NULL, NULL};
+  static char out_buf[MAX_ERROR_LOG_BUFFER_SIZE];
+  static char err_buf[MAX_ERROR_LOG_BUFFER_SIZE];
+  FILE *out= fopencookie(&error_log_stream_out, "w", functions);
+  FILE *err= fopencookie(&error_log_stream_err, "w", functions);
+  if (!out || !err || setvbuf(out, out_buf, _IOLBF, sizeof(out_buf)) ||
+      setvbuf(err, err_buf, _IOLBF, sizeof(err_buf)))
+  {
+    int error= errno;
+    if (out)
+      fclose(out);
+    if (err)
+      fclose(err);
+    sql_print_warning("Could not write stdout and stderr through the "
+                      "buffered error log (errno: %iE). Text written to "
+                      "them directly can be out of order.", error);
+    return;
+  }
+  fflush(stdout);
+  fflush(stderr);
+  error_log_stdout= stdout;
+  error_log_stderr= stderr;
+  /* my_safe_printf_stderr() and the stack trace need a file descriptor */
+  my_stderr_fd_stream= error_log_stderr;
+  stdout= out;
+  stderr= err;
+#endif
 }
 #endif /* EMBEDDED_LIBRARY */
 

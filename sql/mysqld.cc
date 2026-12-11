@@ -5438,9 +5438,11 @@ static int init_server_components()
 #ifndef EMBEDDED_LIBRARY
   /*
     The buffered writer has its own descriptor of the error log file.
-    stdout and stderr stay open on the same file for direct writes, and
-    are reopened on the new file after each rotation. With --help or
-    --validate-config (opt_abort) the error log file is not set up.
+    The original stdout and stderr stay open on the same file, and are
+    reopened on the new file after each rotation. With the GNU C library,
+    stdout and stderr are then replaced by streams that write through the
+    buffered writer. With --help or --validate-config (opt_abort) the error
+    log file is not set up.
   */
   if (opt_error_log && !opt_abort && log_error_file_buffer_size)
   {
@@ -5464,6 +5466,7 @@ static int init_server_components()
         logger_set_std_streams(log, stdout, stderr);
         logger_report_rotate_errors(log);
         error_logger= log;
+        redirect_std_streams_to_error_logger();
       }
     }
     else

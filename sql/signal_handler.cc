@@ -156,6 +156,9 @@ extern "C" sig_handler handle_terminating_signal(int sig)
 {
   if (LOGGER_HANDLE *log= error_logger.exchange(nullptr))
     logger_write_buffer_on_crash(log);
+#ifndef EMBEDDED_LIBRARY
+  error_log_direct_std_streams();
+#endif
   /* After the buffered messages: what ends the server */
   time_t curr_time= my_time(0);
   struct tm tm;
@@ -203,6 +206,10 @@ extern "C" sig_handler handle_fatal_signal(int sig)
   */
   if (LOGGER_HANDLE *log= error_logger.exchange(nullptr))
     logger_write_buffer_on_crash(log);
+  /* The crash report is written to the file directly */
+#ifndef EMBEDDED_LIBRARY
+  error_log_direct_std_streams();
+#endif
 
   if (segfaulted)
   {
