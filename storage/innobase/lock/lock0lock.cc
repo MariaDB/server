@@ -6365,8 +6365,9 @@ lock_clust_rec_read_check_and_lock(
 	trx_id_t trx_id = 0;
 
 	if (heap_no > PAGE_HEAP_NO_SUPREMUM && gap_mode != LOCK_GAP
+	    && trx->read_view.is_open()
 	    && trx->snapshot_isolation
-	    && trx->read_view.is_open()) {
+	    && trx->isolation_level >= TRX_ISO_REPEATABLE_READ) {
 		trx_id = trx_read_trx_id(rec + row_trx_id_offset(rec, index));
 		if (!trx->read_view.changes_visible(trx_id)
 		    && IF_WSREP(!(trx->is_wsrep()

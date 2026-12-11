@@ -906,7 +906,9 @@ static MYSQL_THDVAR_BOOL(table_locks, PLUGIN_VAR_OPCMDARG,
   /* default */ TRUE);
 
 static MYSQL_THDVAR_BOOL(snapshot_isolation, PLUGIN_VAR_OPCMDARG,
-  "Use snapshot isolation (write-write conflict detection).",
+  "Use REPEATABLE READ and SERIALIZABLE snapshot isolation"
+  " (write-write conflict detection)"
+  " and disable 'semi-consistent read' for READ COMMITTED.",
   NULL, NULL, FALSE);
 
 static MYSQL_THDVAR_BOOL(strict_mode, PLUGIN_VAR_OPCMDARG,
@@ -9034,14 +9036,14 @@ ha_innobase::was_semi_consistent_read(void)
 /* See handler.h and row0mysql.h for docs on this function. */
 void ha_innobase::try_semi_consistent_read(bool yes)
 {
-	ut_ad(m_prebuilt->trx == thd_to_trx(ha_thd()));
-	/* Row read type is set to semi consistent read if this was
-	requested by the SQL layer and the transaction isolation level is
-	READ UNCOMMITTED or READ COMMITTED. */
-	m_prebuilt->row_read_type = yes
-		&& m_prebuilt->trx->isolation_level <= TRX_ISO_READ_COMMITTED
-		? ROW_READ_TRY_SEMI_CONSISTENT
-		: ROW_READ_WITH_LOCKS;
+  ut_ad(m_prebuilt->trx == thd_to_trx(ha_thd()));
+  /* Enable semi consistent read for READ COMMITTED when
+  innodb_snapshot_isolation=OFF, and for READ UNCOMMITTED. */
+  static_assert(ROW_READ_WITH_LOCKS == 0, "");
+  static_assert(ROW_READ_TRY_SEMI_CONSISTENT == 1, "");
+  m_prebuilt->row_read_type= yes &
+    (m_prebuilt->trx->isolation_level +
+     m_prebuilt->trx->snapshot_isolation <= TRX_ISO_READ_COMMITTED);
 }
 
 /******************************************************************//**
