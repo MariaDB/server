@@ -1427,6 +1427,27 @@ public:
   }
 };
 
+
+/*
+  This class holds the state used to keep track of reading the binlog data
+  of an active transaction that sits partly in the stmt/trx cache and partly
+  as oob data in the binlog engine.
+*/
+class binlog_trx_reader {
+public:
+  binlog_trx_reader(THD *thd);
+  ~binlog_trx_reader();
+  int read_data(THD *thd, uchar *buf, int len);
+
+private:
+  handler_binlog_trx_reader *engine_reader;
+  /* Array of info for [stmt_cache, trx_cache]. */
+  IO_CACHE *cache[2];
+  void *engine_ptr[2];
+  my_off_t cache_pos[2], cache_gtid_len[2], cache_main_len[2];
+};
+
+
 enum enum_binlog_format {
   BINLOG_FORMAT_MIXED= 0, ///< statement if safe, otherwise row - autodetected
   BINLOG_FORMAT_STMT=  1, ///< statement-based

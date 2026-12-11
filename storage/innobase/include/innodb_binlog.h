@@ -283,6 +283,8 @@ extern void innodb_reset_oob(void **engine_data);
 extern void innodb_free_oob(void *engine_data);
 extern handler_binlog_reader *innodb_get_binlog_reader(bool wait_durable);
 extern void ibb_wait_durable_offset(uint64_t file_no, uint64_t wait_offset);
+extern handler_binlog_trx_reader *ibb_get_binlog_trx_reader(THD *thd,
+                                                            void *engine_data);
 extern void ibb_get_filename(char name[FN_REFLEN], uint64_t file_no);
 extern binlog_oob_context *innodb_binlog_trx(trx_t *trx, mtr_t *mtr);
 extern void innodb_binlog_post_commit(mtr_t *mtr, binlog_oob_context *c);

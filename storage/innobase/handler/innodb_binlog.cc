@@ -246,16 +246,14 @@ class innodb_binlog_oob_reader {
   };
   small_vector<stack_entry, 8>stack;
 
-  /* State machine current state. */
-  enum oob_states state;
-
 public:
   innodb_binlog_oob_reader();
   ~innodb_binlog_oob_reader();
 
   void start_traversal(uint64_t file_no, uint64_t offset);
+  void start_empty();
   bool oob_traversal_done() { return stack.empty(); }
- int read_data(binlog_chunk_reader *chunk_rd, uchar *buf, int max_len);
+  int read_data(binlog_chunk_reader *chunk_rd, uchar *buf, int max_len);
 
 private:
   void push_state(enum oob_states state, uint64_t file_no, uint64_t offset,
@@ -311,6 +309,18 @@ public:
                               ulonglong offset) override final;
   virtual void enable_single_file() override final;
   void seek_internal(uint64_t file_no, uint64_t offset);
+};
+
+
+class ha_innodb_binlog_trx_reader : public handler_binlog_trx_reader {
+  binlog_chunk_reader chunk_rd;
+  innodb_binlog_oob_reader oob_reader;
+  binlog_oob_context *c;
+
+public:
+  ha_innodb_binlog_trx_reader(THD *thd, void *engine_data);
+  virtual ~ha_innodb_binlog_trx_reader() { }
+  virtual int read_oob_data(uchar *buf, int len) override final;
 };
 
 
@@ -3315,6 +3325,13 @@ innodb_binlog_oob_reader::start_traversal(uint64_t file_no, uint64_t offset)
 }
 
 
+void
+innodb_binlog_oob_reader::start_empty()
+{
+  stack.clear();
+}
+
+
 /**
   Read from out-of-band event group data.
 
@@ -4254,6 +4271,36 @@ pending_lsn_fifo::add_to_fifo(uint64_t lsn, uint64_t file_no, uint64_t offset)
     }
   }
   mysql_mutex_unlock(&binlog_durable_mutex);
+}
+
+
+int
+ha_innodb_binlog_trx_reader::read_oob_data(uchar *buf, int len)
+{
+  if (oob_reader.oob_traversal_done())
+    return 0;
+  return oob_reader.read_data(&chunk_rd, buf, len);
+}
+
+
+ha_innodb_binlog_trx_reader::ha_innodb_binlog_trx_reader(THD *thd,
+                                                         void *engine_data)
+  : chunk_rd(binlog_cur_end_offset),
+    c(static_cast<binlog_oob_context *>(engine_data))
+{
+  uint32_t n= c->node_list_len;
+  if (n == 0)
+    oob_reader.start_empty();
+  else
+    oob_reader.start_traversal(c->node_list[n-1].file_no,
+                               c->node_list[n-1].offset);
+}
+
+
+handler_binlog_trx_reader *
+ibb_get_binlog_trx_reader(THD *thd, void *engine_data)
+{
+  return new ha_innodb_binlog_trx_reader(thd, engine_data);
 }
 
 

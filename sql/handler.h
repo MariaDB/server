@@ -1705,6 +1705,15 @@ struct handlerton : public transaction_participant
   */
   handler_binlog_reader * (*get_binlog_reader)(bool wait_durable);
   /*
+    Obtain an object to read any oob data that was already binlogged as part
+    of an active (ie. partially binlogged) transaction.
+    This is used to provide access to the date in the binlog transaction (and
+    statement) caches, when the transaction data exceeds the in-memory cache
+    size and excess data has been spilled as out-of-band data.
+  */
+  handler_binlog_trx_reader * (*get_binlog_trx_reader)(THD *thd,
+                                                       void *engine_data);
+  /*
     Obtain the current position in the binlog.
     Used to support legacy SHOW MASTER STATUS.
   */

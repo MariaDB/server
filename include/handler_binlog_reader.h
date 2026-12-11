@@ -94,4 +94,27 @@ public:
   int read_log_event(String *packet, uint32_t ev_offset, size_t max_allowed);
 };
 
+
+/**
+  Class for reading data for an active (partially binlogged) transaction.
+
+  This virtual class is implemented by engines that support
+  --binlog-storage-engine. It is used by the server to be able to read an
+  active transaction, reading from the engine any partial data that was
+  already spilled to the binlog as out-of-band data.
+*/
+class handler_binlog_trx_reader {
+public:
+  handler_binlog_trx_reader() { }
+  virtual ~handler_binlog_trx_reader() { }
+  /**
+     Read from the active transactions out-of-band data. Implemented by engine.
+     This may return short data (less than LEN bytes), but returning 0 means
+     end-of-file reached.
+     Returns -1 on error.
+  */
+  virtual int read_oob_data(uchar *buf, int len) = 0;
+};
+
+
 #endif  /* HANDLER_BINLOG_READER_INCLUDED */

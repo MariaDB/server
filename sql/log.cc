@@ -15464,3 +15464,137 @@ size_t Binlog_commit_by_rotate::get_gtid_event_pad_data_size()
 
   return pad_data_to_size;
 }
+
+
+/**
+  Initialize the server-layer structure for reading an active transaction from
+  the binlog.
+  The data can come from multiple sources: The in-memory binlog stmt and trx
+  caches, as well as any associated oob-spilled data.
+*/
+binlog_trx_reader::binlog_trx_reader(THD *thd)
+  : engine_reader(nullptr)
+{
+  cache[0]= cache[1]= nullptr;
+  engine_ptr[0]= engine_ptr[1]= nullptr;
+  cache_pos[0]= cache_pos[1]= 0;
+  cache_gtid_len[0]= cache_gtid_len[1]= 0;
+  cache_main_len[0]= cache_main_len[1]= 0;
+  binlog_cache_mngr *cache_mngr= thd->binlog_get_cache_mngr();
+  if (!cache_mngr || unlikely(!opt_binlog_engine_hton))
+    return;
+
+  for (int i= 0; i < 2; ++i)
+  {
+    binlog_cache_data *cache_data= i==0 ?
+      &cache_mngr->stmt_cache : &cache_mngr->trx_cache;
+    if (!cache_data->empty())
+    {
+      cache[i]= &cache_data->cache_log;
+      handler_binlog_event_group_info *engine_context=
+        &cache_data->engine_binlog_info;
+      engine_ptr[i]= engine_context->engine_ptr;
+      if (engine_context->gtid_offset > 0)
+      {
+        cache_gtid_len[i]= my_b_tell(cache[i]) - engine_context->gtid_offset;
+        cache_main_len[i]=
+          engine_context->gtid_offset - engine_context->out_of_band_offset;
+      }
+      else
+        cache_main_len[i]=
+          my_b_tell(cache[i])- engine_context->out_of_band_offset;
+    }
+  }
+}
+
+
+binlog_trx_reader::~binlog_trx_reader()
+{
+  delete engine_reader;
+}
+
+
+/**
+  This is the server-layer logic for reading binlog data for an active
+  transaction, piecing together the various pieces.
+
+  Data from the binlog stmt cache are returned first (if any), followed by trx
+  cache.
+
+  The first part of a transaction is the GTID event, which is allocated last
+  and thus sits at the end of the in-memory part of the trx(/stmt) cache. So
+  this is returned first.
+
+  After follows any data from a "large" transaction that didn't fit in the
+  in-memory part of the cache and was spilled as out-of-band-data to the
+  engine; this is read through a handler_binlog_trx_reader supplied by the
+  engine.
+
+  Finally any remaining data in the cache is returned.
+*/
+int
+binlog_trx_reader::read_data(THD *thd, uchar *buf, int len)
+{
+  int sofar= 0;
+  while (sofar < len)
+  {
+    if (engine_reader)
+    {
+      int res= engine_reader->read_oob_data(buf + sofar, len - sofar);
+      if (res < 0)
+        return res;
+      if (res > 0)
+      {
+        DBUG_ASSERT(res <= len - sofar);
+        sofar += res;
+        continue;
+      }
+      delete engine_reader;
+      engine_reader= nullptr;
+      /* Fall-through to continue reading next part, if any. */
+    }
+
+    int i;
+    for (i= 0; i < 2; ++i)
+    {
+      if (!cache[i])
+        continue;
+      if (cache_pos[i] < cache_gtid_len[i])
+      {
+        /* First copy any data from the "gtid part". */
+        my_off_t size=
+          MY_MIN(cache_gtid_len[i] - cache_pos[i], (my_off_t)(len - sofar));
+        memcpy(buf + sofar,
+               cache[i]->buffer + cache_main_len[i] + cache_pos[i], size);
+        cache_pos[i]+= size;
+        sofar+= (int)size;
+        break;
+      }
+      else if (engine_ptr[i])
+      {
+        /* Then read already-spilled OOB data from engine. */
+        engine_reader= (*opt_binlog_engine_hton->get_binlog_trx_reader)
+          (thd, engine_ptr[i]);
+        if (unlikely(!engine_reader))
+          return -1;
+        engine_ptr[i]= nullptr;
+        break;
+      }
+      else if (cache_pos[i] - cache_gtid_len[i] < cache_main_len[i])
+      {
+        /* Last read remaining data still in in-memory IO_CACHE buffer. */
+        my_off_t size=
+          MY_MIN(cache_gtid_len[i] + cache_main_len[i] - cache_pos[i],
+                 (my_off_t)(len - sofar));
+        memcpy(buf + sofar,
+               cache[i]->buffer + cache_pos[i] - cache_gtid_len[i], size);
+        cache_pos[i]+= size;
+        sofar+= (int)size;
+        break;
+      }
+    }
+    if (i == 2)
+      break;   // No more data available.
+  }
+  return sofar;
+}
