@@ -434,8 +434,14 @@ MARIA_HA *maria_open(const char *name, int mode, uint open_flags,
       my_errno=HA_ERR_NEW_FILE;
       goto err;
     }
+    /*
+      Tables with a fulltext parser plugin need the SQL layer for their
+      keys. A caller with HA_OPEN_NO_KEY_ACCESS touches no key, so the
+      built-in parser that _ma_keydef_read() installs is enough until
+      maria_close().
+    */
     if ((share->options & HA_OPTION_RELIES_ON_SQL_LAYER) &&
-        ! (open_flags & HA_OPEN_FROM_SQL_LAYER))
+        ! (open_flags & (HA_OPEN_FROM_SQL_LAYER | HA_OPEN_NO_KEY_ACCESS)))
     {
       DBUG_PRINT("error", ("table cannot be opened from non-sql layer"));
       my_errno= HA_ERR_UNSUPPORTED;
