@@ -5319,15 +5319,17 @@ static int init_server_components()
   /*
     The buffered writer has its own descriptor of the error log file.
     stdout and stderr stay open on the same file for direct writes, and
-    are reopened on the new file after each rotation.
+    are reopened on the new file after each rotation. With --help or
+    --validate-config (opt_abort) the error log file is not set up.
   */
-  if (opt_error_log && log_error_file_buffer_size)
+  if (opt_error_log && !opt_abort && log_error_file_buffer_size)
   {
+    const size_t buffer_size= size_t(MY_MIN(log_error_file_buffer_size,
+                                            SIZE_T_MAX));
     if (LOGGER_HANDLE *log= logger_open(log_error_file,
                                         log_error_file_rotate_size,
                                         log_error_file_rotations,
-                                        (size_t) MY_MIN(log_error_file_buffer_size,
-                                                        SIZE_T_MAX)))
+                                        buffer_size))
     {
       /* A process that ends with exit() writes the buffered messages */
       if (atexit(close_error_logger))
