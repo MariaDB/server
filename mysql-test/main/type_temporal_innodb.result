@@ -188,3 +188,73 @@ DROP TABLE t1;
 #
 # End of 10.4 tests
 #
+#
+# MDEV-43176 TIME range scan: my_time_compare() compared signed packed values as
+# unsigned, so a negative constant truncated to 00:00:00 made the range
+# open and lost the row equal to the truncated bound.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a TIME(0), KEY ka (a)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,'00:00:01'), (2,'00:00:00'), (3,'-00:00:01'), (4,'12:00:00');
+SELECT id FROM t1 IGNORE INDEX (ka) WHERE a >= '-00:00:00.000001' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a >= '-00:00:00.000001' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a > '-00:00:00.000001' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a >= '-00:00:00' ORDER BY id;
+id
+1
+2
+4
+DROP TABLE t1;
+#
+# Negative stored values against negative constants, hours > 24
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a TIME(1), KEY ka (a)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,'-100:00:00'), (2,'-00:00:05'), (3,'-00:00:01'),
+(4,'-00:00:00.5'), (5,'00:00:00'), (6,'00:00:01'),
+(7,'100:00:00');
+SELECT id FROM t1 IGNORE INDEX (ka) WHERE a >= '-00:00:00.5' ORDER BY id;
+id
+4
+5
+6
+7
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a >= '-00:00:00.5' ORDER BY id;
+id
+4
+5
+6
+7
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a < '-00:00:00.5' ORDER BY id;
+id
+1
+2
+3
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a BETWEEN '-00:00:05' AND '-00:00:01' ORDER BY id;
+id
+2
+3
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a <= '-00:00:05' ORDER BY id;
+id
+1
+2
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a < '-50:00:00' ORDER BY id;
+id
+1
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a > '-00:00:00.5' AND a > '50:00:00' ORDER BY id;
+id
+7
+DROP TABLE t1;
+#
+# End of 13.3 tests
+#
