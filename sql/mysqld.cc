@@ -5340,6 +5340,7 @@ static int init_server_components()
       else
       {
         logger_set_std_streams(log, stdout, stderr);
+        logger_report_rotate_errors(log);
         error_logger= log;
       }
     }

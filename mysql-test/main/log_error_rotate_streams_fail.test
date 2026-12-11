@@ -1,0 +1,53 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+--source include/have_debug.inc
+
+--echo #
+--echo # MDEV-43162 Buffered error log: a failed rotation is silent, stops
+--echo # rotation and puts start-up messages after "Shutdown complete"
+--echo #
+
+--echo # stdout and stderr cannot be pointed at the new file after rotation
+--let $log= $MYSQLTEST_VARDIR/tmp/rsf.err
+--let $restart_noprint= 2
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=8192 --log-error-file-rotate-size=16384 --log-error-file-rotations=9 --log-warnings=2 --debug-dbug=+d,logger_reopen_streams_fail
+--source include/restart_mysqld.inc
+
+--disable_query_log
+--disable_result_log
+--let $i= 0
+while ($i < 300)
+{
+  --error ER_ACCESS_DENIED_ERROR
+  --connect (bad,localhost,rsf_$i,wrong,test)
+  --inc $i
+}
+--connection default
+--enable_result_log
+--enable_query_log
+
+--source include/shutdown_mysqld.inc
+
+--let RFLOGF= $log
+--perl
+my $text= '';
+for my $f ((map { "$ENV{RFLOGF}.$_" } reverse 1 .. 9), $ENV{RFLOGF}) {
+  next unless -f $f;
+  open(my $fh, '<', $f) or die "$f: $!"; local $/; $text .= <$fh>; close($fh);
+}
+print "the log rotated: ", (-f "$ENV{RFLOGF}.1" ? 1 : 0), "\n";
+my @err= grep { /Could not point stdout and stderr at the error log/ } split /\n/, $text;
+print "the failed reopen of the streams is logged once: ", (@err == 1 ? 1 : 0), "\n";
+for (@err) {
+  s/^.*?\[ERROR\] //;
+  s/\Q$ENV{RFLOGF}\E/LOG/;
+  s/(errno: \d+) "[^"]*"/$1/;
+  print "$_\n";
+}
+EOF
+
+--let $restart_parameters=
+--source include/start_mysqld.inc
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp rsf.err*
+
+--echo # End of 13.3 tests
