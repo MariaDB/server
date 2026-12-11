@@ -7540,7 +7540,8 @@ bool check_global_access(THD *thd, privilege_t want_access, bool no_errors)
                                 temporary table flag)
   @param alter_info    [in]     Initial list of columns and indexes for the
                                 table to be created
-  @param create_db     [in]     Database of the created table
+  @param create_db     [in]     Database of the created table, also used
+                                for a parent table given without a database
 
   @retval
    false  ok.
@@ -7590,24 +7591,21 @@ bool check_fk_parent_table_access(THD *thd,
       }
       else
       {
-        if (!thd->db.str)
-        {
-          DBUG_ASSERT(create_db);
-          db_name.length= strlen(create_db);
-          if (!(db_name.str= (char *) thd->memdup(create_db,
-                                                  db_name.length+1)))
-            return true;
+        /*
+          A parent table given without a database is in the database of
+          the child table, as the storage engine and the MDL lock on the
+          parent table resolve it. Do not use the current database.
+        */
+        DBUG_ASSERT(create_db);
+        db_name.length= strlen(create_db);
+        if (!(db_name.str= (char *) thd->memdup(create_db,
+                                                db_name.length+1)))
+          return true;
 
-          if (check_db_name((LEX_STRING*) &db_name))
-          {
-            my_error(ER_WRONG_DB_NAME, MYF(0), db_name.str);
-            return true;
-          }
-        }
-        else
+        if (check_db_name((LEX_STRING*) &db_name))
         {
-          if (thd->lex->copy_db_to(&db_name))
-            return true;
+          my_error(ER_WRONG_DB_NAME, MYF(0), db_name.str);
+          return true;
         }
       }
 

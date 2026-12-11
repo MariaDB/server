@@ -1,0 +1,127 @@
+connection node_2;
+connection node_1;
+connection node_1;
+CREATE DATABASE db1;
+CREATE TABLE db1.parent (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE db1.parent2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE db1.child (a INT PRIMARY KEY, b INT, KEY (b)) ENGINE=InnoDB;
+CREATE USER u@localhost;
+GRANT ALTER, SELECT, INSERT, CREATE, DROP, INDEX ON db1.child TO u@localhost;
+GRANT SELECT ON db1.parent2 TO u@localhost;
+CREATE ROLE r;
+GRANT REFERENCES ON db1.parent TO r;
+GRANT r TO u@localhost;
+CREATE PROCEDURE db1.add_fk() SQL SECURITY INVOKER
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+GRANT EXECUTE ON PROCEDURE db1.add_fk TO u@localhost;
+connect  con_u,127.0.0.1,u,,db1,$NODE_MYPORT_1;
+# Table level foreign key
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# Named constraint
+ALTER TABLE db1.child ADD CONSTRAINT fk1 FOREIGN KEY (b) REFERENCES db1.parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# IF NOT EXISTS
+ALTER TABLE db1.child ADD FOREIGN KEY IF NOT EXISTS fk1 (b) REFERENCES db1.parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# Column level REFERENCES
+ALTER TABLE db1.child ADD COLUMN c INT REFERENCES db1.parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# Column and foreign key in one list
+ALTER TABLE db1.child ADD (c INT, FOREIGN KEY (c) REFERENCES db1.parent (a));
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# Foreign key together with other operations
+ALTER TABLE db1.child ADD INDEX i (b), ADD COLUMN d INT,
+ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# Parent table name without database
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# In place, with foreign_key_checks=0
+SET SESSION foreign_key_checks= 0;
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a),
+ALGORITHM=INPLACE;
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+SET SESSION foreign_key_checks= 1;
+# Two foreign keys, privileges on one parent table only
+ALTER TABLE db1.child ADD FOREIGN KEY (a) REFERENCES db1.parent2 (a),
+ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# Prepared statement, executed twice
+PREPARE s FROM 'ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a)';
+EXECUTE s;
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+EXECUTE s;
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+DEALLOCATE PREPARE s;
+# Stored procedure with SQL SECURITY INVOKER
+CALL db1.add_fk();
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# Role granted but not active
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+connection node_1;
+# Column level privileges on the parent table only
+GRANT SELECT (a), REFERENCES (a) ON db1.parent TO u@localhost;
+connection con_u;
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+connection node_1;
+# GRANT OPTION on the parent table only
+REVOKE SELECT (a), REFERENCES (a) ON db1.parent FROM u@localhost;
+GRANT USAGE ON db1.parent TO u@localhost WITH GRANT OPTION;
+connection con_u;
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# No node has any change from the refused statements
+connection node_1;
+CREATE TABLE db1.marker (a INT) ENGINE=InnoDB;
+connection node_2;
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+COUNT(*)
+0
+SHOW CREATE TABLE db1.child;
+Table	Create Table
+child	CREATE TABLE `child` (
+  `a` int(11) NOT NULL,
+  `b` int(11) DEFAULT NULL,
+  PRIMARY KEY (`a`),
+  KEY `b` (`b`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+connection node_1;
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+COUNT(*)
+0
+SHOW CREATE TABLE db1.child;
+Table	Create Table
+child	CREATE TABLE `child` (
+  `a` int(11) NOT NULL,
+  `b` int(11) DEFAULT NULL,
+  PRIMARY KEY (`a`),
+  KEY `b` (`b`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+VARIABLE_VALUE
+2
+# With the role active the ALTER succeeds on both nodes
+connection con_u;
+SET ROLE r;
+ALTER TABLE db1.child ADD CONSTRAINT fk_ok FOREIGN KEY (b) REFERENCES db1.parent (a);
+connection node_2;
+SELECT CONSTRAINT_NAME, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+CONSTRAINT_NAME	REFERENCED_TABLE_NAME
+fk_ok	parent
+# DROP FOREIGN KEY needs no privilege on the parent table
+connection con_u;
+SET ROLE NONE;
+ALTER TABLE db1.child DROP FOREIGN KEY fk_ok;
+connection node_2;
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+COUNT(*)
+0
+connection node_1;
+disconnect con_u;
+DROP ROLE r;
+DROP USER u@localhost;
+DROP DATABASE db1;
+# End of 10.11 tests

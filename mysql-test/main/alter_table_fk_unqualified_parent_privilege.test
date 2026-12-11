@@ -1,0 +1,64 @@
+#
+# MDEV-43086 FOREIGN KEY REFERENCES privilege is checked on the wrong
+# table when the parent table name has no database
+#
+# The parent table of a foreign key given without a database is in the
+# database of the child table. The REFERENCES check must use that table,
+# not a table with the same name in the current database.
+#
+--source include/have_innodb.inc
+--source include/not_embedded.inc
+
+CREATE DATABASE db1;
+CREATE DATABASE db2;
+CREATE TABLE db1.parent (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE db1.child (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE USER u@localhost;
+GRANT ALL ON db2.* TO u@localhost;
+GRANT ALTER, SELECT, INSERT, CREATE, DROP, INDEX ON db1.child TO u@localhost;
+
+--connect (con_u,localhost,u,,db2)
+CREATE TABLE db2.parent (a INT PRIMARY KEY) ENGINE=InnoDB;
+
+--echo # Parent table with database: refused
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD CONSTRAINT fk_q FOREIGN KEY (a) REFERENCES db1.parent (a);
+
+--echo # Parent table without database, db2 is the current database: refused
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD CONSTRAINT fk_u FOREIGN KEY (a) REFERENCES parent (a);
+
+--echo # The same through CREATE TABLE in db1
+--connection default
+GRANT CREATE ON db1.* TO u@localhost;
+--connection con_u
+--error ER_TABLEACCESS_DENIED_ERROR
+CREATE TABLE db1.child2 (a INT PRIMARY KEY, FOREIGN KEY (a) REFERENCES parent (a)) ENGINE=InnoDB;
+
+--echo # With REFERENCES on db1.parent the same statement succeeds
+--echo # and the constraint references db1.parent
+--connection default
+GRANT REFERENCES ON db1.parent TO u@localhost;
+--connection con_u
+ALTER TABLE db1.child ADD CONSTRAINT fk_u FOREIGN KEY (a) REFERENCES parent (a);
+
+--echo # RENAME to db2: the parent table is in db2, the new database
+--connection default
+CREATE TABLE db1.child3 (a INT PRIMARY KEY) ENGINE=InnoDB;
+GRANT ALTER, DROP ON db1.child3 TO u@localhost;
+--connection con_u
+ALTER TABLE db1.child3 RENAME TO db2.child3,
+  ADD CONSTRAINT fk_r FOREIGN KEY (a) REFERENCES parent (a);
+
+--connection default
+--disconnect con_u
+SELECT CONSTRAINT_SCHEMA, CONSTRAINT_NAME, TABLE_NAME,
+       UNIQUE_CONSTRAINT_SCHEMA, REFERENCED_TABLE_NAME
+  FROM information_schema.REFERENTIAL_CONSTRAINTS
+  WHERE CONSTRAINT_SCHEMA IN ('db1', 'db2') ORDER BY CONSTRAINT_NAME;
+SHOW CREATE TABLE db1.child;
+DROP USER u@localhost;
+DROP DATABASE db1;
+DROP DATABASE db2;
+
+--echo # End of 10.11 tests
