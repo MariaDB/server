@@ -5525,12 +5525,51 @@ bool Item_func_json_key_value::fix_length_and_dec(THD *thd)
 }
 
 
+/*
+  JSON strings in the canonical form may still carry raw escapes on
+  11.4, so decode them into dst to make two spellings of the same
+  string compare equal.
+*/
+static bool
+decode_json_string_for_hash(CHARSET_INFO *cs,
+                            const char *src, size_t src_len,
+                            char *dst, size_t dst_size, size_t *out_len)
+{
+  /* Fast path: not a quoted string, or no escape inside it */
+  if (src_len < 2 || src[0] != '"' || src[src_len - 1] != '"' ||
+      !memchr(src + 1, '\\', src_len - 2))
+  {
+    if (dst_size < src_len)
+      return true;
+    memmove(dst, src, src_len);
+    *out_len= src_len;
+    return false;
+  }
+
+  if (dst_size < src_len + 1)
+    return true;
+
+  dst[0]= '"';
+  int decoded_len= json_unescape(cs,
+                                 (const uchar *) src + 1,
+                                 (const uchar *) src + src_len - 1,
+                                 &my_charset_utf8mb4_bin,
+                                 (uchar *) dst + 1,
+                                 (uchar *) dst + dst_size - 1);
+  if (decoded_len < 0)
+    return true;
+  dst[1 + decoded_len]= '"';
+  *out_len= decoded_len + 2;
+  return false;
+}
+
+
 static bool create_hash(json_engine_t *value, HASH *items, bool &item_hash_inited,
                         MEM_ROOT *hash_root)
 {
   int level= value->stack_p;
   json_engine_t je;
-  if (my_hash_init(PSI_INSTRUMENT_ME, items, value->s.cs, 0, 0, 0,
+  if (my_hash_init(PSI_INSTRUMENT_ME, items, &my_charset_utf8mb4_bin, 0, 0, 0,
                    get_key_name, NULL, 0))
     return true;
   item_hash_inited= true;
@@ -5557,26 +5596,27 @@ static bool create_hash(json_engine_t *value, HASH *items, bool &item_hash_inite
       return true;
     }
 
-    char *new_entry= (char*)alloc_root(hash_root,
-                                       norm_val.length+1);
+    char *new_entry= (char*) alloc_root(hash_root, norm_val.length + 1);
+    size_t key_len;
+
     if (!new_entry)
     {
       dynstr_free(&norm_val);
       return true;
     }
-    else
+
+    if (decode_json_string_for_hash(value->s.cs, norm_val.str,
+                                    norm_val.length, new_entry,
+                                    norm_val.length + 1, &key_len))
     {
-      strncpy(new_entry, norm_val.str, norm_val.length);
-      new_entry[norm_val.length]='\0';
-
       dynstr_free(&norm_val);
-
-      if (my_hash_insert(items, (const uchar *) new_entry))
-      {
-        my_free(new_entry);
-        return true;
-      }
+      return true;
     }
+    new_entry[key_len]= '\0';
+    dynstr_free(&norm_val);
+
+    if (my_hash_insert(items, (const uchar *) new_entry))
+      return true;
   }
   return false;
 }
@@ -5656,15 +5696,24 @@ bool Item_func_json_array_intersect::
       goto error;
     }
 
-    char *new_entry= (char*)malloc(norm_val.length+1);
+    char *new_entry= (char*) malloc(norm_val.length + 1);
+    size_t key_len;
+
     if (!new_entry)
     {
       dynstr_free(&norm_val);
       goto error;
     }
-    strncpy(new_entry, norm_val.str, norm_val.length);
-    new_entry[norm_val.length]='\0';
 
+    if (decode_json_string_for_hash(value->s.cs, norm_val.str,
+                                    norm_val.length, new_entry,
+                                    norm_val.length + 1, &key_len))
+    {
+      free(new_entry);
+      dynstr_free(&norm_val);
+      goto error;
+    }
+    new_entry[key_len]= '\0';
     dynstr_free(&norm_val);
 
     /*
@@ -5675,7 +5724,7 @@ bool Item_func_json_array_intersect::
     uchar * found= NULL;
     if ((found= my_hash_search(items,
                                 (const uchar *) new_entry,
-                                strlen(new_entry))))
+                                key_len)))
     {
       has_value= true;
       temp_str.append( (const char*) value_start, value_len);
@@ -5792,7 +5841,7 @@ bool Item_func_json_array_intersect::prepare_json_and_create_hash(json_engine_t 
     Scan value uses the hash table to get the intersection of two arrays.
   */
 
-  if (my_hash_init(PSI_INSTRUMENT_ME, &seen, je1->s.cs, 0, 0, 0,
+  if (my_hash_init(PSI_INSTRUMENT_ME, &seen, &my_charset_utf8mb4_bin, 0, 0, 0,
                    get_key_name, NULL, 0))
     return true;
   seen_hash_inited= true;
@@ -5884,10 +5933,25 @@ static bool filter_keys(json_engine_t *je1, String *str, HASH items)
         str.append('"');
         str.append('\0');
 
-        char *curr_key= (char*)malloc((size_t)(str.length()+3));
-        strncpy(curr_key, str.ptr(), str.length());
+        /*
+          str holds the quoted key just built above, plus a NUL; it is
+          rewritten on the next iteration, so it is safe to decode into
+          it in place. The decoded form is never longer than the source,
+          so the cast to char * below does not overflow the buffer. Look
+          the key up by length so that two spellings of the same key
+          match.
+        */
+        size_t key_len;
 
-        if (my_hash_search(&items, (const uchar*)curr_key, strlen(curr_key)))
+        if (decode_json_string_for_hash(je1->s.cs, str.ptr(), str.length() - 1,
+                                        (char *) str.ptr(), str.length(),
+                                        &key_len))
+          goto error;
+
+        bool found= my_hash_search(&items, (const uchar *) str.ptr(),
+                                   key_len) != NULL;
+
+        if (found)
         {
           has_value= true;
 
@@ -5901,7 +5965,6 @@ static bool filter_keys(json_engine_t *je1, String *str, HASH items)
 
           temp_str.append(',');
         }
-        free(curr_key);
       }
     }
   }

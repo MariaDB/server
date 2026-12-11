@@ -4678,4 +4678,62 @@ SELECT JSON_SCHEMA_VALID(@schema, @value);
 
 SELECT JSON_SCHEMA_VALID( '{"enum": ["x"]}', CONVERT(CONCAT('"', REPEAT('e', 100000), '"') USING ucs2)) AS r;
 
+--echo #
+--echo # MDEV-42623: JSON_ARRAY_INTERSECT and JSON_OBJECT_FILTER_KEYS
+--echo #             should compare JSON strings byte-exact (not by session
+--echo #             collation) and treat Unicode escapes as semantically
+--echo #             equal to their literal spellings.
+--echo #
+
+--echo # Baseline: binary collation already produced correct results
+SET NAMES utf8mb4 COLLATE utf8mb4_bin;
+SELECT JSON_ARRAY_INTERSECT('["a"]', '["A"]') AS bin_intersect_case;
+SELECT JSON_OBJECT_FILTER_KEYS('{"a":1,"A":2}', '["a"]') AS bin_filter_case;
+SELECT JSON_OBJECT_FILTER_KEYS('{"a":1}', '["A"]') AS bin_filter_A;
+
+--echo # Bug: case-insensitive session collation leaked into JSON comparison
+--echo # (was returning ["A"] instead of NULL, and {"a":1,"A":2} instead of {"a":1})
+SET NAMES utf8mb4 COLLATE utf8mb4_general_ci;
+SELECT JSON_ARRAY_INTERSECT('["a"]', '["A"]') AS ci_intersect_case;
+SELECT JSON_OBJECT_FILTER_KEYS('{"a":1,"A":2}', '["a"]') AS ci_filter_case;
+SELECT JSON_OBJECT_FILTER_KEYS('{"a":1}', '["A"]') AS ci_filter_A;
+
+SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci;
+SELECT JSON_ARRAY_INTERSECT('["a"]', '["A"]') AS unicode_ci_intersect;
+
+--echo # Bug: escaped keys were compared literally
+--echo # (was returning NULL instead of matching the literal form)
+SET NAMES utf8mb4;
+SET @bs = CHAR(92);
+SET @esc_array = CONCAT('["', @bs, 'u0061"]');
+SET @esc_obj = CONCAT('{"', @bs, 'u0061":1}');
+SELECT JSON_ARRAY_INTERSECT(@esc_array, '["a"]') AS escaped_intersection;
+SELECT JSON_OBJECT_FILTER_KEYS(@esc_obj, '["a"]') AS escaped_filter;
+
+--echo # Escaped non-ASCII keys must match their literal spelling
+SET @esc_utf8_arr = CONCAT('["', @bs, 'u00e9"]');
+SET @esc_utf8_obj = CONCAT('{"', @bs, 'u00e9":1}');
+SELECT JSON_ARRAY_INTERSECT(@esc_utf8_arr, '["é"]') AS escaped_utf8_intersect;
+SELECT JSON_OBJECT_FILTER_KEYS(@esc_utf8_obj, '["é"]') AS escaped_utf8_filter;
+
+--echo # A different code point must not match
+SELECT JSON_ARRAY_INTERSECT(@esc_utf8_arr, '["É"]') AS escaped_utf8_diff;
+SELECT JSON_OBJECT_FILTER_KEYS(@esc_utf8_obj, '["É"]') AS escaped_utf8_filter_diff;
+
+--echo # Upper-case hex in the escape is the same code point
+SELECT JSON_ARRAY_INTERSECT(CONCAT('["', @bs, 'u00E9"]'), '["é"]') AS escaped_utf8_upper_hex;
+
+--echo # Controls: same key, no intersection, multiple matches
+SELECT JSON_ARRAY_INTERSECT('["a"]', '["a"]') AS same_same;
+SELECT JSON_OBJECT_FILTER_KEYS('{"a":1}', '["a"]') AS same_filter;
+SELECT JSON_ARRAY_INTERSECT('["a"]', '["b"]') AS diff_diff;
+SELECT JSON_OBJECT_FILTER_KEYS('{"a":1,"b":2}', '["a"]') AS diff_filter;
+SELECT JSON_ARRAY_INTERSECT('["a","b","c"]', '["b","c","d"]') AS multi;
+SELECT JSON_OBJECT_FILTER_KEYS('{"a":1,"b":2,"c":3}', '["a","c"]') AS multi_filter;
+
+--echo # Controls: non-string values must be unaffected
+SELECT JSON_ARRAY_INTERSECT('[1,2,3]', '[2,3,4]') AS int_intersect;
+SELECT JSON_ARRAY_INTERSECT('[true,false]', '[true]') AS bool_intersect;
+SELECT JSON_ARRAY_INTERSECT('[null]', '[null]') AS null_intersect;
+
 --echo # End of 11.4 tests
