@@ -560,7 +560,8 @@ String *Item_func_kdf::val_str(String *buf)
     }
   }
 
-  buf->reserve(klen);
+  if (buf->alloc(klen))
+    goto ret_null;
   buf->length(klen);
 
   if (use_hkdf)
