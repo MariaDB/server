@@ -560,8 +560,10 @@ void Wsrep_high_priority_service::debug_crash(const char* crash_point)
                            Applier service
 *****************************************************************************/
 
-Wsrep_applier_service::Wsrep_applier_service(THD* thd)
+Wsrep_applier_service::Wsrep_applier_service(THD* thd,
+                                             bool is_slave_applier_thread)
   : Wsrep_high_priority_service(thd)
+  , m_is_slave_applier_thread(is_slave_applier_thread)
 {
   thd->wsrep_applier_service= this;
   thd->wsrep_cs().open(wsrep::client_id(thd->thread_id));
@@ -645,6 +647,22 @@ void Wsrep_applier_service::after_apply()
 
 bool Wsrep_applier_service::check_exit_status() const
 {
+  /* This object is not one of the threads wsrep_running_applier_threads
+     counts (see m_is_slave_applier_thread), so it must never decide to
+     exit on the pool's behalf: it has no corresponding OS thread whose
+     actual exit would make such a decrement correct. */
+  if (!m_is_slave_applier_thread)
+  {
+    mysql_mutex_lock(&LOCK_wsrep_slave_threads);
+    if (wsrep_slave_count_change < 0)
+      WSREP_DEBUG("check_exit_status(): streaming-applier bookkeeping "
+                  "thread %llu leaves a pending wsrep_slave_threads "
+                  "reduction unconsumed; a real applier thread still "
+                  "has to exit for it", m_thd->thread_id);
+    mysql_mutex_unlock(&LOCK_wsrep_slave_threads);
+    return false;
+  }
+
   bool ret= false;
   mysql_mutex_lock(&LOCK_wsrep_slave_threads);
   if (wsrep_slave_count_change < 0)

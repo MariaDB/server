@@ -2039,7 +2039,12 @@ Sp_handler::sp_clone_and_link_routine(THD *thd,
   ulong level;
   sp_head *new_sp;
   LEX_CSTRING returns= empty_clex_str;
-  Database_qualified_name lname(name->m_db, name->m_name);
+  /*
+    Use the name of the routine as it was declared and not as it was called:
+    a call can spell the name differently, e.g. with U+017F instead of "s", and
+    the name prefix cut below is the declared package name.
+  */
+  Database_qualified_name lname(sp->m_db, sp->m_name);
 #ifndef DBUG_OFF
   uint parent_subroutine_count=
     !sp->m_parent ? 0 :

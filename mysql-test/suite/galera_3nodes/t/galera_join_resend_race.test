@@ -1,0 +1,131 @@
+#
+# A joiner sends JOIN again on every configuration change that is processed
+# while the node is still joining. The second gcs_join() call must not see
+# join_gtid reset by the receiver thread that handles the first JOIN message.
+#
+# The receiver thread is held before it resets join_gtid, the applier thread
+# is held right after it sets join_gtid for the second JOIN. Then the receiver
+# thread is released first. The second JOIN must still carry the right GTID.
+#
+--source include/have_innodb.inc
+--source include/galera_cluster.inc
+--source include/galera_have_debug_sync.inc
+
+# Make sure that the test is operating on the right version of galera library.
+--let $galera_version=26.4.30
+source ../wsrep/include/check_galera_version.inc;
+
+--let $galera_connection_name = node_3
+--let $galera_server_number = 3
+--source include/galera_connect.inc
+
+# Save original auto_increment_offset values.
+--let $node_1=node_1
+--let $node_2=node_2
+--let $node_3=node_3
+--source ../galera/include/auto_increment_offset_save.inc
+
+--connection node_1
+--let $wait_condition = SELECT VARIABLE_VALUE = 3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+--source include/wait_condition.inc
+
+CREATE TABLE t1 (pk INT PRIMARY KEY) ENGINE=innodb;
+INSERT INTO t1 VALUES (1);
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1;
+--source include/wait_condition.inc
+
+#
+# Isolate node_1 and commit on the others, so that node_1 must join by IST
+#
+--connection node_1
+SET GLOBAL wsrep_provider_options='gmcast.isolate=1';
+
+--connection node_2
+--let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+--source include/wait_condition.inc
+
+--connection node_3
+--let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+--source include/wait_condition.inc
+
+INSERT INTO t1 VALUES (2);
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 2 FROM t1;
+--source include/wait_condition.inc
+
+#
+# Reconnect node_1, hold its applier right after it requested state transfer
+#
+--connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1
+SET wsrep_sync_wait = 0;
+SET wsrep_on = OFF;
+--let $galera_sync_point = after_shift_to_joining
+--source include/galera_set_sync_point.inc
+
+--connection node_1
+SET GLOBAL wsrep_provider_options='gmcast.isolate=0';
+
+--connection node_2
+--let $wait_condition = SELECT VARIABLE_VALUE = 3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+--source include/wait_condition.inc
+
+--connection node_1a
+--source include/galera_wait_sync_point.inc
+
+#
+# Queue one more primary configuration change behind the one node_1 is
+# processing. node_3 leaves and comes back, node_1 stays connected.
+#
+--connection node_3
+SET GLOBAL wsrep_provider_options='gmcast.isolate=1';
+
+--connection node_2
+--let $wait_condition = SELECT VARIABLE_VALUE = 2 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+--source include/wait_condition.inc
+
+--connection node_3
+SET GLOBAL wsrep_provider_options='gmcast.isolate=0';
+
+--connection node_2
+--let $wait_condition = SELECT VARIABLE_VALUE = 3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+--source include/wait_condition.inc
+
+#
+# Set the two sync points and let the applier of node_1 go on
+#
+--connection node_1a
+SET GLOBAL wsrep_provider_options = 'dbug=d,gcs_join_after_set_join_gtid,gcs_become_joined_before_reset_join';
+--let $galera_sync_point = after_shift_to_joining
+--source include/galera_signal_sync_point.inc
+
+# The first JOIN waits after it has set join_gtid
+--let $wait_timeout = 30
+--let $wait_condition = SELECT 1 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_debug_sync_waiters' AND VARIABLE_VALUE LIKE '%gcs_join_after_set_join_gtid%'
+--source include/wait_condition.inc
+SET GLOBAL wsrep_provider_options = 'signal=gcs_join_after_set_join_gtid';
+
+# The receiver thread has got the first JOIN and waits, and the second JOIN
+# waits after it has set join_gtid
+--let $wait_condition = SELECT 1 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_debug_sync_waiters' AND VARIABLE_VALUE LIKE '%gcs_become_joined_before_reset_join%' AND VARIABLE_VALUE LIKE '%gcs_join_after_set_join_gtid%'
+--source include/wait_condition.inc
+
+# Receiver thread first, then the second JOIN
+SET GLOBAL wsrep_provider_options = 'signal=gcs_become_joined_before_reset_join';
+--sleep 1
+SET GLOBAL wsrep_provider_options = 'signal=gcs_join_after_set_join_gtid';
+--source include/galera_clear_sync_point.inc
+
+--connection node_1
+--let $wait_condition = SELECT VARIABLE_VALUE = 'Synced' FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_local_state_comment';
+--source include/wait_condition.inc
+--let $wait_condition = SELECT VARIABLE_VALUE = 3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM t1;
+
+DROP TABLE t1;
+
+--disconnect node_1a
+--source ../galera/include/auto_increment_offset_restore.inc

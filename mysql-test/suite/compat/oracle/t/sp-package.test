@@ -3150,3 +3150,75 @@ DELIMITER ;$$
 CALL pkg.p1();
 CALL pkg.p1();
 DROP PACKAGE pkg;
+
+--echo #
+--echo # MDEV-42704 Package variables are not shared between calls which spell the package name differently (ſ and s)
+--echo #
+
+SET NAMES utf8mb4;
+DELIMITER $$;
+CREATE PACKAGE sp AS
+  PROCEDURE inc;
+  FUNCTION val RETURN INT;
+END;
+$$
+CREATE PACKAGE BODY sp AS
+  cnt INT:= 0;
+  PROCEDURE inc AS BEGIN cnt:= cnt + 1; END;
+  FUNCTION val RETURN INT AS BEGIN RETURN cnt; END;
+END;
+$$
+DELIMITER ;$$
+
+# Two spellings of equal length in one statement, before the package is cached
+SELECT ſp.val() AS spelling_long_s, śp.val() AS spelling_s_acute;
+
+CALL sp.inc;
+CALL ſp.inc;
+CALL śp.inc;
+CALL SP.inc;
+SELECT sp.val() AS spelling_s, ſp.val() AS spelling_long_s,
+       śp.val() AS spelling_s_acute, SP.val() AS spelling_upper;
+
+DROP PACKAGE ſp;
+--error ER_SP_DOES_NOT_EXIST
+CALL sp.inc;
+SET NAMES DEFAULT;
+
+--echo #
+--echo # MDEV-42704 A recursive package routine called with another spelling
+--echo # of the package name
+--echo #
+
+SET NAMES utf8mb4;
+SET @save_max_sp_recursion_depth= @@max_sp_recursion_depth;
+SET max_sp_recursion_depth= 3;
+DELIMITER $$;
+CREATE PACKAGE sp AS
+  PROCEDURE r(n INT);
+  FUNCTION val RETURN INT;
+END;
+$$
+CREATE PACKAGE BODY sp AS
+  cnt INT:= 0;
+  PROCEDURE r(n INT) AS
+  BEGIN
+    cnt:= cnt + 1;
+    IF n > 0 THEN
+      sp.r(n - 1);
+    END IF;
+  END;
+  FUNCTION val RETURN INT AS BEGIN RETURN cnt; END;
+END;
+$$
+DELIMITER ;$$
+
+CALL ſp.r(2);
+CALL sp.r(2);
+SELECT sp.val() AS spelling_s, ſp.val() AS spelling_long_s;
+
+DROP PACKAGE sp;
+SET max_sp_recursion_depth= @save_max_sp_recursion_depth;
+SET NAMES DEFAULT;
+
+--echo # End of 11.4 tests
