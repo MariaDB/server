@@ -1,4 +1,5 @@
 --source include/not_embedded.inc
+set default_authentication=mysql_native_password;
 
 create user foo;
 select * from mysql.user where user = 'foo';

@@ -27,6 +27,7 @@ show grants for current_role;
 set password=password('foobar');
 show grants;
 grant r1 to current_user() identified by 'barfoo';
+--replace_regex /:[A-Za-z0-9+\/]{43}'/:password'/ /:[A-Za-z0-9+\/]{24}:/:salt:/
 show grants;
 set password='';
 

@@ -7,71 +7,71 @@
 call mtr.add_suppression("ignored, the host is not a valid ip/netmask");
 
 --echo # CIDR is stored in the netmask form
-CREATE USER c1@'127.0.0.0/8'   IDENTIFIED BY 'pw';
-CREATE USER c2@'127.0.0.0/24'  IDENTIFIED BY 'pw';
-CREATE USER c3@'127.0.0.1/32'  IDENTIFIED BY 'pw';
-CREATE USER c4@'127.0.0.0/31'  IDENTIFIED BY 'pw';
-CREATE USER c5@'0.0.0.0/1'     IDENTIFIED BY 'pw';
-CREATE USER n1@'127.0.0.0/255.0.0.0'     IDENTIFIED BY 'pw';
-CREATE USER n2@'127.0.0.0/255.255.255.0' IDENTIFIED BY 'pw';
+CREATE USER c1@'127.0.0.0/8';
+CREATE USER c2@'127.0.0.0/24';
+CREATE USER c3@'127.0.0.1/32';
+CREATE USER c4@'127.0.0.0/31';
+CREATE USER c5@'0.0.0.0/1';
+CREATE USER n1@'127.0.0.0/255.0.0.0';
+CREATE USER n2@'127.0.0.0/255.255.255.0';
 SELECT User, Host FROM mysql.global_priv WHERE User LIKE 'c_' OR User LIKE 'n_'
 ORDER BY User;
 SHOW CREATE USER c1@'127.0.0.0/8';
 SHOW GRANTS FOR c2@'127.0.0.0/24';
 
 --echo # Both spellings are the same account
-CREATE USER dup@'127.0.0.0/8' IDENTIFIED BY 'pw';
+CREATE USER dup@'127.0.0.0/8';
 --error ER_CANNOT_USER
-CREATE USER dup@'127.0.0.0/255.0.0.0' IDENTIFIED BY 'other';
-CREATE USER IF NOT EXISTS dup@'127.0.0.0/255.0.0.0' IDENTIFIED BY 'other';
+CREATE USER dup@'127.0.0.0/255.0.0.0';
+CREATE USER IF NOT EXISTS dup@'127.0.0.0/255.0.0.0';
 
 --error ER_CANNOT_USER
-CREATE USER dup@'127.000.0.0/8' IDENTIFIED BY 'other';
+CREATE USER dup@'127.000.0.0/8';
 --error ER_CANNOT_USER
-CREATE USER dup@'127.0.0.0/+8'  IDENTIFIED BY 'other';
+CREATE USER dup@'127.0.0.0/+8';
 --error ER_CANNOT_USER
-CREATE USER dup@'127.0.0.0/ 8'  IDENTIFIED BY 'other';
+CREATE USER dup@'127.0.0.0/ 8';
 --error ER_CANNOT_USER
-CREATE USER dup@'127.0.0.0/255.000.0.0' IDENTIFIED BY 'other';
+CREATE USER dup@'127.0.0.0/255.000.0.0';
 SELECT User, Host FROM mysql.global_priv WHERE User='dup';
 DROP USER dup@'127.0.0.0/8';
 
 --echo # Matching is unchanged
-connect (con1,127.0.0.1,c1,pw,,$MASTER_MYPORT,);
+connect (con1,127.0.0.1,c1,,,$MASTER_MYPORT,);
 connection con1;
 SELECT CURRENT_USER();
 disconnect con1;
 connection default;
-connect (con1,127.0.0.1,c2,pw,,$MASTER_MYPORT,);
+connect (con1,127.0.0.1,c2,,,$MASTER_MYPORT,);
 connection con1;
 SELECT CURRENT_USER();
 disconnect con1;
 connection default;
-connect (con1,127.0.0.1,c3,pw,,$MASTER_MYPORT,);
+connect (con1,127.0.0.1,c3,,,$MASTER_MYPORT,);
 connection con1;
 SELECT CURRENT_USER();
 disconnect con1;
 connection default;
-connect (con1,127.0.0.1,c4,pw,,$MASTER_MYPORT,);
+connect (con1,127.0.0.1,c4,,,$MASTER_MYPORT,);
 connection con1;
 SELECT CURRENT_USER();
 disconnect con1;
 connection default;
-connect (con1,127.0.0.1,c5,pw,,$MASTER_MYPORT,);
+connect (con1,127.0.0.1,c5,,,$MASTER_MYPORT,);
 connection con1;
 SELECT CURRENT_USER();
 disconnect con1;
 connection default;
-connect (con1,127.0.0.1,n1,pw,,$MASTER_MYPORT,);
+connect (con1,127.0.0.1,n1,,,$MASTER_MYPORT,);
 connection con1;
 SELECT CURRENT_USER();
 disconnect con1;
 connection default;
 
-CREATE USER z1@'127.0.0.0/32' IDENTIFIED BY 'pw';
+CREATE USER z1@'127.0.0.0/32';
 --replace_result $MASTER_MYSOCK MASTER_SOCKET $MASTER_MYPORT MASTER_PORT
 --error ER_ACCESS_DENIED_ERROR
-connect (con1,127.0.0.1,z1,pw,,$MASTER_MYPORT,);
+connect (con1,127.0.0.1,z1,,,$MASTER_MYPORT,);
 DROP USER z1@'127.0.0.0/32';
 
 
@@ -93,6 +93,7 @@ SELECT User, Host FROM mysql.global_priv WHERE User='c1';
 SELECT User, Host FROM mysql.db          WHERE User='c1';
 RENAME USER c1@'127.0.0.0/255.255.0.0' TO c1@'127.0.0.0/8';
 REVOKE ALL PRIVILEGES, GRANT OPTION FROM c1@'127.0.0.0/255.0.0.0';
+--replace_regex /:[A-Za-z0-9+\/]{43}'/:password'/ /:[A-Za-z0-9+\/]{24}:/:salt:/
 SHOW GRANTS FOR c1@'127.0.0.0/8';
 DROP TABLE cidr_db.t;
 DROP DATABASE cidr_db;
@@ -120,7 +121,7 @@ DROP PROCEDURE test.p1;
 DROP TABLE test.t;
 
 --echo # DEFINER reaches the same grammar rule
-CREATE USER def@'10.0.0.0/24' IDENTIFIED BY 'pw';
+CREATE USER def@'10.0.0.0/24';
 GRANT ALL ON test.* TO def@'10.0.0.0/255.255.255.0';
 CREATE DEFINER=def@'10.0.0.0/24' VIEW test.v1 AS SELECT 1;
 CREATE DEFINER=def@'10.0.0.0/24' PROCEDURE test.p2() SELECT 1;
@@ -175,12 +176,12 @@ GRANT SELECT ON test.* TO e21@'10.1.2.3/24' IDENTIFIED BY 'pw';
 SELECT User, Host FROM mysql.global_priv WHERE User LIKE 'e__';
 
 --error ER_CANNOT_USER
-ALTER USER e30@'10.0.0.0/33' IDENTIFIED BY 'pw';
+ALTER USER e30@'10.0.0.0/33';
 --error ER_NONEXISTING_GRANT
 REVOKE SELECT ON test.* FROM e30@'10.0.0.0/33';
 
 --echo # RENAME USER validates the target only
-CREATE USER r1@'127.0.0.0/8' IDENTIFIED BY 'pw';
+CREATE USER r1@'127.0.0.0/8';
 --error ER_CANNOT_USER
 RENAME USER r1@'127.0.0.0/8' TO r1@'10.1.2.3/24';
 --error ER_CANNOT_USER
@@ -191,7 +192,7 @@ SELECT User, Host FROM mysql.global_priv WHERE User='r1';
 DROP USER r1@'10.0.0.0/255.255.0.0';
 
 --echo # acl_load() skips a stored row whose mask it cannot honour
-CREATE USER leg@'10.0.0.0/24' IDENTIFIED BY 'pw';
+CREATE USER leg@'10.0.0.0/24';
 UPDATE mysql.global_priv SET Host='10.0.0.0/255.0.255.0' WHERE User='leg';
 FLUSH PRIVILEGES;
 --error ER_NONEXISTING_GRANT
@@ -201,13 +202,13 @@ FLUSH PRIVILEGES;
 SHOW GRANTS FOR leg@'10.0.0.0/255.255.0.0';
 DROP USER leg@'10.0.0.0/255.255.0.0';
 
-CREATE USER leg2@'10.0.0.0/24' IDENTIFIED BY 'pw';
+CREATE USER leg2@'10.0.0.0/24';
 UPDATE mysql.global_priv SET Host='10.1.2.3/255.255.255.0' WHERE User='leg2';
 FLUSH PRIVILEGES;
 DROP USER leg2@'10.1.2.3/255.255.255.0';
 SELECT User, Host FROM mysql.global_priv WHERE User='leg2';
 
-CREATE USER leg3@'10.0.0.0/24' IDENTIFIED BY 'pw';
+CREATE USER leg3@'10.0.0.0/24';
 UPDATE mysql.global_priv SET Host='10.0.0.0/24' WHERE User='leg3';
 FLUSH PRIVILEGES;
 --error ER_NONEXISTING_GRANT
@@ -221,10 +222,10 @@ FLUSH PRIVILEGES;
 CREATE DATABASE legdb;
 CREATE TABLE legdb.t (a INT);
 CREATE PROCEDURE legdb.p() SELECT 1;
-CREATE USER legt@'%' IDENTIFIED BY 'pw';
+CREATE USER legt@'%';
 GRANT SELECT  ON legdb.t           TO legt@'%';
 GRANT EXECUTE ON PROCEDURE legdb.p TO legt@'%';
-connect (con1,127.0.0.1,legt,pw,,$MASTER_MYPORT,);
+connect (con1,127.0.0.1,legt,,,$MASTER_MYPORT,);
 connection con1;
 SELECT * FROM legdb.t;
 CALL legdb.p();
@@ -233,7 +234,7 @@ connection default;
 UPDATE mysql.tables_priv SET Host='127.0.0.0/255.0.255.0' WHERE User='legt';
 UPDATE mysql.procs_priv  SET Host='127.0.0.0/255.0.255.0' WHERE User='legt';
 FLUSH PRIVILEGES;
-connect (con1,127.0.0.1,legt,pw,,$MASTER_MYPORT,);
+connect (con1,127.0.0.1,legt,,,$MASTER_MYPORT,);
 connection con1;
 SELECT CURRENT_USER();
 --error ER_TABLEACCESS_DENIED_ERROR

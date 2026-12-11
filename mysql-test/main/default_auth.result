@@ -4,11 +4,11 @@
 install soname 'auth_ed25519';
 select @@default_authentication;
 @@default_authentication
-mysql_native_password
+parsec
 create user u1@localhost identified by 'pw';
 show create user u1@localhost;
 CREATE USER for u1@localhost
-CREATE USER `u1`@`localhost` IDENTIFIED BY PASSWORD '*D821809F681A40A6E379B50D0463EFAE20BDD122'
+CREATE USER `u1`@`localhost` IDENTIFIED VIA parsec USING 'P8:salt:password'
 set session default_authentication= ed25519;
 create user u2@localhost identified via mysql_native_password using password('pw');
 show create user u2@localhost;
