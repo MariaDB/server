@@ -2949,4 +2949,52 @@ drop table t1;
 --echo #
 --echo # End of 11.8 tests
 --echo #
+
+--echo #
+--echo # MDEV-42836 Add SPLIT_PART() string function
+--echo #
+SELECT SPLIT_PART('a,b,c', ',', 1), SPLIT_PART('a,b,c', ',', 2), SPLIT_PART('a,b,c', ',', 3);
+SELECT SPLIT_PART('a,b,c', ',', 4);
+--error ER_WRONG_VALUE_FOR_TYPE
+SELECT SPLIT_PART('a,b,c', ',', 0);
+--error ER_WRONG_VALUE_FOR_TYPE
+SELECT SPLIT_PART('', ',', 0);
+SELECT SPLIT_PART('a,b,c', ',', -1), SPLIT_PART('a,b,c', ',', -2), SPLIT_PART('a,b,c', ',', -3), SPLIT_PART('a,b,c', ',', -4);
+SELECT SPLIT_PART('a--b--c', '--', 2), SPLIT_PART('abc', '', 1), SPLIT_PART('abc', '', 2);
+SELECT SPLIT_PART('', ',', 1), SPLIT_PART(NULL, ',', 1), SPLIT_PART('a,b', NULL, 1), SPLIT_PART('a,b', ',', NULL);
+SELECT SPLIT_PART(_utf8mb4'α,β,γ', _utf8mb4',', 2), SPLIT_PART(_utf8mb4'α,β,γ', _utf8mb4',', -1);
+SELECT SPLIT_PART(_utf8mb4'α—β—γ', _utf8mb4'—', 2), SPLIT_PART(_utf8mb4'α—β—γ', _utf8mb4'—', -2), SPLIT_PART(_latin1'a,b,c', _utf8mb4',', 2);
+SELECT SPLIT_PART('a,b,', ',', -1), SPLIT_PART('a,b,', ',', -2);
+SELECT SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_65), ',', -64) AS f64,
+       SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_65), ',', -65) AS f65;
+SELECT SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_70), ',', -1) AS f70_1,
+       SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_70), ',', -2) AS f70_2,
+       SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_70), ',', -3) AS f70_3,
+       SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_70), ',', -64) AS f70_64,
+       SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_70), ',', -65) AS f70_65,
+       SPLIT_PART((SELECT GROUP_CONCAT(seq ORDER BY seq SEPARATOR ',') FROM seq_1_to_129), ',', -64) AS f129_64;
+SELECT SPLIT_PART(_utf8mb4'xAy' COLLATE utf8mb4_general_ci, 'a', 2), SPLIT_PART(_utf8mb4'xAy' COLLATE utf8mb4_bin, 'a', 2);
+SELECT SPLIT_PART('a,b,c', ',', -9223372036854775808), SPLIT_PART('a,b,c', ',', CAST(18446744073709551615 AS UNSIGNED)), SPLIT_PART('abc', '', CAST(18446744073709551615 AS UNSIGNED));
+SELECT SPLIT_PART('abc', '', -1), SPLIT_PART('abc', '', -2), SPLIT_PART('aaa', 'aa', 2), SPLIT_PART('ab', 'abcd', 1), SPLIT_PART(NULL, ',', 0);
+SELECT SPLIT_PART(_sjis 0x815C2C61, _sjis ',', 1), SPLIT_PART(_gbk 0x815C2C61, _gbk ',', 2);
+SELECT CONVERT(SPLIT_PART(CONVERT('a,b,c' USING ucs2), CONVERT(',' USING ucs2), 2) USING utf8mb4) AS ucs2_res,
+       CONVERT(SPLIT_PART(CONVERT('a,b,c' USING utf16), CONVERT(',' USING utf16), 2) USING utf8mb4) AS utf16_res,
+       CONVERT(SPLIT_PART(CONVERT('a,b,c' USING utf32), CONVERT(',' USING utf32), 2) USING utf8mb4) AS utf32_res;
+--error ER_CANT_AGGREGATE_2COLLATIONS
+SELECT SPLIT_PART(_utf8mb4'a,b' COLLATE utf8mb4_general_ci, _utf8mb4',' COLLATE utf8mb4_bin, 1);
+SET @list='a,b,c';
+SELECT SPLIT_PART(@list, ',', FIND_IN_SET('b', @list)), SPLIT_PART(@list, ',', FIND_IN_SET('c', @list));
+CREATE TABLE t1 (s VARCHAR(20) NOT NULL, n INT NOT NULL);
+INSERT INTO t1 VALUES ('a,b,c',1),('x,y',0),('p,q',2);
+SET sql_mode='';
+--error ER_WRONG_VALUE_FOR_TYPE
+SELECT s FROM t1 ORDER BY SPLIT_PART(s, ',', n);
+--error ER_WRONG_VALUE_FOR_TYPE
+SELECT s FROM t1 WHERE SPLIT_PART(s, ',', n) IS NULL;
+DROP TABLE t1;
+SET sql_mode=DEFAULT;
+
+--echo #
+--echo # End of 13.3 tests
+--echo #
 --source include/test_db_charset_restore.inc

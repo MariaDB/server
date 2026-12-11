@@ -885,6 +885,26 @@ protected:
 };
 
 
+class Item_func_split_part :public Item_str_func
+{
+  String tmp_value;
+public:
+  Item_func_split_part(THD *thd, Item *a, Item *b, Item *c):
+    Item_str_func(thd, a, b, c) {}
+  String *val_str(String *) override;
+  bool fix_length_and_dec(THD *thd) override;
+  LEX_CSTRING func_name_cstring() const override
+  {
+    static LEX_CSTRING name= {STRING_WITH_LEN("split_part") };
+    return name;
+  }
+
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_func_split_part>(thd, this); }
+};
+
+
 class Item_func_trim :public Item_str_func
 {
 protected:

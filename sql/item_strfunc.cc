@@ -2167,6 +2167,138 @@ String *Item_func_substr_index::val_str(String *str)
   return NULL;
 }
 
+
+bool Item_func_split_part::fix_length_and_dec(THD *thd)
+{
+  if (agg_arg_charsets_for_string_result_with_comparison(collation, args, 2))
+    return TRUE;
+  fix_char_length(args[0]->max_char_length());
+  set_maybe_null();
+  return FALSE;
+}
+
+
+static inline bool find_next_delim(CHARSET_INFO *cs, const char *base,
+                                   uint32 pos, uint32 src_len,
+                                   const char *delim, uint32 delim_len,
+                                   uint32 *delim_pos)
+{
+  my_match_t match;
+  if (!cs->instr(base + pos, src_len - pos, delim, delim_len, &match, 1))
+    return false;
+  *delim_pos= pos + match.end;
+  return true;
+}
+
+
+String *Item_func_split_part::val_str(String *str)
+{
+  DBUG_ASSERT(fixed());
+  char buff[MAX_FIELD_WIDTH];
+  String tmp(buff, sizeof(buff), system_charset_info);
+  String *src= args[0]->val_str(&tmp_value);
+  String *delimiter= args[1]->val_str(&tmp);
+  Longlong_hybrid field(args[2]->val_int(), args[2]->unsigned_flag);
+
+  if (args[0]->null_value || args[1]->null_value || args[2]->null_value)
+  {
+    null_value= 1;
+    return 0;
+  }
+  if (!field.value())
+  {
+    my_error(ER_WRONG_VALUE_FOR_TYPE, MYF(0), "field", "0", func_name());
+    null_value= 1;
+    return NULL;
+  }
+  null_value= 0;
+
+  uint32 src_len= src->length();
+  if (!src_len)
+    return make_empty_result(str);
+
+  CHARSET_INFO *cs= collation.collation;
+  uint32 delimiter_length= delimiter->length();
+  if (!delimiter_length)
+  {
+    if (field.abs() == 1)
+    {
+      str->copy(src->ptr(), src_len, cs);
+      return str;
+    }
+    return make_empty_result(str);
+  }
+
+  const char *base= src->ptr();
+  const char *delim= delimiter->ptr();
+
+  ulonglong target;
+  if (field.neg())
+  {
+    const ulonglong neg= field.abs();
+    constexpr ulonglong SPLIT_PART_SLIDING_WINDOW_SIZE= 64;
+    if (neg <= SPLIT_PART_SLIDING_WINDOW_SIZE)
+    {
+      uint32 starts[SPLIT_PART_SLIDING_WINDOW_SIZE];
+      uint32 ends[SPLIT_PART_SLIDING_WINDOW_SIZE];
+      uint64 count= 1;
+      uint32 pos= 0;
+      starts[0]= 0;
+      uint32 delim_pos;
+      /* Ring buffer slides by overwriting old slots modulo neg */
+      while (find_next_delim(cs, base, pos, src_len, delim, delimiter_length,
+                             &delim_pos))
+      {
+        ends[(count - 1) % neg]= delim_pos;
+        pos= delim_pos + delimiter_length;
+        starts[count % neg]= pos;
+        ++count;
+      }
+      ends[(count - 1) % neg]= src_len;
+      if (neg > count)
+        return make_empty_result(str);
+      const ulonglong idx= (count - neg) % neg;
+      str->copy(base + starts[idx], ends[idx] - starts[idx], cs);
+      return str;
+    }
+
+    ulonglong n_delims= 0;
+    uint32 pos= 0;
+    uint32 delim_pos;
+    while (find_next_delim(cs, base, pos, src_len, delim, delimiter_length,
+                           &delim_pos))
+    {
+      ++n_delims;
+      pos= delim_pos + delimiter_length;
+    }
+    if (neg > n_delims + 1)
+      return make_empty_result(str);
+    target= n_delims + 2 - neg;
+  }
+  else
+  {
+    target= field.abs();
+  }
+
+  uint32 tok_start= 0;
+  uint32 delim_pos;
+  for (ulonglong i= 1; i < target; ++i)
+  {
+    if (!find_next_delim(cs, base, tok_start, src_len, delim, delimiter_length,
+                         &delim_pos))
+      return make_empty_result(str);
+    tok_start= delim_pos + delimiter_length;
+  }
+
+  uint32 tok_end= src_len;
+  if (find_next_delim(cs, base, tok_start, src_len, delim, delimiter_length,
+                      &delim_pos))
+    tok_end= delim_pos;
+
+  str->copy(base + tok_start, tok_end - tok_start, cs);
+  return str;
+}
+
 /*
 ** The trim functions are extension to ANSI SQL because they trim substrings
 ** They ltrim() and rtrim() functions are optimized for 1 byte strings
