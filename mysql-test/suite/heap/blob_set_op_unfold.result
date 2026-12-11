@@ -1,0 +1,30 @@
+SET @save_tmp_memory_table_size= @@tmp_memory_table_size;
+#
+# MDEV-23443 ASAN heap-use-after-free in my_ci_strnncollsp or
+# _ma_unique_comp upon query with EXCEPT ALL
+#
+# EXCEPT ALL and INTERSECT ALL keep one row per distinct value with a
+# duplicate counter and unfold it at the end. Before a row is
+# unfolded, its counter is reset with an update whose old image must
+# be the row as read, not a stale row whose BLOB values point into
+# freed memory.
+#
+CREATE TABLE t1 (f TEXT CHARACTER SET utf8mb3);
+INSERT INTO t1 VALUES ('watermelon'),('apple'),('pear'),('apple');
+# The temporary table is on disk from the start
+SET SESSION tmp_memory_table_size= 0;
+SELECT f FROM t1 EXCEPT ALL SELECT 'orange' ORDER BY f;
+f
+apple
+apple
+pear
+watermelon
+SELECT f FROM t1 INTERSECT ALL SELECT f FROM t1 ORDER BY f;
+f
+apple
+apple
+pear
+watermelon
+SET SESSION tmp_memory_table_size= @save_tmp_memory_table_size;
+DROP TABLE t1;
+# End of 13.2 tests
