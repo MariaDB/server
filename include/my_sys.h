@@ -820,7 +820,7 @@ enum logger_rotate_step
     when it cannot be opened again, the next write opens it
   */
   LOGGER_ROTATE_RENAME,
-  /* The buffer could not be written. The data in the buffer is lost */
+  /* The buffer could not be written. The data stays in the buffer */
   LOGGER_ROTATE_WRITE,
   /* The rename worked, but the new file could not be opened */
   LOGGER_ROTATE_OPEN,
@@ -833,6 +833,7 @@ enum logger_rotate_step
 extern void logger_report_rotate_errors(struct logger_handle_st *log);
 extern enum logger_rotate_step
 logger_rotate_error(struct logger_handle_st *log, int *error);
+extern int logger_write_buffer_to_err_stream(struct logger_handle_st *log);
 
 extern int my_vfprintf(FILE *stream, const char* format, va_list args)
   ATTRIBUTE_FORMAT(printf, 2, 0);

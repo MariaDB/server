@@ -12013,7 +12013,10 @@ bool flush_error_log()
   {
     lock_error_log();
 #ifndef EMBEDDED_LIBRARY
-    /* Write the buffered messages to the old file, then open the new one */
+    /*
+      Write the buffered messages to the old file, then open the new one.
+      The messages that cannot be written to the old file go to the new one.
+    */
     if (LOGGER_HANDLE *log= error_logger)
       if (logger_reopen(log))
       {
@@ -12100,6 +12103,16 @@ static void print_buffer_to_nt_eventlog(enum loglevel level, char *buff,
 */
 static char *error_log_buf= NULL;
 static size_t error_log_buf_size= 0;
+
+/*
+  Messages lost because the buffered error log writer refused them while
+  data waited in its buffer, or because the write to stderr failed, and
+  the errno of the first one. Protected by LOCK_error_log. The count is
+  logged after the next message the writer takes, or at
+  close_error_logger().
+*/
+static size_t error_log_lost= 0;
+static int error_log_lost_errno= 0;
 
 /*
   Mysys thread data for a thread that has none. Such a thread is created
@@ -12214,7 +12227,8 @@ void free_error_log_buffer()
 */
 void close_error_logger()
 {
-  int error= 0;
+  int error= 0, lost_errno= 0;
+  size_t lost= 0;
   if (!error_logger)
     return;
   lock_error_log();
@@ -12224,11 +12238,19 @@ void close_error_logger()
     if (logger_close(log))
       error= errno;
   }
+  lost= error_log_lost;
+  lost_errno= error_log_lost_errno;
+  error_log_lost= 0;
+  error_log_lost_errno= 0;
   unlock_error_log();
-  /* error_logger is NULL now, so this message goes to stderr */
+  /* error_logger is NULL now, so these messages go to stderr */
   if (error)
     sql_print_error("Could not write the buffered error log messages to "
-                    "'%s' (errno: %iE)", log_error_file, error);
+                    "'%s' (errno: %iE). They are written to stderr.",
+                    log_error_file, error);
+  if (lost)
+    sql_print_error("%zu error log messages could not be written to '%s' "
+                    "(errno: %iE)", lost, log_error_file, lost_errno);
 }
 
 
@@ -12360,17 +12382,47 @@ static void write_msg_to_log(enum loglevel level, const Error_log_prefix &p,
 
   int rotate_error= 0;
   logger_rotate_step rotate_step= LOGGER_ROTATE_NONE;
+  size_t lost= 0;
+  int lost_errno= 0;
   LOGGER_HANDLE *log= error_logger;
   /*
-    Without the buffered writer, or when it fails, write to stderr.
-    The buffered writer needs mysys thread data, which a thread without
-    its own lacks when error_log_thread_var is NULL.
+    Without the buffered writer, write to stderr. The buffered writer
+    needs mysys thread data, which a thread without its own lacks when
+    error_log_thread_var is NULL.
   */
-  if (!log || !my_thread_var ||
-      logger_write(log, line, len) != (int) len)
+  if (!log || !my_thread_var)
   {
     fwrite(line, 1, len, stderr);
     fflush(stderr);
+  }
+  else if (logger_write(log, line, len) == (int) len)
+  {
+    lost= error_log_lost;
+    lost_errno= error_log_lost_errno;
+    error_log_lost= 0;
+    error_log_lost_errno= 0;
+  }
+  else
+  {
+    int write_errno= errno;
+    /*
+      The writer takes a line whole or not at all, so with no data in
+      its buffer the file ends in a whole line, and stderr keeps the
+      order. With data in the buffer, the file can end in a part of a
+      buffered line: a write to stderr would join that line and put the
+      message before older ones. When the file cannot be opened, the
+      data in the buffer goes to stderr first.
+    */
+    bool written= false;
+    if (!logger_write_buffer_to_err_stream(log))
+    {
+      written= fwrite(line, 1, len, stderr) == len &&
+               !fflush(stderr);
+      if (!written)
+        write_errno= errno;
+    }
+    if (!written && !error_log_lost++)
+      error_log_lost_errno= write_errno;
   }
   if (log && my_thread_var)
     rotate_step= logger_rotate_error(log, &rotate_error);
@@ -12392,9 +12444,25 @@ static void write_msg_to_log(enum loglevel level, const Error_log_prefix &p,
 #endif
 
   /*
-    Last: it formats a new message into error_log_buf. The call does not
-    report again: logger_rotate_error() gives an error once.
+    Last: they format a new message into line. A call does not
+    report the same again: logger_rotate_error() gives an error once, and
+    error_log_lost was cleared.
   */
+  if (lost)
+  {
+    print_msg_to_log_fmt(ERROR_LEVEL, "%zu error log messages could not "
+                         "be written to '%s' (errno: %iE)", lost,
+                         log_error_file, lost_errno);
+    /*
+      The report was refused, and counted as one lost message. Count the
+      messages it reports instead.
+    */
+    if (error_log_lost)
+    {
+      error_log_lost+= lost - 1;
+      error_log_lost_errno= lost_errno;
+    }
+  }
   if (rotate_step != LOGGER_ROTATE_NONE)
     print_rotate_error(rotate_step, rotate_error);
 
@@ -12483,7 +12551,7 @@ static void print_rotate_error(logger_rotate_step step, int error)
   case LOGGER_ROTATE_WRITE:
     print_msg_to_log_fmt(ERROR_LEVEL, "Could not write the buffered error "
                          "log messages to '%s' at rotation (errno: %iE). "
-                         "Some messages can be lost. The rotation is tried "
+                         "They are written, and the rotation is tried, "
                          "again later.", log_error_file, error);
     break;
   case LOGGER_ROTATE_OPEN:

@@ -1,0 +1,20 @@
+#
+# MDEV-43170 Buffered error log: lines are duplicated after a
+# temporary write error
+#
+# The buffered messages cannot be written at FLUSH ERROR LOGS, and the
+# log cannot be opened again. Shutdown writes them to stderr, which is
+# still the old file.
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/cf_dir/err.log --log-error-file-buffer-size=1M --log-warnings=2
+SET @save_dbug= @@debug_dbug;
+SET debug_dbug= '+d,simulate_file_write_error';
+FLUSH ERROR LOGS;
+ERROR HY000: Can't create file 'MYSQLTEST_VARDIR/tmp/cf_dir/err.log' (errno: 2 "No such file or directory")
+SET debug_dbug= @save_dbug;
+# A message while the log cannot be opened goes to stderr after the
+# buffered messages
+the buffered message is in the old file: 1
+the later message is in the old file after it: 1
+messages counted as lost: 0
+# restart
+# End of 13.3 tests

@@ -20,6 +20,9 @@
 #include <m_string.h>
 #include <mysql/service_logger.h>
 #include <my_pthread.h>
+#ifdef _WIN32
+#include "mysys_priv.h"
+#endif
 #endif /*FLOGGER_SKIP_INCLUDES*/
 
 #ifdef HAVE_PSI_INTERFACE
@@ -32,8 +35,20 @@ static PSI_mutex_info mutex_list[]=
 typedef struct logger_handle_st {
   /* -1 when the file is not open */
   File file;
-  /* Initialized when buffer_size > 0 and the file is open */
-  IO_CACHE cache;
+  /*
+    The data that is not yet written to the file. NULL when buffer_size is
+    0. Data that a write could not write stays here and is written at the
+    next flush, also to a file opened again after rotation or
+    logger_reopen().
+  */
+  uchar *buffer;
+  /* Bytes of data in buffer. More than buffer_size after a large write */
+  size_t buffer_used;
+  /*
+    Bytes allocated for buffer. More than buffer_size while it holds the
+    rest of a write larger than buffer_size.
+  */
+  size_t buffer_alloc;
   char path[FN_REFLEN];
   unsigned long long size_limit;
   unsigned int rotations;
@@ -62,12 +77,6 @@ typedef struct logger_handle_st {
 
 #define LOG_FLAGS (O_APPEND | O_CREAT | O_WRONLY)
 
-/*
-  No MY_WME: a write error is returned to the caller. my_error() would
-  write to the server error log, which can be this log.
-*/
-#define LOG_CACHE_FLAGS MYF(MY_NABP)
-
 static unsigned int n_dig(unsigned int i)
 {
   return (i == 0) ? 0 : ((i < 10) ? 1 : ((i < 100) ? 2 : 3));
@@ -84,7 +93,7 @@ static char *log_base_name(LOGGER_HANDLE *log, char *buf)
 
 
 /*
-  Open the log file and its buffer.
+  Open the log file.
 
   @return 0 on success, -1 on error. On error the file is not open.
 */
@@ -97,22 +106,127 @@ static int open_file(LOGGER_HANDLE *log)
   log->filesize= my_seek(log->file, 0L, MY_SEEK_END, MYF(0));
   if (log->filesize == MY_FILEPOS_ERROR)
     log->filesize= 0;
-  if (log->buffer_size &&
-      init_io_cache(&log->cache, log->file, log->buffer_size, WRITE_CACHE,
-                    log->filesize, FALSE, LOG_CACHE_FLAGS))
+  /* The data in the buffer is counted in the size of the file */
+  log->filesize+= log->buffer_used;
+  return 0;
+}
+
+
+/*
+  Write data to the file, as much as possible. Not my_write(): it does
+  not return the number of bytes written when a write fails after a part
+  of the data.
+
+  @return 0 on success, -1 on error with my_errno set. *written is the
+  number of bytes written, also on error.
+*/
+static int write_data(File file, const uchar *data, size_t size,
+                      size_t *written)
+{
+  *written= 0;
+  /* Same keyword and errno as the simulated error in my_write() */
+  DBUG_EXECUTE_IF("simulate_file_write_error",
+                  { my_errno= errno= ENOSPC; return -1; });
+  while (*written < size)
   {
-    my_close(log->file, MYF(0));
-    log->file= -1;
-    return -1;
+#ifdef _WIN32
+    size_t n= my_win_write(file, data + *written, size - *written);
+    if (n == (size_t) -1)
+    {
+      my_errno= errno;
+      return -1;
+    }
+#else
+    ssize_t n= write(file, data + *written, size - *written);
+    if (n < 0)
+    {
+      if (errno == EINTR)
+        continue;
+      my_errno= errno;
+      return -1;
+    }
+#endif
+    if (n == 0)
+    {
+      /* A write of a regular file does not give 0. Treat it as a full disk */
+      my_errno= ENOSPC;
+      return -1;
+    }
+    *written+= (size_t) n;
   }
   return 0;
 }
 
 
 /*
+  Allocate size bytes for the buffer and keep its data, which must fit.
+  Size 0 frees the buffer.
+
+  @return 0 on success, -1 when the allocation fails. The buffer is not
+  changed on error.
+*/
+static int alloc_buffer(LOGGER_HANDLE *log, size_t size)
+{
+  uchar *buf;
+
+  DBUG_ASSERT(size >= log->buffer_used);
+  if (size == log->buffer_alloc)
+    return 0;
+  if (!size)
+  {
+    my_free(log->buffer);
+    log->buffer= NULL;
+    log->buffer_alloc= 0;
+    return 0;
+  }
+  /* my_realloc() of NULL allocates */
+  if (!(buf= (uchar *) my_realloc(PSI_INSTRUMENT_ME, log->buffer, size,
+                                  MYF(MY_ALLOW_ZERO_PTR))))
+    return -1;
+  log->buffer= buf;
+  log->buffer_alloc= size;
+  return 0;
+}
+
+
+/*
+  Write the data in the buffer to the file. The data that was written is
+  removed from the buffer, also when the write fails after a part of it,
+  so no data is written twice. A buffer that grew for a large write gets
+  buffer_size bytes again when it is empty.
+
+  @return 0 on success, -1 on error with my_errno set
+*/
+static int flush_buffer(LOGGER_HANDLE *log)
+{
+  size_t written;
+  int result;
+
+  if (!log->buffer_used)
+    return 0;
+  if (log->file < 0)
+  {
+    my_errno= EBADF;
+    return -1;
+  }
+  result= write_data(log->file, log->buffer, log->buffer_used, &written);
+  if (written)
+  {
+    memmove(log->buffer, log->buffer + written, log->buffer_used - written);
+    log->buffer_used-= written;
+  }
+  /* A failed allocation keeps the larger buffer, which is not an error */
+  if (!log->buffer_used && log->buffer_alloc > log->buffer_size)
+    (void) alloc_buffer(log, log->buffer_size);
+  return result;
+}
+
+
+/*
   Write the buffer to the log file and close the file.
 
-  @return 0 on success, -1 on error. The file is closed also on error.
+  @return 0 on success, -1 on error. The file is closed also on error. The
+  data that could not be written stays in the buffer.
 */
 static int close_file(LOGGER_HANDLE *log)
 {
@@ -120,12 +234,37 @@ static int close_file(LOGGER_HANDLE *log)
 
   if (log->file < 0)
     return 0;
-  if (log->buffer_size && end_io_cache(&log->cache))
+  if (flush_buffer(log))
     result= -1;
   if (my_close(log->file, MYF(0)))
     result= -1;
   log->file= -1;
   return result;
+}
+
+
+/*
+  When the file is not open, write the data in the buffer to the
+  registered stderr stream, which can still be on the file where it
+  belongs. The data that was written is removed from the buffer.
+
+  @return 0 when the buffer is empty after it, -1 else
+*/
+static int write_buffer_to_err_stream(LOGGER_HANDLE *log)
+{
+  size_t written;
+  if (!log->buffer_used)
+    return 0;
+  if (log->file >= 0 || !log->err_stream || fflush(log->err_stream))
+    return -1;
+  (void) write_data(my_fileno(log->err_stream), log->buffer,
+                    log->buffer_used, &written);
+  if (written)
+  {
+    memmove(log->buffer, log->buffer + written, log->buffer_used - written);
+    log->buffer_used-= written;
+  }
+  return log->buffer_used ? -1 : 0;
 }
 
 
@@ -205,6 +344,9 @@ LOGGER_HANDLE *logger_open(const char *path,
     return 0;
   }
   new_log.buffer_size= buffer_size;
+  new_log.buffer= NULL;
+  new_log.buffer_used= 0;
+  new_log.buffer_alloc= 0;
   new_log.out_stream= new_log.err_stream= NULL;
   new_log.report_rotate_errors= FALSE;
   clear_rotate_error(&new_log);
@@ -214,9 +356,10 @@ LOGGER_HANDLE *logger_open(const char *path,
     return 0; /* End of memory */
   *l_perm= new_log;
 
-  if (open_file(l_perm))
+  if (alloc_buffer(l_perm, buffer_size) || open_file(l_perm))
   {
     int error= my_errno;
+    my_free(l_perm->buffer);
     my_free(l_perm);
     /* Check errno for the cause */
     errno= error;
@@ -230,10 +373,21 @@ LOGGER_HANDLE *logger_open(const char *path,
 
 int logger_close(LOGGER_HANDLE *log)
 {
-  int result;
+  int result= 0;
   mysql_mutex_destroy(&log->lock);
-  if ((result= close_file(log)))
-    errno= my_errno;
+  /* The file is not open after an error: open it to write the buffer */
+  if (log->file < 0 && log->buffer_used && open_file(log))
+    result= -1;
+  if (close_file(log))
+    result= -1;
+  if (result)
+  {
+    int error= my_errno;
+    /* The data that could not be written goes to stderr */
+    (void) write_buffer_to_err_stream(log);
+    errno= error;
+  }
+  my_free(log->buffer);
   my_free(log);
   return result;
 }
@@ -382,7 +536,23 @@ int logger_write(LOGGER_HANDLE *log, const void *buffer, size_t size)
 
   if (log->buffer_size)
   {
-    result= my_b_write(&log->cache, (uchar *) buffer, size) ? -1 : (int) size;
+    /*
+      The data goes into the buffer whole, or not at all, so a failed write
+      leaves no part of it in the file. Data larger than buffer_size goes
+      into the empty buffer, which grows for it, and is written at once.
+      The data that could not be written stays in the buffer.
+    */
+    if (log->buffer_used + size > log->buffer_size &&
+        flush_buffer(log) && log->buffer_used + size > log->buffer_size)
+      goto err;
+    if (size > log->buffer_alloc - log->buffer_used &&
+        alloc_buffer(log, size))
+      goto err;
+    memcpy(log->buffer + log->buffer_used, buffer, size);
+    log->buffer_used+= size;
+    if (log->buffer_used > log->buffer_size)
+      (void) flush_buffer(log);
+    result= (int) size;
   }
   else
   {
@@ -425,12 +595,7 @@ int logger_sync(LOGGER_HANDLE *log)
     goto exit;
   }
 
-  if (log->buffer_size == 0)
-    goto sync_file;
-
-  result= my_b_flush_io_cache(&log->cache, 0);
-
-sync_file:
+  result= flush_buffer(log);
   if (!result)
     result= my_sync(log->file, MYF(0));
 
@@ -453,19 +618,18 @@ int logger_resize_buffer(LOGGER_HANDLE *log, size_t new_buffer_size)
 
 
   mysql_mutex_lock(&log->lock);
-  if (log->file >= 0 && log->buffer_size && end_io_cache(&log->cache))
-    result= -1;
+  /*
+    Make room. A failed write is not an error of the resize: the data stays
+    in the buffer and is written at the next flush.
+  */
+  (void) flush_buffer(log);
 
-  log->buffer_size= new_buffer_size;
-  if (log->file >= 0 && new_buffer_size &&
-      init_io_cache(&log->cache, log->file, new_buffer_size, WRITE_CACHE,
-                    log->filesize, FALSE, LOG_CACHE_FLAGS))
-  {
-    /* Without the buffer the file cannot be written: open it again later */
-    my_close(log->file, MYF(0));
-    log->file= -1;
+  /* The data that could not be written must fit in the new buffer */
+  if (new_buffer_size < log->buffer_used ||
+      alloc_buffer(log, new_buffer_size))
     result= -1;
-  }
+  else
+    log->buffer_size= new_buffer_size;
 
   mysql_mutex_unlock(&log->lock);
   return result;
@@ -499,8 +663,9 @@ int logger_set_rotations(LOGGER_HANDLE *log, unsigned int new_rotations)
 
 /*
   Reopen the registered streams on the log file after each rotation.
-  Used for the server error log, which is also written through stdout
-  and stderr.
+  logger_close() writes the data that it could not write to the file to
+  err. Used for the server error log, which is also written through
+  stdout and stderr.
 */
 void logger_set_std_streams(LOGGER_HANDLE *log, FILE *out, FILE *err)
 {
@@ -514,7 +679,9 @@ void logger_set_std_streams(LOGGER_HANDLE *log, FILE *out, FILE *err)
 /*
   Close the log file and open it again by name, for example after the file
   was renamed by an external log rotation tool. The data in the buffer is
-  written to the old file.
+  written to the old file. The data that could not be written there is
+  written to the new file, so a line can begin in the old file and end in
+  the new one.
 */
 int logger_reopen(LOGGER_HANDLE *log)
 {
@@ -531,24 +698,37 @@ int logger_reopen(LOGGER_HANDLE *log)
 
 
 /*
-  Write the data in the buffer to the log file. For the fatal signal
-  handler only: it takes no lock and frees nothing. A thread that writes
-  to the log at the same time can make the written data incomplete.
+  Write the data in the buffer to the log file, or to stderr when the file
+  is not open after an error. For the fatal signal handler of the server
+  error log only, whose stderr is the same file: it takes no lock and frees
+  nothing. A thread that writes to the log at the same time can make the
+  written data incomplete.
 */
 void logger_write_buffer_on_crash(LOGGER_HANDLE *log)
 {
-  const uchar *start, *end;
-
-  if (log->file < 0 || !log->buffer_size)
+  /* 2 is stderr */
+  File file= log->file >= 0 ? log->file : 2;
+  if (!log->buffer_used)
     return;
-  start= log->cache.write_buffer;
-  end= log->cache.write_pos;
-  if (end > start)
 #ifdef _WIN32
-    (void) my_write(log->file, start, (size_t) (end - start), MYF(0));
+  (void) my_write(file, log->buffer, log->buffer_used, MYF(0));
 #else
-    (void) !write(log->file, start, (size_t) (end - start));
+  (void) !write(file, log->buffer, log->buffer_used);
 #endif
+}
+
+
+/*
+  When the file is not open after an error, write the data in the buffer
+  to the registered stderr stream. See write_buffer_to_err_stream().
+*/
+int logger_write_buffer_to_err_stream(LOGGER_HANDLE *log)
+{
+  int result;
+  mysql_mutex_lock(&log->lock);
+  result= write_buffer_to_err_stream(log);
+  mysql_mutex_unlock(&log->lock);
+  return result;
 }
 
 
