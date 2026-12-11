@@ -810,6 +810,29 @@ extern void logger_set_std_streams(struct logger_handle_st *log,
                                    FILE *out, FILE *err);
 extern int logger_reopen(struct logger_handle_st *log);
 extern void logger_write_buffer_on_crash(struct logger_handle_st *log);
+/* The step of a log rotation that failed, from logger_rotate_error() */
+enum logger_rotate_step
+{
+  /* No failure */
+  LOGGER_ROTATE_NONE= 0,
+  /*
+    A rename failed. Nothing is lost: the current file stays in use, or,
+    when it cannot be opened again, the next write opens it
+  */
+  LOGGER_ROTATE_RENAME,
+  /* The buffer could not be written. The data in the buffer is lost */
+  LOGGER_ROTATE_WRITE,
+  /* The rename worked, but the new file could not be opened */
+  LOGGER_ROTATE_OPEN,
+  /*
+    The new file is in use, but the registered streams could not be
+    pointed at it
+  */
+  LOGGER_ROTATE_STREAMS
+};
+extern void logger_report_rotate_errors(struct logger_handle_st *log);
+extern enum logger_rotate_step
+logger_rotate_error(struct logger_handle_st *log, int *error);
 
 extern int my_vfprintf(FILE *stream, const char* format, va_list args)
   ATTRIBUTE_FORMAT(printf, 2, 0);

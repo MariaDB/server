@@ -12334,6 +12334,10 @@ static void print_msg_to_stderr(enum loglevel level, const char *format,
 }
 
 
+static void print_msg_to_log_fmt(enum loglevel level, const char *format, ...)
+  ATTRIBUTE_FORMAT(printf, 2, 3);
+static void print_rotate_error(logger_rotate_step step, int error);
+
 /**
   Write a line to the error log, to the wsrep status file and, on Windows,
   to the event log. The caller holds LOCK_error_log.
@@ -12354,6 +12358,8 @@ static void write_msg_to_log(enum loglevel level, const Error_log_prefix &p,
   const size_t len= prefix + length + 1;
   DBUG_PRINT("enter", ("message: %.*s", int(length), msg));
 
+  int rotate_error= 0;
+  logger_rotate_step rotate_step= LOGGER_ROTATE_NONE;
   LOGGER_HANDLE *log= error_logger;
   /*
     Without the buffered writer, or when it fails, write to stderr.
@@ -12366,6 +12372,8 @@ static void write_msg_to_log(enum loglevel level, const Error_log_prefix &p,
     fwrite(line, 1, len, stderr);
     fflush(stderr);
   }
+  if (log && my_thread_var)
+    rotate_step= logger_rotate_error(log, &rotate_error);
 
 #ifdef WITH_WSREP
   if (level <= WARNING_LEVEL)
@@ -12379,9 +12387,16 @@ static void write_msg_to_log(enum loglevel level, const Error_log_prefix &p,
 #endif /* WITH_WSREP */
 
 #ifdef _WIN32
-  /* Last: it replaces the line end */
+  /* It replaces the line end */
   print_buffer_to_nt_eventlog(level, msg, length, msg_size);
 #endif
+
+  /*
+    Last: it formats a new message into error_log_buf. The call does not
+    report again: logger_rotate_error() gives an error once.
+  */
+  if (rotate_step != LOGGER_ROTATE_NONE)
+    print_rotate_error(rotate_step, rotate_error);
 
   DBUG_VOID_RETURN;
 }
@@ -12443,6 +12458,53 @@ static void print_msg_to_log(enum loglevel level, const char *format,
   msg[length]= '\n';
   write_msg_to_log(level, p, error_log_buf, prefix, length, msg_size);
   DBUG_VOID_RETURN;
+}
+
+
+static void print_msg_to_log_fmt(enum loglevel level, const char *format, ...)
+{
+  va_list args;
+  va_start(args, format);
+  print_msg_to_log(level, format, args);
+  va_end(args);
+}
+
+
+/**
+  Log a failed rotation of the error log, with what it means for the
+  messages. The caller holds LOCK_error_log.
+*/
+static void print_rotate_error(logger_rotate_step step, int error)
+{
+  switch (step) {
+  case LOGGER_ROTATE_NONE:
+    DBUG_ASSERT(0);
+    break;
+  case LOGGER_ROTATE_WRITE:
+    print_msg_to_log_fmt(ERROR_LEVEL, "Could not write the buffered error "
+                         "log messages to '%s' at rotation (errno: %iE). "
+                         "Some messages can be lost. The rotation is tried "
+                         "again later.", log_error_file, error);
+    break;
+  case LOGGER_ROTATE_OPEN:
+    print_msg_to_log_fmt(ERROR_LEVEL, "Could not open the error log '%s' "
+                         "after rotation (errno: %iE). The open is tried "
+                         "again at the next message. Until it works, the "
+                         "messages are written to the newest rotated file.",
+                         log_error_file, error);
+    break;
+  case LOGGER_ROTATE_STREAMS:
+    print_msg_to_log_fmt(ERROR_LEVEL, "Could not point stdout and stderr at "
+                         "the error log '%s' after rotation (errno: %iE). "
+                         "Text written to them directly can be lost until "
+                         "the next rotation.", log_error_file, error);
+    break;
+  case LOGGER_ROTATE_RENAME:
+    print_msg_to_log_fmt(ERROR_LEVEL, "Could not rotate the error log '%s' "
+                         "(errno: %iE). Writing goes on to the same file, "
+                         "and the rotation is tried again later.",
+                         log_error_file, error);
+  }
 }
 
 /**

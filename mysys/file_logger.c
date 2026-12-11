@@ -42,6 +42,21 @@ typedef struct logger_handle_st {
   my_off_t filesize;
   /* Streams that are reopened on the new log file after a rotation */
   FILE *out_stream, *err_stream;
+  /*
+    Set by logger_report_rotate_errors(): a failed rotation does not fail
+    the write, and logger_rotate_error() gives the error
+  */
+  my_bool report_rotate_errors;
+  /*
+    The step that failed first since the last rotation that worked, and
+    its errno. LOGGER_ROTATE_NONE when the last rotation worked.
+  */
+  enum logger_rotate_step rotate_error_step;
+  int rotate_error;
+  /* The failure is not yet returned by logger_rotate_error() */
+  my_bool rotate_error_new;
+  /* After a failed rotation, the file size at which rotation is tried again */
+  my_off_t rotate_retry_size;
 } LSFS;
 
 
@@ -114,8 +129,23 @@ static int close_file(LOGGER_HANDLE *log)
 }
 
 
-/* Point the registered streams at the log file */
-static void reopen_std_streams(LOGGER_HANDLE *log)
+/* Forget a failed rotation: the next one is tried, and reported if it fails */
+static void clear_rotate_error(LOGGER_HANDLE *log)
+{
+  log->rotate_error= 0;
+  log->rotate_error_step= LOGGER_ROTATE_NONE;
+  log->rotate_error_new= FALSE;
+  log->rotate_retry_size= 0;
+}
+
+
+/*
+  Point the registered streams at the log file.
+
+  @return 0 on success, -1 with my_errno set when a stream could not be
+  pointed at the file. freopen() closes a stream that it could not open.
+*/
+static int reopen_std_streams(LOGGER_HANDLE *log)
 {
 #ifdef _WIN32
   static const char mode[]= "at";
@@ -123,12 +153,25 @@ static void reopen_std_streams(LOGGER_HANDLE *log)
   static const char mode[]= "a";
 #endif
   char name[FN_REFLEN];
+  int error= 0;
 
-  if (log->out_stream)
-    (void) my_freopen(log_base_name(log, name), mode, log->out_stream);
-  if (log->err_stream &&
-      my_freopen(log_base_name(log, name), mode, log->err_stream))
-    setbuf(log->err_stream, NULL);
+  /* The errno of a failed freopen(). The streams stay on the old file */
+  DBUG_EXECUTE_IF("logger_reopen_streams_fail",
+                  { my_errno= errno= EMFILE; return -1; });
+  if (log->out_stream &&
+      !my_freopen(log_base_name(log, name), mode, log->out_stream))
+    error= errno;
+  if (log->err_stream)
+  {
+    if (my_freopen(log_base_name(log, name), mode, log->err_stream))
+      setbuf(log->err_stream, NULL);
+    else
+      error= errno;
+  }
+  if (!error)
+    return 0;
+  my_errno= error;
+  return -1;
 }
 
 
@@ -163,6 +206,8 @@ LOGGER_HANDLE *logger_open(const char *path,
   }
   new_log.buffer_size= buffer_size;
   new_log.out_stream= new_log.err_stream= NULL;
+  new_log.report_rotate_errors= FALSE;
+  clear_rotate_error(&new_log);
 
   if (!(l_perm= (LOGGER_HANDLE *) my_malloc(PSI_INSTRUMENT_ME,
                                             sizeof(LOGGER_HANDLE), MYF(0))))
@@ -203,10 +248,36 @@ static char *logname(LOGGER_HANDLE *log, char *buf, size_t buf_size,
 }
 
 
+/*
+  Record a failed step of a rotation, with the error in my_errno, for
+  logger_rotate_error()
+*/
+static void set_rotate_error(LOGGER_HANDLE *log, enum logger_rotate_step step)
+{
+  if (!log->report_rotate_errors)
+    return;
+  /* Report the first failure, and not again until a rotation works */
+  if (log->rotate_error_step == LOGGER_ROTATE_NONE)
+  {
+    log->rotate_error_new= TRUE;
+    log->rotate_error_step= step;
+    log->rotate_error= my_errno;
+  }
+  /*
+    Try again when the file has grown by another buffer_size bytes, to
+    not try the rotation at every write while it keeps failing. With
+    buffer_size 0 it is tried at every write.
+  */
+  log->rotate_retry_size= log->filesize +
+    MY_MIN(log->buffer_size, ~(my_off_t) 0 - log->filesize);
+}
+
+
 static int do_rotate(LOGGER_HANDLE *log)
 {
   char namebuf[FN_REFLEN];
   int result;
+  enum logger_rotate_step step= LOGGER_ROTATE_RENAME;
   unsigned int i;
   char *buf_old, *buf_new, *tmp;
 
@@ -228,7 +299,9 @@ static int do_rotate(LOGGER_HANDLE *log)
     buf_new= tmp;
   }
 
-  if (!(result= close_file(log)))
+  if ((result= close_file(log)))
+    step= LOGGER_ROTATE_WRITE;
+  else
   {
     namebuf[log->path_len]= 0;
     result= my_rename(namebuf, logname(log, log->path, FN_REFLEN, 1),
@@ -237,11 +310,22 @@ static int do_rotate(LOGGER_HANDLE *log)
 
   /* Open the log file also when the rename failed, to go on writing */
   if (open_file(log))
+  {
+    if (!result)
+      step= LOGGER_ROTATE_OPEN;
     result= -1;
-  else if (!result)
-    reopen_std_streams(log);
+  }
+  else if (!result && reopen_std_streams(log))
+  {
+    step= LOGGER_ROTATE_STREAMS;
+    result= -1;
+  }
 exit:
   errno= my_errno;
+  if (!result)
+    clear_rotate_error(log);
+  else
+    set_rotate_error(log, step);
   return result;
 }
 
@@ -252,7 +336,8 @@ exit:
 
 static my_bool logger_time_to_rotate(LOGGER_HANDLE *log)
 {
-  return log->rotations > 0 && log->filesize >= log->size_limit;
+  return log->rotations > 0 && log->filesize >= log->size_limit &&
+         log->filesize >= log->rotate_retry_size;
 }
 
 
@@ -275,10 +360,21 @@ int logger_write(LOGGER_HANDLE *log, const void *buffer, size_t size)
 
   mysql_mutex_lock(&log->lock);
   /* Open the file again after an earlier error */
-  if (log->file < 0 && open_file(log))
-    goto err;
+  if (log->file < 0)
+  {
+    if (open_file(log))
+      goto err;
+    /* After a failed open at rotation, the streams are on the old file */
+    if (reopen_std_streams(log))
+      set_rotate_error(log, LOGGER_ROTATE_STREAMS);
+  }
 
-  if (logger_time_to_rotate(log) && do_rotate(log))
+  /*
+    With report_rotate_errors, the data is written to the current file
+    when the rotation fails, and logger_rotate_error() gives the error.
+  */
+  if (logger_time_to_rotate(log) && do_rotate(log) &&
+      !log->report_rotate_errors)
     goto err; /* Log rotation needed but failed */
 
   if (log->file < 0)
@@ -427,6 +523,8 @@ int logger_reopen(LOGGER_HANDLE *log)
   result= close_file(log);
   if (open_file(log))
     result= -1;
+  /* A rotation of the new file is tried at the size limit */
+  clear_rotate_error(log);
   mysql_mutex_unlock(&log->lock);
   return result;
 }
@@ -462,3 +560,38 @@ void logger_init_mutexes(void)
 #endif
 }
 
+
+/*
+  After this call, a failed rotation does not fail logger_write(): the
+  data is written to the current file, the rotation is tried again later,
+  and logger_rotate_error() gives the error. Used for the server error
+  log. The plugins of the logger service keep the default: logger_write()
+  gives an error and writes nothing while the rotation fails.
+*/
+void logger_report_rotate_errors(LOGGER_HANDLE *log)
+{
+  mysql_mutex_lock(&log->lock);
+  log->report_rotate_errors= TRUE;
+  mysql_mutex_unlock(&log->lock);
+}
+
+
+/*
+  Return the step of a failed rotation that failed first, once: the first
+  call after the failure gives it, and later calls give LOGGER_ROTATE_NONE
+  until a rotation works or logger_reopen() is called, and a rotation
+  fails again. *error is set to the errno of that step.
+*/
+enum logger_rotate_step logger_rotate_error(LOGGER_HANDLE *log, int *error)
+{
+  enum logger_rotate_step result= LOGGER_ROTATE_NONE;
+  mysql_mutex_lock(&log->lock);
+  if (log->rotate_error_new)
+  {
+    result= log->rotate_error_step;
+    *error= log->rotate_error;
+    log->rotate_error_new= FALSE;
+  }
+  mysql_mutex_unlock(&log->lock);
+  return result;
+}

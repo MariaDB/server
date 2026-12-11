@@ -1,0 +1,57 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-43162 Buffered error log: a failed rotation is silent, stops
+--echo # rotation and puts start-up messages after "Shutdown complete"
+--echo #
+
+# The name of the second rotated file is a directory, so the rename of
+# the first rotated file fails at the second rotation
+--let $log= $MYSQLTEST_VARDIR/tmp/rf.err
+--mkdir $log.2
+--let $restart_noprint= 2
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=8192 --log-error-file-rotate-size=1 --log-error-file-rotations=2 --log-warnings=2
+--source include/restart_mysqld.inc
+
+--disable_query_log
+--disable_result_log
+--let $i= 0
+while ($i < 3)
+{
+  --error ER_ACCESS_DENIED_ERROR
+  --connect (bad,localhost,rf_$i,wrong,test)
+  --inc $i
+}
+--connection default
+--enable_result_log
+--enable_query_log
+
+--source include/shutdown_mysqld.inc
+
+--let RFLOGF= $log
+--perl
+my $text= '';
+for my $f ("$ENV{RFLOGF}.1", $ENV{RFLOGF}) {
+  next unless -f $f;
+  open(my $fh, '<', $f) or die "$f: $!"; local $/; $text .= <$fh>; close($fh);
+}
+my @lines= grep { length } split /\n/, $text;
+my @err= grep { /Could not rotate the error log/ } @lines;
+print "the failed rotation is logged once: ", (@err == 1 ? 1 : 0), "\n";
+for (@err) {
+  s/^.*?\[ERROR\] //;
+  s/\Q$ENV{RFLOGF}\E/LOG/;
+  s/(errno: \d+) "[^"]*"/$1/;
+  print "$_\n";
+}
+print "\"Shutdown complete\" is the last line: ",
+      ($lines[-1] =~ /Shutdown complete/ ? 1 : 0), "\n";
+EOF
+
+--let $restart_parameters=
+--source include/start_mysqld.inc
+--rmdir $log.2
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp rf.err*
+
+--echo # End of 13.3 tests
