@@ -66,7 +66,7 @@ GRANT select(a), update(a), insert(a), references(a) on t4
 create database mysqltest2;
 create table mysqltest2.t2 (id int);
 # Create a grant that should replicate
-GRANT SELECT ON mysqltest2.t2 TO mysqltest4@localhost IDENTIFIED BY 'pass';
+GRANT SELECT ON mysqltest2.t2 TO mysqltest4@localhost;
 
 # Create a grant manually
 insert into mysql.global_priv (user, host) values ("mysqltest5", "somehost");

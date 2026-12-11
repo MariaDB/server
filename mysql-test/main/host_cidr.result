@@ -3,13 +3,13 @@
 #
 call mtr.add_suppression("ignored, the host is not a valid ip/netmask");
 # CIDR is stored in the netmask form
-CREATE USER c1@'127.0.0.0/8'   IDENTIFIED BY 'pw';
-CREATE USER c2@'127.0.0.0/24'  IDENTIFIED BY 'pw';
-CREATE USER c3@'127.0.0.1/32'  IDENTIFIED BY 'pw';
-CREATE USER c4@'127.0.0.0/31'  IDENTIFIED BY 'pw';
-CREATE USER c5@'0.0.0.0/1'     IDENTIFIED BY 'pw';
-CREATE USER n1@'127.0.0.0/255.0.0.0'     IDENTIFIED BY 'pw';
-CREATE USER n2@'127.0.0.0/255.255.255.0' IDENTIFIED BY 'pw';
+CREATE USER c1@'127.0.0.0/8';
+CREATE USER c2@'127.0.0.0/24';
+CREATE USER c3@'127.0.0.1/32';
+CREATE USER c4@'127.0.0.0/31';
+CREATE USER c5@'0.0.0.0/1';
+CREATE USER n1@'127.0.0.0/255.0.0.0';
+CREATE USER n2@'127.0.0.0/255.255.255.0';
 SELECT User, Host FROM mysql.global_priv WHERE User LIKE 'c_' OR User LIKE 'n_'
 ORDER BY User;
 User	Host
@@ -22,76 +22,76 @@ n1	127.0.0.0/255.0.0.0
 n2	127.0.0.0/255.255.255.0
 SHOW CREATE USER c1@'127.0.0.0/8';
 CREATE USER for c1@127.0.0.0/255.0.0.0
-CREATE USER `c1`@`127.0.0.0/255.0.0.0` IDENTIFIED BY PASSWORD '*D821809F681A40A6E379B50D0463EFAE20BDD122'
+CREATE USER `c1`@`127.0.0.0/255.0.0.0`
 SHOW GRANTS FOR c2@'127.0.0.0/24';
 Grants for c2@127.0.0.0/255.255.255.0
-GRANT USAGE ON *.* TO `c2`@`127.0.0.0/255.255.255.0` IDENTIFIED BY PASSWORD '*D821809F681A40A6E379B50D0463EFAE20BDD122'
+GRANT USAGE ON *.* TO `c2`@`127.0.0.0/255.255.255.0`
 # Both spellings are the same account
-CREATE USER dup@'127.0.0.0/8' IDENTIFIED BY 'pw';
-CREATE USER dup@'127.0.0.0/255.0.0.0' IDENTIFIED BY 'other';
+CREATE USER dup@'127.0.0.0/8';
+CREATE USER dup@'127.0.0.0/255.0.0.0';
 ERROR HY000: Operation CREATE USER failed for 'dup'@'127.0.0.0/255.0.0.0'
-CREATE USER IF NOT EXISTS dup@'127.0.0.0/255.0.0.0' IDENTIFIED BY 'other';
+CREATE USER IF NOT EXISTS dup@'127.0.0.0/255.0.0.0';
 Warnings:
 Note	1973	Can't create user 'dup'@'127.0.0.0/255.0.0.0'; it already exists
-CREATE USER dup@'127.000.0.0/8' IDENTIFIED BY 'other';
+CREATE USER dup@'127.000.0.0/8';
 ERROR HY000: Operation CREATE USER failed for 'dup'@'127.0.0.0/255.0.0.0'
-CREATE USER dup@'127.0.0.0/+8'  IDENTIFIED BY 'other';
+CREATE USER dup@'127.0.0.0/+8';
 ERROR HY000: Operation CREATE USER failed for 'dup'@'127.0.0.0/255.0.0.0'
-CREATE USER dup@'127.0.0.0/ 8'  IDENTIFIED BY 'other';
+CREATE USER dup@'127.0.0.0/ 8';
 ERROR HY000: Operation CREATE USER failed for 'dup'@'127.0.0.0/255.0.0.0'
-CREATE USER dup@'127.0.0.0/255.000.0.0' IDENTIFIED BY 'other';
+CREATE USER dup@'127.0.0.0/255.000.0.0';
 ERROR HY000: Operation CREATE USER failed for 'dup'@'127.0.0.0/255.0.0.0'
 SELECT User, Host FROM mysql.global_priv WHERE User='dup';
 User	Host
 dup	127.0.0.0/255.0.0.0
 DROP USER dup@'127.0.0.0/8';
 # Matching is unchanged
-connect  con1,127.0.0.1,c1,pw,,$MASTER_MYPORT,;
+connect  con1,127.0.0.1,c1,,,$MASTER_MYPORT,;
 connection con1;
 SELECT CURRENT_USER();
 CURRENT_USER()
 c1@127.0.0.0/255.0.0.0
 disconnect con1;
 connection default;
-connect  con1,127.0.0.1,c2,pw,,$MASTER_MYPORT,;
+connect  con1,127.0.0.1,c2,,,$MASTER_MYPORT,;
 connection con1;
 SELECT CURRENT_USER();
 CURRENT_USER()
 c2@127.0.0.0/255.255.255.0
 disconnect con1;
 connection default;
-connect  con1,127.0.0.1,c3,pw,,$MASTER_MYPORT,;
+connect  con1,127.0.0.1,c3,,,$MASTER_MYPORT,;
 connection con1;
 SELECT CURRENT_USER();
 CURRENT_USER()
 c3@127.0.0.1/255.255.255.255
 disconnect con1;
 connection default;
-connect  con1,127.0.0.1,c4,pw,,$MASTER_MYPORT,;
+connect  con1,127.0.0.1,c4,,,$MASTER_MYPORT,;
 connection con1;
 SELECT CURRENT_USER();
 CURRENT_USER()
 c4@127.0.0.0/255.255.255.254
 disconnect con1;
 connection default;
-connect  con1,127.0.0.1,c5,pw,,$MASTER_MYPORT,;
+connect  con1,127.0.0.1,c5,,,$MASTER_MYPORT,;
 connection con1;
 SELECT CURRENT_USER();
 CURRENT_USER()
 c5@0.0.0.0/128.0.0.0
 disconnect con1;
 connection default;
-connect  con1,127.0.0.1,n1,pw,,$MASTER_MYPORT,;
+connect  con1,127.0.0.1,n1,,,$MASTER_MYPORT,;
 connection con1;
 SELECT CURRENT_USER();
 CURRENT_USER()
 n1@127.0.0.0/255.0.0.0
 disconnect con1;
 connection default;
-CREATE USER z1@'127.0.0.0/32' IDENTIFIED BY 'pw';
-connect(127.0.0.1,z1,pw,test,MASTER_PORT,MASTER_SOCKET);
-connect  con1,127.0.0.1,z1,pw,,$MASTER_MYPORT,;
-ERROR 28000: Access denied for user 'z1'@'localhost' (using password: YES)
+CREATE USER z1@'127.0.0.0/32';
+connect(127.0.0.1,z1,,test,MASTER_PORT,MASTER_SOCKET);
+connect  con1,127.0.0.1,z1,,,$MASTER_MYPORT,;
+ERROR 28000: Access denied for user 'z1'@'localhost' (using password: NO)
 DROP USER z1@'127.0.0.0/32';
 # Either spelling resolves to the same row, in every privilege table
 CREATE DATABASE cidr_db;
@@ -99,7 +99,7 @@ CREATE TABLE cidr_db.t (a INT);
 GRANT SELECT ON cidr_db.* TO c1@'127.0.0.0/255.0.0.0';
 SHOW GRANTS FOR c1@'127.0.0.0/8';
 Grants for c1@127.0.0.0/255.0.0.0
-GRANT USAGE ON *.* TO `c1`@`127.0.0.0/255.0.0.0` IDENTIFIED BY PASSWORD '*D821809F681A40A6E379B50D0463EFAE20BDD122'
+GRANT USAGE ON *.* TO `c1`@`127.0.0.0/255.0.0.0`
 GRANT SELECT ON `cidr_db`.* TO `c1`@`127.0.0.0/255.0.0.0`
 GRANT INSERT ON cidr_db.* TO c1@'127.0.0.0/8';
 REVOKE SELECT ON cidr_db.* FROM c1@'127.0.0.0/8';
@@ -124,7 +124,7 @@ RENAME USER c1@'127.0.0.0/255.255.0.0' TO c1@'127.0.0.0/8';
 REVOKE ALL PRIVILEGES, GRANT OPTION FROM c1@'127.0.0.0/255.0.0.0';
 SHOW GRANTS FOR c1@'127.0.0.0/8';
 Grants for c1@127.0.0.0/255.0.0.0
-GRANT USAGE ON *.* TO `c1`@`127.0.0.0/255.0.0.0` IDENTIFIED BY PASSWORD '*D821809F681A40A6E379B50D0463EFAE20BDD122'
+GRANT USAGE ON *.* TO `c1`@`127.0.0.0/255.0.0.0` IDENTIFIED VIA parsec USING 'P8:salt:password'
 DROP TABLE cidr_db.t;
 DROP DATABASE cidr_db;
 # GRANT normalises the host of an account it auto-creates
@@ -165,7 +165,7 @@ DROP ROLE cidr_role;
 DROP PROCEDURE test.p1;
 DROP TABLE test.t;
 # DEFINER reaches the same grammar rule
-CREATE USER def@'10.0.0.0/24' IDENTIFIED BY 'pw';
+CREATE USER def@'10.0.0.0/24';
 GRANT ALL ON test.* TO def@'10.0.0.0/255.255.255.0';
 CREATE DEFINER=def@'10.0.0.0/24' VIEW test.v1 AS SELECT 1;
 CREATE DEFINER=def@'10.0.0.0/24' PROCEDURE test.p2() SELECT 1;
@@ -228,12 +228,12 @@ GRANT SELECT ON test.* TO e21@'10.1.2.3/24' IDENTIFIED BY 'pw';
 ERROR HY000: Invalid masked host '10.1.2.3/24' for user 'e21'
 SELECT User, Host FROM mysql.global_priv WHERE User LIKE 'e__';
 User	Host
-ALTER USER e30@'10.0.0.0/33' IDENTIFIED BY 'pw';
+ALTER USER e30@'10.0.0.0/33';
 ERROR HY000: Operation ALTER USER failed for 'e30'@'10.0.0.0/33'
 REVOKE SELECT ON test.* FROM e30@'10.0.0.0/33';
 ERROR 42000: There is no such grant defined for user 'e30' on host '10.0.0.0/33'
 # RENAME USER validates the target only
-CREATE USER r1@'127.0.0.0/8' IDENTIFIED BY 'pw';
+CREATE USER r1@'127.0.0.0/8';
 RENAME USER r1@'127.0.0.0/8' TO r1@'10.1.2.3/24';
 ERROR HY000: Operation RENAME USER failed for 'r1'@'10.1.2.3/24'
 RENAME USER r1@'127.0.0.0/8' TO r1@'10.0.0.0/255.0.255.0';
@@ -248,7 +248,7 @@ User	Host
 r1	10.0.0.0/255.255.0.0
 DROP USER r1@'10.0.0.0/255.255.0.0';
 # acl_load() skips a stored row whose mask it cannot honour
-CREATE USER leg@'10.0.0.0/24' IDENTIFIED BY 'pw';
+CREATE USER leg@'10.0.0.0/24';
 UPDATE mysql.global_priv SET Host='10.0.0.0/255.0.255.0' WHERE User='leg';
 FLUSH PRIVILEGES;
 SHOW GRANTS FOR leg@'10.0.0.0/255.0.255.0';
@@ -257,15 +257,15 @@ RENAME USER leg@'10.0.0.0/255.0.255.0' TO leg@'10.0.0.0/16';
 FLUSH PRIVILEGES;
 SHOW GRANTS FOR leg@'10.0.0.0/255.255.0.0';
 Grants for leg@10.0.0.0/255.255.0.0
-GRANT USAGE ON *.* TO `leg`@`10.0.0.0/255.255.0.0` IDENTIFIED BY PASSWORD '*D821809F681A40A6E379B50D0463EFAE20BDD122'
+GRANT USAGE ON *.* TO `leg`@`10.0.0.0/255.255.0.0`
 DROP USER leg@'10.0.0.0/255.255.0.0';
-CREATE USER leg2@'10.0.0.0/24' IDENTIFIED BY 'pw';
+CREATE USER leg2@'10.0.0.0/24';
 UPDATE mysql.global_priv SET Host='10.1.2.3/255.255.255.0' WHERE User='leg2';
 FLUSH PRIVILEGES;
 DROP USER leg2@'10.1.2.3/255.255.255.0';
 SELECT User, Host FROM mysql.global_priv WHERE User='leg2';
 User	Host
-CREATE USER leg3@'10.0.0.0/24' IDENTIFIED BY 'pw';
+CREATE USER leg3@'10.0.0.0/24';
 UPDATE mysql.global_priv SET Host='10.0.0.0/24' WHERE User='leg3';
 FLUSH PRIVILEGES;
 SHOW GRANTS FOR leg3@'10.0.0.0/24';
@@ -278,10 +278,10 @@ FLUSH PRIVILEGES;
 CREATE DATABASE legdb;
 CREATE TABLE legdb.t (a INT);
 CREATE PROCEDURE legdb.p() SELECT 1;
-CREATE USER legt@'%' IDENTIFIED BY 'pw';
+CREATE USER legt@'%';
 GRANT SELECT  ON legdb.t           TO legt@'%';
 GRANT EXECUTE ON PROCEDURE legdb.p TO legt@'%';
-connect  con1,127.0.0.1,legt,pw,,$MASTER_MYPORT,;
+connect  con1,127.0.0.1,legt,,,$MASTER_MYPORT,;
 connection con1;
 SELECT * FROM legdb.t;
 a
@@ -293,7 +293,7 @@ connection default;
 UPDATE mysql.tables_priv SET Host='127.0.0.0/255.0.255.0' WHERE User='legt';
 UPDATE mysql.procs_priv  SET Host='127.0.0.0/255.0.255.0' WHERE User='legt';
 FLUSH PRIVILEGES;
-connect  con1,127.0.0.1,legt,pw,,$MASTER_MYPORT,;
+connect  con1,127.0.0.1,legt,,,$MASTER_MYPORT,;
 connection con1;
 SELECT CURRENT_USER();
 CURRENT_USER()

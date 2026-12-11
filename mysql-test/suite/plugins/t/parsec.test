@@ -7,9 +7,6 @@ if (`select count(*) = 0 from information_schema.plugins where plugin_name = 'pa
   --skip Needs parsec plugin
 }
 
-if (!$PARSEC_SO) {
-  skip No auth_parsec plugin;
-}
 --error ER_PASSWD_LENGTH
 create user test1@'%' identified via parsec using 'pwd';
 create user test1@'%' identified via parsec using PASSWORD('pwd');
