@@ -12454,4 +12454,4 @@ ER_BINLOG_UNSAFE_CLAUSE_UNPREDICTABLE_ROWS
 ER_INVALID_BITWISE_OPERANDS_SIZE
         eng "Mismatched length of operands for bitwise operator: %d and %d"
 ER_INVALID_BITWISE_AGGREGATE_OPERANDS_SIZE
-        eng "Operand size %d exceeds maximum limit of 512 bytes for bitwise aggregate function"
+        eng "Operand size %u exceeds maximum limit of 512 bytes for bitwise aggregate function"
