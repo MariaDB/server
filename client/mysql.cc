@@ -4295,6 +4295,56 @@ static void print_table_data_html(MYSQL_RES *result)
 }
 
 
+static const char *xml_encoding_name(const CHARSET_INFO *cs)
+{
+  if (!cs)
+    return nullptr;
+
+  const char *name= cs->cs_name.str;
+  if (!strcmp(name, "utf8mb3") || !strcmp(name, "utf8mb4") ||
+      !strcmp(name, "utf8"))
+    return "UTF-8";
+  if (!strcmp(name, "latin1"))
+    return "windows-1252";
+  if (!strcmp(name, "ascii"))
+    return "US-ASCII";
+
+  return nullptr;
+}
+
+
+static const char *xml_result_encoding(MYSQL_RES *result)
+{
+  const char *encoding= xml_encoding_name(charset_info);
+  if (!encoding)
+    return nullptr;
+
+  /*
+    The statement comes from the client buffer, but the field names and
+    values come from the server. A session can change its result charset
+    independently. Only declare an encoding if both sources agree.
+  */
+  MYSQL_FIELD *fields= mysql_fetch_fields(result);
+  for (uint i= 0; i < mysql_num_fields(result); ++i)
+  {
+    MYSQL_FIELD *field= &fields[i];
+    if (field->charsetnr == 63) // Binary metadata is also used for numbers.
+    {
+      if (is_binary_field(field) && !opt_binhex)
+        return nullptr;
+      continue;
+    }
+
+    const char *field_encoding=
+      xml_encoding_name(get_charset(field->charsetnr, MYF(0)));
+    if (!field_encoding || strcmp(encoding, field_encoding))
+      return nullptr;
+  }
+
+  return encoding;
+}
+
+
 static void
 print_table_data_xml(MYSQL_RES *result)
 {
@@ -4303,7 +4353,10 @@ print_table_data_xml(MYSQL_RES *result)
 
   mysql_field_seek(result,0);
 
-  tee_fputs("<?xml version=\"1.0\"?>\n\n<resultset statement=\"", PAGER);
+  tee_fputs("<?xml version=\"1.0\"", PAGER);
+  if (const char *encoding= xml_result_encoding(result))
+    tee_fprintf(PAGER, " encoding=\"%s\"", encoding);
+  tee_fputs("?>\n\n<resultset statement=\"", PAGER);
   xmlencode_print(glob_buffer.ptr(), (int)strlen(glob_buffer.ptr()));
   tee_fputs("\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">",
             PAGER);
