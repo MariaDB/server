@@ -70,7 +70,10 @@ class json_index : public hlindex
   READ_RECORD read_record;
   /* true <=> rows are returned from the Unique via read_record */
   bool reading_from_unique;
-  /* A second handler to do deletes during the read_next scan */
+  /*
+    A second handler to do deletes during the read_next scan.
+    TODO: why do we need this?
+  */
   handler *delete_handler;
   int collect_rowids(TABLE *tbl);
 public:
