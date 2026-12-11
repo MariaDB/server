@@ -2239,11 +2239,15 @@ static void clean_up(bool print_message, bool use_dummy_thd)
   free_root(&read_only_root, MYF(0));
   cleanup_errmsgs();
   free_error_messages();
-  /* Tell main we are ready */
-  logger.cleanup_end();
 #ifndef EMBEDDED_LIBRARY
+  /*
+    Before logger.cleanup_end(): a failed write of the buffered messages
+    is logged through the LOGGER handlers.
+  */
   close_error_logger();
 #endif
+  /* Tell main we are ready */
+  logger.cleanup_end();
   sys_var_end();
   free_charsets();
   free_list(opt_plugin_load_list_ptr);

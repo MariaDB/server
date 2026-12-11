@@ -12227,8 +12227,8 @@ void close_error_logger()
   unlock_error_log();
   /* error_logger is NULL now, so this message goes to stderr */
   if (error)
-    sql_print_error("Could not write the buffered error log messages "
-                    "(errno: %d)", error);
+    sql_print_error("Could not write the buffered error log messages to "
+                    "'%s' (errno: %iE)", log_error_file, error);
 }
 
 
