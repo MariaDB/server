@@ -1,0 +1,81 @@
+# MDEV-43107 Query events can have negative exec_time,
+#   which pins Seconds_Behind_Master at 0
+#
+# Manual timestamps should not affect Query events' `exec_time` and,
+# in turn, the consistency of slaves' Seconds_Behind_Master.
+
+
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/have_binlog_format_statement.inc # or Mixed
+--source include/master-slave.inc
+
+--connection slave
+SET @save_dbug= @@GLOBAL.debug_dbug;
+SET @@GLOBAL.debug_dbug=
+  '+d,pause_sql_thread_on_next_event,negate_clock_diff_with_master';
+
+--connection master
+# Should not be "Present - Future = Negative `exec_time`"
+SET @@SESSION.timestamp= UNIX_TIMESTAMP() + 1000;
+  CREATE TABLE poison(a INT);
+SET @@SESSION.timestamp= DEFAULT;
+# Should not be "Present - Past = Large `exec_time`"
+SET @@SESSION.timestamp= UNIX_TIMESTAMP() - 1000;
+  INSERT INTO poison VALUES (0);
+SET @@SESSION.timestamp= DEFAULT;
+
+
+--echo # Check `exec_time`
+
+--let $MYSQLD_DATADIR= `SELECT @@datadir`
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/tmp/rpl_negative_exec_time.sql
+--let SEARCH_PATTERN= \\bexec_time=\\d{3,}
+--let SEARCH_OUTPUT= matches
+
+FLUSH BINARY LOGS; # close the current file
+--echo #MYSQL_BINLOG --result-file=#SEARCH_FILE #MYSQLD_DATADIR/#binlog_file
+--exec $MYSQL_BINLOG --result-file=$SEARCH_FILE $MYSQLD_DATADIR/$binlog_file
+--source include/search_pattern_in_file.inc
+
+
+--echo # Check `Seconds_Behind_Master`
+#TODO: For consistent output,
+# replace `show_slave_status.inc` with non-revealing `assert.inc`:
+#--let $assert_text= `Seconds_Behind_Master` should be 2 (+ negligible lag)
+#--let $assert_cond= [SHOW SLAVE STATUS, Seconds_Behind_Master, 1] >= 1 AND <1> <= 999
+--let $status_items= Seconds_Behind_Master
+
+--connection slave
+--sleep 2 # Artificial execution delay
+# Note:
+# The sync point pauses the SQL thread *before* it the master timestamp for SBM.
+SET @@SESSION.debug_sync= 'now WAIT_FOR paused_on_event'; # DDL GTID
+
+# Should not be "Present - Future = Negative (clamped to 0) SBM"
+SET @@SESSION.debug_sync=
+  'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event'; # CREATE TABLE
+--source include/show_slave_status.inc
+SET @@SESSION.debug_sync=
+  'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event'; # GTID BEGIN
+--source include/show_slave_status.inc
+
+# Should not be "Present - Past = Large SBM"
+SET @@SESSION.debug_sync=
+  'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event'; # INSERT INTO
+--source include/show_slave_status.inc
+SET @@SESSION.debug_sync=
+  'now SIGNAL sql_thread_continue WAIT_FOR paused_on_event'; # COMMIT
+--source include/show_slave_status.inc
+
+
+# Cleanup
+SET @@GLOBAL.debug_dbug= @save_dbug;
+SET @@SESSION.debug_sync= 'now SIGNAL sql_thread_continue';
+--connection master
+  DROP TABLE poison;
+--sync_slave_with_master
+SET @@SESSION.debug_sync= 'RESET';
+
+--source include/rpl_end.inc
