@@ -6715,6 +6715,9 @@ int THD::decide_logging_format(TABLE_LIST *tables)
       TABLE *table;
       TABLE_SHARE *share;
       handler::Table_flags flags;
+      /* Check before the skips: it may be an FK table that is not opened */
+      if (tbl == lex->first_not_own_table())
+        found_first_not_own_table= true;
       if (tbl->placeholder())
         continue;
 
@@ -6760,8 +6763,6 @@ int THD::decide_logging_format(TABLE_LIST *tables)
           continue;
         }
       }
-      if (tbl == lex->first_not_own_table())
-        found_first_not_own_table= true;
 
       replicated_tables_count++;
 
