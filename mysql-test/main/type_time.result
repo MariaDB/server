@@ -2829,3 +2829,34 @@ DROP TABLE t1;
 #
 # End of 10.11 tests
 #
+#
+# MDEV-43176 TIME range scan: my_time_compare() compared signed packed values as
+# unsigned, so a negative constant truncated to 00:00:00 made the range
+# open and lost the row equal to the truncated bound.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a TIME(0), KEY ka (a));
+INSERT INTO t1 VALUES (1,'00:00:01'), (2,'00:00:00'), (3,'-00:00:01'), (4,'12:00:00');
+SELECT id FROM t1 IGNORE INDEX (ka) WHERE a >= '-00:00:00.000001' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a >= '-00:00:00.000001' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a > '-00:00:00.000001' ORDER BY id;
+id
+1
+2
+4
+SELECT id FROM t1 FORCE INDEX (ka) WHERE a >= '-00:00:00' ORDER BY id;
+id
+1
+2
+4
+DROP TABLE t1;
+#
+# End of 13.3 tests
+#
