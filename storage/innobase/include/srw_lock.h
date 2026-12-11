@@ -91,7 +91,8 @@ class srw_mutex_impl final
 {
   friend ssux_lock_impl<spinloop>;
   /** The lock word, containing HOLDER + WAITER if the lock is being held,
-  plus WAITER times the number of waiters */
+  plus WAITER times the number of waiters. A reader that is queued
+  behind an X lock is counted twice. */
   std::atomic<uint32_t> lock;
   /** Identifies that the lock is being held */
   static constexpr uint32_t HOLDER= 1;
@@ -107,14 +108,13 @@ private:
   pthread_cond_t cond;
 #endif
 
-  /** Wait until the mutex has been acquired */
-  void wait_and_lock() noexcept;
+  /** Wait until the mutex has been acquired
+  @param allow_spin  whether to spin first (only if spinloop) */
+  void wait_and_lock(bool allow_spin= true) noexcept;
   /** Wait for lock!=lk */
   inline void wait(uint32_t lk) noexcept;
   /** Wake up one wait() thread */
   void wake() noexcept;
-  /** Wake up all wait() threads */
-  inline void wake_all() noexcept;
 public:
   /** @return whether the mutex is being held or waited for */
   bool is_locked_or_waiting() const noexcept
@@ -184,7 +184,8 @@ class ssux_lock_impl
   friend srw_lock_impl<spinloop>;
 # endif
 #endif
-  /** mutex for synchronization; held by U or X lock holders */
+  /** mutex for synchronization; held by U or X lock holders, and
+  briefly by readers that queue behind an X lock */
   srw_mutex_impl<spinloop> writer;
 #ifdef SUX_LOCK_GENERIC
   /** Condition variable for "readers"; used with writer.mutex. */
@@ -202,6 +203,9 @@ class ssux_lock_impl
   void wr_wait(uint32_t lk) noexcept;
   /** Wake up wait() on the last rd_unlock() */
   void wake() noexcept;
+  /** Acquire a read lock, waiting while an X lock is held or pending
+  @param allow_spin  whether queueing behind an X lock may spin */
+  inline void rd_lock_wait(bool allow_spin) noexcept;
 public:
   /** Acquire a read lock, with a spin loop */
   void rd_lock_spin() noexcept;
@@ -227,6 +231,10 @@ public:
   /** @return whether any writer is waiting */
   bool is_waiting() const noexcept
   { return (readers.load(std::memory_order_relaxed) & WRITER) != 0; }
+  /** @return writer.lock in WAITER units: the U or X holder counts once,
+  each reader queued behind an X lock twice (for tests) */
+  uint32_t writer_lock_units() const noexcept
+  { return writer.lock.load(std::memory_order_acquire) / writer.WAITER; }
 #ifndef DBUG_OFF
   /** @return whether the lock is being held or waited for */
   bool is_vacant() const noexcept { return !is_locked_or_waiting(); }

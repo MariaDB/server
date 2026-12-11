@@ -191,13 +191,6 @@ void srw_mutex_impl<spinloop>::wake() noexcept
   pthread_mutex_unlock(&mutex);
 }
 template<bool spinloop>
-inline void srw_mutex_impl<spinloop>::wake_all() noexcept
-{
-  pthread_mutex_lock(&mutex);
-  pthread_cond_broadcast(&cond);
-  pthread_mutex_unlock(&mutex);
-}
-template<bool spinloop>
 void ssux_lock_impl<spinloop>::wake() noexcept
 {
   pthread_mutex_lock(&writer.mutex);
@@ -214,8 +207,6 @@ inline void srw_mutex_impl<spinloop>::wait(uint32_t lk) noexcept
 { WaitOnAddress(&lock, &lk, 4, INFINITE); }
 template<bool spinloop>
 void srw_mutex_impl<spinloop>::wake() noexcept { WakeByAddressSingle(&lock); }
-template<bool spinloop>
-inline void srw_mutex_impl<spinloop>::wake_all() noexcept { WakeByAddressAll(&lock); }
 
 template<bool spinloop>
 inline void ssux_lock_impl<spinloop>::wait(uint32_t lk) noexcept
@@ -253,8 +244,6 @@ inline void srw_mutex_impl<spinloop>::wait(uint32_t lk) noexcept
 { SRW_FUTEX(&lock, WAIT, lk); }
 template<bool spinloop>
 void srw_mutex_impl<spinloop>::wake() noexcept { SRW_FUTEX(&lock, WAKE, 1); }
-template<bool spinloop>
-void srw_mutex_impl<spinloop>::wake_all() noexcept { SRW_FUTEX(&lock, WAKE, INT_MAX); }
 
 template<bool spinloop>
 inline void ssux_lock_impl<spinloop>::wait(uint32_t lk) noexcept
@@ -270,15 +259,16 @@ template void srw_mutex_impl<true>::wake() noexcept;
 template void ssux_lock_impl<true>::wake() noexcept;
 
 template<bool spinloop>
-void srw_mutex_impl<spinloop>::wait_and_lock() noexcept
+void srw_mutex_impl<spinloop>::wait_and_lock(bool allow_spin) noexcept
 {
   uint32_t lk= WAITER + lock.fetch_add(WAITER, std::memory_order_relaxed);
 
-  if (spinloop)
+  auto spin= srv_n_spin_wait_rounds;
+  if (spinloop && allow_spin && spin)
   {
     const unsigned delay= srw_pause_delay();
 
-    for (auto spin= srv_n_spin_wait_rounds;;)
+    for (;;)
     {
       DBUG_ASSERT(~HOLDER & lk);
       lk= lock.load(std::memory_order_relaxed);
@@ -339,8 +329,8 @@ acquired:
   }
 }
 
-template void srw_mutex_impl<false>::wait_and_lock() noexcept;
-template void srw_mutex_impl<true>::wait_and_lock() noexcept;
+template void srw_mutex_impl<false>::wait_and_lock(bool) noexcept;
+template void srw_mutex_impl<true>::wait_and_lock(bool) noexcept;
 
 template<bool spinloop>
 void ssux_lock_impl<spinloop>::wr_wait(uint32_t lk) noexcept
@@ -378,6 +368,38 @@ template void ssux_lock_impl<true>::wr_wait(uint32_t) noexcept;
 template void ssux_lock_impl<false>::wr_wait(uint32_t) noexcept;
 
 template<bool spinloop>
+inline void ssux_lock_impl<spinloop>::rd_lock_wait(bool allow_spin) noexcept
+{
+  const unsigned delay= srw_pause_delay();
+  /* Count this thread as a waiter until it holds the shared latch, so
+  that is_locked_or_waiting() reports it. */
+  uint32_t wl= writer.WAITER +
+    writer.lock.fetch_add(writer.WAITER, std::memory_order_acquire);
+
+  for (;;)
+  {
+    if ((writer.HOLDER & wl) &&
+        (readers.load(std::memory_order_acquire) & WRITER))
+    {
+      /* An X latch is held or pending. Queue on the writer mutex, whose
+      wr_unlock() wakes one waiter at a time. This thread is counted in
+      writer.lock, so writer.wr_lock_try() would fail. */
+      writer.wait_and_lock(allow_spin);
+      writer.wr_unlock();
+    }
+    uint32_t lk= rd_lock_try_low();
+    if (!lk)
+      break;
+    srw_pause(delay);
+    wl= writer.lock.load(std::memory_order_acquire);
+    ut_ad(wl);
+  }
+
+  ut_d(wl=) writer.lock.fetch_sub(writer.WAITER, std::memory_order_release);
+  ut_ad(wl >= writer.WAITER);
+}
+
+template<bool spinloop>
 void ssux_lock_impl<spinloop>::rd_lock_spin() noexcept
 {
   if (spinloop)
@@ -392,48 +414,14 @@ void ssux_lock_impl<spinloop>::rd_lock_spin() noexcept
     }
   }
 
-  rd_lock_nospin();
+  rd_lock_wait(true);
 }
 
 template<bool spinloop>
 void ssux_lock_impl<spinloop>::rd_lock_nospin() noexcept
 {
-  const unsigned delay= srw_pause_delay();
-  /* Subscribe to writer.wake() or write.wake_all() calls of
-  concurrently executing rd_wait() or writer.wr_unlock(). */
-  uint32_t wl= writer.WAITER +
-    writer.lock.fetch_add(writer.WAITER, std::memory_order_acquire);
-
-  for (;;)
-  {
-    if (writer.HOLDER & wl)
-      writer.wait(wl);
-    uint32_t lk= rd_lock_try_low();
-    if (!lk)
-      break;
-    if (UNIV_UNLIKELY(lk == WRITER)) /* A wr_lock() just succeeded. */
-      /* Immediately wake up (also) wr_lock(). We may also unnecessarily
-      wake up other concurrent threads that are executing rd_wait().
-      If we invoked writer.wake() here to wake up just one thread,
-      we could wake up a rd_wait(), which then would invoke writer.wake(),
-      waking up possibly another rd_wait(), and we could end up doing
-      lots of non-productive context switching until the wr_lock()
-      is finally woken up. */
-      writer.wake_all();
-    srw_pause(delay);
-    wl= writer.lock.load(std::memory_order_acquire);
-    ut_ad(wl);
-  }
-
-  /* Unsubscribe writer.wake() and writer.wake_all(). */
-  wl= writer.lock.fetch_sub(writer.WAITER, std::memory_order_release);
-  ut_ad(wl);
-
-  /* Wake any other threads that may be blocked in writer.wait().
-  All other waiters than this rd_wait() would end up acquiring writer.lock
-  and waking up other threads on unlock(). */
-  if (wl > writer.WAITER)
-    writer.wake_all();
+  /* Also used for page I/O waits, which must not spin. */
+  rd_lock_wait(false);
 }
 
 template void ssux_lock_impl<true>::rd_lock_spin() noexcept;
