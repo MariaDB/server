@@ -1,0 +1,39 @@
+connection node_2;
+connection node_1;
+connection node_2;
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 0);
+connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2;
+SET SESSION debug_dbug= '+d,wsrep_read_error_wait_rollbacker';
+SET DEBUG_SYNC= 'do_command_read_error SIGNAL read_error_reached';
+BEGIN;
+UPDATE t1 SET b= 1 WHERE a= 1;
+# Signal when the client is idle, waiting for the next command.
+SET DEBUG_SYNC= 'before_do_command_net_read SIGNAL victim_idle';
+connect node_2b, 127.0.0.1, root, , test, $NODE_MYPORT_2;
+SET DEBUG_SYNC= 'now WAIT_FOR victim_idle';
+SET GLOBAL debug_dbug= '+d,sync.wsrep_rollback_process';
+# A conflicting write from node_1 BF aborts the idle transaction,
+# and the rollbacker stops before it rolls it back.
+connection node_1;
+UPDATE t1 SET b= 2 WHERE a= 1;
+connection node_2b;
+SET DEBUG_SYNC= 'now WAIT_FOR sync.wsrep_rollback_process_reached';
+SET GLOBAL debug_dbug= '-d,sync.wsrep_rollback_process';
+# Kill the client. Its thread gets a read error.
+connection node_2;
+# Let the rollbacker go on after the client thread has the read
+# error.
+connection node_2b;
+SET DEBUG_SYNC= 'now WAIT_FOR read_error_reached';
+SET DEBUG_SYNC= 'now SIGNAL signal.wsrep_rollback_process';
+connection node_2;
+SELECT b FROM t1 WHERE a= 1;
+b
+2
+disconnect node_2a;
+disconnect node_2b;
+connection node_2;
+SET DEBUG_SYNC= 'RESET';
+connection node_1;
+DROP TABLE t1;

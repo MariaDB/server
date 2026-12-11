@@ -1294,6 +1294,39 @@ dispatch_command_return do_command(THD *thd, bool blocking)
     DBUG_PRINT("info",("Got error %d reading command from socket %s",
 		       net->error,
 		       vio_description(net->vio)));
+    DEBUG_SYNC(thd, "do_command_read_error");
+#ifdef WITH_WSREP
+    /*
+      For a test: keep the read error until a background rollback of the
+      transaction of this client is over, as a slow thread would.
+    */
+    DBUG_EXECUTE_IF("wsrep_read_error_wait_rollbacker",
+                    while (thd->wsrep_cs().is_rollbacker_active())
+                      my_sleep(1000););
+
+    /*
+      A BF abort of the transaction of this client, while the client
+      waits for a command, makes the background rollbacker roll the
+      transaction back. The rollbacker uses this THD: it clears the
+      diagnostics area and resets the thread variables. Wait until the
+      rollbacker is done before this thread uses the THD, as
+      wsrep_before_command() does, and set the read error again if the
+      rollbacker cleared it.
+    */
+    bool wsrep_owner= false;
+    if (unlikely(wsrep_service_started) &&
+        thd->wsrep_cs().state() == wsrep::client_state::s_idle)
+    {
+      wsrep_wait_rollback_complete_and_acquire_ownership(thd);
+      wsrep_owner= thd->wsrep_cs().state() == wsrep::client_state::s_exec;
+      if (wsrep_owner)
+      {
+        wsrep_store_threadvars(thd);
+        if (!thd->is_error())
+          my_error(net->last_errno, MYF(0));
+      }
+    }
+#endif /* WITH_WSREP */
 
     /* Instrument this broken statement as "statement/com/error" */
     thd->m_statement_psi= MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
@@ -1319,6 +1352,19 @@ dispatch_command_return do_command(THD *thd, bool blocking)
     }
 
     net->error= 0;
+#ifdef WITH_WSREP
+    /*
+      The connection stays open. Give up the ownership of the client
+      state, so that a BF abort while the client waits for the next
+      command can use the background rollbacker. end_connection()
+      does this when the connection is closed.
+    */
+    if (wsrep_owner)
+    {
+      wsrep_after_command_before_result(thd);
+      wsrep_after_command_after_result(thd);
+    }
+#endif /* WITH_WSREP */
     return_value= DISPATCH_COMMAND_SUCCESS;
     goto out;
   }
