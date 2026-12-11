@@ -2111,7 +2111,7 @@ rpl-semi-sync-slave-enabled FALSE
 rpl-semi-sync-slave-kill-conn-timeout 5
 rpl-semi-sync-slave-trace-level 32
 safe-user-create FALSE
-secure-file-priv (No default value)
+secure-file-priv MYSQLTEST_REAL_VARDIR/install.db-files/
 secure-timestamp NO
 server-id 1
 session-track-schema TRUE

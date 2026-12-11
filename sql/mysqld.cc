@@ -9672,6 +9672,21 @@ static int fix_paths(void)
       opt_secure_file_priv= secure_file_real_path;
     }
   }
+  else
+  {
+    /* <datadir>-files with a trailing separator */
+    static const char suffix[]= {'-','f','i','l','e','s',FN_LIBCHAR,0};
+    if (mysql_unpacked_real_data_home_len + sizeof(suffix) > sizeof(buff))
+    {
+      sql_print_warning("Too long default path for --secure-file-priv, disabled");
+      strcpy(buff, "/nonexistent/");
+    }
+    else // mysql_unpacked_real_data_home_len excludes terminating FN_LIBCHAR
+      strmov(strmake(buff, mysql_unpacked_real_data_home,
+                     mysql_unpacked_real_data_home_len), suffix);
+    SYSVAR_AUTOSIZE(opt_secure_file_priv,
+                    my_strdup(key_memory_Sys_var_charptr_value, buff, MYF(0)));
+  }
   DBUG_RETURN(0);
 }
 

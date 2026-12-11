@@ -1,4 +1,5 @@
 /* Copyright (C) 2010-2011 Monty Program Ab & Vladislav Vaintroub
+   Copyright (c) 2011, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -789,6 +790,8 @@ static int create_db_instance(const char *datadir)
   DWORD last_error;
   bool service_created= false;
   std::string mysql_db_dir;
+  std::string files_dir(datadir);
+  bool created_files_dir= false;
 
   verbose("Running bootstrap");
 
@@ -857,6 +860,23 @@ static int create_db_instance(const char *datadir)
   }
 
   set_permissions(datadir, service_user.c_str());
+
+  /* The default --secure-file-priv directory, <datadir>-files */
+  if (files_dir.back() == '\\' || files_dir.back() == '/')
+    files_dir.pop_back();
+  files_dir.append("-files");
+  if (CreateDirectory(files_dir.c_str(), NULL))
+  {
+    created_files_dir= true;
+    set_directory_permissions(files_dir.c_str(), NULL,
+                              FILE_GENERIC_READ | FILE_GENERIC_WRITE);
+    if (!service_user.empty())
+      set_directory_permissions(files_dir.c_str(), service_user.c_str(),
+                                FILE_ALL_ACCESS);
+  }
+  else if (GetLastError() != ERROR_ALREADY_EXISTS)
+    fprintf(stderr, "WARNING : Can't create the --secure-file-priv directory"
+            " %s, last error %u\n", files_dir.c_str(), GetLastError());
 
   if (opt_large_pages)
   {
@@ -970,6 +990,8 @@ end:
     return ret;
 
   /* Cleanup after error.*/
+  if (created_files_dir)
+    RemoveDirectory(files_dir.c_str());
   if (created_datadir)
   {
     SetCurrentDirectory(cwd);

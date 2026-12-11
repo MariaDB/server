@@ -1,6 +1,7 @@
 #!/bin/sh
 # Copyright (c) 2000, 2013, Oracle and/or its affiliates.
 # Copyright (c) 2009, 2013, Monty Program Ab
+# Copyright (c) 2009, 2026, MariaDB plc.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -494,6 +495,28 @@ do
     fi
   fi
 done
+
+# Create the default --secure-file-priv directory, <datadir>-files,
+# the same way the server derives it from the resolved datadir
+filesdir="`cd "$ldata" >/dev/null && pwd -P`-files"
+if test "$filesdir" != "-files" -a ! -d "$filesdir"
+then
+  if mkdir "$filesdir"
+  then
+    chmod 775 "$filesdir"
+    if test -n "$user"
+    then
+      if test -z "$group"
+      then
+        chown $user $filesdir
+      else
+        chown $user:$group $filesdir
+      fi
+    fi
+  else
+    echo "WARNING: Can't create the --secure-file-priv directory '$filesdir'"
+  fi
+fi
 
 if test -n "$user"
 then
