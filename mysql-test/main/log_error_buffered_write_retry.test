@@ -1,0 +1,115 @@
+--source include/not_embedded.inc
+--source include/linux.inc
+# The test starts its own server, which refuses to run as root
+--source include/not_as_root.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-43170 Buffered error log: lines are duplicated after a
+--echo # temporary write error
+--echo #
+
+# A server with a buffered error log runs with a file size limit, so that
+# writes to the error log fail with EFBIG after a part of the data. After
+# the limit is removed, no line is in the log twice, no two lines are
+# joined, and the messages that could not be written are counted: the
+# messages in the log and the reported count make at least the number
+# sent. The count also has the server's own messages that were refused.
+
+--let R2F_VARDIR= $MYSQLTEST_VARDIR
+--perl
+my $prlimit= (grep { -x $_ } ("/usr/bin/prlimit", "/bin/prlimit", "/usr/sbin/prlimit"))[0];
+open(my $f, '>', "$ENV{R2F_VARDIR}/tmp/we_wr_prlimit.inc") or die;
+print $f ($prlimit ? "--let R2F_PRLIMIT= $prlimit\n" : "--skip Needs prlimit\n");
+close($f);
+EOF
+--source $MYSQLTEST_VARDIR/tmp/we_wr_prlimit.inc
+--remove_file $MYSQLTEST_VARDIR/tmp/we_wr_prlimit.inc
+
+# mysqltest refuses a non-empty result file when no query was executed
+--disable_query_log
+--disable_result_log
+SELECT 1;
+--enable_result_log
+--enable_query_log
+
+--let R2F_MYSQLD= $MYSQLD
+
+--perl
+use strict; use warnings; use POSIX ":sys_wait_h";
+my $mysqld= $ENV{R2F_MYSQLD}; my $vardir= $ENV{R2F_VARDIR};
+my $inst= -d "$vardir/install.db" ? "$vardir/install.db" : "$vardir/../install.db";
+my ($client)= split(' ', $ENV{MYSQL});
+my $prlimit= $ENV{R2F_PRLIMIT};
+my $base_size= 20 * 1024 * 1024;        # above every offset InnoDB writes to
+
+sub wait_exit {
+  my ($pid, $secs)= @_;
+  for (1 .. $secs * 10) {
+    my $r= waitpid($pid, WNOHANG);
+    return $? if $r == $pid;
+    select(undef, undef, undef, 0.1);
+  }
+  return undef;
+}
+
+foreach my $buf (1024) {
+  my $dd=   "$vardir/tmp/we_wr_data_$buf";
+  my $log=  "$vardir/tmp/we_wr_$buf.err";
+  my $out=  "$vardir/tmp/we_wr_$buf.out";
+  my $sock= "$vardir/tmp/we_wr_$buf.sock";
+  system("rm -rf $dd $log $out $sock; cp -r $inst $dd; chmod -R u+w $dd") == 0 or die "copy datadir: $?";
+  # a sparse error log of 20M, so that the limit does not hit other files
+  open(my $t, '>', $log) or die; truncate($t, $base_size) or die; close($t);
+  my $pid= fork();
+  die "fork: $!" unless defined $pid;
+  if (!$pid) {
+    $SIG{XFSZ}= 'IGNORE';               # inherited: write() gives EFBIG instead of a signal
+    open(STDIN, '<', '/dev/null'); open(STDOUT, '>', $out); open(STDERR, '>&', \*STDOUT);
+    exec($mysqld, "--no-defaults", "--datadir=$dd", "--skip-networking",
+         "--socket=$sock", "--pid-file=$vardir/tmp/we_wr_$buf.pid",
+         "--tmpdir=$vardir/tmp", "--innodb-log-file-size=10M", "--innodb-buffer-pool-size=32M",
+         "--log-error=$log", "--log-error-file-buffer-size=$buf", "--log-warnings=2") or exit(127);
+  }
+  my $up= 0;
+  for (1 .. 1200) {
+    if (-S $sock && system("$client --no-defaults -uroot -S $sock -e 'select 1' >/dev/null 2>&1") == 0) { $up= 1; last; }
+    last if waitpid($pid, WNOHANG) == $pid;
+    select(undef, undef, undef, 0.1);
+  }
+  if (!$up) { print "buffer $buf: the server did not start\n"; kill('KILL', $pid); waitpid($pid, 0); next; }
+  my $login= sub { system("$client --no-defaults -u$_[0] -pwrong -S $sock -e 'select 1' >/dev/null 2>&1"); };
+  $login->("we_pre_$_") for (1 .. 3);
+  system("$client --no-defaults -uroot -S $sock -e 'FLUSH ERROR LOGS'") == 0 or die "flush";
+  my $limit= (-s $log) + 3000;
+  system("$prlimit --pid $pid --fsize=$limit:unlimited") == 0 or die "prlimit";
+  $login->("we_full_$_") for (1 .. 100);
+  my $alive= kill(0, $pid) ? "yes" : "NO";
+  system("$prlimit --pid $pid --fsize=unlimited:unlimited");
+  $login->("we_post_$_") for (1 .. 3);
+  kill('TERM', $pid);
+  my $st= wait_exit($pid, 60);
+  if (!defined $st) { print "buffer $buf: HANG at shutdown\n"; kill('KILL', $pid); waitpid($pid, 0); }
+  # the part of the log written by this server
+  open(my $fh, '<', $log) or die; seek($fh, $base_size, 0); my @l= <$fh>; close($fh);
+  my (%seen, $twice, $post, $joined, $lost, $full);
+  $twice= 0; $post= 0; $joined= 0; $lost= 0; $full= 0;
+  for (@l) {
+    $post++ if /Access denied for user 'we_post_\d+'/;
+    while (/Access denied for user '(we_(pre|full)_\d+)'\@'localhost' \(using password: YES\)/g) {
+      $full++ if $2 eq 'full' && !$seen{$1};
+      $twice++ if $seen{$1}++ == 1;
+    }
+    my @ts= /\d{4}-\d\d-\d\d +\d+:\d\d:\d\d \d+ \[/g;
+    $joined++ if @ts > 1;
+    $lost+= $1 if /(\d+) error log messages could not be written to '.*' \(errno: \d+ /;
+  }
+  print "buffer $buf: server alive during the write failure: $alive, exit ", (defined $st ? ($st >> 8) . "/" . ($st & 127) : "?"),
+        ", messages after the failure in the log: $post of 3, lines written twice: $twice\n";
+  print "buffer $buf: joined lines: $joined, every message during the failure is in the log or counted as lost: ",
+        ($full + $lost >= 100 ? "yes" : "NO ($full in the log, $lost lost)"), "\n";
+  system("rm -rf $dd $log $out $sock $vardir/tmp/we_wr_$buf.pid");
+}
+EOF
+
+--echo # End of 13.3 tests

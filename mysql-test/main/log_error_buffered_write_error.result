@@ -11,6 +11,10 @@ SET @saved_dbug= @@SESSION.debug_dbug;
 SET debug_dbug='+d,simulate_file_write_error';
 FLUSH ERROR LOGS;
 ERROR HY000: Error writing file 'error-log-file' (errno: 28)
+SET debug_dbug='+d,my_close_fail';
+FLUSH ERROR LOGS;
+ERROR HY000: Error writing file 'error-log-file' (errno: 28)
 SET debug_dbug= @saved_dbug;
 SET GLOBAL general_log= 1;
+FOUND 1 /Error on close of/ in mysqld.1.err
 # End of 13.3 tests

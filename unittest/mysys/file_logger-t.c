@@ -28,6 +28,9 @@
 #include "tap.h"
 #ifdef _WIN32
 #include <direct.h>   /* rmdir() */
+#else
+#include <signal.h>
+#include <sys/resource.h>
 #endif
 
 #define FULL_DEVICE "/dev/full"
@@ -341,11 +344,143 @@ static void test_rotate_error_first()
 #endif
 
 
+#ifndef _WIN32
+#define RETRY_LINES_MAX 4000
+#define RETRY_AFTER 10
+
+/*
+  Write numbered lines of line_len bytes while a file size limit of
+  fsize bytes makes the writes fail after a part of the data, then remove
+  the limit. Every line that logger_write() took is in the file once and
+  whole, and the lines logger_write() refused are not in the file. A line
+  of 3000 bytes is longer than the buffer of 1024 bytes, and with a limit
+  of 19000 bytes the write of the seventh line stops after 1000 bytes.
+*/
+static void test_write_retry(size_t line_len, int lines, rlim_t fsize)
+{
+  static int accepted[RETRY_LINES_MAX + RETRY_AFTER];
+  static int count[RETRY_LINES_MAX + RETRY_AFTER];
+  char path[FN_REFLEN], line[3001], *read_buf;
+  int i, errors= 0, bad= 0;
+  struct rlimit old_limit, limit;
+  LOGGER_HANDLE *log;
+  FILE *f;
+
+  DBUG_ASSERT(line_len >= 11 && line_len < sizeof(line) &&
+              lines <= RETRY_LINES_MAX);
+  remove_logs();
+  tmp_log_name(path, sizeof(path), "");
+  log= logger_open(path, 0, 0, 1024);
+  ok(log != NULL, "write retry %zu: logger_open() of %s", line_len, path);
+  if (!log)
+  {
+    skip(3, "no logger");
+    return;
+  }
+
+  signal(SIGXFSZ, SIG_IGN);
+  getrlimit(RLIMIT_FSIZE, &old_limit);
+  limit= old_limit;
+  limit.rlim_cur= fsize;
+  setrlimit(RLIMIT_FSIZE, &limit);
+  for (i= 0; i < lines + RETRY_AFTER; i++)
+  {
+    if (i == lines)
+      setrlimit(RLIMIT_FSIZE, &old_limit);
+    snprintf(line, sizeof(line), "line %05d", i);
+    memset(line + 10, 'x', line_len - 11);
+    line[line_len - 1]= '\n';
+    accepted[i]= logger_write(log, line, line_len) == (int) line_len;
+    errors+= !accepted[i];
+    count[i]= 0;
+  }
+  ok(logger_close(log) == 0, "write retry %zu: logger_close()", line_len);
+  ok(errors > 0, "write retry %zu: logger_write() gives errors at the limit "
+     "(errors: %d)", line_len, errors);
+
+  read_buf= (char *) malloc(line_len + 2);
+  if (read_buf && (f= fopen(path, "r")))
+  {
+    while (fgets(read_buf, (int) line_len + 2, f))
+    {
+      if (sscanf(read_buf, "line %05d", &i) != 1 ||
+          strlen(read_buf) != line_len || i < 0 || i >= lines + RETRY_AFTER)
+        bad++;
+      else
+        count[i]++;
+    }
+    fclose(f);
+  }
+  else
+    bad++;
+  free(read_buf);
+  for (i= 0; i < lines + RETRY_AFTER; i++)
+    if (count[i] != accepted[i])
+      bad++;
+  ok(bad == 0, "write retry %zu: every line that was taken is in the file "
+     "once and whole, and no other (wrong lines: %d)", line_len, bad);
+  remove_logs();
+}
+
+
+/*
+  A write fails, and the file cannot be opened again: the buffered line
+  stays in the buffer while the file is not open. logger_close() writes
+  it when the file can be opened, and gives an error when it cannot.
+*/
+static void test_close_unwritten(my_bool can_open)
+{
+  char path[FN_REFLEN];
+  struct rlimit old_limit, limit;
+  LOGGER_HANDLE *log;
+  long long size;
+  int close_result;
+
+  remove_logs();
+  tmp_log_name(path, sizeof(path), "");
+  log= logger_open(path, 0, 0, 1024);
+  ok(log != NULL, "close unwritten %d: logger_open() of %s", can_open, path);
+  if (!log)
+  {
+    skip(3, "no logger");
+    return;
+  }
+  ok(logger_write(log, LINE, sizeof(LINE) - 1) == (int) sizeof(LINE) - 1,
+     "close unwritten %d: the line is in the buffer", can_open);
+
+  /* The write of the buffer fails, and a directory is in place of the file */
+  signal(SIGXFSZ, SIG_IGN);
+  getrlimit(RLIMIT_FSIZE, &old_limit);
+  limit= old_limit;
+  limit.rlim_cur= 0;
+  setrlimit(RLIMIT_FSIZE, &limit);
+  my_delete(path, MYF(0));
+  (void) my_mkdir(path, 0777, MYF(0));
+  ok(logger_reopen(log) != 0, "close unwritten %d: logger_reopen() fails",
+     can_open);
+  setrlimit(RLIMIT_FSIZE, &old_limit);
+  if (can_open)
+    rmdir(path);
+
+  close_result= logger_close(log);
+  size= file_size("");
+  if (can_open)
+    ok(close_result == 0 && size == (long long) sizeof(LINE) - 1,
+       "close unwritten 1: logger_close() writes the line (result: %d, "
+       "file size: %lld)", close_result, size);
+  else
+    ok(close_result != 0, "close unwritten 0: logger_close() gives an "
+       "error (result: %d)", close_result);
+  remove_logs();
+}
+#endif
+
+
 int main(int argc __attribute__((unused)), char *argv[])
 {
   MY_INIT(argv[0]);
 
-  plan(21);
+  plan(37);
   error_handler_hook= count_error;
 
   if (access(FULL_DEVICE, W_OK))
@@ -362,6 +497,14 @@ int main(int argc __attribute__((unused)), char *argv[])
   skip(2, "no read-only directory");
 #else
   test_rotate_error_first();
+#endif
+#ifdef _WIN32
+  skip(16, "no file size limit");
+#else
+  test_write_retry(11, 4000, 20000);
+  test_write_retry(3000, 40, 19000);
+  test_close_unwritten(TRUE);
+  test_close_unwritten(FALSE);
 #endif
 
   my_end(0);

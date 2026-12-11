@@ -42,7 +42,12 @@
 
   If buffer size is given, messages are written to the buffer.
   When a message does not fit in the buffer, the buffer is written
-  to the log file first.
+  to the log file first. A message larger than the buffer size goes
+  into the empty buffer, which grows for it, and is written at once.
+  Data that could not be written stays in the buffer and is written
+  later. logger_write() fails when the new message does not fit next
+  to it, and logger_resize_buffer() fails when it does not fit in the
+  new size.
 
   Then it's possible to write messages to the log with
   @ref logger_printf(), @ref logger_vprintf() or @ref logger_write() functions.
