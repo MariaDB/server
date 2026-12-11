@@ -800,6 +800,116 @@ err:
   DBUG_RETURN(error);
 }
 
+
+/*
+  Variables that change how the following statements are parsed:
+  sql_mode (ANSI_QUOTES, ORACLE, ...) and character_set_client
+  (how the bytes of the query are read).
+*/
+
+static bool is_parser_var(const sys_var *var)
+{
+  return var && (!strcasecmp(var->name.str, "sql_mode") ||
+                 !strcasecmp(var->name.str, "character_set_client"));
+}
+
+
+/*
+  Can the value be computed in --check-syntax mode?
+  Only constants, user variables and the variables in is_parser_var()
+  are accepted. Other expressions may have side effects (SLEEP(),
+  LOAD_FILE(), ...) or need things that are not initialized (tables,
+  time zones, ...).
+*/
+
+static bool syntax_checker_known_value(Item *value)
+{
+  if (!value)                                   // SET ... = DEFAULT
+    return true;
+  if (value->basic_const_item())
+    return true;
+  if (value->type() != Item::FUNC_ITEM)
+    return false;
+  Item_func *func= static_cast<Item_func*>(value);
+  if (func->functype() == Item_func::GUSERVAR_FUNC)
+    return true;
+  return (func->functype() == Item_func::GSYSVAR_FUNC &&
+          is_parser_var(static_cast<Item_func_get_system_var*>(func)->
+                        get_var()));
+}
+
+
+/*
+  Is the value a user variable that is not set? This happens when it was
+  set to a value that could not be computed, or before the checked input.
+*/
+
+static bool syntax_checker_unset_user_var(THD *thd, Item *value)
+{
+  if (!value || value->type() != Item::FUNC_ITEM ||
+      static_cast<Item_func*>(value)->functype() != Item_func::GUSERVAR_FUNC)
+    return false;
+  LEX_CSTRING name= static_cast<Item_func_get_user_var*>(value)->name;
+  user_var_entry *entry= get_variable(&thd->user_vars, &name, false);
+  return !entry || !entry->value;
+}
+
+
+/*
+  Should this SET item be applied in --check-syntax mode?
+
+  Kept: user variables, session sql_mode and character_set_client,
+  SET NAMES and SET CHARACTER SET. Everything else (GLOBAL, other
+  variables, SET PASSWORD/ROLE) is irrelevant for parsing or needs
+  things that are not initialized.
+
+  A user variable whose value can't be computed is set to NULL, as its
+  real value is not known. sql_mode or character_set_client set from such
+  a value is skipped.
+*/
+
+static bool syntax_checker_should_apply(THD *thd, set_var_base *base)
+{
+  if (set_var_user *user_var= dynamic_cast<set_var_user*>(base))
+  {
+    Item **value= user_var->item()->arguments();
+    if (!syntax_checker_known_value(*value))
+      *value= new (thd->mem_root) Item_null(thd);
+    return true;
+  }
+  if (base->is_system())
+  {
+    set_var *sv= static_cast<set_var*>(base);
+    return sv->type != OPT_GLOBAL && is_parser_var(sv->var) &&
+           syntax_checker_known_value(sv->value) &&
+           !syntax_checker_unset_user_var(thd, sv->value);
+  }
+  return dynamic_cast<set_var_collation_client*>(base);   // SET NAMES, ...
+}
+
+
+/*
+  Apply SET in --check-syntax (parse_only) mode, so that the following
+  statements are parsed with the right sql_mode and client character set.
+  User variables are kept for dumps that do:
+    SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='...';
+    ...
+    SET SQL_MODE=@OLD_SQL_MODE;
+*/
+
+void set_vars_for_syntax_checker(THD *thd)
+{
+  List_iterator_fast<set_var_base> it(thd->lex->var_list);
+  List<set_var_base> vars;
+  set_var_base *base;
+
+  while ((base= it++))
+    if (syntax_checker_should_apply(thd, base))
+      vars.push_back(base, thd->mem_root);
+  sql_set_variables(thd, &vars, false);   // Check all, then update all
+}
+
+
 /*****************************************************************************
   Functions to handle SET mysql_internal_variable=const_expr
 *****************************************************************************/

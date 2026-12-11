@@ -3791,6 +3791,7 @@ public:
                            LEX_CSTRING *component_arg, const char *name_arg,
                            size_t name_len_arg);
   enum Functype functype() const override { return GSYSVAR_FUNC; }
+  const sys_var *get_var() const { return var; }
   void update_null_value() override;
   bool fix_length_and_dec(THD *thd) override;
   void print(String *str, enum_query_type query_type) override;
