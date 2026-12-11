@@ -1,0 +1,26 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-43150 Buffered error log with log_warnings >= 10: FLUSH ERROR LOGS
+--echo # deadlocks on LOCK_error_log when the log file cannot be opened or
+--echo # written
+--echo #
+
+--let $dir= $MYSQLTEST_VARDIR/tmp/logdir
+--mkdir $dir
+--let $restart_parameters= --log-error=$dir/err.log --log-error-file-buffer-size=1024 --log-warnings=11
+--source include/restart_mysqld.inc
+--let LOGDIRX= $dir
+--perl
+rename($ENV{LOGDIRX}, "$ENV{LOGDIRX}_moved") or die;
+EOF
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--error ER_CANT_CREATE_FILE
+FLUSH ERROR LOGS;
+SELECT 1;
+--let $restart_parameters=
+--source include/restart_mysqld.inc
+--exec rm -rf $MYSQLTEST_VARDIR/tmp/logdir $MYSQLTEST_VARDIR/tmp/logdir_moved
+
+--echo # End of 13.3 tests
