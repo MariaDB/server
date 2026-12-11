@@ -194,6 +194,10 @@ extern std::atomic<LOGGER_HANDLE*> error_logger;
 extern bool init_error_log_buffer();
 extern void free_error_log_buffer();
 extern void close_error_logger();
+#ifndef EMBEDDED_LIBRARY
+extern void redirect_std_streams_to_error_logger();
+extern void error_log_direct_std_streams();
+#endif
 
 /* System Versioning begin */
 enum vers_system_time_t

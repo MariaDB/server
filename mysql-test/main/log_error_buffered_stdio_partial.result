@@ -1,0 +1,23 @@
+#
+# MDEV-43161 Buffered error log: text written directly to stderr/stdout
+# bypasses the buffer, so the log is out of order and lines are split
+#
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/stdio_partial.err --log-error-file-buffer-size=1M
+# One stderr write with a line end and more than 4096 bytes after it
+SET @save_dbug= @@debug_dbug;
+SET debug_dbug= '+d,error_log_stderr_long_write';
+FLUSH ERROR LOGS;
+SET debug_dbug= @save_dbug;
+# A message while the start of a line waits, then a line with no end
+SET debug_dbug= '+d,error_log_stderr_partial_line';
+FLUSH ERROR LOGS;
+SET debug_dbug= '+d,error_log_stderr_no_line_end';
+FLUSH ERROR LOGS;
+SET debug_dbug= @save_dbug;
+line of 4097 bytes: 1
+line of 15000 bytes: 1
+other lines of the write: 0
+the waiting line is whole, after the message: 1
+the line with no end is whole: 1
+# restart
+# End of 13.3 tests
