@@ -14728,8 +14728,17 @@ check_group_min_max_predicates(Item *cond, Item_field *min_max_arg_item,
     }
     else if (cur_arg->type() == Item::FUNC_ITEM)
     {
+      bool arg_has_min_max= false;
       if (!check_group_min_max_predicates(cur_arg, min_max_arg_item, image_type,
-                                          &has_min_max, &has_other))
+                                          &arg_has_min_max, &has_other))
+        DBUG_RETURN(FALSE);
+      /*
+        cur_arg can be a range condition on the MIN/MAX argument, as in
+        "(b > 4) IS FALSE" or "IF(b > 4, 0, 1)". It passes the check above,
+        but pred is not such a range condition and no interval on the
+        MIN/MAX argument is built from it, so (SA3) does not hold.
+      */
+      if (arg_has_min_max)
         DBUG_RETURN(FALSE);
     }
     else if (cur_arg->can_eval_in_optimize())
