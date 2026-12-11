@@ -454,13 +454,12 @@ int ha_perfschema::delete_table(const char *name)
   */
 
   char table_path[FN_REFLEN+1];
-  strncpy(table_path, name, sizeof(table_path));
-  table_path[FN_REFLEN]='\0';
-
   char *ptr;
   char *table_name;
   char *db_name;
   const PFS_engine_table_share *share;
+
+  strmake(table_path, name, sizeof(table_path)-1);
 
   /* Start scan from the end. */
   ptr = strend(table_path) - 1;
@@ -471,7 +470,8 @@ int ha_perfschema::delete_table(const char *name)
   }
 
   table_name = ptr + 1;
-  *ptr = '\0';
+  if (ptr >= table_path)                        // Always true if correct data
+    *ptr = '\0';
 
   /* Find path separator */
   while ((ptr >= table_path) && (*ptr != '\\') && (*ptr != '/')) {

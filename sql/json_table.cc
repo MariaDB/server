@@ -303,6 +303,7 @@ void Json_table_nested_path::scan_start(CHARSET_INFO *i_cs,
 int Json_table_nested_path::scan_next()
 {
   bool no_records_found= false;
+  bool negative_path= m_path.types_used & JSON_PATH_NEGATIVE_INDEX;
   if (m_cur_nested)
   {
     for (;;)
@@ -323,8 +324,19 @@ handle_new_nested:
 
   while (!json_get_path_next(&m_engine, &m_cur_path))
   {
+    /*
+      A negative index or 'last' needs the size of the array. It is
+      counted when the scan comes to the array, before its elements are
+      compared, in the same way as in JSON_EXTRACT(). On a syntax error
+      m_engine.s.error is set and check_error() reports it.
+    */
+    if (negative_path && m_engine.value_type == JSON_VALUE_ARRAY &&
+        json_skip_array_and_count(&m_engine,
+                                  m_array_sizes + (m_cur_path.last_step -
+                                                   m_cur_path.steps)))
+      break;
     if (json_path_compare(&m_path, &m_cur_path, m_engine.value_type,
-                          NULL))
+                          negative_path ? m_array_sizes : NULL))
       continue;
     /* path found. */
     ++m_ordinality_counter;

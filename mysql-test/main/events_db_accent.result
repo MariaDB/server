@@ -1,0 +1,52 @@
+#
+# MDEV-42919 Events of schemas whose names differ only by accents
+#
+set names utf8mb3;
+create database cafe;
+create database café;
+create event café.ev1 on schedule every 1 day disable do select 1;
+Warnings:
+Warning	1105	Event scheduler is switched off, use SET GLOBAL event_scheduler=ON to enable it.
+create event cafe.ev2 on schedule every 1 day disable do select 2;
+Warnings:
+Warning	1105	Event scheduler is switched off, use SET GLOBAL event_scheduler=ON to enable it.
+select db, name from mysql.event order by db, name;
+db	name
+cafe	ev2
+café	ev1
+# The target schema is a different one, so this is a real rename
+alter event cafe.ev2 rename to café.ev2;
+select db, name from mysql.event order by db, name;
+db	name
+café	ev1
+café	ev2
+drop database cafe;
+select db, name from mysql.event order by db, name;
+db	name
+café	ev1
+café	ev2
+drop database café;
+#
+# Same, with events loaded in the scheduler queue.
+# café.ev1 runs every second but inserts only when café.go has
+# a row, which is added after the DDL. A row in café.t1 shows that
+# café.ev1 was still in the queue after DROP DATABASE cafe.
+#
+create database cafe;
+create database café;
+create table café.t1 (a int);
+create table café.go (a int);
+set global event_scheduler=on;
+create event café.ev1 on schedule every 1 second
+do insert into café.t1 select 1 from café.go;
+create event cafe.ev1 on schedule every 1 day
+starts current_timestamp + interval 1 day do select 1;
+drop database cafe;
+select db, name from mysql.event order by db, name;
+db	name
+café	ev1
+insert into café.go values (1);
+set global event_scheduler=off;
+drop database café;
+#
+# End of 10.11 tests

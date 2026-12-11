@@ -67,6 +67,14 @@ SET DEBUG_SYNC = "now SIGNAL mdev38999_sp_continue";
 --connection node_2a
 SET GLOBAL debug_dbug = "";
 SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
+# Do not RESET before the applier has left the sync point: RESET clears the
+# signal and a waiter that has not yet re-checked it would sleep until
+# debug_sync_timeout. See galera_mdev38999_resume_applier.inc.
+--disable_query_log
+SET SESSION wsrep_sync_wait = 0;
+--let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE STATE = 'debug sync point: now'
+--source include/wait_condition.inc
+--enable_query_log
 SET DEBUG_SYNC = "RESET";
 
 --connection node_2

@@ -1,0 +1,76 @@
+#
+# MDEV-42919 DROP DATABASE Db1 drops events of db1
+# with lower_case_table_names=0
+#
+create database db1;
+create database Db1;
+create event db1.ev1 on schedule every 1 day disable do select 1;
+Warnings:
+Warning	1105	Event scheduler is switched off, use SET GLOBAL event_scheduler=ON to enable it.
+create event db1.ev2 on schedule every 1 day disable do select 2;
+Warnings:
+Warning	1105	Event scheduler is switched off, use SET GLOBAL event_scheduler=ON to enable it.
+create event Db1.ev1 on schedule every 1 day disable do select 3;
+Warnings:
+Warning	1105	Event scheduler is switched off, use SET GLOBAL event_scheduler=ON to enable it.
+select db, name from mysql.event order by db, name;
+db	name
+Db1	ev1
+db1	ev1
+db1	ev2
+# Rename to a schema differing in case: the target exists
+alter event Db1.ev1 rename to db1.ev1;
+ERROR HY000: Event 'ev1' already exists
+# Same schema, event name differing in case: still the same name
+alter event Db1.ev1 rename to Db1.EV1;
+ERROR HY000: Same old and new event name
+# Rename to a schema differing in case: the target is free
+create event Db1.ev4 on schedule every 1 day disable do select 4;
+Warnings:
+Warning	1105	Event scheduler is switched off, use SET GLOBAL event_scheduler=ON to enable it.
+alter event Db1.ev4 rename to db1.ev4;
+select db, name from mysql.event order by db, name;
+db	name
+Db1	ev1
+db1	ev1
+db1	ev2
+db1	ev4
+drop database Db1;
+select db, name from mysql.event order by db, name;
+db	name
+db1	ev1
+db1	ev2
+db1	ev4
+drop database db1;
+#
+# Same, with events loaded in the scheduler queue.
+# db1.ev1 runs every second but inserts only when db1.go has a row,
+# which is added after the DDL. A row in db1.t1 shows that db1.ev1 was
+# still in the queue after ALTER EVENT, DROP EVENT and DROP DATABASE
+# of the Db1 events.
+#
+create database db1;
+create database Db1;
+create table db1.t1 (a int);
+create table db1.go (a int);
+set global event_scheduler=on;
+create event db1.ev1 on schedule every 1 second
+do insert into db1.t1 select 1 from db1.go;
+create event Db1.ev1 on schedule every 1 day
+starts current_timestamp + interval 1 day do select 1;
+alter event Db1.ev1 comment 'altered';
+drop event Db1.ev1;
+select db, name from mysql.event order by db, name;
+db	name
+db1	ev1
+create event Db1.ev1 on schedule every 1 day
+starts current_timestamp + interval 1 day do select 1;
+drop database Db1;
+select db, name from mysql.event order by db, name;
+db	name
+db1	ev1
+insert into db1.go values (1);
+set global event_scheduler=off;
+drop database db1;
+#
+# End of 10.11 tests

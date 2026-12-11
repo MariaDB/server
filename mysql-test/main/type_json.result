@@ -97,7 +97,7 @@ drop table t1;
 select cast('{a:1}' as text);
 ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'text)' at line 1
 select cast('{a:1}' as json);
-ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'json)' at line 1
+ERROR HY000: Syntax error in JSON text in argument 1 to function 'cast_as_json' at position 2
 #
 # Start of 10.5 tests
 #

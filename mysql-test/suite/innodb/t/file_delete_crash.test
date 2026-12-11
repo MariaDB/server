@@ -1,0 +1,85 @@
+--source include/have_innodb.inc
+--source include/have_debug.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-42485 Recovery fails to apply a FILE_DELETE record
+--echo #
+
+# DROP TABLE writes FILE_DELETE durably before it deletes the .ibd
+
+# Table created before the latest checkpoint
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+SET GLOBAL innodb_log_checkpoint_now=ON;
+SET debug_dbug='+d,crash_after_log_write_upto';
+--source include/expect_crash.inc
+--error 2013
+DROP TABLE t1;
+--source include/start_mysqld.inc
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE t1;
+
+# Table created after the latest checkpoint
+SET GLOBAL innodb_log_checkpoint_now=ON;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+SET debug_dbug='+d,crash_after_log_write_upto';
+--source include/expect_crash.inc
+--error 2013
+DROP TABLE t1;
+--source include/start_mysqld.inc
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE t1;
+
+# FILE_CREATE, FILE_DELETE, FILE_CREATE for the same file name.
+SET GLOBAL innodb_log_checkpoint_now=ON;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(20)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,'one'),(2,'two'),(3,'three');
+--let $shutdown_timeout=0
+--source include/restart_mysqld.inc
+SELECT * FROM t1;
+CHECK TABLE t1;
+DROP TABLE t1;
+
+# file of a deleted tablespace is used by a later tablespace of
+# the same file name, whose first page is not yet written.
+# The server is killed after FILE_RENAME of the later tablespace is
+# durable, before the rename.
+SET GLOBAL innodb_log_checkpoint_now=ON;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+SET debug_dbug='+d,crash_after_log_write_upto';
+--source include/expect_crash.inc
+--error 2013
+RENAME TABLE t1 TO t2;
+--source include/start_mysqld.inc
+--list_files $MARIADB_DATADIR/test *.ibd
+--let $shutdown_timeout=0
+--source include/restart_mysqld.inc
+SELECT * FROM t1;
+DROP TABLE t1;
+
+# DISCARD TABLESPACE writes FILE_DELETE, and IMPORT TABLESPACE
+# re-creates the file with the same tablespace identifier without
+# writing FILE_CREATE.
+
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(20)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,'one'),(2,'two'),(3,'three');
+FLUSH TABLES t1 FOR EXPORT;
+--copy_file $MARIADB_DATADIR/test/t1.ibd $MYSQL_TMP_DIR/t1.ibd
+--copy_file $MARIADB_DATADIR/test/t1.cfg $MYSQL_TMP_DIR/t1.cfg
+UNLOCK TABLES;
+ALTER TABLE t1 DISCARD TABLESPACE;
+--copy_file $MYSQL_TMP_DIR/t1.ibd $MARIADB_DATADIR/test/t1.ibd
+--copy_file $MYSQL_TMP_DIR/t1.cfg $MARIADB_DATADIR/test/t1.cfg
+ALTER TABLE t1 IMPORT TABLESPACE;
+--let $shutdown_timeout=0
+--source include/restart_mysqld.inc
+SELECT * FROM t1;
+CHECK TABLE t1;
+DROP TABLE t1;
+--remove_file $MYSQL_TMP_DIR/t1.ibd
+--remove_file $MYSQL_TMP_DIR/t1.cfg

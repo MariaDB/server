@@ -1,0 +1,65 @@
+--source include/not_embedded.inc
+--source include/have_lowercase0.inc
+
+--echo #
+--echo # MDEV-42919 DROP DATABASE Db1 drops events of db1
+--echo # with lower_case_table_names=0
+--echo #
+
+create database db1;
+create database Db1;
+create event db1.ev1 on schedule every 1 day disable do select 1;
+create event db1.ev2 on schedule every 1 day disable do select 2;
+create event Db1.ev1 on schedule every 1 day disable do select 3;
+select db, name from mysql.event order by db, name;
+
+--echo # Rename to a schema differing in case: the target exists
+--error ER_EVENT_ALREADY_EXISTS
+alter event Db1.ev1 rename to db1.ev1;
+--echo # Same schema, event name differing in case: still the same name
+--error ER_EVENT_SAME_NAME
+alter event Db1.ev1 rename to Db1.EV1;
+--echo # Rename to a schema differing in case: the target is free
+create event Db1.ev4 on schedule every 1 day disable do select 4;
+alter event Db1.ev4 rename to db1.ev4;
+select db, name from mysql.event order by db, name;
+
+drop database Db1;
+select db, name from mysql.event order by db, name;
+drop database db1;
+
+--echo #
+--echo # Same, with events loaded in the scheduler queue.
+--echo # db1.ev1 runs every second but inserts only when db1.go has a row,
+--echo # which is added after the DDL. A row in db1.t1 shows that db1.ev1 was
+--echo # still in the queue after ALTER EVENT, DROP EVENT and DROP DATABASE
+--echo # of the Db1 events.
+--echo #
+
+create database db1;
+create database Db1;
+create table db1.t1 (a int);
+create table db1.go (a int);
+set global event_scheduler=on;
+create event db1.ev1 on schedule every 1 second
+  do insert into db1.t1 select 1 from db1.go;
+create event Db1.ev1 on schedule every 1 day
+  starts current_timestamp + interval 1 day do select 1;
+
+alter event Db1.ev1 comment 'altered';
+drop event Db1.ev1;
+select db, name from mysql.event order by db, name;
+
+create event Db1.ev1 on schedule every 1 day
+  starts current_timestamp + interval 1 day do select 1;
+drop database Db1;
+select db, name from mysql.event order by db, name;
+
+insert into db1.go values (1);
+let $wait_condition= select count(*) > 0 from db1.t1;
+--source include/wait_condition.inc
+set global event_scheduler=off;
+drop database db1;
+
+--echo #
+--echo # End of 10.11 tests

@@ -1,0 +1,36 @@
+--echo #
+--echo # MDEV-42858 Garbage or Heap-use-after-free in UPDATE ... FOR PORTION OF
+--echo #            when a BEFORE INSERT trigger reassigns a blob and an
+--echo #            AFTER UPDATE trigger reads it
+--echo #
+
+# See update_blob_trigger.combinations for the storage engines
+
+CREATE TABLE t1 (id INT, b LONGBLOB, s DATE, e DATE, PERIOD FOR p(s,e));
+CREATE TABLE log (b LONGBLOB);
+INSERT INTO t1 VALUES (1, REPEAT('n',100000), '2020-01-01', '2020-12-31');
+CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET NEW.b= REPEAT('x',100000);
+CREATE TRIGGER tr2 AFTER UPDATE ON t1 FOR EACH ROW INSERT INTO log VALUES (NEW.b);
+UPDATE t1 FOR PORTION OF p FROM '2020-03-01' TO '2020-06-01' SET b=REPEAT('m',50000);
+SELECT LEFT(b,40), LENGTH(b) FROM log;
+SELECT id, LEFT(b,10), LENGTH(b), s, e FROM t1 ORDER BY s;
+DROP TABLE t1, log;
+
+--echo #
+--echo # A normal blob together with STORED and VIRTUAL generated blobs
+--echo #
+
+CREATE TABLE t1 (id INT, b LONGBLOB,
+  gs LONGBLOB AS (CONCAT('S', b)) STORED,
+  gv LONGBLOB AS (CONCAT('V', b)) VIRTUAL,
+  s DATE, e DATE, PERIOD FOR p(s,e));
+CREATE TABLE log (b LONGBLOB, gs LONGBLOB, gv LONGBLOB);
+INSERT INTO t1 (id,b,s,e) VALUES (1, REPEAT('n',100000), '2020-01-01', '2020-12-31');
+CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET NEW.b= REPEAT('x',100000);
+CREATE TRIGGER tr2 AFTER UPDATE ON t1 FOR EACH ROW INSERT INTO log VALUES (NEW.b, NEW.gs, NEW.gv);
+UPDATE t1 FOR PORTION OF p FROM '2020-03-01' TO '2020-06-01' SET b=REPEAT('m',50000);
+SELECT LEFT(b,20), LENGTH(b), LEFT(gs,20), LENGTH(gs), LEFT(gv,20), LENGTH(gv) FROM log;
+SELECT id, LEFT(b,5), LENGTH(b), LEFT(gv,5), LENGTH(gv), s, e FROM t1 ORDER BY s;
+DROP TABLE t1, log;
+
+--echo # End of 10.11 tests

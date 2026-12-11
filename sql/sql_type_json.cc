@@ -241,3 +241,11 @@ const Type_collection *Type_handler_json_common::type_collection()
   static Type_collection_json type_collection_json;
   return &type_collection_json;
 }
+
+
+Item *Type_handler_long_blob_json::
+        create_typecast_item(THD *thd, Item *item,
+                             const Type_cast_attributes &attr) const
+{
+  return new (thd->mem_root) Item_func_json_typecast(thd, item);
+}

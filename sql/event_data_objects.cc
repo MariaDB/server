@@ -1580,7 +1580,7 @@ end:
 bool
 event_basic_db_equal(const LEX_CSTRING *db, Event_basic *et)
 {
-  return !sortcmp_lex_string(&et->dbname, db, system_charset_info);
+  return Lex_ident_db(et->dbname).streq(*db);
 }
 
 
@@ -1602,8 +1602,21 @@ bool
 event_basic_identifier_equal(const LEX_CSTRING *db, const LEX_CSTRING *name,
                              Event_basic *b)
 {
-  return !sortcmp_lex_string(name, &b->name, system_charset_info) &&
-         !sortcmp_lex_string(db, &b->dbname, system_charset_info);
+  return event_identifier_equal(db, name, &b->dbname, &b->name);
+}
+
+
+/*
+  Compares two event identifiers: the schema as schema names are compared
+  (lower_case_table_names), the event name case-insensitively.
+*/
+
+bool
+event_identifier_equal(const LEX_CSTRING *db1, const LEX_CSTRING *name1,
+                       const LEX_CSTRING *db2, const LEX_CSTRING *name2)
+{
+  return Lex_ident_db(*db1).streq(*db2) &&
+         !sortcmp_lex_string(name1, name2, system_charset_info);
 }
 
 /**
