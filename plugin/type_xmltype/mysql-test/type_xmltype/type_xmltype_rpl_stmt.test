@@ -1,0 +1,25 @@
+--echo #
+--echo # MDEV-42412 XMLTYPE method call on SP variable is binlogged verbatim in statement format
+--echo #
+--source include/have_binlog_format_statement.inc
+--source include/master-slave.inc
+
+CREATE TABLE t2 (a TEXT, b DOUBLE, c INT, d XMLTYPE);
+--delimiter $$
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE x XMLTYPE DEFAULT '<root>9</root>';
+  INSERT INTO t2 VALUES (x.getRootElement(), x.getNumberVal(), x.isFragment(),
+                         x.createNonSchemaBasedXML());
+  INSERT INTO t2 VALUES (x.getClobVal(), 1, 2, x);
+END$$
+--delimiter ;
+CALL p1();
+SELECT * FROM t2;
+--sync_slave_with_master
+SELECT * FROM t2;
+--connection master
+DROP PROCEDURE p1;
+DROP TABLE t2;
+--sync_slave_with_master
+--source include/rpl_end.inc

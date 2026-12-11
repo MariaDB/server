@@ -280,9 +280,38 @@ bool Type_handler_xmltype::
 }
 
 
-class Item_func_xml_method_str :public Item_str_func
+/*
+  Method calls on an SP variable, e.g. x.getRootElement(), are not
+  understood by the replica when written to the statement binlog verbatim
+  (there is no variable "x" there). So the whole call text is replaced with
+  the calculated value, similar to what NAME_CONST() does for SP variables.
+*/
+class RQP_XML_paste_value: public Rewritable_query_parameter
 {
 protected:
+  virtual Item *rqp_item()= 0;
+public:
+  bool append_for_log(THD *thd, String *str) override
+  {
+    Item *item= rqp_item();
+    if (item->fix_fields_if_needed(thd, NULL))
+      return true;
+    StringBuffer<STRING_BUFFER_USUAL_SIZE> buf(&my_charset_latin1);
+    String *val= item->type_handler()->print_item_value(thd, item, &buf);
+    return val ? str->append(*val) : str->append(NULL_clex_str);
+  }
+};
+
+#define XML_RQP_INTERFACE \
+  Item *rqp_item() override { return this; } \
+  Rewritable_query_parameter *get_rewritable_query_parameter() override \
+  { return this; }
+
+
+class Item_func_xml_method_str :public Item_str_func, public RQP_XML_paste_value
+{
+protected:
+  XML_RQP_INTERFACE
   sp_rcontext_addr m_var_addr;
   String tmp_str;
 
@@ -440,8 +469,10 @@ public:
 };
 
 
-class Item_func_xml_method_getNumberVal :public Item_real_func
+class Item_func_xml_method_getNumberVal :public Item_real_func,
+                                         public RQP_XML_paste_value
 {
+  XML_RQP_INTERFACE
   sp_rcontext_addr m_var_addr;
   String tmp_str;
 
@@ -478,8 +509,10 @@ public:
 };
 
 
-class Item_func_xml_method_isFragment :public Item_long_func
+class Item_func_xml_method_isFragment :public Item_long_func,
+                                       public RQP_XML_paste_value
 {
+  XML_RQP_INTERFACE
   sp_rcontext_addr m_var_addr;
   String tmp_str;
 
@@ -635,6 +668,14 @@ Item *Type_handler_xmltype::create_item_method(
     }
   }
 
+  if (item)
+  {
+    Query_fragment pos(thd, thd->lex->sphead, query_fragment.str,
+                       query_fragment.str + query_fragment.length);
+    Rewritable_query_parameter *rqp= item->get_rewritable_query_parameter();
+    rqp->pos_in_query= pos.pos();
+    rqp->len_in_query= pos.length();
+  }
   return item;
 }
 
