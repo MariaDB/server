@@ -1317,4 +1317,59 @@ SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_CONTAINS(j, '{"a": 1}');
 id
 2
 DROP TABLE t24;
+#
+# Several lookup points: duplicate rows are removed with a Unique
+# (one row can match several points), rows are not repeated
+#
+CREATE TABLE t25 (
+id INT PRIMARY KEY,
+j JSON NOT NULL,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t25 SELECT seq, JSON_ARRAY(seq % 10, seq % 10 + 1, 100 + seq % 3)
+FROM seq_1_to_3000;
+# each row with seq%10 in (2,3) matches up to three points
+EXPLAIN SELECT COUNT(*) FROM t25 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t25	range	arr_idx	arr_idx	19	NULL	#	Using where
+SELECT COUNT(*), COUNT(DISTINCT id) FROM t25 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+COUNT(*)	COUNT(DISTINCT id)
+1200	1200
+SELECT COUNT(*), COUNT(DISTINCT id) FROM t25 IGNORE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+COUNT(*)	COUNT(DISTINCT id)
+1200	1200
+# all rows match two or three points; a small sort buffer makes
+# the Unique spill to disk
+SET @save_sort_buffer_size= @@sort_buffer_size;
+SET sort_buffer_size= 1024;
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM t25 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[100, 101, 102, 1, 2]');
+COUNT(*)	COUNT(DISTINCT id)	SUM(id)
+3000	3000	4501500
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM t25 IGNORE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[100, 101, 102, 1, 2]');
+COUNT(*)	COUNT(DISTINCT id)	SUM(id)
+3000	3000	4501500
+SET sort_buffer_size= @save_sort_buffer_size;
+# DELETE using the index with several points
+EXPLAIN DELETE FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t25	range	arr_idx	arr_idx	19	NULL	#	Using where
+DELETE FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+SELECT ROW_COUNT();
+ROW_COUNT()
+900
+SELECT COUNT(*) FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+COUNT(*)
+0
+SELECT COUNT(*) FROM t25 IGNORE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+COUNT(*)
+0
+SELECT COUNT(*) FROM t25;
+COUNT(*)
+2100
+DROP TABLE t25;
 # End of 13.3 tests
