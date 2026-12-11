@@ -1,0 +1,40 @@
+connection node_2;
+connection node_1;
+#
+# MDEV-43085 ALTER EVENT ... RENAME not checking target privileges
+# in applying
+#
+connection node_1;
+CREATE DATABASE db1;
+CREATE DATABASE db2;
+CREATE USER ue@localhost;
+GRANT EVENT ON db1.* TO ue@localhost;
+connect  con_e,127.0.0.1,ue,,db1,$NODE_MYPORT_1;
+CREATE EVENT db1.ev ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1;
+Warnings:
+Warning	1105	Event scheduler is switched off, use SET GLOBAL event_scheduler=ON to enable it.
+# Baseline: refused
+CREATE EVENT db2.ev_direct ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1;
+ERROR 42000: Access denied for user 'ue'@'localhost' to database 'db2'
+# Must be refused before it is replicated
+ALTER EVENT db1.ev RENAME TO db2.ev;
+ERROR 42000: Access denied for user 'ue'@'localhost' to database 'db2'
+connection node_1;
+CREATE TABLE db1.marker (a INT) ENGINE=InnoDB;
+connection node_2;
+# node_2 must still have the event under its old name only
+SELECT event_schema, event_name FROM information_schema.EVENTS ORDER BY 1, 2;
+event_schema	event_name
+db1	ev
+connection node_1;
+# node_1 too
+SELECT event_schema, event_name FROM information_schema.EVENTS ORDER BY 1, 2;
+event_schema	event_name
+db1	ev
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+disconnect con_e;
+DROP USER ue@localhost;
+DROP DATABASE db1;
+DROP DATABASE db2;
