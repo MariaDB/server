@@ -4266,7 +4266,7 @@ static int init_common_variables()
   SYSVAR_AUTOSIZE(pidfile_name_ptr, pidfile_name);
   set_sys_var_value_origin(&opt_tc_log_size, sys_var::AUTO);
 
-  default_authentication= const_cast<char *>("mysql_native_password");
+  default_authentication= const_cast<char *>("parsec");
   /*
     The default-storage-engine entry in my_long_options should have a
     non-null default value. It was earlier intialized as

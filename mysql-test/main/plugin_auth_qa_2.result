@@ -1,4 +1,5 @@
 CREATE DATABASE test_user_db;
+set default_authentication=mysql_native_password;
 ========== test 1.1.3.2 ====================================
 === check contens of components of info ====================
 CREATE USER qa_test_1_user IDENTIFIED WITH qa_auth_interface AS 'qa_test_1_dest';

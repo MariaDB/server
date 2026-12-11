@@ -3,7 +3,7 @@ ERROR HY000: Wrong ext-salt format
 create user test1@'%' identified via parsec using PASSWORD('pwd');
 show grants for test1@'%';
 Grants for test1@%
-GRANT USAGE ON *.* TO `test1`@`%` IDENTIFIED VIA parsec USING 'P0:salt:password'
+GRANT USAGE ON *.* TO `test1`@`%` IDENTIFIED VIA parsec USING 'P8:salt:password'
 connect con1, localhost, test1, pwd;
 select 1, USER(), CURRENT_USER();
 1	USER()	CURRENT_USER()
@@ -174,9 +174,9 @@ drop user test1@'%';
 select * from information_schema.system_variables where variable_name like 'parsec%';
 VARIABLE_NAME	PARSEC_ITERATIONS
 SESSION_VALUE	65536
-GLOBAL_VALUE	1024
+GLOBAL_VALUE	262144
 GLOBAL_VALUE_ORIGIN	SQL
-DEFAULT_VALUE	1024
+DEFAULT_VALUE	262144
 VARIABLE_SCOPE	SESSION
 VARIABLE_TYPE	INT UNSIGNED
 VARIABLE_COMMENT	Number of iterations to be used when generating the key corresponding to the password. Will be rounded up to a power of two

@@ -12,6 +12,7 @@ if (`select count(*) = 0 from information_schema.plugins where plugin_name = 'pa
 create user u_native@localhost identified with mysql_native_password using password('pwd');
 create user u_parsec@localhost identified with parsec using password('pwd');
 
+set global default_authentication=mysql_native_password;
 flush privileges;
 show global status like 'connection_init_auth';
 

@@ -1,4 +1,5 @@
 #  1. nossl native
+set global default_authentication=mysql_native_password;
 flush privileges;
 create or replace user u@'%' identified with mysql_native_password;
 connect u,127.0.0.1,u,,,$port,,NOSSL;

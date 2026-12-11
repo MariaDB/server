@@ -1,4 +1,5 @@
 --source include/not_embedded.inc
+set default_authentication=mysql_native_password;
 
 CREATE USER IF NOT EXISTS u1@localhost IDENTIFIED BY 'pw1';
 SELECT plugin,authentication_string FROM mysql.user WHERE user='u1';

@@ -7,6 +7,7 @@
 --let $wait_counter=perl lib/roundtrips-mitm.pl --report $report --wait
 
 --echo #  1. nossl native
+set global default_authentication=mysql_native_password;
 flush privileges;
 create or replace user u@'%' identified with mysql_native_password;
 --exec $counter
