@@ -536,4 +536,9 @@ private:
   const enum_tablespace_op_type m_tablespace_op;
 };
 
+#ifdef WITH_WSREP
+int wsrep_vers_alter_check(THD *thd, TABLE_LIST *table_list,
+                           const Alter_info *alter_info);
+#endif /* WITH_WSREP */
+
 #endif
