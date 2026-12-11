@@ -8532,7 +8532,13 @@ void TABLE::restore_blob_values(String *blob_storage, bool with_stored)
   points to the blob buffers of Field_blob::value, and a BEFORE INSERT
   trigger that assigns a blob frees the buffer that the saved row uses.
 
-  @param blob_storage  must hold s->blob_fields values
+  A table with BEFORE triggers has a copy of every NOT NULL field in
+  Table_triggers_list::nullable_fields() (it can be set to NULL by
+  a trigger). The assignments of the UPDATE and of the triggers are done
+  through the copy, and the copy has its own Field_blob::value. So the values
+  of these copies are moved too.
+
+  @param blob_storage  must hold 2 * s->blob_fields values
 */
 
 void TABLE::remember_all_blob_values(String *blob_storage)
@@ -8543,6 +8549,19 @@ void TABLE::remember_all_blob_values(String *blob_storage)
     memcpy((void*) &blob_storage[i], (void*) &blob->value,
            sizeof(blob->value));
     blob->value.release();
+
+    /* The value of the copy, or an empty value if there is no copy */
+    Field_blob *copy= blob;
+    if (triggers && triggers->nullable_fields())
+      copy= (Field_blob*) triggers->nullable_fields()[s->blob_field[i]];
+    String *saved= &blob_storage[s->blob_fields + i];
+    if (copy != blob)
+    {
+      memcpy((void*) saved, (void*) &copy->value, sizeof(copy->value));
+      copy->value.release();
+    }
+    else
+      bzero((void*) saved, sizeof(*saved));
   }
 }
 
@@ -8560,6 +8579,16 @@ void TABLE::restore_all_blob_values(String *blob_storage)
     blob->value.free();
     memcpy((void*) &blob->value, (void*) &blob_storage[i],
            sizeof(blob->value));
+
+    Field_blob *copy= blob;
+    if (triggers && triggers->nullable_fields())
+      copy= (Field_blob*) triggers->nullable_fields()[s->blob_field[i]];
+    if (copy != blob)
+    {
+      copy->value.free();
+      memcpy((void*) &copy->value, (void*) &blob_storage[s->blob_fields + i],
+             sizeof(copy->value));
+    }
   }
 }
 
@@ -9616,7 +9645,7 @@ int TABLE::period_make_insert(Item *src, Field *dst)
   */
   if (s->blob_fields)
   {
-    blob_storage= (String *) alloca(sizeof(String) * s->blob_fields);
+    blob_storage= (String *) alloca(sizeof(String) * 2 * s->blob_fields);
     remember_all_blob_values(blob_storage);
   }
   int res= src->save_in_field(dst, true);

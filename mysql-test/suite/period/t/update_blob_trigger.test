@@ -33,4 +33,28 @@ SELECT LEFT(b,20), LENGTH(b), LEFT(gs,20), LENGTH(gs), LEFT(gv,20), LENGTH(gv) F
 SELECT id, LEFT(b,5), LENGTH(b), LEFT(gv,5), LENGTH(gv), s, e FROM t1 ORDER BY s;
 DROP TABLE t1, log;
 
+--echo #
+--echo # MDEV-43208 Heap-use-after-free in UPDATE FOR PORTION OF with a NOT NULL
+--echo # blob column and a BEFORE INSERT trigger
+--echo #
+--echo # When the table has BEFORE triggers, the UPDATE and the triggers assign
+--echo # a NOT NULL column through a copy of the field, which has its own
+--echo # buffer. The values of the saved row must stay valid when the BEFORE
+--echo # INSERT trigger assigns the column of a remainder row.
+--echo #
+
+CREATE TABLE t1 (id INT, b LONGBLOB NOT NULL, s DATE, e DATE, PERIOD FOR p(s,e));
+CREATE TABLE log (b LONGBLOB);
+INSERT INTO t1 VALUES (1, REPEAT('o',1000), '2020-01-01', '2020-12-31');
+CREATE TRIGGER trb BEFORE INSERT ON t1 FOR EACH ROW SET NEW.b= REPEAT('x',100000);
+CREATE TRIGGER tra AFTER UPDATE ON t1 FOR EACH ROW INSERT INTO log VALUES (NEW.b);
+--echo # An AFTER UPDATE trigger reads the new value
+UPDATE t1 FOR PORTION OF p FROM '2020-03-01' TO '2020-06-01' SET b=REPEAT('m',50000);
+SELECT LEFT(b,10), LENGTH(b) FROM log;
+--echo # Several updates in a row
+UPDATE t1 FOR PORTION OF p FROM '2020-04-01' TO '2020-05-01' SET b=REPEAT('n',30000);
+SELECT id, s, e, LEFT(b,5), LENGTH(b) FROM t1 ORDER BY s;
+SELECT LEFT(b,10), LENGTH(b) FROM log;
+DROP TABLE t1, log;
+
 --echo # End of 10.11 tests
