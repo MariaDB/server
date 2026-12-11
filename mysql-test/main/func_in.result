@@ -1276,3 +1276,69 @@ drop table t1;
 #
 # End of 10.6 tests
 #
+#
+# MDEV-41089 IN subquery crash
+#
+SELECT (SELECT 1,2) IN ((1,2),(3,4));
+(SELECT 1,2) IN ((1,2),(3,4))
+1
+SELECT (SELECT 5,6) IN ((1,2),(3,4));
+(SELECT 5,6) IN ((1,2),(3,4))
+0
+SELECT (SELECT 1,2) NOT IN ((1,2),(3,4));
+(SELECT 1,2) NOT IN ((1,2),(3,4))
+0
+SELECT (SELECT 5,6) NOT IN ((1,2),(3,4));
+(SELECT 5,6) NOT IN ((1,2),(3,4))
+1
+SELECT (SELECT 1,NULL) IN ((1,2),(3,4));
+(SELECT 1,NULL) IN ((1,2),(3,4))
+NULL
+SELECT (SELECT NULL,NULL) IN ((1,2),(3,4));
+(SELECT NULL,NULL) IN ((1,2),(3,4))
+NULL
+SELECT (SELECT 1,2 FROM DUAL WHERE 0) IN ((1,2),(3,4));
+(SELECT 1,2 FROM DUAL WHERE 0) IN ((1,2),(3,4))
+NULL
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (1,2),(3,4),(5,6),(1,NULL),(NULL,NULL);
+SELECT a, b, (SELECT t2.a, t2.b FROM t1 t2 WHERE t2.a<=>t1.a AND t2.b<=>t1.b)
+IN ((1,2),(3,4)) AS c FROM t1;
+a	b	c
+1	2	1
+3	4	1
+5	6	0
+1	NULL	NULL
+NULL	NULL	NULL
+SELECT a, b FROM t1 WHERE (SELECT a, b FROM t1 WHERE a=3) IN ((1,2),(3,4));
+a	b
+1	2
+3	4
+5	6
+1	NULL
+NULL	NULL
+SELECT a, b FROM t1 WHERE (SELECT a, b FROM t1 WHERE a=5) IN ((1,2),(3,4));
+a	b
+PREPARE stmt FROM 'SELECT (SELECT a, b FROM t1 WHERE a=?) IN ((1,2),(3,4)) AS c';
+EXECUTE stmt USING 3;
+c
+1
+EXECUTE stmt USING 5;
+c
+0
+EXECUTE stmt USING 7;
+c
+NULL
+DEALLOCATE PREPARE stmt;
+DROP TABLE t1;
+# The result must be NULL-able if a column of the subquery is
+CREATE VIEW v1 AS SELECT (SELECT 1,NULL) IN ((1,2),(3,4)) AS c1,
+(SELECT 5,NULL) IN ((1,2),(3,4)) AS c2,
+(SELECT 1,2) IN ((1,2),(3,4)) AS c3;
+SELECT * FROM v1;
+c1	c2	c3
+NULL	0	1
+DROP VIEW v1;
+#
+# End of 11.4 tests
+#
