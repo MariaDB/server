@@ -89,6 +89,7 @@ bool TABLE::range_interval_check_partition(THD *thd, TABLE_LIST *table_list,
 {
   rpl_group_info *rgi= thd->rgi_slave ? thd->rgi_slave : thd->rgi_fake;
   if (!part_info || !part_info->is_range_interval() ||
+      thd->stmt_arena->is_stmt_prepare() ||
       table_list->lock_type < TL_WRITE_ALLOW_WRITE ||
       table_list->mdl_request.type == MDL_EXCLUSIVE ||
       ot_ctx->range_interval_create_count > 0)

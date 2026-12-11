@@ -46,4 +46,39 @@ drop table t1;
 
 --connection master
 drop table t1;
+
+--echo #
+--echo # MDEV-43149 PREPARE of an UPDATE on a RANGE COLUMNS INTERVAL table
+--echo # creates the due partitions on the primary only
+--echo #
+--echo # The partitions are created when the statement is executed,
+--echo # and not when it is prepared. They are written to the binary log
+--echo # with the statement, so the replica gets them.
+--echo #
+
+SET timestamp= UNIX_TIMESTAMP('2026-05-02 00:00:00');
+CREATE TABLE t1 (c DATETIME, a INT) ENGINE=InnoDB
+PARTITION BY RANGE COLUMNS (c) INTERVAL 1 DAY
+(PARTITION p0 VALUES LESS THAN ('2026-04-30'));
+CREATE TABLE t2 LIKE t1;
+INSERT INTO t1 VALUES ('2026-04-10', 1);
+INSERT INTO t2 VALUES ('2026-04-10', 1);
+--sync_slave_with_master
+--connection master
+SET timestamp= UNIX_TIMESTAMP('2026-05-04 00:00:00');
+UPDATE t1 SET a=a WHERE a=99;
+PREPARE s FROM 'UPDATE t2 SET a=a WHERE a=99';
+SELECT table_name, COUNT(*) FROM information_schema.partitions
+  WHERE table_name IN ('t1','t2') GROUP BY table_name ORDER BY table_name;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+SELECT table_name, COUNT(*) FROM information_schema.partitions
+  WHERE table_name IN ('t1','t2') GROUP BY table_name ORDER BY table_name;
+--sync_slave_with_master
+SELECT table_name, COUNT(*) FROM information_schema.partitions
+  WHERE table_name IN ('t1','t2') GROUP BY table_name ORDER BY table_name;
+--connection master
+SET timestamp= DEFAULT;
+DROP TABLE t1, t2;
+
 --source include/rpl_end.inc
