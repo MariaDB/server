@@ -1,0 +1,43 @@
+--source include/not_embedded.inc
+--source include/linux.inc
+--source include/not_as_root.inc
+
+--echo #
+--echo # MDEV-43157 Buffered error log: FLUSH ERROR LOGS asserts in
+--echo # Protocol::end_statement() when the buffered messages cannot be
+--echo # written
+--echo #
+
+# Every write to /dev/full fails with ENOSPC
+--let $log= $MYSQLTEST_VARDIR/tmp/log_error_buffered_full.err
+--exec ln -sf /dev/full $log
+
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=1024
+--let $restart_noprint= 2
+--source include/restart_mysqld.inc
+
+# The buffered start-up messages cannot be written
+--replace_regex /'.*'/'log-file'/ /(errno: 28) .*\)/\1)/
+--error ER_ERROR_ON_WRITE
+FLUSH ERROR LOGS;
+SELECT 1;
+
+--let $restart_parameters=
+--source include/restart_mysqld.inc
+
+# A normal shutdown cannot write the buffered messages. With
+# log_warnings >= 10 the write error is also logged. The server must
+# end with exit status 0.
+--let $datadir= $MYSQLTEST_VARDIR/tmp/log_error_buffered_full_data
+--let $init= $MYSQLTEST_VARDIR/tmp/log_error_buffered_full.sql
+--mkdir $datadir
+--write_file $init
+SHUTDOWN;
+EOF
+--exec $MYSQLD --no-defaults --datadir=$datadir --skip-networking --socket=$MYSQLTEST_VARDIR/tmp/log_error_buffered_full.sock --log-error=$log --log-error-file-buffer-size=1024 --log-warnings=11 --skip-grant-tables --loose-skip-innodb --default-storage-engine=MyISAM --init-file=$init
+--remove_file $init
+--remove_files_wildcard $datadir *
+--rmdir $datadir
+--remove_file $log
+
+--echo # End of 13.3 tests
