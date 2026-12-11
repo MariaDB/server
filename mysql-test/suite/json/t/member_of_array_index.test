@@ -1073,4 +1073,46 @@ SELECT id FROM t24 WHERE JSON_CONTAINS(j, '{"a": 1}');
 SELECT id FROM t24 IGNORE INDEX (arr_idx) WHERE JSON_CONTAINS(j, '{"a": 1}');
 DROP TABLE t24;
 
+--echo #
+--echo # Several lookup points: duplicate rows are removed with a Unique
+--echo # (one row can match several points), rows are not repeated
+--echo #
+--source include/have_sequence.inc
+CREATE TABLE t25 (
+  id INT PRIMARY KEY,
+  j JSON NOT NULL,
+  INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t25 SELECT seq, JSON_ARRAY(seq % 10, seq % 10 + 1, 100 + seq % 3)
+  FROM seq_1_to_3000;
+
+--echo # each row with seq%10 in (2,3) matches up to three points
+--replace_column 9 #
+EXPLAIN SELECT COUNT(*) FROM t25 FORCE INDEX (arr_idx)
+  WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+SELECT COUNT(*), COUNT(DISTINCT id) FROM t25 FORCE INDEX (arr_idx)
+  WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+SELECT COUNT(*), COUNT(DISTINCT id) FROM t25 IGNORE INDEX (arr_idx)
+  WHERE JSON_OVERLAPS(j, '[2, 3, 4]');
+
+--echo # all rows match two or three points; a small sort buffer makes
+--echo # the Unique spill to disk
+SET @save_sort_buffer_size= @@sort_buffer_size;
+SET sort_buffer_size= 1024;
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM t25 FORCE INDEX (arr_idx)
+  WHERE JSON_OVERLAPS(j, '[100, 101, 102, 1, 2]');
+SELECT COUNT(*), COUNT(DISTINCT id), SUM(id) FROM t25 IGNORE INDEX (arr_idx)
+  WHERE JSON_OVERLAPS(j, '[100, 101, 102, 1, 2]');
+SET sort_buffer_size= @save_sort_buffer_size;
+
+--echo # DELETE using the index with several points
+--replace_column 9 #
+EXPLAIN DELETE FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+DELETE FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+SELECT ROW_COUNT();
+SELECT COUNT(*) FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+SELECT COUNT(*) FROM t25 IGNORE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+SELECT COUNT(*) FROM t25;
+DROP TABLE t25;
+
 --echo # End of 13.3 tests
