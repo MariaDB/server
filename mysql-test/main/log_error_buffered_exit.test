@@ -1,0 +1,28 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+# LeakSanitizer aborts at exit(), also without the buffer
+--source include/not_asan.inc
+
+--echo #
+--echo # MDEV-43156 Buffered error log is empty after a start-up failure that
+--echo # calls exit()
+--echo #
+
+--let $datadir= $MYSQLTEST_VARDIR/tmp/log_error_buffered_exit_data
+--let $log= $MYSQLTEST_VARDIR/tmp/log_error_buffered_exit.err
+--mkdir $datadir
+
+# The PID file cannot be created, so the server calls exit(1).
+# InnoDB is skipped: its memory pressure thread can make exit() abort,
+# and then the crash handler writes the buffer, also without the fix.
+--error 1
+--exec $MYSQLD --no-defaults --datadir=$datadir --skip-networking --socket=$MYSQLTEST_VARDIR/tmp/log_error_buffered_exit.sock --log-error=$log --pid-file=$MYSQLTEST_VARDIR/tmp/no_such_dir/x.pid --log-error-file-buffer-size=1024 --loose-skip-innodb --default-storage-engine=MyISAM
+
+--let SEARCH_FILE= $log
+--let SEARCH_PATTERN= Can't start server: can't create PID file
+--source include/search_pattern_in_file.inc
+
+--remove_file $log
+--rmdir $datadir
+
+--echo # End of 13.3 tests

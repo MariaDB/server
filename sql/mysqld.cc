@@ -3461,6 +3461,7 @@ static void start_signal_handler(void)
   {
     sql_print_error("Can't create interrupt-thread (error %d, errno: %d)",
       error,errno);
+    sf_leaking_memory= 1; /* no safemalloc memory leak reports on exit */
     exit(1);
   }
   signal_thread_needs_join= true;
@@ -5393,8 +5394,19 @@ static int init_server_components()
                                         (size_t) MY_MIN(log_error_file_buffer_size,
                                                         SIZE_T_MAX)))
     {
-      logger_set_std_streams(log, stdout, stderr);
-      error_logger= log;
+      /* A process that ends with exit() writes the buffered messages */
+      if (atexit(close_error_logger))
+      {
+        logger_close(log);
+        sql_print_warning("Could not register the error log '%s' for "
+                          "writing at exit. Writing without buffer.",
+                          log_error_file);
+      }
+      else
+      {
+        logger_set_std_streams(log, stdout, stderr);
+        error_logger= log;
+      }
     }
     else
       sql_print_warning("Could not open the error log '%s' for buffered "
@@ -9933,6 +9945,7 @@ static void create_pid_file()
     mysql_file_close(file, MYF(0));
   }
   sql_perror("Can't start server: can't create PID file");
+  sf_leaking_memory= 1; /* no safemalloc memory leak reports on exit */
   exit(1);
 }
 #endif /* EMBEDDED_LIBRARY */
