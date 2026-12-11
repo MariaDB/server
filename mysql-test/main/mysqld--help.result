@@ -578,9 +578,10 @@ The following specify which files/extra groups are read (specified before remain
  --log-error-file-buffer-size=# 
  Size in bytes of the buffer of the error log file. 0
  writes each message at once. A size below 1024 is changed
- to 1024, and with log_error_file_rotations > 0 a size
- above log_error_file_rotate_size is changed to it. Needs
- log-error. Set at startup only
+ to 1024. Then, with log_error_file_rotations > 0, a size
+ above log_error_file_rotate_size is changed to
+ log_error_file_rotate_size, which can be below 1024.
+ Needs log-error. Set at startup only
  --log-error-file-rotate-size=# 
  Rotate the error log when its size reaches this many
  bytes. Rotation needs log_error_file_rotations > 0 and

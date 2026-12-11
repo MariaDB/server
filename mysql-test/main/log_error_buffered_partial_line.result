@@ -1,0 +1,34 @@
+#
+# MDEV-43163 Buffered error log: the live error log ends in a partial
+# line; buffer sizes below 8192 are rounded up silently
+#
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=1024 --log-warnings=2
+SELECT @@log_error_file_buffer_size;
+@@log_error_file_buffer_size
+1024
+the live error log ends with a complete line: 1
+# A size below 1024 is changed to 1024, with a warning
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=100
+SELECT @@log_error_file_buffer_size;
+@@log_error_file_buffer_size
+1024
+FOUND 1 /\[Warning\] log_error_file_buffer_size is changed from 100 to 1024/ in pl.err
+# With rotation, a size above log_error_file_rotate_size is changed to it
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=8192 --log-error-file-rotate-size=1000000 --log-error-file-rotations=2
+SELECT @@log_error_file_buffer_size;
+@@log_error_file_buffer_size
+8192
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=2000000 --log-error-file-rotate-size=1000000 --log-error-file-rotations=2
+SELECT @@log_error_file_buffer_size;
+@@log_error_file_buffer_size
+1000000
+FOUND 1 /\[Warning\] log_error_file_buffer_size is changed from 2000000 to 1000000/ in pl.err
+# With rotation, the size can be below 1024: log_error_file_rotate_size
+# is applied after the minimum, and the warning says so
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=2000 --log-error-file-rotate-size=500 --log-error-file-rotations=50
+SELECT @@log_error_file_buffer_size;
+@@log_error_file_buffer_size
+500
+FOUND 1 /\[Warning\] log_error_file_buffer_size is changed from 2000 to 500: a size below 1024 is changed to 1024, then with log_error_file_rotations > 0 a size above log_error_file_rotate_size is changed to it\n/ in pl.err*
+# restart
+# End of 13.3 tests

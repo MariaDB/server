@@ -1013,6 +1013,20 @@ int logger_write_buffer_to_err_stream(LOGGER_HANDLE *log)
 }
 
 
+/*
+  The size of the buffer in use: logger_open() and logger_resize_buffer()
+  change a size below 1024, and with rotation a size above the size limit
+*/
+size_t logger_buffer_size(LOGGER_HANDLE *log)
+{
+  size_t result;
+  mysql_mutex_lock(&log->lock);
+  result= log->buffer_size;
+  mysql_mutex_unlock(&log->lock);
+  return result;
+}
+
+
 void logger_init_mutexes(void)
 {
 #ifdef HAVE_PSI_INTERFACE
