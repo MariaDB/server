@@ -1,0 +1,31 @@
+#
+# MDEV-41752 Aria: RENAME TABLE, ALTER TABLE, REPAIR TABLE and crash
+# recovery fail for a table with a fulltext parser plugin
+#
+# Applying the log to a backup replays REDO_CREATE_TABLE and
+# REDO_RENAME_TABLE of such a table
+#
+INSTALL PLUGIN simple_parser SONAME 'mypluglib';
+# restart
+SET GLOBAL aria_log_purge_type= external;
+CREATE TABLE t1 (a TEXT, FULLTEXT(a) WITH PARSER simple_parser) ENGINE=Aria TRANSACTIONAL=1;
+FLUSH TABLES;
+RENAME TABLE t1 TO t2;
+FLUSH TABLES;
+REDO_CREATE_TABLE records: 1
+REDO_RENAME_TABLE records: 1
+# Backup taken after CREATE
+Table './test/t1' has create_rename_lsn (LSN) more recent than record, ignoring creation
+Table './test/t1' to be renamed to './test/t2'; old-name table is ok for renaming; new-name table can't be opened, probably does not exist, renaming './test/t1'
+aria_read_log: SUCCESS
+Files left: t2.MAD t2.MAI
+# Backup taken after RENAME
+Table './test/t1' can't be opened (Error: 2)
+Table './test/t1' creating as 'REPLAY_DIR/test/t1.MAI'
+Table './test/t1' to be renamed to './test/t2'; old-name table is ok for renaming; new-name table has create_rename_lsn (LSN) more recent than record, ignoring renaming, only dropping './test/t1'
+aria_read_log: SUCCESS
+Files left: t2.MAD t2.MAI
+# restart
+DROP TABLE t2;
+UNINSTALL PLUGIN simple_parser;
+# End of 11.4 tests

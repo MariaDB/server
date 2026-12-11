@@ -50,6 +50,8 @@ static LSN current_group_end_lsn;
 static MARIA_HA *current_group_table;
 #endif
 static my_bool skip_DDLs; /**< if REDO phase should skip DDL records */
+/** recovery at server startup, not in aria_read_log */
+static my_bool recovery_from_sql_layer;
 /** @brief to avoid writing a checkpoint if recovery did nothing. */
 static my_bool checkpoint_useful;
 static my_bool in_redo_phase;
@@ -228,6 +230,7 @@ int maria_recovery_from_log(void)
 
   DBUG_ASSERT(!maria_in_recovery);
   maria_in_recovery= TRUE;
+  recovery_from_sql_layer= TRUE;
 
 #ifdef EXTRA_DEBUG
   fn_format(name_buff, "aria_recovery.trace", maria_data_root, "", MYF(0));
@@ -250,6 +253,7 @@ int maria_recovery_from_log(void)
   if (trace_file)
     my_fclose(trace_file, MYF(0));
   maria_in_recovery= FALSE;
+  recovery_from_sql_layer= FALSE;
   DBUG_RETURN(res);
 }
 
@@ -828,7 +832,8 @@ prototype_redo_exec_hook(REDO_CREATE_TABLE)
     goto end;
   }
   /* we try hard to get create_rename_lsn, to avoid mistakes if possible */
-  info= maria_open(name, O_RDONLY, HA_OPEN_FOR_REPAIR, 0);
+  info= maria_open(name, O_RDONLY, HA_OPEN_FOR_REPAIR | HA_OPEN_NO_KEY_ACCESS,
+                   0);
   if (info)
   {
     MARIA_SHARE *share= info->s;
@@ -949,7 +954,8 @@ prototype_redo_exec_hook(REDO_CREATE_TABLE)
       correctly filled. So we just open the table (fortunately, an empty
       data file does not preclude this).
     */
-    if (((info= maria_open(name, O_RDONLY, 0, 0)) == NULL) ||
+    if (((info= maria_open(name, O_RDONLY, HA_OPEN_NO_KEY_ACCESS,
+                           0)) == NULL) ||
         _ma_initialize_data_file(info->s, info->dfile.file))
     {
       eprint(tracef, "Failed to open new table or write to data file");
@@ -1020,7 +1026,8 @@ prototype_redo_exec_hook(REDO_RENAME_TABLE)
     log insertions of records into the temporary table, so replaying may
     fail (grep for INCOMPLETE_LOG in files).
   */
-  info= maria_open(old_name, O_RDONLY, HA_OPEN_FOR_REPAIR, 0);
+  info= maria_open(old_name, O_RDONLY,
+                   HA_OPEN_FOR_REPAIR | HA_OPEN_NO_KEY_ACCESS, 0);
   if (info)
   {
     MARIA_SHARE *share= info->s;
@@ -1069,7 +1076,8 @@ prototype_redo_exec_hook(REDO_RENAME_TABLE)
     t, renames it to u (if not testing create_rename_lsn) thus overwriting
     old-named v, drops u, and we are stuck, we have lost data.
   */
-  info= maria_open(new_name, O_RDONLY, HA_OPEN_FOR_REPAIR, 0);
+  info= maria_open(new_name, O_RDONLY,
+                   HA_OPEN_FOR_REPAIR | HA_OPEN_NO_KEY_ACCESS, 0);
   if (info)
   {
     MARIA_SHARE *share= info->s;
@@ -1133,7 +1141,7 @@ prototype_redo_exec_hook(REDO_RENAME_TABLE)
     eprint(tracef, "Failed to rename table");
     goto end;
   }
-  info= maria_open(new_name, O_RDONLY, 0, 0);
+  info= maria_open(new_name, O_RDONLY, HA_OPEN_NO_KEY_ACCESS, 0);
   if (info == NULL)
   {
     eprint(tracef, "Failed to open renamed table");
@@ -1195,6 +1203,18 @@ prototype_redo_exec_hook(REDO_REPAIR_TABLE)
   if (rec->lsn <= info->s->state.is_of_horizon)
   {
     DBUG_PRINT("info", ("Table is up to date, skipping redo"));
+    DBUG_RETURN(0);
+  }
+
+  if (info->s->options & HA_OPTION_RELIES_ON_SQL_LAYER)
+  {
+    /*
+      Recovery has no fulltext parser to rebuild the keys of this table.
+      Since MDEV-41752, write_log_record_for_repair() syncs the files of
+      such a table before it logs the repair, so keep the rebuilt files
+      and apply the later REDO and UNDO records.
+    */
+    tprint(tracef, "we skip repair requiring the SQL layer\n");
     DBUG_RETURN(0);
   }
 
@@ -1262,7 +1282,8 @@ prototype_redo_exec_hook(REDO_DROP_TABLE)
   }
   name= (char *)log_record_buffer.str;
   tprint(tracef, "Table '%s'", name);
-  info= maria_open(name, O_RDONLY, HA_OPEN_FOR_REPAIR, 0);
+  info= maria_open(name, O_RDONLY, HA_OPEN_FOR_REPAIR | HA_OPEN_NO_KEY_ACCESS,
+                   0);
   if (info)
   {
     MARIA_SHARE *share= info->s;
@@ -1404,7 +1425,17 @@ static int new_table(uint16 sid, const char *name, LSN lsn_of_file_id)
     goto end;
   }
   tprint(tracef, "Table '%s', id %u", name, sid);
-  info= maria_open(name, O_RDWR, HA_OPEN_FOR_REPAIR, 0);
+  /*
+    Row and key replay uses logged values and calls no fulltext parser,
+    so server recovery also opens tables whose parser plugin needs the
+    SQL layer. aria_read_log still refuses them for row and key records.
+    For REDO_REPAIR_TABLE of such a table, see its hook. For the other
+    tables, maria_in_recovery already does what HA_OPEN_FROM_SQL_LAYER
+    adds here: the state initialisation of an imported table.
+  */
+  info= maria_open(name, O_RDWR,
+                   HA_OPEN_FOR_REPAIR |
+                   (recovery_from_sql_layer ? HA_OPEN_FROM_SQL_LAYER : 0), 0);
   if (info == NULL)
   {
     tprint(tracef, ", is absent (must have been dropped later?)"
@@ -1472,7 +1503,9 @@ static int new_table(uint16 sid, const char *name, LSN lsn_of_file_id)
   {
     tprint(tracef, "\n");
     eprint(tracef, "Table '%s' is crashed, skipping it. Please repair it with"
-           " aria_chk -r", share->open_file_name.str);
+           " %s", share->open_file_name.str,
+           (share->options & HA_OPTION_RELIES_ON_SQL_LAYER) ?
+           "REPAIR TABLE" : "aria_chk -r");
     recovery_found_crashed_tables++;
     error= -1; /* not fatal, try with other tables */
     goto end;
