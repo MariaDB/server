@@ -1,0 +1,47 @@
+--source include/have_rocksdb.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-43146 Buffered error log crashes on a library thread
+--echo #
+
+# A MyRocks background thread has no mysys thread data
+
+# Each message rotates a private error log, so a message from a RocksDB
+# background thread rotates it too, and is alone in its file
+--let $log= $MYSQLTEST_VARDIR/tmp/log_error_rotate.err
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_rotate.err*
+--let $restart_parameters= --rocksdb-info-log-level=info_level --log-error=$log --log-error-file-buffer-size=1024 --log-error-file-rotate-size=1 --log-error-file-rotations=999
+--let $restart_noprint= 2
+--source include/restart_mysqld.inc
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=RocksDB;
+INSERT INTO t1 VALUES (1),(2);
+# A RocksDB background thread writes the flush messages to the error log
+SET GLOBAL rocksdb_force_flush_memtable_now= 1;
+DROP TABLE t1;
+
+--source include/shutdown_mysqld.inc
+
+--let LOG_FILE= $log
+--perl
+my ($flush, $shared, $sig)= (0, 0, 0);
+for my $f (glob("$ENV{LOG_FILE}*")) {
+  open(my $fh, '<', $f) or die "$f: $!";
+  my @lines= grep { /\S/ } <$fh>;
+  close($fh);
+  my $n= grep { /^\S+ +\S+ 0 \[Note\] LibRocksDB:\[db\/flush_job\.cc/ } @lines;
+  $flush+= $n;
+  $shared++ if $n && @lines > 1;
+  $sig+= grep { /got signal/ } @lines;
+}
+print "messages of RocksDB flush jobs: ", ($flush ? 1 : 0), "\n";
+print "files with a flush job message and another line: $shared\n";
+print "crash reports: $sig\n";
+EOF
+
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_rotate.err*
+--let $restart_parameters=
+--source include/start_mysqld.inc
+
+--echo # End of 13.3 tests

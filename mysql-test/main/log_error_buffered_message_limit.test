@@ -1,0 +1,45 @@
+--source include/have_debug.inc
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-43146 Buffered error log crashes on a library thread
+--echo #
+
+# A message is cut at MAX_LOG_MESSAGE_SIZE bytes, or at the size of the
+# message buffer when the buffer cannot grow. A cut message ends in "...".
+# The restart gives a message buffer of the first size.
+--let $log= $MYSQLTEST_VARDIR/tmp/message_limit.err
+--let $restart_noprint= 2
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=1024
+--source include/restart_mysqld.inc
+
+SET @saved_dbug= @@SESSION.debug_dbug;
+SET debug_dbug='+d,error_log_message_over_limit,error_log_buf_grow_fail';
+FLUSH ERROR LOGS;
+SET debug_dbug='-d,error_log_buf_grow_fail';
+FLUSH ERROR LOGS;
+SET debug_dbug= @saved_dbug;
+
+--let $restart_parameters=
+--source include/restart_mysqld.inc
+
+--let LOG_FILE= $log
+--perl
+open(my $fh, '<', $ENV{LOG_FILE}) or die "$ENV{LOG_FILE}: $!";
+my @l= grep { /MDEV-43146 long message: / } <$fh>;
+close($fh);
+my @what= ("the buffer cannot grow", "MAX_LOG_MESSAGE_SIZE");
+for my $i (0 .. $#l)
+{
+  my $m= $l[$i];
+  chomp $m;
+  $m =~ s/^.*?(MDEV-43146 long message: )/$1/;
+  print "$what[$i]: ", ($i ? "message bytes: " . length($m) :
+                        "message shorter than 4096 bytes: " . (length($m) < 4096 ? 1 : 0)),
+        ", ends in ...: ", ($m =~ /zzz\.\.\.$/ ? 1 : 0), "\n";
+}
+print "messages: ", scalar(@l), "\n";
+EOF
+--remove_file $log
+
+--echo # End of 13.3 tests

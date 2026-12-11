@@ -193,6 +193,7 @@ extern ulonglong log_error_file_rotate_size;
   of the handle visible to a thread that loads the pointer.
 */
 extern std::atomic<LOGGER_HANDLE*> error_logger;
+extern bool init_error_log_buffer();
 extern void free_error_log_buffer();
 extern void close_error_logger();
 

@@ -6515,6 +6515,12 @@ int mysqld_main(int argc, char **argv)
   if (init_common_variables())
     unireg_abort(1);				// Will do exit
 
+#ifndef EMBEDDED_LIBRARY
+  /* After logger.init_base(): its errors are written to stderr */
+  if (init_error_log_buffer())
+    unireg_abort(1);
+#endif
+
   init_signals();
 
   ulonglong new_thread_stack_size;
