@@ -491,6 +491,8 @@ static ha_rows hook_records_in_range(MEM_ROOT *mem_root, THD *thd,
                                      const key_range *max_range,
                                      page_range *pages);
 
+#include "opt_range_json_index.cc"
+
 /*
   SEL_IMERGE is a list of possible ways to do index merge, i.e. it is
   a condition in the following form:
@@ -2940,77 +2942,9 @@ SQL_SELECT::test_quick_select(THD *thd,
       max_key_len= cur_key_len;
   }
 
-  /*
-    The loop above only considers "ordinary" keys (idx < head->s->keys).
-    A JSON array (HA_KEY_ALG_ARRAY) index is an hlindex key
-    (head->s->keys <= idx < head->s->total_keys) -- its physical storage
-    is a separate table, not a real key of this table's own handler.
-    Unlike VECTOR (HA_KEY_ALG_VECTOR), which is only ever used via its own
-    dedicated ORDER BY ... LIMIT rewrite and must stay out of this loop, an
-    ARRAY key is eligible for the classic range optimizer via
-    Item_func_member_of::get_mm_leaf(); add it here as one more candidate
-    key, since the loop above's bound (idx < head->s->keys) would
-    otherwise never reach it.
-  */
   if (head->s->hlindexes() && key_info->algorithm == HA_KEY_ALG_ARRAY)
-  {
-    Json_writer_object trace_idx_details(thd);
-    trace_idx_details.add("index", key_info->name);
-    if (!keys_to_use.is_set(head->s->keys))
-      trace_idx_details.add("usable", false).add("cause", "not applicable");
-    else if (hint_key_state(thd, head, head->s->keys, NO_RANGE_HINT_ENUM, 0))
-      trace_idx_details.add("usable", false)
-                       .add("cause", "no_range_optimization hint");
-    else
-    {
-      trace_idx_details.add("usable", true);
-      param.key[param.keys]= key_parts;
-      Json_writer_array trace_keypart(thd, "key_parts");
-      key_parts->key= param.keys;
-      key_parts->part= 0;
-      /*
-        key_info->key_part->{length,store_length} describe the underlying
-        JSON column's own (large) key length, not the small, fixed-format
-        {typ, value} encoding Item_func_member_of::get_mm_leaf() and
-        json_index_encode_value() actually produce and, via key_copy(), store
-        in SEL_ARG::min_value/max_value as a key spanning the hlindex table's
-        `typ tinyint unsigned` and `value varbinary(JSON_INDEX_VALUE_MAX_LEN)`
-        columns. get_quick_keys()/store_min_max() copy exactly
-        key_parts->store_length bytes out of that buffer, so this must match
-        the key_copy()-encoded size (JSON_INDEX_KEY_MAX_LEN, prefixes
-        included), not the JSON column's own length -- else it would read
-        past that small buffer.
-      */
-      key_parts->length= JSON_INDEX_VALUE_MAX_LEN;
-      key_parts->store_length= JSON_INDEX_KEY_MAX_LEN;
-      key_parts->field= key_info->key_part->field;
-      /*
-        Not key_info->key_part->null_bit: that's the underlying (now
-        nullable, see sql_table.cc's Key::ARRAY case) JSON column's own
-        null_bit, but this key part's bytes are never a null-indicator
-        byte followed by a value the way a normal nullable key part's are
-        -- json_index::make_key() always writes a real {typ, value} key
-        starting at byte 0 (typ is never 0: JSON_VALUE_UNINITIALIZED/
-        OBJECT/ARRAY are rejected before encoding, see
-        json_index_encode_token()). A nonzero null_bit here would make
-        null_part_in_key()/QUICK_RANGE_SELECT::cmp_next() misread that
-        always-nonzero typ byte as "this key part is NULL", breaking every
-        MEMBER OF lookup. NULL rows have no hlindex entry to find in the
-        first place (json_index::insert_row() skips them), so this key
-        part is never actually used to search for NULL.
-      */
-      key_parts->null_bit= 0;
-      key_parts->image_type= Field::image_type(key_info->algorithm);
-      key_parts->flag= (uint8) key_info->key_part->key_part_flag;
-      trace_keypart.add(key_parts->field->field_name);
-      key_parts->claimed= false;
-      key_parts++;
-      trace_keypart.end();
-      param.real_keynr[param.keys++]= head->s->keys;
-      if (JSON_INDEX_KEY_MAX_LEN > max_key_len)
-        max_key_len= JSON_INDEX_KEY_MAX_LEN;
-    }
-  }
+    add_json_index_key_part(thd, &param, key_info, keys_to_use,
+                            &key_parts, &max_key_len);
   trace_idx.end();
 
   param.max_keys= can_clone ? MAX_KEY : param.keys;
@@ -9795,133 +9729,6 @@ Item_bool_func::get_mm_leaf(RANGE_OPT_PARAM *param,
                                  value));
 }
 
-/*
-  Helper to build a tree for a MEMBER OF / JSON_CONTAINS /
-  JSON_OVERLAPS `field'.
-
-  Parse the json array `value', and for each array element, call
-  get_mm_parts on `field' and the element, then join them with
-  tree_and / tree_or
-*/
-template <class Get_mm_parts_func>
-static SEL_TREE *json_get_func_mm_tree(RANGE_OPT_PARAM *param, Field *field,
-                                       Item *value, bool conjunctive,
-                                       Get_mm_parts_func &&get_mm_parts)
-{
-  DBUG_ENTER("json_get_func_mm_tree");
-  /* Check that value can evaluated right now */
-  if (value->used_tables() & ~param->read_tables)
-    DBUG_RETURN(NULL);
-
-  List<Item> elements;
-  MEM_ROOT *tmp_root= param->mem_root;
-  param->thd->mem_root= param->old_root;
-  Json_range_elements jre=
-    json_get_range_elements(param->thd, value, field->charset(), &elements);
-  param->thd->mem_root= tmp_root;
-  if (jre == Json_range_elements::NO_RANGE)
-    DBUG_RETURN(NULL);
-  if (jre == Json_range_elements::IS_NULL)
-    DBUG_RETURN(new (param->mem_root) SEL_TREE(SEL_TREE::IMPOSSIBLE,
-                                               param->mem_root,
-                                               param->max_keys));
-  /*
-    Start with the identity element (NULL for tree_and and
-    SEL_TREE::IMPOSSIBLE for tree_or)
-  */
-  SEL_TREE *tree= conjunctive ? NULL :
-    new (param->mem_root) SEL_TREE(SEL_TREE::IMPOSSIBLE, param->mem_root,
-                                   param->max_keys);
-  List_iterator_fast<Item> it(elements);
-  Item *elem;
-  uint limit= param->thd->variables.eq_range_index_dive_limit;
-  uint n_elements= 0;
-  while ((elem= it++))
-  {
-    if (conjunctive && limit && n_elements++ >= limit)
-      break;
-    SEL_TREE *t= get_mm_parts(elem);
-    if (conjunctive)
-      tree= tree_and(param, tree, t);
-    else if (!(tree= tree_or(param, tree, t)))
-      DBUG_RETURN(NULL);
-  }
-  DBUG_RETURN(tree);
-}
-
-SEL_TREE *Item_func_member_of::get_func_mm_tree(RANGE_OPT_PARAM *param,
-                                                Field *field, Item *value)
-{
-  DBUG_ENTER("Item_func_member_of::get_func_mm_tree");
-  Item *json_value= json_quote_item ? (Item *) json_quote_item : value;
-  DBUG_RETURN(json_get_func_mm_tree(param, field, json_value, true,
-                [&](Item *elem)
-                { return get_mm_parts(param, field, functype(), elem); }));
-}
-
-/*
-  @detail
-    Produce range access SEL_TREE plan for JSON Array Multi-Value Index.
-    We handle cases like:
-
-      JSON_OVERLAPS(json_doc, '"lookup_scalar"')
-      JSON_OVERLAPS(json_doc, '["foo", "bar", "baz", ...]')
-      JSON_OVERLAPS(json_doc, '[]') -> 0 (IMPOSSIBLE SEL_TREE)
-
-    and one can also swap the argument order.
-
-    JSON array index enforces that json_doc is a JSON array and it contains
-    only scalar values. (TODO: but one can violate this with INSERT IGNORE?)
-
-    The predicate evaluates to 1 if there is an overlap between json_doc
-    array elements and elements in the second argument.
-
-    To read the matches we generate lookups for each array value ("foo",
-    "bar", ...) and then compute their union.
-
-    If one of the lookup values is not a scalar:
-      JSON_OVERLAPS(json_doc, '["foo", ["bar"], {...}, ]')
-    then we return no query plan.
-*/
-
-SEL_TREE *Item_func_json_overlaps::get_func_mm_tree(RANGE_OPT_PARAM *param,
-                                                    Field *field, Item *value)
-{
-  DBUG_ENTER("Item_func_json_overlaps::get_func_mm_tree");
-  DBUG_RETURN(json_get_func_mm_tree(param, field, value, false,
-                [&](Item *elem)
-                { return get_mm_parts(param, field, functype(), elem); }));
-}
-
-/*
-  @detail
-    Produce range access SEL_TREE for JSON Array Multi-Value Index.
-
-    We handle cases with one lookup value or an array of lookup values:
-      JSON_CONTAINS(json_doc, '"lookup_scalar"')
-      JSON_CONTAINS(json_doc, '["foo", "bar", ...]')
-      JSON_CONTAINS(json_doc, '[]') -> 1 (NULL SEL_TREE*)
-
-    JSON_CONTAINS returns 1 if each of the lookup values has a match in
-    json_doc. We generate an intersection of lookups for each lookup value.
-
-    The lookup side must be a scalar or an array of scalars. If we find a
-    non-scalar there, we return no query plan, even if it's possible to
-    construct one. For example, for
-      JSON_CONTAINS(json_doc,'[["foo"], "bar"]')
-    we could have ignored the "[foo]" part, or unwrapped it and added a
-    lookup on "foo" as a possible plan.
-*/
-
-SEL_TREE *Item_func_json_contains::get_func_mm_tree(RANGE_OPT_PARAM *param,
-                                                    Field *field, Item *value)
-{
-  DBUG_ENTER("Item_func_json_contains::get_func_mm_tree");
-  DBUG_RETURN(json_get_func_mm_tree(param, field, value, true,
-                [&](Item *elem)
-                { return get_mm_parts(param, field, functype(), elem); }));
-}
-
 Data_type_compatibility
 Field::can_optimize_scalar_range(const RANGE_OPT_PARAM *param,
                                  const KEY_PART *key_part,
@@ -11155,15 +10962,9 @@ key_and(RANGE_OPT_PARAM *param, SEL_ARG *key1, SEL_ARG *key2, uint clone_flag)
     return key1;
   }
 
-  /* For two SEL_ARG_ARRAYs, keep the rarer one */
   if (SEL_ARG_ARRAY::is_array(key1) && SEL_ARG_ARRAY::is_array(key2))
-  {
-    if (static_cast<SEL_ARG_ARRAY*>(key2)->get_rows(param) <
-        static_cast<SEL_ARG_ARRAY*>(key1)->get_rows(param))
-      swap_variables(SEL_ARG *, key1, key2);
-    key2->use_count--;
-    return key1;
-  }
+    return key_and_array(param, static_cast<SEL_ARG_ARRAY*>(key1),
+                         static_cast<SEL_ARG_ARRAY*>(key2));
 
   if ((key1->min_flag | key2->min_flag) & GEOM_FLAG)
   {
@@ -11323,100 +11124,6 @@ SEL_ARG *key_and_with_limit(RANGE_OPT_PARAM *param, uint keyno,
     res->verify_weight();
 #endif
   return res;
-}
-
-
-/*
-  Merge two SEL_ARG_ARRAYs. Points are combined with deduplication,
-  rows are summed, and cost estimated are added
-*/
-static SEL_ARG *key_or_array(RANGE_OPT_PARAM *param, SEL_ARG_ARRAY *key1,
-                             SEL_ARG_ARRAY *key2)
-{
-  if (key1 == key2)
-  {
-    key1->use_count++;
-    return key1;
-  }
-  if (key2->points.size() > key1->points.size())
-    swap_variables(SEL_ARG_ARRAY *, key1, key2);
-  if (key1->use_count > 0)
-  {
-    if (!(key1= static_cast<SEL_ARG_ARRAY*>(key1->clone_node(param->mem_root))))
-      return 0;
-  }
-  else
-    key1->use_count++;
-  if (key1->add_points(key2))
-    return 0;
-  return key1;
-}
-
-
-void SEL_ARG_ARRAY::normalize()
-{
-  if (normalized)
-    return;
-  uint len= point_len;
-  std::sort(points.begin(), points.end(),
-            [len](const uchar *a, const uchar *b)
-            { return memcmp(a, b, len) < 0; });
-  const uchar **end= std::unique(points.begin(), points.end(),
-                                 [len](const uchar *a, const uchar *b)
-                                 { return !memcmp(a, b, len); });
-  size_t n= (size_t) (end - points.begin());
-  if (n < points.size())
-    points.chop(n);
-  normalized= true;
-}
-
-
-void SEL_ARG_ARRAY::estimate(RANGE_OPT_PARAM *param)
-{
-  TABLE *table= param->table;
-  uint limit= param->thd->variables.eq_range_index_dive_limit;
-  size_t n, dives;
-
-  normalize();
-  n= points.size();
-  dives= (limit && n >= limit) ? limit : n;
-  estimated= true;
-  rows= 0;
-  cost.reset();
-  for (size_t i= 0; i < dives; i++)
-  {
-    Cost_estimate point_cost;
-    /*
-      TODO: records_in_range() both gets the row estimates and
-      computes the cost estimates. It would be cleaner and more
-      efficient for it to get row estimates only (just like the
-      handler method of the same name), and split off a
-      json_index::range_cost method to get the cost, called once in
-      check_quick_select_array().
-    */
-    ha_rows point_rows= hook_hl_records_in_range(param->thd, table, keynr,
-                                                 points.at(i * n / dives),
-                                                 point_len, &point_cost);
-    if (point_rows == HA_POS_ERROR)
-    {
-      rows= HA_POS_ERROR;
-      return;
-    }
-    rows+= point_rows;
-    cost.add(&point_cost);
-  }
-  if (dives < n)
-  {
-    double scale= (double) n / dives;
-    rows= (ha_rows) (rows2double(rows) * scale);
-    cost.index_cost.io*= scale;
-    cost.index_cost.cpu*= scale;
-    cost.row_cost.io*= scale;
-    cost.row_cost.cpu*= scale;
-    cost.copy_cost*= scale;
-    cost.comp_cost*= scale;
-    cost.cpu_cost*= scale;
-  }
 }
 
 
@@ -12938,71 +12645,6 @@ static bool check_if_first_key_part_has_only_one_value(SEL_ARG *arg)
     HA_POS_ERROR if estimate calculation failed due to table handler problems.
 */
 
-/*
-  ARRAY-key (JSON array/hlindex) counterpart of check_quick_select() below:
-  keynr is the JSON array/hlindex key (see Item_func_member_of::get_mm_leaf(),
-  test_quick_select() above). Its physical storage (if any -- that's the
-  hlindex implementation's own business, see hlindex::records_in_range() in
-  sql/index/hlindex.h) is not param->table's own handler, so the generic
-  handler::multi_range_read_info_const() path check_quick_select() otherwise
-  uses -- which always targets param->table->file -- does not apply:
-  redirect the estimate through the hlindex interface instead. tree->min_value
-  already holds the {type-tag, payload} encoded lookup value (a single
-  point: min_value == max_value), produced by json_index_encode_value().
-
-  Same return contract as check_quick_select(): the row estimate, or
-  HA_POS_ERROR on failure.
-*/
-static
-ha_rows check_quick_select_array(PARAM *param, uint keynr, SEL_ARG *tree,
-                                 bool update_tbl_stats, uint *mrr_flags,
-                                 uint *bufsize, Cost_estimate *cost,
-                                 bool *is_ror_scan)
-{
-  TABLE::OPT_RANGE *range= param->table->opt_range + keynr;
-  ha_rows rows;
-
-  if (!SEL_ARG_ARRAY::is_array(tree))
-    return HA_POS_ERROR;
-  SEL_ARG_ARRAY *array= static_cast<SEL_ARG_ARRAY*>(tree);
-
-  if (param->table->hlindex_open(keynr) || param->table->hlindex_lock(keynr))
-    return HA_POS_ERROR;
-
-  rows= array->get_rows(param);
-  param->quick_rows[keynr]= rows;
-  if (rows == HA_POS_ERROR)
-    return HA_POS_ERROR;
-  *cost= array->cost;
-
-  *is_ror_scan= FALSE;
-  *mrr_flags= HA_MRR_USE_DEFAULT_IMPL;
-  *bufsize= 0;
-  param->possible_keys.set_bit(keynr);
-  cost->comp_cost= rows2double(rows) * param->table->file->WHERE_COST;
-  range->max_index_blocks= 0; // no file-block-based cost model for hlindex
-  range->max_row_blocks= 0;
-  if (update_tbl_stats)
-  {
-    param->table->set_opt_range_condition_rows(rows);
-    if (!param->range_keys_seen.is_set(keynr) ||
-        cost->total_cost() < range->cost.total_cost())
-    {
-      param->range_keys_seen.set_bit(keynr);
-      param->table->opt_range_keys.set_bit(keynr);
-      range->key_parts= 1;
-      range->ranges= (uint) array->points.size();
-      range->rows= rows;
-      range->cost= *cost;
-      range->first_key_part_has_only_one_value= array->points.size() == 1;
-      range->selectivity= rows ?
-        (double) param->table->opt_range_condition_rows / rows : 1.0;
-    }
-  }
-  return rows;
-}
-
-
 static
 ha_rows check_quick_select(PARAM *param, uint idx, ha_rows limit,
                            bool index_only,
@@ -13307,9 +12949,6 @@ static bool is_key_scan_ror(PARAM *param, uint keynr, uint8 nparts)
 }
 
 
-bool get_quick_keys_array(PARAM *param, QUICK_RANGE_SELECT_ARRAY *quick,
-                          SEL_ARG *key_tree);
-
 /*
   Create a QUICK_RANGE_SELECT from given key and SEL_ARG tree for that key.
 
@@ -13425,43 +13064,6 @@ void SEL_ARG::store_next_min_max_keys(KEY_PART *key,
     }
   }
 }
-
-/*
-  Fill quick fields with points in a SEL_ARG_ARRAY, including
-  quick->points/points_length for hlindex_read_first.
-*/
-bool get_quick_keys_array(PARAM *param, QUICK_RANGE_SELECT_ARRAY *quick,
-                          SEL_ARG *key_tree)
-{
-  if (!SEL_ARG_ARRAY::is_array(key_tree))
-  {
-    DBUG_ASSERT(0);
-    return 1;
-  }
-  SEL_ARG_ARRAY *array= static_cast<SEL_ARG_ARRAY*>(key_tree);
-  array->normalize();
-  uint len= array->point_len;
-  size_t n= array->points.size();
-
-  if (!(quick->points= (uchar*) param->thd->alloc(n * len)))
-    return 1;
-  for (size_t i= 0; i < n; i++)
-  {
-    QUICK_RANGE *range;
-    memcpy(quick->points + i * len, array->points.at(i), len);
-    memcpy(param->min_key, array->points.at(i), len);
-    if (!(range= new (param->thd->mem_root)
-          QUICK_RANGE(param->thd, param->min_key, len, make_keypart_map(0),
-                      param->min_key, len, make_keypart_map(0), GEOM_FLAG)) ||
-        insert_dynamic(&quick->ranges, (uchar*) &range))
-      return 1;
-  }
-  quick->points_length= (uint) (n * len);
-  set_if_bigger(quick->max_used_key_length, len);
-  set_if_bigger(quick->used_key_parts, 1U);
-  return 0;
-}
-
 
 /*
 ** Fix this to get all possible sub_ranges
@@ -14495,72 +14097,6 @@ int QUICK_RANGE_SELECT_GEOM::get_next()
       DBUG_RETURN(result);
     last_range= 0;				// Not found, to next range
   }
-}
-
-
-/*
-  Get next for a JSON array (HA_KEY_ALG_ARRAY / hlindex) "index": drives
-  TABLE::hlindex_read_first()/hlindex_read_next(), which look up the
-  hlindex table and translate hits back into base table rows (see
-  json_index::read_first/read_next in sql/index/json.cc). Unlike ordinary
-  QUICK_RANGE_SELECT/_GEOM, this never touches "file"/"record" directly --
-  head->hlindex_read_next() reads straight into head->record[0].
-
-  Unlike QUICK_RANGE_SELECT/_GEOM, there is never more than one range to
-  iterate: Item_func_member_of::get_mm_leaf() builds exactly one point per
-  predicate, and key_and()/key_or() (see their GEOM_FLAG checks) refuse to
-  merge two such points on the same keypart into one tree, so
-  "x MEMBER OF (col) OR y MEMBER OF (col)" can't produce two ranges on the
-  same QUICK_RANGE_SELECT_ARRAY object either -- hence the plain
-  if/DBUG_ASSERT below instead of QUICK_RANGE_SELECT/_GEOM's ranges loop.
-*/
-
-/*
-  Unlike QUICK_RANGE_SELECT::reset(), this must not call
-  file->ha_index_init() -- "index" here is a phantom key number that only
-  exists in the SQL layer's KEY_PART/key_info arrays (see
-  test_quick_select()'s hlindex-key enumeration): it is never a real
-  index in head->file's own engine, since HA_KEY_ALG_ARRAY is implemented
-  entirely via the hlindex overlay. MyISAM/Aria happen to tolerate opening
-  it anyway, but InnoDB's dictionary genuinely has no such key and
-  change_active_index() fails outright ("could not find key no N ... from
-  dict cache"). All actual reads go through head->hlindex_read_first() in
-  get_next() below, on a completely different handler (the hlindex's own
-  backing table), so head->file is simply never touched here.
-*/
-int QUICK_RANGE_SELECT_ARRAY::reset()
-{
-  last_range= NULL;
-  cur_range= (QUICK_RANGE**) ranges.buffer;
-  return 0;
-}
-
-int QUICK_RANGE_SELECT_ARRAY::get_next()
-{
-  int result;
-  DBUG_ENTER("QUICK_RANGE_SELECT_ARRAY::get_next");
-  DBUG_ASSERT(ranges.elements >= 1 && points);
-
-  if (!last_range)
-  {
-    last_range= *((QUICK_RANGE**) ranges.buffer);
-    result= head->hlindex_read_first(index, points, points_length,
-                                     HA_POS_ERROR);
-  }
-  else
-    result= head->hlindex_read_next();
-  if (result == HA_ERR_END_OF_FILE)
-  {
-    head->hlindex_read_end();
-    last_range= 0;
-  }
-  DBUG_RETURN(result);
-}
-
-QUICK_RANGE_SELECT_ARRAY::~QUICK_RANGE_SELECT_ARRAY()
-{
-  if (head->hli && head->hli->reading())
-    head->hlindex_read_end();
 }
 
 
@@ -18497,15 +18033,7 @@ void print_range(String *out, const KEY_PART_INFO *key_part,
                       range->start_key.length, image_type);
     }
     else
-    {
-      /* "value MEMBER OF (json_array_column)", not "col (value)" */
-      out->append('(');
-      key_part->field->table->hli->print_key(out, range->start_key.key,
-                                             range->start_key.length);
-      out->append(STRING_WITH_LEN(") MEMBER OF "));
-      print_keyparts_name(out, key_part, n_key_parts,
-                          range->start_key.keypart_map);
-    }
+      print_json_index_range(out, key_part, range, n_key_parts);
     return;
   }
 
@@ -18585,18 +18113,8 @@ static void trace_ranges(Json_writer_array *range_trace, PARAM *param,
   DBUG_ASSERT(range_trace->trace_started());
   if (SEL_ARG_ARRAY::is_array(keypart))
   {
-    SEL_ARG_ARRAY *array= static_cast<SEL_ARG_ARRAY*>(keypart);
-    hlindex *hli= key_parts->field->table->hli;
-    array->normalize();
-    for (size_t i= 0; i < array->points.size(); i++)
-    {
-      StringBuffer<128> str;
-      str.append('(');
-      hli->print_key(&str, array->points.at(i), array->point_len);
-      str.append(STRING_WITH_LEN(") MEMBER OF "));
-      str.append(key_parts->field->field_name);
-      range_trace->add(str.ptr(), str.length());
-    }
+    trace_json_index_ranges(range_trace, static_cast<SEL_ARG_ARRAY*>(keypart),
+                            key_parts);
     return;
   }
   Range_print_enumerator_impl range_iter(param, idx, keypart);
@@ -18706,32 +18224,5 @@ static ha_rows hook_records_in_range(MEM_ROOT *mem_root, THD *thd,
     recorder->record_records_in_range(table, key_part, keynr,
                                       min_range, max_range, records);
   }
-  return records;
-}
-
-
-/*
-  @brief
-    Call hli->records_in_range(). If necessary,
-    - Replace its return value and cost from Optimizer Context, and/or
-    - Save them in the Optimizer Context we're recording.
-
-  @detail
-    This is the hlindex counterpart of hook_records_in_range().
-*/
-ha_rows hook_hl_records_in_range(THD *thd, TABLE *table, uint keynr,
-                                 const uchar *value, size_t value_len,
-                                 Cost_estimate *cost)
-{
-  ha_rows records= table->hli->records_in_range(table, table->key_info + keynr,
-                                                value, value_len, cost);
-
-  if (Optimizer_context_replay *repl= thd->opt_ctx_replay)
-    repl->infuse_hl_records_in_range(table, keynr, value, value_len, &records,
-                                     cost);
-
-  if (Optimizer_context_recorder *recorder= thd->opt_ctx_recorder)
-    recorder->record_hl_records_in_range(table, keynr, value, value_len,
-                                         records, cost);
   return records;
 }
