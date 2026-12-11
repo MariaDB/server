@@ -1056,6 +1056,56 @@ static bool backup_steps(THD *thd, backup_target_stage *target_stage,
 }
 
 /**
+   Append data to a client connection.
+   @param thd    connection handle
+   @param data   data to be appended
+   @param len    lenght of the data, in bytes
+   @return whether the operation failed
+*/
+static bool backup_send_row(THD *thd, const void *data, size_t len) noexcept
+{
+  String *const row{thd->protocol->storage_packet()};
+  {
+    uchar buf[9];
+    const ptrdiff_t buf_size{net_store_length(buf, len) - buf};
+    if (row->append(reinterpret_cast<const char*>(buf), buf_size))
+      return true;
+  }
+  const uchar *p{reinterpret_cast<const uchar*>(row->ptr())};
+  return net_write_command(&thd->net, *p, p + 1, row->length() - 1,
+                           static_cast<const uchar*>(data), len);
+}
+
+/**
+   Append a file name to a client connection.
+   @param thd    connection handle
+   @param name   file name to be appended
+   @return whether the operation failed
+*/
+static bool backup_send_name(THD *thd, const char *name) noexcept
+{
+  Protocol *const p{thd->protocol};
+  p->prepare_for_resend();
+  return p->store_null() || backup_send_row(thd, name, strlen(name));
+}
+
+/**
+   Append a file chunk to a client connection.
+   @param thd    connection handle
+   @param offset file offset
+   @param data   data to be appended
+   @param len    lenght of the data, in bytes
+   @return whether the operation failed
+*/
+static bool backup_send_chunk(THD *thd, uint64_t offset,
+                              const void *data, size_t len) noexcept
+{
+  Protocol *const p{thd->protocol};
+  p->prepare_for_resend();
+  return p->store_longlong(offset, true) || backup_send_row(thd, data, len);
+}
+
+/**
    BACKUP SERVER driver
 
    @param thd     client connection
@@ -1068,24 +1118,32 @@ static bool backup_execute(THD *thd, const char *target, const char *command,
                            int threads,
                            Sql_cmd_backup::enum_binlog_option binlog_opt)
 {
-  assert(!!target == !command);
+  assert(!target || !command);
   assert(threads > 0);
   bool binlog_skip= (binlog_opt == Sql_cmd_backup::BINLOG_NONE);
   bool binlog_minimal= (binlog_opt == Sql_cmd_backup::BINLOG_MINIMAL);
 
   if (!target)
   {
+    if (!command)
+    {
+      if (threads != 1)
+      {
+        my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "CONCURRENT", "BACKUP SERVER");
+        return true;
+      }
+    }
     /*
       Disallow path separators and the quote character.
     */
-    if (false ||
+    else if (false ||
 #ifndef _WIN32
-        strchr(command, '\'') /* quote */ ||
+             strchr(command, '\'') /* quote */ ||
 #else
-        strchr(command, '"') /* quote */ ||
-        strchr(command, '\\') /* special inside quotes */ ||
+             strchr(command, '"') /* quote */ ||
+             strchr(command, '\\') /* special inside quotes */ ||
 #endif
-        strchr(command, '/') /* disallow path separator */)
+             strchr(command, '/') /* disallow path separator */)
     {
       my_error(ER_WRONG_ARGUMENTS, MYF(0), "BACKUP SERVER WITH");
       return true;
@@ -1187,6 +1245,40 @@ static bool backup_execute(THD *thd, const char *target, const char *command,
                                           binlog_skip, binlog_minimal},
           BACKUP_START, backup_sink{t - 1, sink, nullptr}, f, 0, context};
     }
+  }
+  else if (!target)
+  {
+    do
+    {
+      constexpr uint flags{Protocol::SEND_NUM_ROWS | Protocol::SEND_EOF};
+      List<Item> list;
+      Item
+        *const offset= new (thd->mem_root)
+        Item_int(thd, "offset", 0, MY_INT64_NUM_DECIMAL_DIGITS, true),
+        *const data= new (thd->mem_root)
+        Item_string(thd, C_STRING_WITH_LEN("data"), &my_charset_bin);
+      if (offset && data && !list.push_back(offset) && !list.push_back(data) &&
+          !thd->protocol->send_result_set_metadata(&list, flags))
+        continue;
+      goto oor;
+    }
+    while (false);
+    /* send dummy data */
+    if (char *dummy= static_cast<char*>(calloc(65536, 1)))
+    {
+      if (!backup_send_name(thd, "foo.bar.bin"))
+      {
+        memcpy(dummy, C_STRING_WITH_LEN("first row"));
+        if (!backup_send_chunk(thd, 1048576, dummy, 512))
+        {
+          memcpy(dummy, C_STRING_WITH_LEN("second row"));
+          backup_send_chunk(thd, 0, dummy, 65536);
+        }
+      }
+      free(dummy);
+    }
+    my_eof(thd);
+    goto err_exit;
   }
   else if (my_mkdir(target, 0755, MYF(MY_WME)))
     goto err_exit;
