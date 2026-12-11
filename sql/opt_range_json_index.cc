@@ -154,8 +154,8 @@ SEL_TREE *Item_func_json_contains::get_func_mm_tree(RANGE_OPT_PARAM *param,
 
 
 /*
-  Merge two SEL_ARG_ARRAYs. Points are combined with deduplication,
-  rows are summed, and cost estimated are added
+  Merge two SEL_ARG_ARRAYs.
+  Cost estimation and de-duplication will be done later.
 */
 static SEL_ARG *key_or_array(RANGE_OPT_PARAM *param, SEL_ARG_ARRAY *key1,
                              SEL_ARG_ARRAY *key2)

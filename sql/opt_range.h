@@ -1566,7 +1566,10 @@ public:
 class QUICK_RANGE_SELECT_ARRAY: public QUICK_RANGE_SELECT
 {
 public:
-  /* Array elements concatenated */
+  /*
+    Array elements concatenated.
+    Each is JSON_INDEX_KEY_MAX_LEN bytes.
+  */
   uchar *points;
   /* Total length of the concatenated elements */
   uint points_length;
