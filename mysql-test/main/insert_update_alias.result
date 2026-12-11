@@ -1,0 +1,341 @@
+#
+# MDEV-29919: Support INSERT ... VALUES AS alias ON DUPLICATE KEY UPDATE
+#
+#
+# Test setup
+#
+CREATE TABLE t1 (
+a INT PRIMARY KEY,
+b INT,
+c INT
+);
+#
+# Basic INSERT AS alias ON DUPLICATE KEY UPDATE
+#
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+ON DUPLICATE KEY UPDATE b = new.b, c = new.c;
+SELECT * FROM t1;
+a	b	c
+1	20	200
+#
+# Multiple rows with AS alias
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200), (2, 30, 300) AS new
+ON DUPLICATE KEY UPDATE b = new.b;
+SELECT * FROM t1 ORDER BY a;
+a	b	c
+1	20	100
+2	30	300
+#
+# Expression using alias columns
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 5, 50) AS new
+ON DUPLICATE KEY UPDATE b = new.b + new.c, c = new.a * 10;
+SELECT * FROM t1;
+a	b	c
+1	55	10
+#
+# Mix of alias and table column references
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+ON DUPLICATE KEY UPDATE b = new.b, c = t1.c + new.c;
+SELECT * FROM t1;
+a	b	c
+1	20	300
+#
+# INSERT without ON DUPLICATE KEY (alias should be ignored)
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100) AS new;
+SELECT * FROM t1;
+a	b	c
+1	10	100
+#
+# Different alias names
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 99, 999) AS inserted_row
+ON DUPLICATE KEY UPDATE b = inserted_row.b, c = inserted_row.c;
+SELECT * FROM t1;
+a	b	c
+1	99	999
+#
+# The AS keyword is required for the row alias
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200) new
+ON DUPLICATE KEY UPDATE b = new.b;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new
+ON DUPLICATE KEY UPDATE b = new.b' at line 1
+INSERT INTO t1 VALUES (1, 20, 200) AS 'new'
+  ON DUPLICATE KEY UPDATE b = new.b;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ''new'
+  ON DUPLICATE KEY UPDATE b = new.b' at line 1
+INSERT INTO t1 VALUES (1, 20, 200) 'new'
+  ON DUPLICATE KEY UPDATE b = new.b;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near ''new'
+  ON DUPLICATE KEY UPDATE b = new.b' at line 1
+SELECT * FROM t1;
+a	b	c
+1	10	100
+#
+# Alias cannot be the same as the target table name
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 50, 500) AS t1
+ON DUPLICATE KEY UPDATE b = t1.b;
+ERROR 42000: Not unique table/alias: 't1'
+INSERT INTO t1 VALUES (2, 50, 500) AS t1;
+ERROR 42000: Not unique table/alias: 't1'
+#
+# A VALUES alias inside a derived table is not an INSERT row alias
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 SELECT * FROM (VALUES (1, 2, 3) AS new) AS t2
+ON DUPLICATE KEY UPDATE b = new.c;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new) AS t2
+ON DUPLICATE KEY UPDATE b = new.c' at line 1
+SELECT * FROM t1;
+a	b	c
+1	10	100
+#
+# A VALUES alias in the body of a CTE is not an INSERT row alias
+#
+INSERT INTO t1 WITH cte AS (VALUES (1, 2, 3) AS new) SELECT * FROM cte
+ON DUPLICATE KEY UPDATE b = new.b;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new) SELECT * FROM cte
+ON DUPLICATE KEY UPDATE b = new.b' at line 1
+SELECT * FROM t1;
+a	b	c
+1	10	100
+#
+# The row alias is not allowed if VALUES is a part of a UNION
+#
+INSERT INTO t1 VALUES (1, 2, 3) AS new UNION VALUES (4, 5, 6)
+ON DUPLICATE KEY UPDATE b = new.b;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new UNION VALUES (4, 5, 6)
+ON DUPLICATE KEY UPDATE b = new.b' at line 2
+INSERT INTO t1 VALUES (1, 2, 3) UNION VALUES (4, 5, 6) AS new
+ON DUPLICATE KEY UPDATE b = new.b;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new
+ON DUPLICATE KEY UPDATE b = new.b' at line 2
+INSERT INTO t1 VALUES (1, 2, 3) AS new UNION SELECT 4, 5, 6
+ON DUPLICATE KEY UPDATE b = new.b;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new UNION SELECT 4, 5, 6
+ON DUPLICATE KEY UPDATE b = new.b' at line 2
+SELECT * FROM t1;
+a	b	c
+1	10	100
+#
+# A VALUES alias in a subquery of ON DUPLICATE KEY UPDATE or of the
+# VALUES list is not an INSERT row alias
+#
+INSERT INTO t1 VALUES (1, 2, 3)
+ON DUPLICATE KEY UPDATE b = a IN (VALUES (1) AS new);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near '1) AS new)' at line 2
+INSERT INTO t1 VALUES (1, 2, 3)
+ON DUPLICATE KEY UPDATE b = (SELECT * FROM (VALUES (5) AS new) AS dt);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new) AS dt)' at line 2
+INSERT INTO t1 VALUES (1, (SELECT * FROM (VALUES (5) AS new) AS dt), 3);
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new) AS dt), 3)' at line 1
+SELECT * FROM t1;
+a	b	c
+1	10	100
+#
+# The row alias cannot be an assignment target
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+ON DUPLICATE KEY UPDATE new.b = 5;
+ERROR 42S22: Unknown column 'new.b' in 'UPDATE'
+SELECT * FROM t1;
+a	b	c
+1	10	100
+#
+# A reference qualified with a database name is not the row alias
+#
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+ON DUPLICATE KEY UPDATE b = test.new.b;
+ERROR 42S22: Unknown column 'test.new.b' in 'SELECT'
+SELECT * FROM t1;
+a	b	c
+1	10	100
+#
+# A column that does not exist
+#
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+ON DUPLICATE KEY UPDATE b = new.d;
+ERROR 42S22: Unknown column 'd' in 'SELECT'
+#
+# The row alias in the left operand of IN, ANY and ALL
+#
+CREATE TABLE t2 (x INT);
+INSERT INTO t2 VALUES (20), (30);
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100), (2, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200), (2, 25, 250) AS new
+ON DUPLICATE KEY UPDATE b = new.b IN (SELECT x FROM t2),
+c = new.c > ANY (SELECT x FROM t2);
+SELECT * FROM t1;
+a	b	c
+1	1	1
+2	0	1
+#
+# The row alias is not visible in a subquery of the update list
+#
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+ON DUPLICATE KEY UPDATE b = (SELECT new.b);
+ERROR 42S22: Unknown column 'new.b' in 'SELECT'
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+ON DUPLICATE KEY UPDATE b = (SELECT MAX(x) FROM t2 WHERE x = new.b);
+ERROR 42S22: Unknown column 'new.b' in 'WHERE'
+DROP TABLE t2;
+#
+# VALUES() takes a column, not a column of the row alias
+#
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+ON DUPLICATE KEY UPDATE b = VALUES(new.b);
+ERROR 42S22: Unknown column 'new.b' in 'SELECT'
+#
+# The row alias is not visible in RETURNING
+#
+INSERT INTO t1 VALUES (2, 20, 200) AS new RETURNING new.b;
+ERROR 42S22: Unknown column 'new.b' in 'RETURNING'
+SELECT * FROM t1;
+a	b	c
+1	1	1
+2	0	1
+#
+# A VALUES constructor in an ON DUPLICATE KEY UPDATE subquery must not
+# clobber the row alias of the outer INSERT
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+ON DUPLICATE KEY UPDATE
+b = new.b + (SELECT COUNT(*) FROM (VALUES (5),(9)) AS dt),
+c = new.c;
+SELECT * FROM t1;
+a	b	c
+1	22	200
+#
+# Verify that AS alias is NOT allowed in REPLACE
+#
+REPLACE INTO t1 VALUES (1, 50, 500) AS new;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new' at line 1
+#
+# Verify that AS alias is NOT allowed in CREATE ... VALUES
+#
+CREATE TABLE t2 AS VALUES (1, 10, 100) AS new;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new' at line 1
+#
+# Verify that AS alias is NOT allowed in a standalone VALUES
+#
+VALUES (1, 10, 100) AS new;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new' at line 1
+#
+# Prepared statement, executed several times
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+PREPARE stmt FROM 'INSERT INTO t1 VALUES (?, ?, ?) AS new
+  ON DUPLICATE KEY UPDATE b = new.b + t1.b, c = new.c';
+SET @a= 1, @b= 1, @c= 101;
+EXECUTE stmt USING @a, @b, @c;
+SELECT * FROM t1;
+a	b	c
+1	11	101
+SET @b= 2, @c= 102;
+EXECUTE stmt USING @a, @b, @c;
+EXECUTE stmt USING @a, @b, @c;
+SELECT * FROM t1;
+a	b	c
+1	15	102
+DEALLOCATE PREPARE stmt;
+#
+# Stored procedure, called several times
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+CREATE PROCEDURE p1(x INT)
+INSERT INTO t1 VALUES (1, x, x) AS new
+ON DUPLICATE KEY UPDATE b = new.b + t1.b, c = new.c;
+CALL p1(1);
+SELECT * FROM t1;
+a	b	c
+1	11	1
+CALL p1(2);
+CALL p1(3);
+SELECT * FROM t1;
+a	b	c
+1	16	3
+DROP PROCEDURE p1;
+#
+# INSERT into a view
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+CREATE VIEW v1 AS SELECT * FROM t1;
+INSERT INTO v1 VALUES (1, 20, 200) AS new
+ON DUPLICATE KEY UPDATE b = new.b, c = v1.c + new.c;
+SELECT * FROM t1;
+a	b	c
+1	20	300
+INSERT INTO v1 VALUES (1, 30, 300) AS v1
+ON DUPLICATE KEY UPDATE b = v1.b;
+ERROR 42000: Not unique table/alias: 'v1'
+DROP VIEW v1;
+#
+# Table with an UPDATE trigger
+#
+TRUNCATE TABLE t1;
+INSERT INTO t1 VALUES (1, 10, 100);
+CREATE TABLE t2 (old_b INT, new_b INT);
+CREATE TRIGGER tr1 BEFORE UPDATE ON t1 FOR EACH ROW
+INSERT INTO t2 VALUES (OLD.b, NEW.b);
+INSERT INTO t1 VALUES (1, 20, 200) AS new
+ON DUPLICATE KEY UPDATE b = new.b;
+SELECT * FROM t1;
+a	b	c
+1	20	100
+SELECT * FROM t2;
+old_b	new_b
+10	20
+DROP TRIGGER tr1;
+DROP TABLE t2;
+#
+# In a trigger body NEW and OLD name the rows of the trigger, so they
+# cannot be a row alias
+#
+CREATE TABLE t2 (a INT, b INT);
+CREATE TRIGGER tr2 BEFORE INSERT ON t2 FOR EACH ROW
+INSERT INTO t1 VALUES (1, 5, 50) AS new ON DUPLICATE KEY UPDATE b = new.b;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'new ON DUPLICATE KEY UPDATE b = new.b' at line 2
+CREATE TRIGGER tr2 BEFORE UPDATE ON t2 FOR EACH ROW
+INSERT INTO t1 VALUES (1, 5, 50) AS old ON DUPLICATE KEY UPDATE b = old.b;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MariaDB server version for the right syntax to use near 'old ON DUPLICATE KEY UPDATE b = old.b' at line 2
+# Another alias works in a trigger body
+CREATE TRIGGER tr2 BEFORE INSERT ON t2 FOR EACH ROW
+INSERT INTO t1 VALUES (1, 5, 50) AS r ON DUPLICATE KEY UPDATE b = r.b;
+INSERT INTO t2 VALUES (0, 999);
+SELECT * FROM t1;
+a	b	c
+1	5	100
+DROP TABLE t2;
+#
+# Cleanup
+#
+DROP TABLE t1;
+# End of 13.3 tests
