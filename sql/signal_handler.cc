@@ -139,6 +139,36 @@ static inline void output_core_info()
 #endif
 }
 
+#ifndef _WIN32
+/**
+  Handler for a signal that ends the process by default and that the
+  server does not handle, for example SIGUSR1. It writes the buffered error
+  log messages, then ends the process by the same signal: the handler is
+  installed with SA_RESETHAND, so the signal raised again has its default
+  action. It makes the same calls as handle_fatal_signal(). They are
+  async-signal-safe, apart from pthread_self() in
+  logger_write_buffer_on_crash(), which POSIX does not list but which is
+  safe in the GNU C library.
+
+  @param sig Signal number
+*/
+extern "C" sig_handler handle_terminating_signal(int sig)
+{
+  if (LOGGER_HANDLE *log= error_logger.exchange(nullptr))
+    logger_write_buffer_on_crash(log);
+  /* After the buffered messages: what ends the server */
+  time_t curr_time= my_time(0);
+  struct tm tm;
+  localtime_r(&curr_time, &tm);
+  my_safe_printf_stderr("%02d%02d%02d %2d:%02d:%02d [ERROR] %s got "
+                        SIGNAL_FMT " and ends\n",
+                        tm.tm_year % 100, tm.tm_mon + 1, tm.tm_mday,
+                        tm.tm_hour, tm.tm_min, tm.tm_sec, my_progname, sig);
+  raise(sig);
+}
+#endif
+
+
 /**
  * Handler for fatal signals on POSIX, exception handler on Windows.
  *

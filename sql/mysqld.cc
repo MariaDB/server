@@ -272,6 +272,9 @@ extern "C" int gethostname(char *name, int namelen);
 #endif
 
 extern "C" sig_handler handle_fatal_signal(int sig);
+#ifndef _WIN32
+extern "C" sig_handler handle_terminating_signal(int sig);
+#endif
 
 #if defined(__linux__)
 #define ENABLE_TEMP_POOL 1
@@ -3371,7 +3374,9 @@ void init_signals(void)
   struct sigaction sa;
   DBUG_ENTER("init_signals");
 
-  if (opt_stack_trace || (test_flags & TEST_CORE_ON_SIGNAL))
+  const bool fatal_handler= opt_stack_trace ||
+                            (test_flags & TEST_CORE_ON_SIGNAL);
+  if (fatal_handler)
   {
     sa.sa_flags = SA_RESETHAND | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
@@ -3389,6 +3394,52 @@ void init_signals(void)
 #endif
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
+  }
+
+  /*
+    Signals that end the process by default and that the server does not
+    handle: write the buffered error log messages first. A signal that is
+    ignored or already has a handler keeps it. Without handle_fatal_signal()
+    this includes the signals of a crash.
+  */
+  {
+    static const int terminating_signals[]=
+    {
+      SIGUSR1, SIGUSR2, SIGALRM, SIGVTALRM, SIGPROF, SIGXCPU, SIGXFSZ,
+#ifdef SIGPOLL
+      SIGPOLL,
+#endif
+#ifdef SIGPWR
+      SIGPWR,
+#endif
+#ifdef SIGSTKFLT
+      SIGSTKFLT,
+#endif
+      SIGSYS
+    };
+    static const int fatal_signals[]=
+    {
+      SIGSEGV, SIGABRT,
+#ifdef SIGBUS
+      SIGBUS,
+#endif
+      SIGILL, SIGFPE
+    };
+    struct sigaction old_sa;
+    sa.sa_flags= SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler= handle_terminating_signal;
+    auto install= [&](int sig)
+    {
+      if (!sigaction(sig, NULL, &old_sa) &&
+          !(old_sa.sa_flags & SA_SIGINFO) && old_sa.sa_handler == SIG_DFL)
+        sigaction(sig, &sa, NULL);
+    };
+    for (int sig : terminating_signals)
+      install(sig);
+    if (!fatal_handler)
+      for (int sig : fatal_signals)
+        install(sig);
   }
 
 #ifdef HAVE_GETRLIMIT
