@@ -5394,6 +5394,18 @@ static int init_server_components()
       }
       else
       {
+        /* Show the size in use */
+        if (size_t size= logger_buffer_size(log);
+            size != log_error_file_buffer_size)
+        {
+          sql_print_warning("log_error_file_buffer_size is changed from %llu "
+                            "to %zu: a size below 1024 is changed to 1024, "
+                            "then with log_error_file_rotations > 0 a size "
+                            "above log_error_file_rotate_size is changed "
+                            "to it",
+                            log_error_file_buffer_size, size);
+          log_error_file_buffer_size= size;
+        }
         logger_set_std_streams(log, stdout, stderr);
         logger_report_rotate_errors(log);
         error_logger= log;

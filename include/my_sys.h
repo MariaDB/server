@@ -834,6 +834,7 @@ extern void logger_report_rotate_errors(struct logger_handle_st *log);
 extern enum logger_rotate_step
 logger_rotate_error(struct logger_handle_st *log, int *error);
 extern int logger_write_buffer_to_err_stream(struct logger_handle_st *log);
+extern size_t logger_buffer_size(struct logger_handle_st *log);
 
 extern int my_vfprintf(FILE *stream, const char* format, va_list args)
   ATTRIBUTE_FORMAT(printf, 2, 0);

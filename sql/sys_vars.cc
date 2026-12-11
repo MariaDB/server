@@ -1671,9 +1671,10 @@ static Sys_var_charptr_fscs Sys_log_error(
 static Sys_var_ulonglong Sys_log_error_file_buffer_size(
   "log_error_file_buffer_size",
   "Size in bytes of the buffer of the error log file. 0 writes each "
-  "message at once. A size below 1024 is changed to 1024, and with "
-  "log_error_file_rotations > 0 a size above log_error_file_rotate_size "
-  "is changed to it. Needs log-error. Set at startup only",
+  "message at once. A size below 1024 is changed to 1024. Then, with "
+  "log_error_file_rotations > 0, a size above log_error_file_rotate_size "
+  "is changed to log_error_file_rotate_size, which can be below 1024. "
+  "Needs log-error. Set at startup only",
   READ_ONLY GLOBAL_VAR(log_error_file_buffer_size),
   CMD_LINE(REQUIRED_ARG), VALID_RANGE(0, ULONGLONG_MAX),
   DEFAULT(0), BLOCK_SIZE(1));
