@@ -18,6 +18,39 @@ good place to familiarize yourself with the process.
 All community contribution pull requests will eventually get the
 "External Contribution" label at some point.
 
+## Expectations for contributors
+
+We expect you to:
+ * Follow the [MariaDB Code of Conduct](https://mariadb.org/about/code-of-conduct/)
+ * Participate in e-mail discussions via our public channels (whichever is most appropriate):
+   * [maria-developers](http://launchpad.net/%7Emaria-developers)
+   * [maria-discuss](http://launchpad.net/%7Emaria-discuss)
+   * [maria-docs](http://launchpad.net/%7Emaria-docs)
+   * [Zulip](https://mariadb.zulipchat.com)
+ * Maintain a positive, productive, light-hearted attitude.
+ * When stepping away, do so gracefully. Developers temporarily stepping away gracefully to ensure real productivity is always understood in our community.
+  
+
+### Specific Expectations For Code Contributors
+
+Not just any bit of code can be accepted into MariaDB. In general, we expect any code you contribute to:
+ * Be nice, modular, performant, easy to read, and believed to be bug-free.
+ * Follow the MariaDB coding standards.
+ * Not contain duplicated code / features that we already have.
+ * Provide a new valuable addition to MariaDB that benefits a large number of users.
+ * Not break anything for old MySQL / MariaDB users.
+ * Not prevent anyone from implementing another important feature.
+
+We expect you to:   
+ * Take ownership of the code that you submit, and interact as a cohesive whole with other code-owners. This means you should:
+   * Fix bugs in your code
+   * Review, approve or apply your own version of code that people submit to you that touches your code.
+   * Be available for people that want to discuss your code.
+   * Help upgrade your code from one MariaDB version to the next.
+
+If you feel comfortable with all of the above and believe that your code complies with it, chances of your contribution being accepted into the product and welcomed by our users increase significantly.
+Note also that delivering your feature as a plugin (especially when distributed separately) does put you in the driver's seat for it. This does increase your freedoms. But also your responsibilities.  
+
 ## The two sides of a contribution
 
 A contribution should have **BOTH** a design document
