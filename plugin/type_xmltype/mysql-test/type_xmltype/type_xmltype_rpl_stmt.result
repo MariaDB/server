@@ -1,0 +1,28 @@
+#
+# MDEV-42412 XMLTYPE method call on SP variable is binlogged verbatim in statement format
+#
+include/master-slave.inc
+[connection master]
+CREATE TABLE t2 (a TEXT, b DOUBLE, c INT, d XMLTYPE);
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE x XMLTYPE DEFAULT '<root>9</root>';
+INSERT INTO t2 VALUES (x.getRootElement(), x.getNumberVal(), x.isFragment(),
+x.createNonSchemaBasedXML());
+INSERT INTO t2 VALUES (x.getClobVal(), 1, 2, x);
+END$$
+CALL p1();
+SELECT * FROM t2;
+a	b	c	d
+root	9	0	<root>9</root>
+<root>9</root>	1	2	<root>9</root>
+connection slave;
+SELECT * FROM t2;
+a	b	c	d
+root	9	0	<root>9</root>
+<root>9</root>	1	2	<root>9</root>
+connection master;
+DROP PROCEDURE p1;
+DROP TABLE t2;
+connection slave;
+include/rpl_end.inc
