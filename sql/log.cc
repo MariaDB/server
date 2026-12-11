@@ -12036,22 +12036,6 @@ bool flush_error_log()
 }
 
 
-#ifndef EMBEDDED_LIBRARY
-/*
-  Write the buffered error log messages and close the buffered writer.
-  Later messages are written to stderr, which stays open.
-*/
-void close_error_logger()
-{
-  if (!error_logger)
-    return;
-  lock_error_log();
-  if (LOGGER_HANDLE *log= error_logger.exchange(nullptr))
-    logger_close(log);
-  unlock_error_log();
-}
-#endif
-
 #ifdef _WIN32
 struct eventlog_source
 {
@@ -12126,6 +12110,31 @@ static size_t error_log_buf_size= 0;
 */
 static st_my_thread_var *error_log_thread_var= NULL;
 
+/*
+  Lends error_log_thread_var to a thread without mysys thread data, for
+  as long as the thread holds LOCK_error_log.
+*/
+class Error_log_thread_var_guard
+{
+  const bool borrow;
+public:
+  /* A copy would end the loan twice */
+  Error_log_thread_var_guard(const Error_log_thread_var_guard &)= delete;
+  Error_log_thread_var_guard &
+  operator=(const Error_log_thread_var_guard &)= delete;
+  Error_log_thread_var_guard() : borrow(!my_thread_var)
+  {
+    mysql_mutex_assert_owner(&LOCK_error_log);
+    if (borrow)
+      set_mysys_var(error_log_thread_var);
+  }
+  ~Error_log_thread_var_guard()
+  {
+    if (borrow)
+      set_mysys_var(NULL);
+  }
+};
+
 
 /**
   Allocate the message buffer and create error_log_thread_var.
@@ -12192,6 +12201,34 @@ void free_error_log_buffer()
 #endif
   }
   unlock_error_log();
+}
+
+
+/**
+  Write the buffered error log messages and close the buffered writer.
+  Later messages are written to stderr, which stays open.
+
+  Called at shutdown, and by exit() for a process that ends without
+  shutdown, for example at a start-up error. A thread without mysys
+  thread data uses error_log_thread_var while it holds the lock.
+*/
+void close_error_logger()
+{
+  int error= 0;
+  if (!error_logger)
+    return;
+  lock_error_log();
+  if (LOGGER_HANDLE *log= error_logger.exchange(nullptr))
+  {
+    Error_log_thread_var_guard guard;
+    if (logger_close(log))
+      error= errno;
+  }
+  unlock_error_log();
+  /* error_logger is NULL now, so this message goes to stderr */
+  if (error)
+    sql_print_error("Could not write the buffered error log messages "
+                    "(errno: %d)", error);
 }
 
 
@@ -12486,12 +12523,10 @@ int vprint_msg_to_log(enum loglevel level, const char *format, va_list args)
   }
 
   lock_error_log();
-  const bool borrow= !my_thread_var;
-  if (borrow)
-    set_mysys_var(error_log_thread_var);
-  print_msg_to_log(level, format, args);
-  if (borrow)
-    set_mysys_var(NULL);
+  {
+    Error_log_thread_var_guard guard;
+    print_msg_to_log(level, format, args);
+  }
   unlock_error_log();
   DBUG_RETURN(0);
 }
