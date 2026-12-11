@@ -393,6 +393,9 @@ ha_rows json_index::records_in_range(TABLE *tbl, KEY *keyinfo,
 /*
   Parse a json document, encode scalar values and insert them into the
   table. A NULL document inserts nothing.
+
+  @param tbl      Parent table
+  @param keyinfo  This index in the parent table
 */
 int json_index::insert_row(TABLE *tbl, KEY *keyinfo)
 {
@@ -528,7 +531,7 @@ int json_index::delete_all(TABLE *tbl, KEY *keyinfo, bool truncate)
 
 /*
   Start a read and read the first row in base table tbl matching a
-  point in `value`
+  point in `value`.  @param: value is an array of values!
 */
 int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
                            size_t value_len, ulonglong limit)
