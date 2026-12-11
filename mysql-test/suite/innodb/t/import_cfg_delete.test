@@ -1,0 +1,69 @@
+# MDEV-42785: ALTER TABLE ... IMPORT TABLESPACE should delete the .cfg
+# file after a successful import, and keep it if the import fails.
+
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-42785 ALTER TABLE ... IMPORT TABLESPACE leaves the .cfg
+--echo # file in the database directory
+--echo #
+
+let $MYSQLD_DATADIR= `SELECT @@datadir`;
+
+create database db_src;
+create database db_dst;
+
+create table db_src.t1 (a int primary key) engine=innodb;
+insert db_src.t1 values (1),(2);
+
+create table db_dst.t_discard (a int primary key) engine=innodb;
+alter table db_dst.t_discard discard tablespace;
+
+flush tables db_src.t1 for export;
+--copy_file $MYSQLD_DATADIR/db_src/t1.ibd $MYSQLD_DATADIR/db_dst/t_discard.ibd
+--copy_file $MYSQLD_DATADIR/db_src/t1.cfg $MYSQLD_DATADIR/db_dst/t_discard.cfg
+--copy_file $MYSQLD_DATADIR/db_src/t1.frm $MYSQLD_DATADIR/db_dst/t_new.frm
+--copy_file $MYSQLD_DATADIR/db_src/t1.ibd $MYSQLD_DATADIR/db_dst/t_new.ibd
+--copy_file $MYSQLD_DATADIR/db_src/t1.cfg $MYSQLD_DATADIR/db_dst/t_new.cfg
+unlock tables;
+
+--echo # .cfg files are present before import
+--list_files $MYSQLD_DATADIR/db_dst *.cfg
+
+alter table db_dst.t_discard import tablespace;
+alter table db_dst.t_new import tablespace;
+
+--echo # .cfg files are deleted after successful import
+--list_files $MYSQLD_DATADIR/db_dst *.cfg
+
+select * from db_dst.t_discard;
+select * from db_dst.t_new;
+
+--echo # Rename must not leave an orphan .cfg behind
+rename table db_dst.t_new to db_dst.t_renamed;
+--list_files $MYSQLD_DATADIR/db_dst *.cfg
+drop table db_dst.t_renamed;
+drop table db_dst.t_discard;
+drop database db_dst;
+
+--echo # Failed import keeps the .cfg so the user can retry
+create database db_dst;
+create table db_dst.t_fail (a int primary key, b int) engine=innodb;
+alter table db_dst.t_fail discard tablespace;
+
+flush tables db_src.t1 for export;
+--copy_file $MYSQLD_DATADIR/db_src/t1.ibd $MYSQLD_DATADIR/db_dst/t_fail.ibd
+--copy_file $MYSQLD_DATADIR/db_src/t1.cfg $MYSQLD_DATADIR/db_dst/t_fail.cfg
+unlock tables;
+
+--error ER_TABLE_SCHEMA_MISMATCH
+alter table db_dst.t_fail import tablespace;
+
+--echo # .cfg still present after failed import
+--list_files $MYSQLD_DATADIR/db_dst *.cfg
+
+--remove_file $MYSQLD_DATADIR/db_dst/t_fail.ibd
+--remove_file $MYSQLD_DATADIR/db_dst/t_fail.cfg
+drop table db_dst.t_fail;
+drop database db_dst;
+drop database db_src;
