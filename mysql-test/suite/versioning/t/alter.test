@@ -781,3 +781,49 @@ show create table t1;
 drop table t1;
 
 --echo # End of 10.5 tests
+
+--echo #
+--echo # MDEV-43015 OPTIMIZE TABLE rebuilds a system-versioned table
+--echo # under system_versioning_alter_history=ERROR
+--echo #
+set system_versioning_alter_history= error;
+create or replace table t1 (a int primary key) engine=innodb with system versioning;
+insert into t1 values (1);
+update t1 set a= 2;
+optimize table t1;
+--echo # The statements that change no column and add no unique key
+alter table t1 force;
+create index ia on t1 (a);
+drop index ia on t1;
+create table tp (a int primary key) engine=innodb;
+insert into tp values (1), (2);
+alter table t1 add constraint fk foreign key (a) references tp (a);
+select a from t1 for system_time all order by a;
+--error ER_VERS_ALTER_NOT_ALLOWED
+alter table t1 add column b int;
+drop table t1, tp;
+
+--echo # REPAIR TABLE rebuilds a table with a long unique key from an old version
+create table t1 (a int primary key, b blob, unique (b)) engine=innodb with system versioning;
+insert into t1 values (1, 'x');
+update t1 set b= 'y';
+flush tables t1;
+--let MYSQLD_DATADIR= `select @@datadir`
+--perl
+my $f= "$ENV{MYSQLD_DATADIR}/test/t1.frm";
+open(my $fh, '+<', $f) or die "open $f: $!";
+binmode $fh;
+seek($fh, 51, 0) or die;
+print $fh pack('V', 100427);
+close $fh;
+EOF
+--echo # Another thread can have loaded the table before the file was changed.
+flush tables t1;
+check table t1 for upgrade;
+repair table t1;
+check table t1 for upgrade;
+select a, b from t1 for system_time all order by b;
+drop table t1;
+set system_versioning_alter_history= default;
+
+--echo # End of 10.11 tests
