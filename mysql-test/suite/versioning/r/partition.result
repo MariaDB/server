@@ -3786,5 +3786,26 @@ id	a	v
 1	one	v-one
 2	two	v-two
 drop table t1;
+#
+# MDEV-43015 ALTER TABLE ... OPTIMIZE PARTITION rebuilds a
+# system-versioned table under system_versioning_alter_history=ERROR
+#
+set system_versioning_alter_history= error;
+create table t1 (a int primary key) engine=innodb
+with system versioning partition by hash (a) partitions 2;
+insert into t1 values (1), (2);
+update t1 set a= a + 10;
+alter table t1 optimize partition p0;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize on partitions. All partitions will be rebuilt and analyzed.
+test.t1	optimize	status	OK
+select a from t1 for system_time all order by a;
+a
+1
+2
+11
+12
+drop table t1;
+set system_versioning_alter_history= keep;
 # End of 10.11 tests
 set global innodb_stats_persistent= @save_persistent;

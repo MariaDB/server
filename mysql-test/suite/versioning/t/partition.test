@@ -2980,6 +2980,20 @@ drop table t1;
 eval set default_storage_engine= $default_engine;
 --enable_query_log
 
+--echo #
+--echo # MDEV-43015 ALTER TABLE ... OPTIMIZE PARTITION rebuilds a
+--echo # system-versioned table under system_versioning_alter_history=ERROR
+--echo #
+set system_versioning_alter_history= error;
+create table t1 (a int primary key) engine=innodb
+with system versioning partition by hash (a) partitions 2;
+insert into t1 values (1), (2);
+update t1 set a= a + 10;
+alter table t1 optimize partition p0;
+select a from t1 for system_time all order by a;
+drop table t1;
+set system_versioning_alter_history= keep;
+
 --echo # End of 10.11 tests
 
 set global innodb_stats_persistent= @save_persistent;
