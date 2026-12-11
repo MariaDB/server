@@ -216,7 +216,7 @@ if [ "$MODE" = prepare ]; then
     start=$(grep  '^innodb_log_recovery_start'  "$TARGET_DIR/backup.cnf" | cut -d= -f2 | tr -d ' ')
     target=$(grep '^innodb_log_recovery_target' "$TARGET_DIR/backup.cnf" | cut -d= -f2 | tr -d ' ')
 
-    opts="--datadir=$TARGET_DIR --innodb=FORCE"
+    opts="--datadir=$TARGET_DIR --secure-file-priv= --innodb=FORCE"
     [ -n "$start" ] && opts="$opts --innodb-log-recovery-start=$start"
     [ -n "$target" ] && opts="$opts --innodb-log-recovery-target=$target"
     [ -n "$USE_MEMORY" ] && opts="$opts --innodb-buffer-pool-size=$USE_MEMORY"

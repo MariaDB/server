@@ -14,6 +14,21 @@ if [ -f /usr/lib/systemd/system/mariadb.service -a -x /usr/bin/systemctl ]; then
   fi
 fi
 
+basedir=`%{_bindir}/my_print_defaults --mysqld|sed -ne 's/^--basedir=//p'|tail -1`
+if [ -z "$basedir" ] ; then
+  basedir=%{mysqlbasedir}
+fi
+
+datadir=`%{_bindir}/my_print_defaults --mysqld|sed -ne 's/^--datadir=//p'|tail -1`
+if [ -z "$datadir" ] ; then
+  datadir=%{mysqldatadir}
+else
+  # datadir may be relative to a basedir!
+  if ! expr $datadir : / > /dev/null; then
+    datadir=$basedir/$datadir
+  fi
+fi
+
 # Make MySQL start/shutdown automatically when the machine does it.
 if [ $1 = 1 ] ; then
   if [ -x /usr/bin/systemctl ] ; then
@@ -21,21 +36,6 @@ if [ $1 = 1 ] ; then
           /usr/bin/systemctl preset mariadb.service >/dev/null 2>&1 || :
   elif [ -x /sbin/chkconfig ] ; then
           /sbin/chkconfig --add mysql
-  fi
-
-  basedir=`%{_bindir}/my_print_defaults --mysqld|sed -ne 's/^--basedir=//p'|tail -1`
-  if [ -z "$basedir" ] ; then
-    basedir=%{mysqlbasedir}
-  fi
-
-  datadir=`%{_bindir}/my_print_defaults --mysqld|sed -ne 's/^--datadir=//p'|tail -1`
-  if [ -z "$datadir" ] ; then
-    datadir=%{mysqldatadir}
-  else
-    # datadir may be relative to a basedir!
-    if ! expr $datadir : / > /dev/null; then
-      datadir=$basedir/$datadir
-    fi
   fi
 
   # Temporary Workaround for MDEV-11386 - will be corrected in Advance Toolchain 10.0-3 and 8.0-8
@@ -52,11 +52,17 @@ if [ $1 = 1 ] ; then
     mkdir -p $datadir
 
     # Initiate databases
-    %{_bindir}/mariadb-install-db --rpm --user=%{mysqld_user}
+    %{_bindir}/mariadb-install-db --rpm --user=%{mysqld_user} --group=%{mysqld_group}
   fi
 
   # Change permissions again to fix any new files.
   chown -R %{mysqld_user}:%{mysqld_group} $datadir
+fi
+
+# default --secure-file-priv directory, also on upgrades
+filesdir=`realpath $datadir`-files
+if [ ! -d $filesdir ] ; then
+  install -d -m 0775 -o %{mysqld_user} -g %{mysqld_group} $filesdir
 fi
 
 # install SELinux files - but don't override existing ones
@@ -70,5 +76,12 @@ fi
 
 if [ -x /sbin/restorecon -a -d /var/lib/mysql ] ; then
 	/sbin/restorecon -R /var/lib/mysql
+fi
+if [ -x /sbin/restorecon -a -d /var/lib/mysql-files ] ; then
+	if [ -x /usr/sbin/semanage ] ; then
+		# label it like the datadir
+		/usr/sbin/semanage fcontext -a -e /var/lib/mysql /var/lib/mysql-files >/dev/null 2>&1 || :
+	fi
+	/sbin/restorecon -R /var/lib/mysql-files
 fi
 
