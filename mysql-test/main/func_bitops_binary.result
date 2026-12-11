@@ -856,5 +856,13 @@ Warning	4283	Mismatched length of operands for bitwise operator: 2 and 3
 Warning	4283	Mismatched length of operands for bitwise operator: 2 and 3
 DROP TABLE t;
 #
+# MDEV-42959 BIT_OR over LONGBLOB: error message reports operand size -1
+#
+CREATE TABLE t (a LONGBLOB);
+# BUG if the size in the message is -1
+SELECT BIT_OR(a) FROM t;
+ERROR HY000: Operand size 4294967295 exceeds maximum limit of 512 bytes for bitwise aggregate function
+DROP TABLE t;
+#
 # End of 13.3 tests
 #

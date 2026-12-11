@@ -635,5 +635,17 @@ SELECT HEX(c) AS h FROM t ORDER BY c&d;
 DROP TABLE t;
 
 --echo #
+--echo # MDEV-42959 BIT_OR over LONGBLOB: error message reports operand size -1
+--echo #
+
+CREATE TABLE t (a LONGBLOB);
+
+--echo # BUG if the size in the message is -1
+--error ER_INVALID_BITWISE_AGGREGATE_OPERANDS_SIZE
+SELECT BIT_OR(a) FROM t;
+
+DROP TABLE t;
+
+--echo #
 --echo # End of 13.3 tests
 --echo #
