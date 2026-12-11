@@ -472,6 +472,18 @@ Events::update_event(THD *thd, Event_parse_data *parse_data,
   if (check_access(thd, EVENT_ACL, parse_data->dbname.str, NULL, NULL, 0, 0))
     DBUG_RETURN(TRUE);
 
+  /*
+    On a rename, the user must also have sufficient privileges to use the
+    target database. Check it before TOI begins (MDEV-43085): the other nodes
+    apply a replicated statement with all privileges, so a refusal after TOI
+    has begun would leave the cluster inconsistent. Do it before checking
+    whether the database exists: we don't want to tell the user that a
+    database doesn't exist if they can not access it.
+  */
+  if (new_dbname &&
+      check_access(thd, EVENT_ACL, new_dbname->str, NULL, NULL, 0, 0))
+    DBUG_RETURN(TRUE);
+
   WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
 
   if (lock_object_name(thd, MDL_key::EVENT,
@@ -494,15 +506,6 @@ Events::update_event(THD *thd, Event_parse_data *parse_data,
       my_error(ER_EVENT_SAME_NAME, MYF(0));
       DBUG_RETURN(TRUE);
     }
-
-    /*
-      And the user has sufficient privileges to use the target database.
-      Do it before checking whether the database exists: we don't want
-      to tell the user that a database doesn't exist if they can not
-      access it.
-    */
-    if (check_access(thd, EVENT_ACL, new_dbname->str, NULL, NULL, 0, 0))
-      DBUG_RETURN(TRUE);
 
     /*
      Acquire mdl exclusive lock on target database name.
