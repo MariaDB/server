@@ -27,4 +27,66 @@ pear
 watermelon
 SET SESSION tmp_memory_table_size= @save_tmp_memory_table_size;
 DROP TABLE t1;
+#
+# MDEV-43131 EXCEPT ALL and INTERSECT ALL return BLOB rows with the
+# value of another row, or of freed memory, once the temporary
+# table moves to disk
+#
+# Each row is read back from the temporary table and written again
+# once per extra duplicate. A BLOB value read from a MEMORY table can
+# point into memory of that table. When one of those writes fills the
+# table and it is converted to Aria, the copy reads the other rows and
+# then closes the MEMORY table, while the row being unfolded is still
+# written from the record buffer. Every copy of every row must keep
+# its own value.
+#
+CREATE TABLE t2 (c BLOB, d TEXT);
+# Two distinct rows fit into the MEMORY table, so it is the
+# unfolding that fills it, not the collection of the rows
+CREATE TABLE t1 (c BLOB, d TEXT);
+INSERT INTO t1 SELECT CONCAT('x', REPEAT('a', 30000)), NULL
+FROM seq_1_to_100;
+INSERT INTO t1 SELECT CONCAT('y', REPEAT('a', 30000)), ''
+FROM seq_1_to_60;
+SET SESSION tmp_memory_table_size= 98304;
+# EXCEPT ALL with an empty second operand returns every row of t1
+FLUSH STATUS;
+CREATE TABLE t3 AS SELECT c, d FROM t1 EXCEPT ALL SELECT c, d FROM t2;
+# INTERSECT ALL of t1 with itself returns every row of t1
+FLUSH STATUS;
+CREATE TABLE t4 AS SELECT c, d FROM t1 INTERSECT ALL SELECT c, d FROM t1;
+SET SESSION tmp_memory_table_size= @save_tmp_memory_table_size;
+SELECT LEFT(c, 1) AS a, LENGTH(c) AS b, LENGTH(d) AS e, COUNT(*)
+FROM t3 GROUP BY a, b, e ORDER BY a;
+a	b	e	COUNT(*)
+x	30001	NULL	100
+y	30001	0	60
+SELECT LEFT(c, 1) AS a, LENGTH(c) AS b, LENGTH(d) AS e, COUNT(*)
+FROM t4 GROUP BY a, b, e ORDER BY a;
+a	b	e	COUNT(*)
+x	30001	NULL	100
+y	30001	0	60
+DROP TABLE t3, t4;
+# Three distinct rows fill the MEMORY table to two thirds. Resetting
+# a counter must not write the BLOB values of the row again, or the
+# table is full before the unfolding starts.
+INSERT INTO t1 SELECT CONCAT('z', REPEAT('b', 100)), REPEAT('d', 100)
+FROM seq_1_to_40;
+SET SESSION tmp_memory_table_size= 98304;
+CREATE TABLE t3 AS SELECT c, d FROM t1 EXCEPT ALL SELECT c, d FROM t2;
+CREATE TABLE t4 AS SELECT c, d FROM t1 INTERSECT ALL SELECT c, d FROM t1;
+SET SESSION tmp_memory_table_size= @save_tmp_memory_table_size;
+SELECT LEFT(c, 1) AS a, LENGTH(c) AS b, LENGTH(d) AS e, COUNT(*)
+FROM t3 GROUP BY a, b, e ORDER BY a;
+a	b	e	COUNT(*)
+x	30001	NULL	100
+y	30001	0	60
+z	101	100	40
+SELECT LEFT(c, 1) AS a, LENGTH(c) AS b, LENGTH(d) AS e, COUNT(*)
+FROM t4 GROUP BY a, b, e ORDER BY a;
+a	b	e	COUNT(*)
+x	30001	NULL	100
+y	30001	0	60
+z	101	100	40
+DROP TABLE t1, t2, t3, t4;
 # End of 13.2 tests

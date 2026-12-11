@@ -1,3 +1,5 @@
+--source include/have_sequence.inc
+
 SET @save_tmp_memory_table_size= @@tmp_memory_table_size;
 
 --echo #
@@ -19,5 +21,104 @@ SELECT f FROM t1 EXCEPT ALL SELECT 'orange' ORDER BY f;
 SELECT f FROM t1 INTERSECT ALL SELECT f FROM t1 ORDER BY f;
 SET SESSION tmp_memory_table_size= @save_tmp_memory_table_size;
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-43131 EXCEPT ALL and INTERSECT ALL return BLOB rows with the
+--echo # value of another row, or of freed memory, once the temporary
+--echo # table moves to disk
+--echo #
+--echo # Each row is read back from the temporary table and written again
+--echo # once per extra duplicate. A BLOB value read from a MEMORY table can
+--echo # point into memory of that table. When one of those writes fills the
+--echo # table and it is converted to Aria, the copy reads the other rows and
+--echo # then closes the MEMORY table, while the row being unfolded is still
+--echo # written from the record buffer. Every copy of every row must keep
+--echo # its own value.
+--echo #
+
+CREATE TABLE t2 (c BLOB, d TEXT);
+
+--echo # Two distinct rows fit into the MEMORY table, so it is the
+--echo # unfolding that fills it, not the collection of the rows
+CREATE TABLE t1 (c BLOB, d TEXT);
+INSERT INTO t1 SELECT CONCAT('x', REPEAT('a', 30000)), NULL
+FROM seq_1_to_100;
+INSERT INTO t1 SELECT CONCAT('y', REPEAT('a', 30000)), ''
+FROM seq_1_to_60;
+
+let $check= SELECT COUNT(*) = 160 AND
+  SUM(c = CONCAT('x', REPEAT('a', 30000)) AND d IS NULL) = 100 AND
+  SUM(c = CONCAT('y', REPEAT('a', 30000)) AND d = '') = 60;
+
+SET SESSION tmp_memory_table_size= 98304;
+
+--echo # EXCEPT ALL with an empty second operand returns every row of t1
+FLUSH STATUS;
+CREATE TABLE t3 AS SELECT c, d FROM t1 EXCEPT ALL SELECT c, d FROM t2;
+let $disk= query_get_value(SHOW SESSION STATUS LIKE 'Created_tmp_disk_tables', Value, 1);
+if ($disk == 0)
+{
+  --die EXCEPT ALL did not convert its temporary table to disk
+}
+let $ok= `$check FROM t3`;
+if (!$ok)
+{
+  --die EXCEPT ALL returned wrong rows
+}
+
+--echo # INTERSECT ALL of t1 with itself returns every row of t1
+FLUSH STATUS;
+CREATE TABLE t4 AS SELECT c, d FROM t1 INTERSECT ALL SELECT c, d FROM t1;
+let $disk= query_get_value(SHOW SESSION STATUS LIKE 'Created_tmp_disk_tables', Value, 1);
+if ($disk == 0)
+{
+  --die INTERSECT ALL did not convert its temporary table to disk
+}
+let $ok= `$check FROM t4`;
+if (!$ok)
+{
+  --die INTERSECT ALL returned wrong rows
+}
+
+SET SESSION tmp_memory_table_size= @save_tmp_memory_table_size;
+
+SELECT LEFT(c, 1) AS a, LENGTH(c) AS b, LENGTH(d) AS e, COUNT(*)
+FROM t3 GROUP BY a, b, e ORDER BY a;
+SELECT LEFT(c, 1) AS a, LENGTH(c) AS b, LENGTH(d) AS e, COUNT(*)
+FROM t4 GROUP BY a, b, e ORDER BY a;
+DROP TABLE t3, t4;
+
+--echo # Three distinct rows fill the MEMORY table to two thirds. Resetting
+--echo # a counter must not write the BLOB values of the row again, or the
+--echo # table is full before the unfolding starts.
+INSERT INTO t1 SELECT CONCAT('z', REPEAT('b', 100)), REPEAT('d', 100)
+FROM seq_1_to_40;
+
+let $check= SELECT COUNT(*) = 200 AND
+  SUM(c = CONCAT('x', REPEAT('a', 30000)) AND d IS NULL) = 100 AND
+  SUM(c = CONCAT('y', REPEAT('a', 30000)) AND d = '') = 60 AND
+  SUM(c = CONCAT('z', REPEAT('b', 100)) AND d = REPEAT('d', 100)) = 40;
+
+SET SESSION tmp_memory_table_size= 98304;
+CREATE TABLE t3 AS SELECT c, d FROM t1 EXCEPT ALL SELECT c, d FROM t2;
+CREATE TABLE t4 AS SELECT c, d FROM t1 INTERSECT ALL SELECT c, d FROM t1;
+SET SESSION tmp_memory_table_size= @save_tmp_memory_table_size;
+let $ok= `$check FROM t3`;
+if (!$ok)
+{
+  --die EXCEPT ALL returned wrong rows
+}
+let $ok= `$check FROM t4`;
+if (!$ok)
+{
+  --die INTERSECT ALL returned wrong rows
+}
+
+SELECT LEFT(c, 1) AS a, LENGTH(c) AS b, LENGTH(d) AS e, COUNT(*)
+FROM t3 GROUP BY a, b, e ORDER BY a;
+SELECT LEFT(c, 1) AS a, LENGTH(c) AS b, LENGTH(d) AS e, COUNT(*)
+FROM t4 GROUP BY a, b, e ORDER BY a;
+
+DROP TABLE t1, t2, t3, t4;
 
 --echo # End of 13.2 tests
