@@ -350,23 +350,6 @@ bool get_quick_keys_array(PARAM *param, QUICK_RANGE_SELECT_ARRAY *quick,
 
 
 /*
-  Get next for a JSON array (HA_KEY_ALG_ARRAY / hlindex) "index": drives
-  TABLE::hlindex_read_first()/hlindex_read_next(), which look up the
-  hlindex table and translate hits back into base table rows (see
-  json_index::read_first/read_next in sql/index/json.cc). Unlike ordinary
-  QUICK_RANGE_SELECT/_GEOM, this never touches "file"/"record" directly --
-  head->hlindex_read_next() reads straight into head->record[0].
-
-  Unlike QUICK_RANGE_SELECT/_GEOM, there is never more than one range to
-  iterate: Item_func_member_of::get_mm_leaf() builds exactly one point per
-  predicate, and key_and()/key_or() (see their GEOM_FLAG checks) refuse to
-  merge two such points on the same keypart into one tree, so
-  "x MEMBER OF (col) OR y MEMBER OF (col)" can't produce two ranges on the
-  same QUICK_RANGE_SELECT_ARRAY object either -- hence the plain
-  if/DBUG_ASSERT below instead of QUICK_RANGE_SELECT/_GEOM's ranges loop.
-*/
-
-/*
   Unlike QUICK_RANGE_SELECT::reset(), this must not call
   file->ha_index_init() -- "index" here is a phantom key number that only
   exists in the SQL layer's KEY_PART/key_info arrays (see
@@ -381,17 +364,126 @@ bool get_quick_keys_array(PARAM *param, QUICK_RANGE_SELECT_ARRAY *quick,
 */
 int QUICK_RANGE_SELECT_ARRAY::reset()
 {
+  end_unique_read();
   last_range= NULL;
   cur_range= (QUICK_RANGE**) ranges.buffer;
   return 0;
 }
 
+
+/* Stop reading rows from the Unique, if we are doing that */
+void QUICK_RANGE_SELECT_ARRAY::end_unique_read()
+{
+  if (reading_from_unique)
+  {
+    end_read_record(&read_record); // also ends head->file's rnd scan
+    unique->sort.reset();          // free the sorted rowids early
+    reading_from_unique= false;
+  }
+}
+
+
+/*
+  Scan the hlindex for all points, put the found rowids into the Unique
+  object, then set up read_record to read the base table rows in (sorted,
+  de-duplicated) rowid order. See read_keys_and_merge_scans() for the same
+  approach in index_merge.
+
+  The hlindex scan is finished before any base table row is returned, so
+  the hlindex is not being read when the caller updates/deletes the rows.
+*/
+int QUICK_RANGE_SELECT_ARRAY::collect_rowids()
+{
+  handler *file= head->file;
+  int err;
+  DBUG_ENTER("QUICK_RANGE_SELECT_ARRAY::collect_rowids");
+
+  if (!unique)
+  {
+    if (!(unique= new Unique(refpos_order_cmp, (void*) file,
+                             file->ref_length,
+                             (size_t) thd->variables.sortbuff_size)))
+      DBUG_RETURN(HA_ERR_OUT_OF_MEM);
+  }
+  else
+    unique->reset();
+
+  DBUG_ASSERT(file->ref_length == unique->get_size());
+
+  /* ref_only: get rowids in file->ref, don't read the base table rows */
+  for (err= head->hlindex_read_first(index, points, points_length,
+                                     HA_POS_ERROR, true);
+       !err;
+       err= head->hlindex_read_next())
+  {
+    if (thd->killed)
+    {
+      err= HA_ERR_ABORTED_BY_USER;
+      break;
+    }
+    if (unique->unique_add((char*) file->ref))
+    {
+      err= HA_ERR_OUT_OF_MEM;
+      break;
+    }
+  }
+  head->hlindex_read_end();
+  if (err != HA_ERR_END_OF_FILE)
+    DBUG_RETURN(err);
+
+  if (unique->get(head))
+    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
+  if (init_read_record(&read_record, thd, head, (SQL_SELECT*) 0,
+                       &unique->sort, 1, 1, TRUE))
+  {
+    unique->sort.reset();
+    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
+  }
+  reading_from_unique= true;
+  DBUG_RETURN(0);
+}
+
+
+/*
+  Get next for a JSON array (HA_KEY_ALG_ARRAY / hlindex) "index": drives
+  TABLE::hlindex_read_first()/hlindex_read_next(), which look up the
+  hlindex table and translate hits back into base table rows (see
+  json_index::read_first/read_next in sql/index/json.cc). Unlike ordinary
+  QUICK_RANGE_SELECT/_GEOM, this never touches "file"/"record" directly --
+  rows are read straight into head->record[0].
+
+  All points (ranges) are passed to the hlindex in one read. With one point,
+  rows are returned as the hlindex finds them. With several points, the same
+  row may match more than one of them, so the rowids are first collected
+  and de-duplicated in collect_rowids().
+*/
 int QUICK_RANGE_SELECT_ARRAY::get_next()
 {
   int result;
   DBUG_ENTER("QUICK_RANGE_SELECT_ARRAY::get_next");
   DBUG_ASSERT(ranges.elements >= 1 && points);
 
+  if (ranges.elements > 1)
+  {
+    if (!last_range)
+    {
+      last_range= *((QUICK_RANGE**) ranges.buffer);
+      if ((result= collect_rowids()))
+      {
+        last_range= 0;
+        DBUG_RETURN(result);
+      }
+    }
+    if ((result= read_record.read_record()) == -1)
+    {
+      result= HA_ERR_END_OF_FILE;
+      end_unique_read();
+      last_range= 0;
+    }
+    DBUG_RETURN(result);
+  }
+
+  /* One point: no duplicates are possible, return rows as we find them */
   if (!last_range)
   {
     last_range= *((QUICK_RANGE**) ranges.buffer);
@@ -410,6 +502,8 @@ int QUICK_RANGE_SELECT_ARRAY::get_next()
 
 QUICK_RANGE_SELECT_ARRAY::~QUICK_RANGE_SELECT_ARRAY()
 {
+  end_unique_read();
+  delete unique;
   if (head->hli && head->hli->reading())
     head->hlindex_read_end();
 }
