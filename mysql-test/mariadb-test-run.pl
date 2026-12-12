@@ -804,7 +804,9 @@ sub run ($$$) {
   $completed= [];
 
   my $s= IO::Select->new();
-  my $childs= 0;
+  my $childs= 0;           # Children connected now
+  my $num_connected= 0;    # Children that have connected so far
+  my $num_children= keys %$children;
 
   $s->add($server);
   while (1) {
@@ -829,6 +831,7 @@ sub run ($$$) {
       if ($sock == $server) {
 	# New client connected
         ++$childs;
+        ++$num_connected;
 	my $child= $sock->accept();
         mtr_verbose2("Connection ${i}: Worker connected (got ${childs} childs)");
 	$s->add($child);
@@ -954,27 +957,19 @@ sub run ($$$) {
     if (!IS_WINDOWS) {
       foreach my $pid (keys %$children)
       {
-        my $res= waitpid($pid, WNOHANG);
-        if ($res == $pid || $res == -1) {
-          if ($res == -1) {
-            # Child was automatically reaped. Probably not possible
-            # unless you $SIG{CHLD}= 'IGNORE'
-            mtr_warning("Child ${pid} was automatically reaped (this should never happen)");
-          }
-          my $exit_status= ($? >> 8);
-          mtr_verbose2("Child ${pid} exited with status ${exit_status}");
-          delete $children->{$pid};
-          if (!%$children && $childs) {
-            mtr_verbose2("${childs} children didn't close socket before dying!");
-            $childs= 0;
-          }
-        } elsif ($res != 0) {
-          confess("Unexpected result ${res} on waitpid(${pid}, WNOHANG)");
-        }
+        main::reap_child($children, $pid, waitpid($pid, WNOHANG));
       }
     }
 
-    if ($childs == 0){
+    # Finish when every child has connected and closed its socket
+    if ($childs == 0 && $num_connected == $num_children) {
+      return ("Completed", $test_failure, $completed, $extra_warnings);
+    }
+    # On Unix also finish when no child is alive and nothing is left to read
+    # from the sockets that are still open
+    if (!IS_WINDOWS && !%$children && !$s->can_read(0)) {
+      mtr_warning("${childs} children didn't close socket before dying!")
+        if $childs;
       return ("Completed", $test_failure, $completed, $extra_warnings);
     }
 
