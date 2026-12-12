@@ -516,6 +516,13 @@ sub main {
   my ($prefix, $fail, $completed, $extra_warnings)=
     Manager::run($server, $tests, \%children);
 
+  # With --start, --start-dirty or --start-and-exit a worker does not report
+  # the test it has started the servers for. So when every test is completed
+  # and none has failed, all of them were skipped and no server was started.
+  # The report below would call that run successful.
+  mtr_error("No servers were started: every given test is skipped")
+    if $start_only and not $fail and @$completed == $num_tests;
+
   if ($opt_start_exit and not $fail)
   {
     # The worker exits with 0 after starting the servers. If it reported a
