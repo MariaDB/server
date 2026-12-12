@@ -106,6 +106,14 @@ append_simple(String *s, const uchar *a, size_t a_len)
 bool st_append_json(String *s,
              CHARSET_INFO *json_cs, const uchar *js, uint js_len)
 {
+  if (!js_len)
+  {
+    // Give empty results stable storage without discarding reusable buffers.
+    if (!s->length() && !s->alloced_length() && !s->is_alloced())
+      s->set("", 0, s->charset());
+    return false;
+  }
+
   int str_len= js_len * s->charset()->mbmaxlen;
 
   if (s->reserve(str_len, 1024))

@@ -1,0 +1,143 @@
+#
+# MDEV-42240 Case conversion of empty string results
+#
+SET NAMES utf8mb4;
+SELECT OCTET_LENGTH(LOWER(REGEXP_SUBSTR('1', '[a-z]+'))) AS lower_empty,
+OCTET_LENGTH(UPPER(REGEXP_SUBSTR('1', '[a-z]+'))) AS upper_empty,
+OCTET_LENGTH(LOWER(REGEXP_SUBSTR('abc', 'x*y'))) AS pattern_nomatch,
+OCTET_LENGTH(LOWER(REGEXP_SUBSTR('abc', '^'))) AS lower_match,
+OCTET_LENGTH(UPPER(REGEXP_SUBSTR('abc', '^'))) AS upper_match;
+lower_empty	upper_empty	pattern_nomatch	lower_match	upper_match
+0	0	0	0	0
+SELECT OCTET_LENGTH(LCASE(SFORMAT(''))) AS lower_empty,
+OCTET_LENGTH(UCASE(SFORMAT('', 'abc'))) AS upper_empty,
+OCTET_LENGTH(UPPER(SFORMAT('{}', ''))) AS formatted_empty;
+lower_empty	upper_empty	formatted_empty
+0	0	0
+SELECT COLLATION(LOWER(REGEXP_SUBSTR('1', '[a-z]+'))) AS substr_coll,
+COLLATION(UPPER(SFORMAT('{}', ''))) AS sformat_coll;
+substr_coll	sformat_coll
+utf8mb4_general_ci	utf8mb4_general_ci
+SELECT OCTET_LENGTH(LOWER(REGEXP_REPLACE('a', 'a', ''))) AS removed,
+OCTET_LENGTH(LOWER(REGEXP_REPLACE('', 'x', 'y'))) AS no_match,
+OCTET_LENGTH(UPPER(REGEXP_REPLACE('abc', '.*', ''))) AS full_match,
+OCTET_LENGTH(LOWER(REPLACE('a', 'a', ''))) AS plain_replace;
+removed	no_match	full_match	plain_replace
+0	0	0	0
+SELECT OCTET_LENGTH(LOWER(EXPORT_SET(0, 'a', 'b', ',', 0))) AS no_bits,
+OCTET_LENGTH(UPPER(EXPORT_SET(1, '', '', ''))) AS empty_parts,
+OCTET_LENGTH(LOWER(EXPORT_SET(0, 'a', '', ',', 1))) AS empty_last,
+QUOTE(UPPER(EXPORT_SET(1, '', '', 'x', 2))) AS separator_only;
+no_bits	empty_parts	empty_last	separator_only
+0	0	0	'X'
+SELECT OCTET_LENGTH(LOWER(JSON_VALUE('{"a":""}', '$.a'))) AS json_empty,
+OCTET_LENGTH(LOWER(JSON_VALUE('{"a":null}', '$.a'))) AS json_null,
+OCTET_LENGTH(LOWER(JSON_VALUE('{}', '$.a'))) AS json_missing;
+json_empty	json_null	json_missing
+0	NULL	NULL
+SELECT n, QUOTE(LOWER(a)) AS val
+FROM JSON_TABLE('["", null, "AbC"]', '$[*]'
+                  COLUMNS (n FOR ORDINALITY, a VARCHAR(10) PATH '$')) AS jt
+ORDER BY n;
+n	val
+1	''
+2	NULL
+3	'abc'
+SELECT OCTET_LENGTH(LOWER(UPDATEXML('<a/>', '/a', ''))) AS xml_empty,
+QUOTE(LOWER(UPDATEXML('<A/>', '/b', ''))) AS no_match,
+QUOTE(LOWER(UPDATEXML('<A/>', '/', 'X'))) AS root_match,
+QUOTE(LOWER(UPDATEXML('<A><b/></A>', '/A/b', ''))) AS partial_match;
+xml_empty	no_match	root_match	partial_match
+0	'<a/>'	'x'	'<a></a>'
+SELECT OCTET_LENGTH(LOWER(REGEXP_REPLACE(_binary 'a', 'a', ''))) AS r_binary,
+OCTET_LENGTH(LOWER(EXPORT_SET(0, _binary 'a', 'b', ',', 0))) AS e_binary,
+OCTET_LENGTH(LOWER(JSON_VALUE(_binary '{"a":""}', '$.a'))) AS j_binary,
+OCTET_LENGTH(LOWER(UPDATEXML(_binary '<a/>', '/a', ''))) AS x_binary;
+r_binary	e_binary	j_binary	x_binary
+0	0	0	0
+SELECT OCTET_LENGTH(UPPER(EXPORT_SET(0, 'a', _binary '', '', 1))) AS empty_last,
+COLLATION(LOWER(REGEXP_REPLACE(_binary 'a', 'a', ''))) AS result_coll;
+empty_last	result_coll
+0	binary
+CREATE TABLE t1 (id INT, a VARCHAR(10) CHARACTER SET utf8mb4);
+INSERT INTO t1 VALUES (1, 'ABC'), (2, '1'), (3, NULL), (4, ''), (5, 'DeF'),
+(6, 'abc'), (7, 'x'), (8, 'x1');
+SELECT id, a,
+QUOTE(LOWER(REGEXP_SUBSTR(a, '[a-z]+'))) AS substr_lower,
+QUOTE(UPPER(REGEXP_SUBSTR(a, '[A-Za-z]+'))) AS substr_upper,
+QUOTE(LOWER(SFORMAT(a))) AS sformat_lower,
+QUOTE(UPPER(SFORMAT(a))) AS sformat_upper
+FROM t1 ORDER BY id;
+id	a	substr_lower	substr_upper	sformat_lower	sformat_upper
+1	ABC	'abc'	'ABC'	'abc'	'ABC'
+2	1	''	''	'1'	'1'
+3	NULL	NULL	NULL	NULL	NULL
+4		''	''	''	''
+5	DeF	'def'	'DEF'	'def'	'DEF'
+6	abc	'abc'	'ABC'	'abc'	'ABC'
+7	x	'x'	'X'	'x'	'X'
+8	x1	'x'	'X'	'x1'	'X1'
+SELECT id, a,
+QUOTE(LOWER(REGEXP_REPLACE(a, '[a-z]', ''))) AS replace_lower,
+QUOTE(UPPER(EXPORT_SET(1, a, '', '', 1))) AS export_upper,
+QUOTE(LOWER(JSON_VALUE(JSON_ARRAY(a), '$[0]'))) AS json_lower,
+QUOTE(UPPER(UPDATEXML('<a/>', '/a', a))) AS xml_upper
+FROM t1 ORDER BY id;
+id	a	replace_lower	export_upper	json_lower	xml_upper
+1	ABC	''	'ABC'	'abc'	'ABC'
+2	1	'1'	'1'	'1'	'1'
+3	NULL	NULL	NULL	NULL	NULL
+4		''	''	''	''
+5	DeF	''	'DEF'	'def'	'DEF'
+6	abc	''	'ABC'	'abc'	'ABC'
+7	x	''	'X'	'x'	'X'
+8	x1	'1'	'X1'	'x1'	'X1'
+SELECT id FROM t1 WHERE LOWER(REGEXP_SUBSTR(a, '[A-Za-z]+')) = ''
+  ORDER BY id;
+id
+2
+4
+SELECT id FROM t1 WHERE UPPER(SFORMAT(a)) = '' ORDER BY id;
+id
+4
+PREPARE stmt FROM
+"SELECT QUOTE(LOWER(REGEXP_SUBSTR(?, '[A-Za-z]+'))) AS s,
+          QUOTE(LOWER(REGEXP_REPLACE(?, '[A-Za-z]', ''))) AS r";
+EXECUTE stmt USING 'ABC', 'ABC';
+s	r
+'abc'	''
+EXECUTE stmt USING '1', '1';
+s	r
+''	'1'
+EXECUTE stmt USING NULL, NULL;
+s	r
+NULL	NULL
+EXECUTE stmt USING 'DeF', 'DeF';
+s	r
+'def'	''
+DEALLOCATE PREPARE stmt;
+DROP TABLE t1;
+SET NAMES latin1;
+SELECT QUOTE(LCASE(REGEXP_SUBSTR(_latin1 '1', _latin1 '[a-z]+'))) AS lcase_re,
+QUOTE(UCASE(REGEXP_SUBSTR(_latin1 '1', _latin1 '[a-z]+'))) AS ucase_re,
+QUOTE(LCASE(REGEXP_SUBSTR(_latin1 'abc', _latin1 '^'))) AS lcase_match,
+QUOTE(UCASE(REGEXP_SUBSTR(_latin1 'abc', _latin1 '^'))) AS ucase_match,
+QUOTE(LOWER(SFORMAT(_latin1 ''))) AS lower_fmt,
+QUOTE(UPPER(SFORMAT(_latin1 '', _latin1 'abc'))) AS upper_fmt,
+QUOTE(UPPER(SFORMAT(_latin1 '{}', _latin1 ''))) AS formatted_empty;
+lcase_re	ucase_re	lcase_match	ucase_match	lower_fmt	upper_fmt	formatted_empty
+''	''	''	''	''	''	''
+SELECT COLLATION(LCASE(REGEXP_SUBSTR(_latin1 '1', _latin1 '[a-z]+')))
+AS re_coll,
+COLLATION(UPPER(SFORMAT(_latin1 '{}', _latin1 ''))) AS fmt_coll;
+re_coll	fmt_coll
+latin1_swedish_ci	latin1_swedish_ci
+SELECT QUOTE(UCASE(REGEXP_REPLACE(_latin1 'a', _latin1 'a', _latin1 ''))) AS r,
+QUOTE(LOWER(EXPORT_SET(0, _latin1 'a', _latin1 'b',
+_latin1 ',', 0))) AS e,
+QUOTE(LOWER(JSON_VALUE(_latin1 '{"a":""}', _latin1 '$.a'))) AS j,
+QUOTE(UPPER(UPDATEXML(_latin1 '<a/>', _latin1 '/a', _latin1 ''))) AS x;
+r	e	j	x
+''	''	''	''
+SET NAMES utf8mb4;
+# End of 11.4 tests
