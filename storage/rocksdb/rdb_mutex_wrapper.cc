@@ -24,7 +24,6 @@
 #include "sql_priv.h"
 #include "my_decimal.h"
 #include "sql_class.h"
-//psergey-merge-todo: does MariaDB have/need: #include "../sql/replication.h"
 
 
 /* MyRocks header files */
