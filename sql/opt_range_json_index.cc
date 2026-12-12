@@ -560,11 +560,10 @@ static void print_json_index_range(String *out, const KEY_PART_INFO *key_part,
   "(value) MEMBER OF json_array_column" entry per point.
 */
 static void trace_json_index_ranges(Json_writer_array *range_trace,
-                                    SEL_ARG_ARRAY *array,
+                                    const SEL_ARG_ARRAY *array,
                                     const KEY_PART_INFO *key_parts)
 {
   hlindex *hli= key_parts->field->table->hli;
-  array->normalize();
   for (size_t i= 0; i < array->points.size(); i++)
   {
     StringBuffer<128> str;
