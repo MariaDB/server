@@ -65,6 +65,7 @@ SELECT * from t1;
 SELECT * from t1;
 
 --connection node_1a
+--source ../galera/include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = reset;
 
 --connection node_1e

@@ -41,6 +41,7 @@ INSERT INTO t1(f1) VALUES (11);
 #
 --connection node_2a
 SET debug_sync = "now SIGNAL mdl_continue";
+--source include/galera_debug_sync_wait_resumed.inc
 SET debug_sync='RESET';
 
 #

@@ -68,12 +68,9 @@ SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
 
 SET GLOBAL debug_dbug = "";
 
-# Wait until the applier has woken up and consumed the signal. RESET clears
-# the global signal set, and if it runs before the applier has noticed the
-# signal, the applier waits again for debug_sync_timeout (300 s by default),
-# and the local UPDATE below is stuck behind it.
---let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE STATE LIKE 'debug sync point%'
---source include/wait_condition.inc
+# Wait until the applier has consumed the signal before RESET, otherwise the
+# local UPDATE below can get stuck behind it.
+--source include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = "RESET";
 
 --connection node_2

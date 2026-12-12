@@ -64,6 +64,10 @@ SET GLOBAL debug_dbug = '';
 --source include/wait_condition.inc
 
 --connection node_1a
+# wsrep_applier_thread_count was already 2 before the signal (the exiting
+# applier is not counted any more), so the wait above does not show that the
+# applier has woken up. Wait for it before RESET clears the signal.
+--source include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = 'RESET';
 --disconnect node_1a
 

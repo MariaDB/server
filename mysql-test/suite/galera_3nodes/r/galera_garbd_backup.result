@@ -31,10 +31,10 @@ SET GLOBAL innodb_max_dirty_pages_pct_lwm=0.0;
 SET GLOBAL innodb_max_dirty_pages_pct=0.0;
 SET SESSION debug_sync = "now SIGNAL signal.wsrep_donor_state";
 SET GLOBAL debug_dbug = "";
-SET debug_sync='RESET';
 connection node_1;
 Killing garbd ...
 connection node_1;
+SET debug_sync='RESET';
 connection node_2;
 DROP TABLE t1;
 DROP TABLE ten;

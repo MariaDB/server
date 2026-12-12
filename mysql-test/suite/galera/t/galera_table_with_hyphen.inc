@@ -38,6 +38,7 @@ SET GLOBAL DEBUG_DBUG='-d,wsrep_ha_write_row';
 SET DEBUG_SYNC='now SIGNAL wsrep_ha_write_row_continue';
 
 SET GLOBAL DEBUG_DBUG="RESET";
+--source include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = 'RESET';
 
 SET GLOBAL wsrep_slave_threads=DEFAULT;

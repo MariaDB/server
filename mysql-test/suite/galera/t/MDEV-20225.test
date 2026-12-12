@@ -40,6 +40,7 @@ INSERT INTO t1 VALUES (NULL);
 --connection node_2a
 SET GLOBAL debug_dbug = 'RESET';
 SET DEBUG_SYNC = 'now SIGNAL signal.mdev_20225_continue';
+--source include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = 'RESET';
 SET GLOBAL wsrep_slave_threads = DEFAULT;
 

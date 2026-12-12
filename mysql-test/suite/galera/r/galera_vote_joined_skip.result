@@ -33,9 +33,9 @@ SET SESSION DEBUG_SYNC = "now WAIT_FOR sync.wsrep_donor_state_reached";
 Tables on server 1 flushed and locked for SST to server 4
 SET SESSION DEBUG_SYNC = "now SIGNAL signal.wsrep_donor_state";
 SET GLOBAL debug = "";
-SET DEBUG_SYNC='RESET';
 Wait for the state snapshot to be copied to server 4
 SST script unlocked server 1
+SET DEBUG_SYNC='RESET';
 connection node_1;
 CALL p1(130);
 connection node_3;

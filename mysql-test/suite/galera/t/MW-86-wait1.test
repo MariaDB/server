@@ -102,11 +102,8 @@ SET GLOBAL debug_dbug = @orig_debug;
 SET SESSION wsrep_sync_wait = default;
 
 SET SESSION debug_sync = "now SIGNAL signal.wsrep_apply_cb";
-# Wait until the applier has woken up and consumed the signal. RESET clears
-# the global signal set, and if it runs before the applier has noticed the
-# signal, the applier waits again for debug_sync_timeout (300 s by default).
---let $wait_condition = SELECT COUNT(*) = 0 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE STATE LIKE 'debug sync point%'
---source include/wait_condition.inc
+# Wait until the applier has consumed the signal before RESET.
+--source include/galera_debug_sync_wait_resumed.inc
 SET debug_sync='RESET';
 
 # This will wait for the background INSERT to complete before we quit
