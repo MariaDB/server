@@ -88,6 +88,7 @@ use File::Spec::Functions qw/splitdir rel2abs/;
 use My::Platform;
 use My::SafeProcess;
 use My::ConfigFactory;
+use My::Config;
 use My::Options;
 use My::Tee;
 use My::Find;
@@ -147,6 +148,8 @@ my $opt_start_exit;
 my $start_only;
 my $file_wsrep_provider;
 my $num_saved_cores= 0;  # Number of core files saved in vardir/log/ so far.
+my $failed_children= 0;  # Number of workers that ended by a signal or with
+                         # a non-zero exit status
 
 our @global_suppressions;
 
@@ -218,7 +221,13 @@ my @DEFAULT_SUITES= qw(
     period-
     sysschema-
   );
-my $opt_suites;
+my @opt_suites;
+# The suites excluded with "!NAME", for those that a wildcard name brings in.
+# The value is 2 for an exclusion that excluded a suite.
+our %opt_suite_exclude;
+# Set by collect_suite_name(): the number of the wildcard names with a suite
+# left, and of those that had suites which all got excluded
+our ($suite_wildcard_kept, $suite_wildcard_emptied)= (0, 0);
 
 our $opt_verbose= 0;  # Verbose output, enable with --verbose
 our $exe_patch;
@@ -234,14 +243,24 @@ our $opt_big_test= 0;
 our $opt_staging_run= 0;
 
 our @opt_combinations;
+our $opt_comb_sel;
+our $opt_exit_line;
 
 our @opt_extra_mysqld_opt;
 our @opt_mysqld_envs;
 
 my $opt_stress;
 my $opt_tail_lines= 20;
+my $opt_head_log;
+my $opt_tail_log;
+our $opt_omit_hints= 0;
+my $opt_omit_limits= 0;
+my $opt_omit_backtrace= 0;
+my $opt_head_warnings;
+my $opt_tail_warnings;
 
 my $opt_dry_run;
+my $opt_comb_list;
 
 my $opt_compress;
 our $opt_ssl;
@@ -359,6 +378,14 @@ $| = 1; # Automatically flush STDOUT
 
 main();
 
+# An exclusion that excluded no suite is most likely a typo
+sub warn_unused_suite_exclusions
+{
+  mtr_warning("Suite exclusion !$_ (from --suite or [mtr] suite=) does ".
+              "not exclude any suite")
+    for sort grep { $opt_suite_exclude{$_} == 1 } keys %opt_suite_exclude;
+}
+
 sub main {
   $ENV{MTR_PERL}= mixed_path($^X);
 
@@ -405,15 +432,107 @@ sub main {
   check_debug_support();
   environment_setup();
 
-  if (!$opt_suites) {
-    $opt_suites= join ',', collect_default_suites(@DEFAULT_SUITES);
+  # Resolve the suite list. A "!NAME" entry excludes NAME; if only exclusions
+  # are given, they apply to the default suite set. @opt_suites holds the
+  # command line names or, if the command line named no suite to run, the
+  # [mtr] config file ones followed by the command line "!" names (see
+  # command_line_setup).
+  my ($suites, $suite_wildcard, $suite_plain);
+  {
+    my @names;
+    for my $s (@opt_suites) {
+      if ($s =~ /^!(.+)/) { $opt_suite_exclude{(split /-/, $1)[0]}= 1; }
+      else                { push @names, $s; }
+    }
+    @names= collect_default_suites(@DEFAULT_SUITES) unless @names;
+    for (@names)
+    {
+      my $name= (split /-/, $_)[0];
+      $opt_suite_exclude{$name}= 2 if $opt_suite_exclude{$name};
+    }
+    # A name with a wildcard (engines/*) is expanded later, in
+    # collect_suite_name(), which drops the excluded suites: what it matches
+    # is not known here
+    $suite_wildcard= grep { /[*?\[]/ } @names;
+    warn_unused_suite_exclusions() unless $suite_wildcard;
+    @names= grep { !$opt_suite_exclude{(split /-/, $_)[0]} } @names;
+    mtr_error("All suites are excluded (by --suite or [mtr] suite=)")
+      unless @names;
+    $suite_plain= grep { !/[*?\[]/ } @names;
+    $suites= join ',', @names;
   }
-  mtr_report("Using suites: $opt_suites") unless @opt_cases;
+  mtr_report("Using suites: $suites") unless @opt_cases;
 
   mtr_report("Collecting tests...");
-  my $tests= collect_test_cases($opt_reorder, $opt_suites, \@opt_cases, \@opt_skip_test_list);
+  my $tests= collect_test_cases($opt_reorder, $suites, \@opt_cases, \@opt_skip_test_list);
+  if ($suite_wildcard)
+  {
+    warn_unused_suite_exclusions();
+    mtr_error("All suites are excluded (by --suite or [mtr] suite=)")
+      if $suite_wildcard_emptied and not $suite_wildcard_kept and
+         not $suite_plain and not @opt_cases;
+  }
   if (@$tests == 0) {
     mtr_report("No tests to run...");
+    exit 0;
+  }
+
+  if ($opt_comb_list)
+  {
+    # For each collected test, list its combinations in the selectable
+    # "test,combination" form (one per line), preceded by a summary line.
+    my (%combs, %skipped, @order);
+    for my $t (@$tests) {
+      my $name= $t->{name};
+      push @order, $name unless $combs{$name} or $skipped{$name};
+      my $suffix= defined $t->{combinations}
+                  ? join(',', sort @{$t->{combinations}}) : '';
+      # A skipped variant does not run: list it with the reason
+      if ($t->{skip}) {
+        push @{$skipped{$name}}, [ $suffix, $t->{comment} // '' ];
+        next;
+      }
+      push @{$combs{$name}}, $suffix if length $suffix;
+    }
+    my $print_skips= sub {
+      my $name= shift;
+      print "$name,$_->[0]: skipped", (length $_->[1] ? ": $_->[1]" : ""), "\n"
+        for grep { length $_->[0] } @_;
+    };
+    for my $name (@order) {
+      my @c= @{$combs{$name} || []};
+      my @skips= @{$skipped{$name} || []};
+      if (!@c and @skips) {
+        # The reason is given for the test when all its variants share it;
+        # otherwise each variant is listed with its own
+        my %why= map { $_->[1] => 1 } @skips;
+        my $why= keys %why == 1 ? $skips[0]->[1] : '';
+        print "Combinations for $name: none, the test is skipped",
+              (length $why ? ": $why" : ""), "\n";
+        $print_skips->($name, @skips) if keys %why > 1;
+        next;
+      }
+      # Summary line: list each distinct combination name once, keeping names
+      # from the same .combinations file together. Names from one file never
+      # appear together in a variant, so group names that never co-occur;
+      # order follows first appearance.
+      my @variants= map { [ split /,/ ] } @c;
+      my (%seen, %co, @cnames);
+      for my $v (@variants) {
+        for my $a (@$v) {
+          push @cnames, $a unless $seen{$a}++;
+          $co{$a}{$_}= 1 for @$v;
+        }
+      }
+      my @groups;
+      for my $n (@cnames) {
+        my ($g)= grep { !grep { $co{$n}{$_} } @$_ } @groups;
+        $g ? push(@$g, $n) : push(@groups, [$n]);
+      }
+      print "Combinations for $name: ", join(',', map { @$_ } @groups), "\n";
+      print "$name,$_\n" for @c;
+      $print_skips->($name, @skips);
+    }
     exit 0;
   }
 
@@ -514,7 +633,25 @@ sub main {
   my ($prefix, $fail, $completed, $extra_warnings)=
     Manager::run($server, $tests, \%children);
 
-  exit(0) if $opt_start_exit;
+  # With --start, --start-dirty or --start-and-exit a worker does not report
+  # the test it has started the servers for. So when every test is completed
+  # and none has failed, all of them were skipped and no server was started.
+  # The report below would call that run successful.
+  mtr_error("No servers were started: every given test is skipped")
+    if $start_only and not $fail and @$completed == $num_tests;
+
+  if ($opt_start_exit and not $fail)
+  {
+    # The worker exits with 0 after starting the servers. If it reported a
+    # failed start ($fail) or stopped on an error, go on to report that.
+    if (!IS_WINDOWS) {
+      foreach my $pid (keys %children)
+      {
+        reap_child(\%children, $pid, waitpid($pid, 0));
+      }
+    }
+    exit(0) unless $failed_children;
+  }
 
   # Send Ctrl-C to any children still running
   kill("INT", keys(%children));
@@ -523,17 +660,7 @@ sub main {
     # Wait for children to exit
     foreach my $pid (keys %children)
     {
-      my $ret_pid= waitpid($pid, 0);
-      if ($ret_pid == -1) {
-        # Child was automatically reaped. Probably not possible
-        # unless you $SIG{CHLD}= 'IGNORE'
-        mtr_warning("Child ${pid} was automatically reaped (this should never happen)");
-      } elsif ($ret_pid != $pid) {
-        confess("Unexpected PID ${ret_pid} instead of expected ${pid}");
-      }
-      my $exit_status= ($? >> 8);
-      mtr_verbose2("Child ${pid} exited with status ${exit_status}");
-      delete $children{$ret_pid};
+      reap_child(\%children, $pid, waitpid($pid, 0));
     }
   }
 
@@ -598,10 +725,36 @@ sub main {
 }
 
 
+# Handle the result $ret of waitpid($pid, ...): forget the child if it is
+# gone and log how it ended. A child killed by a signal is a warning: a
+# worker ends by exit(), also on the INT that mtr sends it. Returns true if
+# the child is gone.
+sub reap_child
+{
+  my ($children, $pid, $ret)= @_;
+  return 0 if $ret == 0;
+  if ($ret == -1) {
+    # Child was automatically reaped. Probably not possible
+    # unless you $SIG{CHLD}= 'IGNORE'
+    mtr_warning("Child ${pid} was automatically reaped (this should never happen)");
+  } elsif ($ret != $pid) {
+    confess("Unexpected result ${ret} of waitpid(${pid})");
+  } elsif (my $signal= ($? & 127)) {
+    mtr_warning("Child ${pid} was killed by signal ${signal}");
+    ++$failed_children;
+  } else {
+    my $exit_status= ($? >> 8);
+    mtr_verbose2("Child ${pid} exited with status ${exit_status}");
+    ++$failed_children if $exit_status;
+  }
+  delete $children->{$pid};
+  return 1;
+}
+
+
 package Manager;
 use POSIX ":sys_wait_h";
 use File::Basename;
-use File::Find;
 use IO::Socket::INET;
 use IO::Select;
 use mtr_report;
@@ -644,18 +797,9 @@ sub parse_protocol($$) {
         ::move($coref, $worker_savedir);
       }
 
-      find(
-      {
-        no_chdir => 1,
-        wanted => sub
-        {
-          My::CoreDump::core_wanted(\$num_saved_cores,
-                                    $opt_max_save_core,
-                                    @opt_cases == 0,
-                                    $exe_mysqld, $opt_parallel);
-        }
-      },
-      $worker_savedir);
+      My::CoreDump::find_cores($worker_savedir, \$num_saved_cores,
+                               $opt_max_save_core, @opt_cases == 0,
+                               $exe_mysqld);
 
       if ($num_saved_datadir >= $opt_max_save_datadir)
       {
@@ -799,7 +943,9 @@ sub run ($$$) {
   $completed= [];
 
   my $s= IO::Select->new();
-  my $childs= 0;
+  my $childs= 0;           # Children connected now
+  my $num_connected= 0;    # Children that have connected so far
+  my $num_children= keys %$children;
 
   $s->add($server);
   while (1) {
@@ -807,8 +953,8 @@ sub run ($$$) {
     {
       if (mtr_wait_lock_file($opt_stop_file, $opt_stop_keep_alive))
       {
-        # We were waiting so restart timer process
-        my $suite_timeout= main::start_timer(main::suite_timeout());
+        # We were waiting so restart the suite timer
+        $suite_timeout= main::start_timer(main::suite_timeout());
       }
     }
 
@@ -824,6 +970,7 @@ sub run ($$$) {
       if ($sock == $server) {
 	# New client connected
         ++$childs;
+        ++$num_connected;
 	my $child= $sock->accept();
         mtr_verbose2("Connection ${i}: Worker connected (got ${childs} childs)");
 	$s->add($child);
@@ -949,27 +1096,19 @@ sub run ($$$) {
     if (!IS_WINDOWS) {
       foreach my $pid (keys %$children)
       {
-        my $res= waitpid($pid, WNOHANG);
-        if ($res == $pid || $res == -1) {
-          if ($res == -1) {
-            # Child was automatically reaped. Probably not possible
-            # unless you $SIG{CHLD}= 'IGNORE'
-            mtr_warning("Child ${pid} was automatically reaped (this should never happen)");
-          }
-          my $exit_status= ($? >> 8);
-          mtr_verbose2("Child ${pid} exited with status ${exit_status}");
-          delete $children->{$pid};
-          if (!%$children && $childs) {
-            mtr_verbose2("${childs} children didn't close socket before dying!");
-            $childs= 0;
-          }
-        } elsif ($res != 0) {
-          confess("Unexpected result ${res} on waitpid(${pid}, WNOHANG)");
-        }
+        main::reap_child($children, $pid, waitpid($pid, WNOHANG));
       }
     }
 
-    if ($childs == 0){
+    # Finish when every child has connected and closed its socket
+    if ($childs == 0 && $num_connected == $num_children) {
+      return ("Completed", $test_failure, $completed, $extra_warnings);
+    }
+    # On Unix also finish when no child is alive and nothing is left to read
+    # from the sockets that are still open
+    if (!IS_WINDOWS && !%$children && !$s->can_read(0)) {
+      mtr_warning("${childs} children didn't close socket before dying!")
+        if $childs;
       return ("Completed", $test_failure, $completed, $extra_warnings);
     }
 
@@ -1160,15 +1299,259 @@ sub print_global_resfile {
 }
 
 
+#
+# get_defaults_options - read the standard defaults options off @ARGV.
+# Modelled on get_defaults_options() in mysys/my_default.c, with these
+# differences:
+# - the options are accepted anywhere on the command line, not only as the
+#   leading arguments, and --no-defaults need not be the first of them;
+# - the "--option value" form is accepted too, not only "--option=value";
+# - a repeated option takes its last value (in mysys the first one counts and
+#   the repeated one ends the defaults options);
+# - --mtr-config-only (-M) is read here as well.
+# As they are taken from anywhere, such an option cannot be the separate-word
+# value of another option: write --mysqld=--no-defaults, not
+# "--mysqld --no-defaults".
+#
+# --no-defaults, --defaults-group-suffix, --print-defaults and
+# --mtr-config-only are not declared in the main option table, so they are
+# consumed from @ARGV (the main GetOptions never sees them).
+#
+# --defaults-file and --defaults-extra-file are declared in the main option
+# table too, as the server config template options, so they are only *peeked*
+# here - left in @ARGV for the main GetOptions. (Nothing uses the values
+# collected there as a template at present; command_line_setup() reads them
+# only to check that they were read as option files.)
+#
+sub get_defaults_options
+{
+  my %opt;
+
+  # As in mysys, only the full option names count: an abbreviation (or
+  # another letter case) belongs to the options of the main option table
+  my $getopt_config= Getopt::Long::Configure(qw(no_auto_abbrev no_ignore_case));
+
+  # Consume the options that the main option table does not declare
+  Getopt::Long::GetOptionsFromArray(
+    \@ARGV,
+    'no-defaults'             => \$opt{no_defaults},
+    'defaults-group-suffix=s' => \$opt{group_suffix},
+    'print-defaults'          => \$opt{print_defaults},
+    'mtr-config-only|M'       => \$opt{mtr_config_only});
+
+  # Peek the file options without removing them (parse a copy)
+  my @copy= @ARGV;
+  Getopt::Long::GetOptionsFromArray(
+    \@copy,
+    'defaults-file=s'         => \$opt{conf_file},
+    'defaults-extra-file=s'   => \$opt{extra_file});
+  Getopt::Long::Configure($getopt_config);
+
+  # --defaults-group-suffix falls back to the environment, as in mysys
+  $opt{group_suffix}= $ENV{MARIADB_GROUP_SUFFIX} unless defined $opt{group_suffix};
+  $opt{group_suffix}= $ENV{MYSQL_GROUP_SUFFIX}   unless defined $opt{group_suffix};
+
+  return \%opt;
+}
+
+#
+# check_option_file - stop with an error if the option file named by $what
+# cannot be read, as mysys does
+#
+sub check_option_file
+{
+  my ($file, $what)= @_;
+  mtr_error("Config file '$file' ($what) is a directory") if -d $file;
+  mtr_error("Config file '$file' ($what): $!") unless -e $file;
+  mtr_error("Config file '$file' ($what) cannot be read") unless -r $file;
+}
+
+# The option file and group each [mtr] option comes from, for error messages
+my (%config_option_file, %config_option_group);
+
+#
+# load_defaults - read MTR's own [mtr] options from the MariaDB option files
+# and merge them into @ARGV ahead of the command-line options (which follow the
+# ---end-of-config--- marker and therefore take precedence). Parsing reuses
+# My::Config; a parse error ("file:line: reason") stops mtr for an explicitly
+# named file and is a warning for a standard location.
+#
+sub load_defaults
+{
+  my $args= shift;
+  my $groups= $args->{groups} || [];
+  $groups= [ $groups ] unless ref $groups eq 'ARRAY';
+
+  # --defaults-group-suffix: also read [<group><suffix>] for each group
+  my @groups= @$groups;
+  if (defined $args->{group_suffix} and length $args->{group_suffix})
+  {
+    push @groups, map { "$_$args->{group_suffix}" } @$groups;
+  }
+
+  # Build the ordered list of option files. The reading and merge semantics
+  # follow my_search_option_files() in mysys/my_default.c, but the default
+  # locations below are the Unix set only (no Windows directories, no my.ini);
+  # for other platforms use an explicit MTR_CONFIG / --defaults-file, which
+  # work anywhere.
+  my @files;
+  if ($args->{no_defaults})
+  {
+    # --no-defaults: read no option files at all
+  }
+  elsif (defined $args->{conf_file})
+  {
+    # --defaults-file (or $MTR_CONFIG): this file only - not the standard
+    # files, not --defaults-extra-file
+    # error on a missing explicit file, as mysys does
+    check_option_file($args->{conf_file}, "--defaults-file or \$MTR_CONFIG");
+    mtr_warning("--defaults-extra-file / \$MTR_CONFIG_EXTRA is ignored with ".
+                "--defaults-file / \$MTR_CONFIG")
+      if defined $args->{extra_file};
+    @files= ($args->{conf_file});
+  }
+  else
+  {
+    # Standard search order (Unix, no compiled-in DEFAULT_SYSCONFDIR), read
+    # cumulatively - every file that exists, in this order:
+    #   /etc, /etc/mysql, $MARIADB_HOME|$MYSQL_HOME, --defaults-extra-file, ~/
+    push @files, "/etc/my.cnf", "/etc/mysql/my.cnf";
+    my ($home)= grep { defined $ENV{$_} } qw(MARIADB_HOME MYSQL_HOME);
+    push @files, "$ENV{$home}/my.cnf"      if defined $home;
+    # error on a missing explicit file, as mysys does
+    check_option_file($args->{extra_file},
+                      "--defaults-extra-file or \$MTR_CONFIG_EXTRA")
+      if defined $args->{extra_file};
+    push @files, $args->{extra_file}       if defined $args->{extra_file};
+    push @files, "$ENV{HOME}/.my.cnf"      if defined $ENV{HOME};
+  }
+
+  # Collect the requested groups' options from every existing file, in order.
+  # Every occurrence of an option is passed on, so a repeated multi-valued
+  # option (--mysqld, --suite, ...) accumulates like on the command line, and
+  # for a single-valued option GetOptions keeps the last one: a later file
+  # overrides an earlier one.
+  my @opts;
+  my $mtr_config_only= $args->{mtr_config_only};
+  my $group_re= join('|', map { quotemeta } @groups);
+  for my $file (@files)
+  {
+    # Like mysys, read also a file that is not a regular one (/dev/null, a
+    # pipe)
+    next unless defined $file and -e $file and not -d $file;
+    # A standard location is not chosen by the user: skip it if unreadable,
+    # as my_load_defaults() does, and only warn if it does not parse, so a
+    # system config that MTR cannot read does not stop all testing.
+    my $explicit= (defined $args->{conf_file} or
+                   (defined $args->{extra_file} and $file eq $args->{extra_file}));
+    next unless $explicit or -r $file;
+    # My::Config ignores a world-writable file, as my_load_defaults() does
+    my $config= eval { My::Config->new($file, 1) };
+    if ($@)
+    {
+      # My::Config reports parse errors as "file:line: reason"; re-throw it
+      # through mtr_error for output flushing, the uniform mtr error format
+      # and a controlled exit.
+      chomp(my $err= $@);
+      mtr_error($err) if $explicit;
+      # The error may be in a file read by !include or !includedir, but the
+      # whole file of the standard location is ignored
+      mtr_warning("$err; ignoring $file");
+      next;
+    }
+    for my $entry ($config->entries())
+    {
+      my ($group, $option, $from)= @$entry;
+      # Match group names case-insensitively, like find_type() in mysys
+      next unless $group =~ /^(?:$group_re)$/i;
+      # mtr-config-only (-M) may be set inside [mtr] itself; it is a
+      # directive, not a pass-through option, so consume it here.
+      if ($option->name() =~ /^mtr[-_]config[-_]only$/)
+      {
+        my $v= $option->value();
+        if (defined $v and $v !~ /^(?:0|1|off|on|false|true)$/i)
+        {
+          my $err= "$from: mtr-config-only in [$group] takes no value or ".
+                   "0/1/off/on/false/true, not '$v'";
+          mtr_error($err) if $explicit;
+          mtr_warning("$err; ignoring it");
+          next;
+        }
+        # The command line --mtr-config-only takes precedence
+        $mtr_config_only= (not defined $v or $v =~ /^(?:1|on|true)$/i)
+          unless $args->{mtr_config_only};
+        next;
+      }
+      # A line of dashes alone would be passed on as "--", which ends the
+      # options, also the command line ones
+      mtr_error("$from: '". $option->name(). "' in the [$group] group is ".
+                "not an option name")
+        if $option->name() =~ /^-*$/;
+      # A one-letter name is passed on as a long option (--c), and long
+      # option names are matched ignoring case, so 'c' and 'C' would get
+      # to the same option
+      mtr_error("$from: one-letter option '". $option->name(). "' in the ".
+                "[$group] group is not supported, use the long option name")
+        if $option->name() =~ /^(?:--)?.$/;
+      # '_' and '-' are the same in an option name, as in my.cnf
+      (my $opt= $option->option()) =~ s/^(--[^=]*)/$1 =~ tr|_|-|r/e;
+      # The marker between these options and the command line ones
+      mtr_error("$from: '". $option->name(). "' in the [$group] group is ".
+                "not an option name")
+        if $opt eq '---end-of-config---';
+      push @opts, $opt;
+      $config_option_file{$opt}= $from;
+      $config_option_group{$opt}= $group;
+    }
+  }
+
+  # --mtr-config-only (-M): the --defaults-file / --defaults-extra-file we just
+  # read for [mtr] must not also reach the main option table, where they are
+  # the server config template options (though nothing uses the values
+  # collected there as a template at present), so drop them from @ARGV before
+  # the main GetOptions sees them.
+  if ($mtr_config_only)
+  {
+    # Only the full names, as in get_defaults_options(): an abbreviation
+    # must reach the check after the main GetOptions
+    my $getopt_config= Getopt::Long::Configure(qw(no_auto_abbrev no_ignore_case));
+    Getopt::Long::GetOptionsFromArray(
+      \@ARGV,
+      'defaults-file=s'       => sub {},
+      'defaults-extra-file=s' => sub {});
+    Getopt::Long::Configure($getopt_config);
+  }
+
+  # --print-defaults: show the [mtr] options picked up from config, then exit
+  if ($args->{print_defaults})
+  {
+    print "$_\n" for @opts;
+    exit(0);
+  }
+
+  # Prepend the config options; command-line options (already in @ARGV) follow
+  # the marker, so GetOptions lets them take precedence. The marker also lets
+  # command_line_setup report whether a bad option came from config or cmdline.
+  @ARGV= (@opts, "---end-of-config---", @ARGV);
+  return 1;
+}
+
 
 sub command_line_setup {
   my $opt_comment;
   my $opt_usage;
   my $opt_list_options;
+  my @config_suites;
+  my @config_combinations;
+  my $config_comb_sel;
 
   # Read the command line options
   # Note: Keep list in sync with usage at end of this file
-  Getopt::Long::Configure("pass_through");
+  # "permute" is the default, but not when POSIXLY_CORRECT is set: then the
+  # parsing would stop at the first argument that is not an option of the
+  # table, which the ---end-of-config--- marker of load_defaults() always is.
+  # Abbreviated options are not taken then either without "auto_abbrev".
+  Getopt::Long::Configure("pass_through", "permute", "auto_abbrev");
   my %options=(
              # Control what engine/variation to run
              'embedded-server'          => \$opt_embedded_server,
@@ -1193,13 +1576,38 @@ sub command_line_setup {
              # Control what test suites or cases to run
              'force+'                   => \$opt_force,
              'skip-not-found'           => \$opt_skip_not_found,
-             'suite|suites=s'           => \$opt_suites,
+             # Suites accumulate, separately for the [mtr] config file and
+             # the command line. GetOptions shifts the arguments off @ARGV as
+             # it parses them, so the marker is still in @ARGV while the
+             # config options are parsed.
+             'suite|suites=s'           => sub {
+               my $suites= (grep { $_ eq "---end-of-config---" } @ARGV) ?
+                           \@config_suites : \@opt_suites;
+               push @$suites, split(/,/, $_[1]);
+             },
              'skip-rpl'                 => \&collect_option,
              'skip-test=s'              => \&collect_option,
              'do-test=s'                => \&collect_option,
              'start-from=s'             => \&collect_option,
              'big-test+'                => \$opt_big_test,
-	     'combination=s'            => \@opt_combinations,
+	     # 'comb' keeps the abbreviation of --combination working, which
+	     # combination-select would make ambiguous
+	     # The ones of the [mtr] config file are kept apart: the command
+	     # line ones are added to them, but a command line
+	     # --combination-select replaces them, see below
+	     'combination|comb=s'       => sub {
+	       my $combs= (grep { $_ eq "---end-of-config---" } @ARGV) ?
+	                  \@config_combinations : \@opt_combinations;
+	       push @$combs, $_[1];
+	     },
+	     # -c does not clash with -C (--print-core): with bundling a
+	     # one-letter option is case-sensitive
+	     'combination-select|c=s'   => sub {
+	       my $sel= (grep { $_ eq "---end-of-config---" } @ARGV) ?
+	                \$config_comb_sel : \$opt_comb_sel;
+	       $$sel= $_[1];
+	     },
+	     'exit-line|l=i'            => \$opt_exit_line,
              'experimental=s'           => \@opt_experimentals,
              'staging-run'              => \$opt_staging_run,
 
@@ -1277,8 +1685,25 @@ sub command_line_setup {
 	     'report-times'             => \$opt_report_times,
 	     'result-file'              => \$opt_resfile,
 	     'stress=s'                 => \$opt_stress,
+	     'head=i'                   => sub { $opt_head_log= $opt_head_warnings=
+						  $_[1];
+						$opt_tail_lines= $opt_tail_log=
+						  $opt_tail_warnings= 0 },
+	     'tail=i'                   => sub { $opt_tail_lines= $opt_tail_log=
+						  $opt_tail_warnings= $_[1];
+						$opt_head_log= $opt_head_warnings= 0 },
 	     'tail-lines=i'             => \$opt_tail_lines,
+	     'head-log=i'               => \$opt_head_log,
+	     'tail-log=i'               => \$opt_tail_log,
+	     'omit-hints'               => \$opt_omit_hints,
+	     'omit-limits'              => \$opt_omit_limits,
+	     'omit-backtrace'           => \$opt_omit_backtrace,
+	     'omit-all'                 => sub { $opt_omit_hints= $opt_omit_limits=
+						  $opt_omit_backtrace= 1 },
+	     'head-warnings=i'          => \$opt_head_warnings,
+	     'tail-warnings=i'          => \$opt_tail_warnings,
              'dry-run'                  => \$opt_dry_run,
+             'list-combinations|lc'     => \$opt_comb_list,
 
              'help|h'                   => \$opt_usage,
 	     # list-options is internal, not listed in help
@@ -1292,11 +1717,122 @@ sub command_line_setup {
              My::Platform::options()
            );
 
-  # fix options (that take an optional argument and *only* after = sign
-  @ARGV = My::Debugger::fix_options(@ARGV);
+  # 1. Merge [mtr] options from the config file(s) into @ARGV. Command-line
+  #    options take precedence (they come after the config options), and a
+  #    command-line --defaults-file/--defaults-extra-file overrides the
+  #    corresponding MTR_CONFIG / MTR_CONFIG_EXTRA environment variable.
+  my $defaults= get_defaults_options();
+  my %cmdline_file= (defaults_file => $defaults->{conf_file},
+                     defaults_extra_file => $defaults->{extra_file});
+  $defaults->{conf_file}  //= $ENV{MTR_CONFIG};
+  $defaults->{extra_file} //= $ENV{MTR_CONFIG_EXTRA};
+  $defaults->{groups}= ['mtr'];
+  load_defaults($defaults);
+
+  # 2. Fix options (that take an optional argument and *only* after = sign)
+  @ARGV = My::CoreDump::fix_options(My::Debugger::fix_options(@ARGV));
+
+  # The names of the options (lowercase, like Getopt::Long matches them)
+  my %needs_value;
+  for my $spec (keys %options)
+  {
+    my ($names, $type)= $spec =~ /^([^=:!+]+)(.*)$/;
+    for my $name (split /\|/, $names)
+    {
+      $needs_value{lc $name}= ($type =~ /^=/ ? 1 : 0);
+      # The negated forms of a '!' option
+      $needs_value{lc "no$name"}= $needs_value{lc "no-$name"}= 0
+        if $type eq '!';
+    }
+  }
+
+  # An [mtr] option that needs a value but has none would take the next
+  # option as its value, so stop on it before GetOptions
+  {
+    my @names= keys %needs_value;
+    my %debugger_options= My::Debugger::options();
+    my %debugger_option= map { (s/=s$//r, 1) } keys %debugger_options;
+    for my $arg (@ARGV)
+    {
+      last if $arg eq '---end-of-config---';
+      next unless $arg =~ /^--?([^=]+)$/;
+      my $name= lc $1;
+      # Getopt::Long also takes a unique abbreviation
+      my @match= exists $needs_value{$name} ?
+                 ($name) : grep { index($_, $name) == 0 } @names;
+      next unless @match == 1 and $needs_value{$match[0]};
+      if ($debugger_option{$match[0]})
+      {
+        # The value of a debugger option is optional (a --terminal without
+        # one is rejected later, by My::Debugger::pre_setup()).
+        # My::Debugger::fix_options() above added it only to an option with
+        # the exact name; add it also to an abbreviated one and to one in
+        # another letter case
+        $arg= "--$match[0]=;";
+        next;
+      }
+      mtr_error("$config_option_file{$arg}: option '$name' in the ".
+                "[$config_option_group{$arg}] group needs a value");
+    }
+  }
+
+  # 3. Run GetOptions() on the merged config (config file + command-line)
   GetOptions(%options) or usage("Can't read options");
+  # The main option table takes an abbreviated --defaults-file /
+  # --defaults-extra-file, or one from the [mtr] group, which the defaults
+  # pre-pass did not read as an option file. Only the value Getopt::Long
+  # keeps is checked: one overridden by a later one of the same option is not.
+  for my $name (keys %cmdline_file)
+  {
+    no strict 'refs';
+    my $value= ${"mtr_cases::$name"};
+    (my $option= $name) =~ tr/_/-/;
+    next unless defined $value and ($cmdline_file{$name} // '') ne $value;
+    # The [mtr] entry may be abbreviated or in another letter case
+    my ($entry)= grep { /^--([^=]+)=\Q$value\E$/ and
+                        index($option, lc $1) == 0 } keys %config_option_file;
+    mtr_error("$config_option_file{$entry}: $option in the ".
+              "[$config_option_group{$entry}] group is not read as an",
+              "option file: give --$option on the command line")
+      if $entry;
+    mtr_error("--$option='$value' was not read as an option file: give it",
+              "on the command line with its full name");
+  }
+  # Suites named on the command line replace the config file ones; command
+  # line "!NAME" exclusions alone are added to them.
+  my @cmdline_suites= @opt_suites;
+  my $cmdline_suites= grep { !/^!/ } @opt_suites;
+  @opt_suites= (@config_suites, @opt_suites) unless $cmdline_suites;
   usage("") if $opt_usage;
   list_options(\%options) if $opt_list_options;
+
+  # --combination-select cannot be used with --combination, so one of them on
+  # the command line replaces both of the [mtr] config file. Only the
+  # --combination options of the two sources are joined.
+  my $comb_in_config;
+  if (defined $opt_comb_sel)
+  {
+  }
+  elsif (@opt_combinations)
+  {
+    unshift @opt_combinations, @config_combinations;
+  }
+  else
+  {
+    $opt_comb_sel= $config_comb_sel;
+    @opt_combinations= @config_combinations;
+    $comb_in_config= 1;
+  }
+  # Validate --combination-select here, so a bad value is rejected even when
+  # the selected test(s) have no combinations. The range is checked per test
+  # in mtr_cases::select_combination().
+  mtr_error("--combination-select". ($comb_in_config ?
+            " in the [mtr] group" : ""). " must be a non-zero integer, not ".
+            "'$opt_comb_sel'")
+    if defined $opt_comb_sel and $opt_comb_sel !~ /^-?[1-9][0-9]*$/;
+  mtr_error("--combination-select cannot be used with --combination".
+            ($comb_in_config ? " (both are in the [mtr] group)" : ""))
+    if defined $opt_comb_sel and @opt_combinations;
 
   # --------------------------------------------------------------------------
   # Setup verbosity
@@ -1305,15 +1841,45 @@ sub command_line_setup {
     report_option('verbose', $opt_verbose);
   }
 
-  # Negative values aren't meaningful on integer options
+  # Negative values aren't meaningful on integer options, except the
+  # head-*/tail-* options where a negative value means "everything".
+  my %head_tail_opt= map { $_ => 1 }
+    qw(head=i tail=i tail-lines=i head-log=i tail-log=i head-warnings=i tail-warnings=i);
   foreach(grep(/=i$/, keys %options))
   {
+    next if $head_tail_opt{$_};
     if (defined ${$options{$_}} &&
         do { no warnings "numeric"; int ${$options{$_}} < 0})
     {
       my $v= (split /=/)[0];
       die("$v doesn't accept a negative value:");
     }
+  }
+
+  # mysqltest limits --tail-lines to 0..10000 (it turns a negative value into
+  # 0 with a warning), so map a negative ("everything") to that maximum.
+  $opt_tail_lines= 10000 if $opt_tail_lines < 0;
+
+  # --head-log/--tail-log trim the server error log in a crash report to its
+  # first/last lines.  With neither given the whole log is kept; giving one
+  # alone switches the other end off.
+  if (defined $opt_head_log || defined $opt_tail_log) {
+    $opt_head_log //= 0;
+    $opt_tail_log //= 0;
+  }
+  else {
+    $opt_head_log= 0;
+    $opt_tail_log= -1;
+  }
+
+  # Same for --head-warnings/--tail-warnings on the shutdown-warnings report.
+  if (defined $opt_head_warnings || defined $opt_tail_warnings) {
+    $opt_head_warnings //= 0;
+    $opt_tail_warnings //= 0;
+  }
+  else {
+    $opt_head_warnings= 0;
+    $opt_tail_warnings= -1;
   }
 
   # Find the absolute path to the test directory
@@ -1436,6 +2002,8 @@ sub command_line_setup {
     }
   }
 
+  my $opt_source= 'config file';
+  my $after_dashes;
   foreach my $arg ( @ARGV )
   {
     if ( $arg =~ /^--skip-/ )
@@ -1447,10 +2015,40 @@ sub command_line_setup {
       # It is an effect of setting 'pass_through' in option processing
       # that the lone '--' separating options from arguments survives,
       # simply ignore it.
+      $after_dashes= 1;
+    }
+    elsif ( $arg =~ /^---end-of-config---$/ )
+    {
+      $opt_source= 'command-line';
     }
     elsif ( $arg =~ /^-/ )
     {
-      usage("Invalid option \"$arg\"");
+      my $in= '';
+      if ($opt_source eq 'config file')
+      {
+        $in= " in the [$config_option_group{$arg}] group of ".
+             $config_option_file{$arg} if $config_option_file{$arg};
+        # A known option left over has a wrong value (Getopt::Long also takes
+        # a unique abbreviation)
+        my ($name, $value)= $arg =~ /^--([^=]*)(?:=(.*))?$/s;
+        my @match= exists $needs_value{lc $name} ? (lc $name) :
+                   grep { index($_, lc $name) == 0 } keys %needs_value;
+        if (defined $value and @match == 1)
+        {
+          usage("Config file option \"$name\"$in takes no value")
+            unless $needs_value{$match[0]};
+          usage("Wrong value \"$value\" of config file option \"$name\"$in");
+        }
+        $arg= $name;
+      }
+      # get_defaults_options() takes -M only when it is the first of the
+      # one-letter options joined in an argument (-Mv, not -vM). After the
+      # lone '--' no option is taken, so an -M there was not joined.
+      usage("Invalid command-line option \"-M\": joined with other ".
+            "one-letter options, it must be the first one")
+        if $arg =~ /^-M/ and $opt_source eq 'command-line' and
+           not $after_dashes;
+      usage("Invalid ${opt_source} option \"${arg}\"$in");
     }
     else
     {
@@ -1590,9 +2188,10 @@ sub command_line_setup {
   # --------------------------------------------------------------------------
   # Check parallel value
   # --------------------------------------------------------------------------
-  if ($opt_parallel ne "auto" && $opt_parallel < 1)
+  if ($opt_parallel ne "auto" &&
+      ($opt_parallel !~ /^\d+$/ || $opt_parallel < 1))
   {
-    mtr_error("0 or negative parallel value makes no sense, use 'auto' or positive number");
+    mtr_error("Invalid parallel value '$opt_parallel', use 'auto' or a positive number");
   }
 
   # --------------------------------------------------------------------------
@@ -1602,6 +2201,13 @@ sub command_line_setup {
   {
     mtr_error("Will not run in record mode without a specific test case");
   }
+
+  # --exit-line stops the test early, so --record would overwrite the result
+  # file with a truncated one
+  mtr_error("--exit-line cannot be used with --record")
+    if $opt_exit_line and $opt_record;
+  # A test stopped before its cleanup would fail the check for side effects
+  $opt_check_testcases= 0 if $opt_exit_line;
 
   if ( $opt_record ) {
     # Use only one worker with --record
@@ -1679,7 +2285,9 @@ sub command_line_setup {
     mtr_error("--user-args only valid with --start options")
       unless $start_only;
     mtr_error("--user-args cannot be combined with named suites or tests")
-      if $opt_suites || @opt_cases;
+      if $cmdline_suites || @opt_cases;
+    # No suite was named on the command line: ignore the config file ones
+    @opt_suites= @cmdline_suites;
   }
 
   # --------------------------------------------------------------------------
@@ -1700,8 +2308,11 @@ sub command_line_setup {
     $opt_stress=~ s/,/ /g;
     $opt_user_args= 1;
     mtr_error("--stress cannot be combined with named ordinary suites or tests")
-      if $opt_suites || @opt_cases;
-    $opt_suites="stress";
+      if $cmdline_suites || @opt_cases;
+    # The stress suite replaces the suite list, so an exclusion would be lost
+    mtr_error("--stress cannot be combined with a --suite=!NAME exclusion")
+      if @cmdline_suites;
+    @opt_suites= ("stress");
     @opt_cases= ("wrapper");
     $ENV{MST_OPTIONS}= $opt_stress;
   }
@@ -2843,7 +3454,7 @@ sub mysql_server_start($) {
       defined $tinfo->{master_sh} and 
       run_system('/bin/sh ' . $tinfo->{master_sh}) )
   {
-    $tinfo->{'comment'}= "Failed to execute '$tinfo->{master_sh}'";
+    $tinfo->{'comment'}= "Failed to execute '$tinfo->{master_sh}'\n";
     return 1;
   }
 
@@ -2852,7 +3463,7 @@ sub mysql_server_start($) {
       defined $tinfo->{slave_sh} and
       run_system('/bin/sh ' . $tinfo->{slave_sh}))
   {
-    $tinfo->{'comment'}= "Failed to execute '$tinfo->{slave_sh}'";
+    $tinfo->{'comment'}= "Failed to execute '$tinfo->{slave_sh}'\n";
     return 1;
   }
 
@@ -2874,11 +3485,12 @@ sub mysql_server_start($) {
   if (wsrep_on($mysqld) && wsrep_is_bootstrap_server($mysqld))
   {
     mtr_verbose("Waiting for wsrep bootstrap server to start");
-    if ($mysqld->{WAIT}->($mysqld))
+    if ($mysqld->{WAIT}->($mysqld, $tinfo))
     {
       return 1;
     }
   }
+  return 0;
 }
 
 sub mysql_server_wait {
@@ -3297,18 +3909,14 @@ sub mysql_install_db {
 	verbose       => $opt_verbose,
        ) != 0)
   {
-    find(
-    {
-      no_chdir => 1,
-      wanted => sub
-      {
-        My::CoreDump::core_wanted(\$num_saved_cores,
-                                  $opt_max_save_core,
-                                  @opt_cases == 0,
-                                  $exe_mysqld_bootstrap, $opt_parallel);
-      }
-    },
-    $install_datadir);
+    # A failure while printing the core must not hide the bootstrap error
+    # below
+    eval {
+      My::CoreDump::find_cores($install_datadir, \$num_saved_cores,
+                               $opt_max_save_core, @opt_cases == 0,
+                               $exe_mysqld_bootstrap);
+    };
+    mtr_warning("Could not print the bootstrap core: $@") if $@;
 
     my $data= mtr_grab_file($path_bootstrap_log);
     mtr_error("Error executing mariadbd --bootstrap\n" .
@@ -4437,13 +5045,135 @@ sub extract_server_log ($$) {
 # Return as a single string
 #
 
+# Trim an excerpt (arrayref of lines) to its first $head and last $tail lines.
+#  For each of $head/$tail: <0 = unbounded, 0 = none, N = that many lines.
+#  A line is kept if it falls within the first $head or the last $tail; the
+#  omitted lines are replaced with a "< snip M lines >" marker, also when
+#  nothing is kept.
+sub splice_lines {
+  my ($lines, $head, $tail)= @_;
+  my $total= @$lines;
+  return @$lines if $head < 0 || $tail < 0 || $head + $tail >= $total;
+  my $snipped= $total - $head - $tail;
+  return (@$lines[0 .. $head - 1],
+          "< snip $snipped lines >\n",
+          @$lines[$total - $tail .. $total - 1]);
+}
+
+# When --omit-hints is given, drop the explanatory crash-report "hint" paragraphs
+# (bug-reporting boilerplate, backtrace instructions, ...) that the server
+# writes to its error log, keeping the actual data. Each hint is a paragraph
+# from an opener line to the next blank line.
+sub omit_crash_hints
+{
+  my @openers=
+    (
+     qr/^Sorry, we probably made a mistake/,
+     qr/^Your assistance in bug reporting/,
+     qr/^To report this bug/,
+     qr/^Please include the information from the server start/,
+     qr/^The information page at/,
+     qr/^Attempting backtrace/,
+    );
+  my (@out, $skip);
+  for my $line (@_) {
+    if ($skip) {
+      $skip= 0 if $line =~ /^\s*$/;
+      next;
+    }
+    if (grep { $line =~ $_ } @openers) {
+      $skip= 1;
+      next;
+    }
+    push @out, $line;
+  }
+  return @out;
+}
+
+# When --omit-limits is given, drop the "Resource Limits" table the server writes
+# to its error log on a crash. Unlike a hint paragraph it has no trailing
+# blank line: the block is the opener, the "Limit ... Soft Limit ..." header
+# and the "Max ..." rows, ending at the first line that is neither.
+sub omit_resource_limits
+{
+  my (@out, $skip);
+  for my $line (@_) {
+    if ($skip) {
+      next if $line =~ /^(?:Limit\s|Max )/;
+      $skip= 0;
+    }
+    if ($line =~ /^Resource Limits/) {
+      $skip= 1;
+      next;
+    }
+    push @out, $line;
+  }
+  return @out;
+}
+
+# When --omit-backtrace is given, drop the server's own (non-debugger) stack
+# backtrace from the error log: the "Attempting backtrace" intro, the thread
+# pointer and stack_bottom lines, addr2line diagnostics and the frame lines
+# (which end in an [0x...] address). The gdb/lldb backtrace produced from a
+# core file by My::CoreDump is a separate thing and is not affected.
+sub omit_backtrace
+{
+  # A server crash backtrace is a bounded block: it starts at an "Attempting
+  # backtrace" or "Thread pointer:" line and runs through the intro prose, the
+  # optional "stack_bottom"/"Stack range" header, the frame list (either
+  # "...[0x...]" symbol lines, or bare "0x..." addresses from the builds whose
+  # my_print_stacktrace uses the frame-pointer walker), and the interleaved
+  # addr2line / my_addr_resolve diagnostics.  The block ends at the first line
+  # that is not recognisable backtrace content; that line and everything after
+  # it are kept, so later log sections (or a second backtrace) survive.
+  #
+  # Anything unrecognised ends the block (rather than being dropped), so a
+  # backtrace with no "stack_bottom" line and no bracketed frames - as the
+  # frame-pointer walker produces, and as an aborted backtrace produces - does
+  # not swallow the rest of the log.
+  my @out;
+  my $in= 0;
+  for my $line (@_) {
+    if (!$in) {
+      if ($line =~ /^Thread pointer:/ or $line =~ /^Attempting backtrace/) {
+        $in= 1;
+      } else {
+        push @out, $line;
+      }
+      next;
+    }
+    # Inside a backtrace: drop recognised content, otherwise the block has
+    # ended - fall back to keeping this line and resuming normal output.
+    next if $line =~ /^\s*$/                        # blank line
+         or $line =~ /^Thread pointer:/
+         or $line =~ /^\(note: /                    # "(note: Retrieving ...)"
+         or $line =~ /^stack_bottom /
+         or $line =~ /^Stack range sanity check/    # frame-pointer walker
+         or $line =~ /wild guesses/                 #   (Alpha) warning
+         or $line =~ /^\(my_addr_resolve failure/
+         or $line =~ /^addr2line:/
+         or $line =~ /\[0x[0-9a-fA-F]+\]\s*$/        # symbol frame
+         or $line =~ /^0x[0-9a-fA-F]+\s*$/           # bare walker frame
+         or $line =~ /Aborting backtrace/
+         or $line =~ /frame pointer/
+         or $line =~ /Bogus stack limit/;
+    $in= 0;
+    push @out, $line;
+  }
+  return @out;
+}
+
 sub get_log_from_proc ($$) {
   my ($proc, $name)= @_;
   my $srv_log= "";
 
   foreach my $mysqld (all_servers()) {
     if ($mysqld->{proc} eq $proc) {
-      my @srv_lines= extract_server_log($mysqld->if_exist('log-error'), $name);
+      my @lines= extract_server_log($mysqld->if_exist('log-error'), $name);
+      @lines= omit_crash_hints(@lines) if $opt_omit_hints;
+      @lines= omit_resource_limits(@lines) if $opt_omit_limits;
+      @lines= omit_backtrace(@lines) if $opt_omit_backtrace;
+      my @srv_lines= splice_lines(\@lines, $opt_head_log, $opt_tail_log);
       $srv_log= "\nServer log from this test:\n" .
 	"----------SERVER LOG START-----------\n". join ("", @srv_lines) .
 	"----------SERVER LOG END-------------\n";
@@ -4690,7 +5420,7 @@ sub start_check_warnings ($$) {
 
     # Get the args needed for the embedded server
     # and append them to args prefixed
-    # with --sever-arg=
+    # with --server-arg=
 
     my $mysqld=  $config->group('embedded')
       or mtr_error("Could not get [embedded] section");
@@ -4827,18 +5557,19 @@ sub check_warnings ($) {
 sub check_warnings_post_shutdown {
   my ($server_socket)= @_;
   my $testname_hash= { };
-  my $report= '';
+  my @match_all;
   foreach my $mysqld ( mysqlds())
   {
     my ($testlist, $match_lines)=
         extract_warning_lines($mysqld->value('log-error'), 1);
     $testname_hash->{$_}= 1 for @$testlist;
-    $report.= join('', @$match_lines);
+    push @match_all, @$match_lines;
   }
   my @warning_tests= keys(%$testname_hash);
   if (@warning_tests) {
     my $fake_test= My::Test->new(testnames => \@warning_tests);
-    $fake_test->{'warnings'}= $report;
+    $fake_test->{'warnings'}=
+      join('', splice_lines(\@match_all, $opt_head_warnings, $opt_tail_warnings));
     $fake_test->write_test($server_socket, 'WARNINGS');
   }
 }
@@ -5112,8 +5843,9 @@ sub report_failure_and_restart ($) {
 
 sub run_system(@) {
   mtr_verbose("Running '$_[0]'");
-  my $ret= system(@_) >> 8;
-  return $ret;
+  my $status= system(@_);
+  # Non-zero also for a command that was killed by a signal
+  return ($status >> 8) || ($status ? 1 : 0);
 }
 
 
@@ -5661,7 +6393,10 @@ sub start_servers($) {
   my ($tinfo)= @_;
 
   for (all_servers()) {
-    $_->{START}->($_, $tinfo) if $_->{START};
+    # START returns true when the server could not be started
+    if ($_->{START} and $_->{START}->($_, $tinfo)) {
+      return 1;
+    }
   }
 
   for (all_servers()) {
@@ -5808,7 +6543,7 @@ sub start_mysqltest ($) {
 
     # Get the args needed for the embedded server
     # and append them to args prefixed
-    # with --sever-arg=
+    # with --server-arg=
 
     my $mysqld=  $config->group('embedded')
       or mtr_error("Could not get [embedded] section");
@@ -5842,6 +6577,10 @@ sub start_mysqltest ($) {
 
   # Number of lines of resut to include in failure report
   mtr_add_arg($args, "--tail-lines=%d", $opt_tail_lines);
+
+  # Stop the test before the first command at or after this line
+  mtr_add_arg($args, "--exit-line=%d", $opt_exit_line)
+    if $opt_exit_line;
 
   if ( defined $tinfo->{'result_file'} ) {
     mtr_add_arg($args, "--result-file=%s", $tinfo->{'result_file'});
@@ -5991,14 +6730,39 @@ Options to control what engine/variation to run:
   vs-config             Visual Studio configuration used to create executables
                         (default: MTR_VS_CONFIG environment variable)
   parallel=#            How many parallel test should be run
-  defaults-file=<config template> Use fixed config template for all
-                        tests
-  defaults-extra-file=<config template> Extra config template to add to
-                        all generated configs
-  combination=<opt>     Use at least twice to run tests with specified
-                        options to mysqld
+  defaults-file=FILE    Read the [mtr] options from FILE only, instead of the
+                        standard option files (also \$MTR_CONFIG). Meant
+                        also as a fixed config template for all tests, which
+                        does not work at present
+  defaults-extra-file=FILE Read the [mtr] options from FILE too (also
+                        \$MTR_CONFIG_EXTRA). Meant also as an extra config
+                        template, which does not work at present
+  defaults-group-suffix=SUFFIX Also read the [mtrSUFFIX] group (also
+                        \$MARIADB_GROUP_SUFFIX, \$MYSQL_GROUP_SUFFIX)
+  no-defaults           Read no option files
+  print-defaults        Print the options read from the option files and exit
+  mtr-config-only, M    Do not pass --defaults-file / --defaults-extra-file on
+                        as the config template options
+  combination=OPTIONS   Extra mysqld options making up one test combination.
+  comb=OPTIONS          Repeat it (two or more times) to run every test once
+                        per combination. When given, it applies to all tests
+                        and their .combinations files are ignored.
+  combination-select=N  Run only the Nth of the available combinations from
+  c=N                   each .combinations file, counting [] sections in
+                        file order (1-based). A negative N counts from the
+                        end, -1 being the last. A file with one combination
+                        is not affected, and neither is a file with a
+                        combination forced as test,combination or whose
+                        options the test already has (from its .opt file,
+                        suite.opt or --mysqld). A test is skipped if N is
+                        out of range for one of its files. Not allowed
+                        with --combination: given on the command line, one
+                        replaces the other of the [mtr] group.
   dry-run               Don't run any tests, print the list of tests
                         that were selected for execution
+  list-combinations     For the specified test(s), list the available
+  lc                    combinations in selectable "test,combination" form
+                        and exit.
 
 Options to control directories to use
   tmpdir=DIR            The directory where temporary files are stored
@@ -6037,7 +6801,12 @@ Options to control what test suites or cases to run
                         prefix may be suite.testname or just testname
   suite[s]=NAME1,..,NAMEN
                         Collect tests in suites from the comma separated
-                        list of suite names.
+                        list of suite names. A name prefixed with '!' is
+                        excluded. Names accumulate within the command line
+                        and within the [mtr] config file; suites named on the
+                        command line replace the config file ones. '!'-names
+                        alone trim the config file suites if there are any,
+                        the default set otherwise.
                         The default is: "@DEFAULT_SUITES"
   skip-rpl              Skip the replication test cases.
   big-test              Also run tests marked as "big". Repeat this option
@@ -6072,6 +6841,9 @@ Options for test case authoring
   record TESTNAME       (Re)genereate the result file for TESTNAME
   check-testcases       Check testcases for sideeffects
   mark-progress         Log line number and elapsed time to <testname>.progress
+  exit-line=N, l=N      Stop the test before the first command at or after
+                        line N of the test file (not of sourced files). Not
+                        allowed with --record; turns off --check-testcases
 
 Options that pass on options (these may be repeated)
 
@@ -6178,8 +6950,35 @@ Misc options
   stress=ARGS           Run stress test, providing options to
                         mysql-stress-test.pl. Options are separated by comma.
   xml-report=<file>     Output jUnit xml file of the results.
-  tail-lines=N          Number of lines of the result to include in a failure
-                        report.
+  tail-lines=N          Number of lines of the mysqltest result to include in
+                        a failure report. 0 disables it, negative includes all
+                        (max 10000); default 20.
+  head=N                Shortcut to set the head-* options to N and the tail-*
+                        options to 0.
+  tail=N                Shortcut to set the tail-* options to N and the head-*
+                        options to 0.
+  head-log=N            Keep the first N lines of the server error log in a
+                        crash report (0 none, negative all).  With neither
+                        head-log nor tail-log given the whole log is kept;
+                        giving one alone drops the opposite end, giving both
+                        keeps both ends with the middle snipped.
+  tail-log=N            Like head-log but keeps the last N lines.
+  omit-hints            Omit the explanatory bug-reporting and backtrace
+                        "hint" paragraphs from a crash report and from the
+                        end of the run summary, keeping only the actual
+                        server log and backtrace.
+  omit-limits           Omit the "Resource Limits" table from a crash report.
+  omit-backtrace        Omit the server's own (non-debugger) stack backtrace
+                        from a crash report; the gdb/lldb backtrace from a
+                        core file, if any, is kept.
+  omit-all              Enable all of --omit-hints, --omit-limits and
+                        --omit-backtrace.
+  head-warnings=N       Keep the first N suspicious lines of the shutdown-
+                        warnings report (0 none, negative all).  With neither
+                        head-warnings nor tail-warnings given the whole report
+                        is kept; giving one alone drops the opposite end,
+                        giving both keeps both ends with the middle snipped.
+  tail-warnings=N       Like head-warnings but keeps the last N lines.
 
 Some options that control enabling a feature for normal test runs,
 can be turned off by prepending 'no' to the option, e.g. --notimer.

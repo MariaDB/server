@@ -1,0 +1,78 @@
+# MDEV-30281 - trimming of the reports of a child mariadb-test-run.pl:
+#   * --head-log / --tail-log / --omit-all on a crash report
+#     (suite/mtr/misc.crash)
+#   * --head-warnings / --tail-warnings on the shutdown-warnings report
+#     (suite/mtr/misc.warn)
+--source feat.inc
+
+# --omit-limits --omit-backtrace: which rows the resource-limits table has
+# depends on the limits of the host, and the form of the backtrace frames
+# depends on the build; both would move the --tail-log window
+--echo #### --head-log / --tail-log (crash report) ####
+--exec $CHILD --nowarnings --omit-limits --omit-backtrace --head-log=15 --tail-log=15 mtr/misc.crash > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--echo # lines of the head part, with the start line and the marker
+--exec sed -n "/SERVER LOG START/,/< snip/p" $TAIL_OUT | wc -l
+--echo # lines of the tail part, with the marker and the end line
+--exec sed -n "/< snip/,/SERVER LOG END/p" $TAIL_OUT | wc -l
+--echo # a hint paragraph in the tail part and one at the end of the report
+--exec grep -cE "^(The information page at|The log files in var/log may give you)" $TAIL_OUT || true
+
+--echo #### --head-log alone (crash report) ####
+--exec $CHILD --nowarnings --omit-limits --omit-backtrace --head-log=5 mtr/misc.crash > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--echo # lines of the head part, with the start line and the marker
+--exec sed -n "/SERVER LOG START/,/< snip/p" $TAIL_OUT | wc -l
+
+--echo #### --omit-all (crash report) ####
+--exec $CHILD --nowarnings --omit-all mtr/misc.crash > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--echo # no line of a hint paragraph
+--exec grep -cE "$HINT_LINES" $TAIL_OUT || true
+--echo # the server version is kept
+--exec grep -c "^Server version:" $TAIL_OUT || true
+
+--echo #### --tail-warnings (shutdown-warnings report) ####
+
+# $NORM hides the number of the cut lines; grep -o shows it (without the
+# brackets, as the replacement of $NORM is still in effect after grep.inc)
+--echo # --tail-warnings=0
+--exec $CHILD --tail-warnings=0 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--exec grep -o "snip [0-9]* lines" $TAIL_OUT
+
+--echo # --tail-warnings=5
+--exec $CHILD --tail-warnings=5 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--exec grep -o "snip [0-9]* lines" $TAIL_OUT
+
+--echo # --tail-warnings=-1
+--exec $CHILD --tail-warnings=-1 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
+--echo # --head-warnings=2
+--exec $CHILD --head-warnings=2 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--exec grep -o "snip [0-9]* lines" $TAIL_OUT
+
+--echo # --head=2 (the head-* options; the tail-* ones are 0, also one given before it)
+--exec $CHILD --tail-warnings=5 --head=2 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--exec grep -o "snip [0-9]* lines" $TAIL_OUT
+
+--echo # --tail=1 (the tail-* options; the head-* ones are 0, also one given before it)
+--exec $CHILD --head-warnings=5 --tail=1 mtr/misc.warn > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+--exec grep -o "snip [0-9]* lines" $TAIL_OUT
+
+--remove_file $TAIL_OUT
+--exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child
