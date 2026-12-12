@@ -1,0 +1,133 @@
+connection node_2;
+connection node_1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+# KEEP lets the statements run on every node
+SET SESSION system_versioning_alter_history= KEEP;
+ALTER TABLE t1 ADD COLUMN b INT;
+CREATE UNIQUE INDEX ub ON t1 (b);
+SET SESSION system_versioning_alter_history= DEFAULT;
+INSERT INTO t1 VALUES (1, 1);
+connection node_2;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) NOT NULL,
+  `b` int(11) DEFAULT NULL,
+  PRIMARY KEY (`a`),
+  UNIQUE KEY `ub` (`b`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci WITH SYSTEM VERSIONING
+SELECT * FROM t1;
+a	b
+1	1
+include/assert_grep.inc [The applier of node 2 refuses no statement]
+connection node_1;
+CREATE TABLE t2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+# The default ERROR refuses the statements, and they are not replicated
+ALTER TABLE t1 ADD COLUMN c INT;
+ERROR HY000: Not allowed for system-versioned `test`.`t1`. Change @@system_versioning_alter_history to proceed with ALTER.
+CREATE UNIQUE INDEX ua ON t1 (a);
+ERROR HY000: Not allowed for system-versioned `test`.`t1`. Change @@system_versioning_alter_history to proceed with ALTER.
+# The errors are the same as without Galera
+ALTER TABLE t1 ADD COLUMN c INT, ENGINE=MyISAM;
+ERROR HY000: Not allowed for system-versioned `test`.`t1`. Change to/from native system versioning engine is not supported.
+LOCK TABLES t2 WRITE;
+ALTER TABLE t1 ADD COLUMN c INT;
+ERROR HY000: Table 't1' was not locked with LOCK TABLES
+CREATE UNIQUE INDEX ua ON t1 (a);
+ERROR HY000: Table 't1' was not locked with LOCK TABLES
+UNLOCK TABLES;
+LOCK TABLES t1 WRITE;
+ALTER TABLE t1 ADD COLUMN c INT;
+ERROR HY000: Not allowed for system-versioned `test`.`t1`. Change @@system_versioning_alter_history to proceed with ALTER.
+CREATE UNIQUE INDEX ua ON t1 (a);
+ERROR HY000: Not allowed for system-versioned `test`.`t1`. Change @@system_versioning_alter_history to proceed with ALTER.
+UNLOCK TABLES;
+include/assert.inc [The refused statements are not replicated]
+DROP TABLE t2;
+# A missing table is reported as before
+ALTER TABLE t2 ADD COLUMN b INT;
+ERROR 42S02: Table 'test.t2' doesn't exist
+ALTER TABLE IF EXISTS t2 ADD COLUMN b INT;
+Warnings:
+Error	1146	Table 'test.t2' doesn't exist
+CREATE UNIQUE INDEX ua ON t2 (a);
+ERROR 42S02: Table 'test.t2' doesn't exist
+# ERROR allows the statements that change no column and add no
+# unique key. They run on every node and keep the history.
+UPDATE t1 SET b= 2;
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+test.t1	optimize	status	OK
+ALTER TABLE t1 FORCE;
+CREATE INDEX ib ON t1 (b);
+ALTER TABLE t1 ADD INDEX iab (a, b);
+DROP INDEX ib ON t1;
+CREATE TABLE tp (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO tp VALUES (1), (2);
+ALTER TABLE t1 ADD CONSTRAINT fk FOREIGN KEY (b) REFERENCES tp (a);
+INSERT INTO t1 VALUES (2, 1);
+connection node_2;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) NOT NULL,
+  `b` int(11) DEFAULT NULL,
+  PRIMARY KEY (`a`),
+  UNIQUE KEY `ub` (`b`),
+  KEY `iab` (`a`,`b`),
+  CONSTRAINT `fk` FOREIGN KEY (`b`) REFERENCES `tp` (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci WITH SYSTEM VERSIONING
+SELECT * FROM t1 FOR SYSTEM_TIME ALL ORDER BY a, b;
+a	b
+1	1
+1	2
+2	1
+INSERT INTO t1 VALUES (3, 3);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`t1`, CONSTRAINT `fk` FOREIGN KEY (`b`) REFERENCES `tp` (`a`))
+# REPAIR TABLE rebuilds a table with a long unique key from an old
+# version on every node
+connection node_1;
+CREATE TABLE t3 (a INT PRIMARY KEY, b BLOB, UNIQUE (b)) ENGINE=InnoDB WITH SYSTEM VERSIONING;
+INSERT INTO t3 VALUES (1, 'x');
+UPDATE t3 SET b= 'y';
+connection node_2;
+connection node_1;
+FLUSH LOCAL TABLES t3;
+FLUSH LOCAL TABLES t3;
+CHECK TABLE t3 FOR UPGRADE;
+Table	Op	Msg_type	Msg_text
+test.t3	check	error	Table rebuild required. Please do "ALTER TABLE `t3` FORCE" or dump/reload to fix it!
+connection node_2;
+FLUSH LOCAL TABLES t3;
+FLUSH LOCAL TABLES t3;
+CHECK TABLE t3 FOR UPGRADE;
+Table	Op	Msg_type	Msg_text
+test.t3	check	error	Table rebuild required. Please do "ALTER TABLE `t3` FORCE" or dump/reload to fix it!
+connection node_1;
+REPAIR TABLE t3;
+Table	Op	Msg_type	Msg_text
+test.t3	repair	status	OK
+CHECK TABLE t3 FOR UPGRADE;
+Table	Op	Msg_type	Msg_text
+test.t3	check	status	OK
+connection node_2;
+CHECK TABLE t3 FOR UPGRADE;
+Table	Op	Msg_type	Msg_text
+test.t3	check	status	OK
+SELECT a, b FROM t3 FOR SYSTEM_TIME ALL ORDER BY b;
+a	b
+1	x
+1	y
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+include/assert_grep.inc [The refused statements do not reach node 2]
+connection node_1;
+DROP TABLE t1, tp, t3;

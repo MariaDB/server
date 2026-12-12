@@ -20,6 +20,7 @@
                                              // mysql_exchange_partition
 #include "sql_statistics.h"                  // delete_statistics_for_column
 #include "sql_alter.h"
+#include "sql_base.h"                        // No_such_table_error_handler
 #include "rpl_mi.h"
 #include "slave.h"
 #include "debug_sync.h"
@@ -223,7 +224,29 @@ bool Alter_info::supports_lock(THD *thd,
 
 bool Alter_info::vers_prohibited(THD *thd) const
 {
+  /*
+    OPTIMIZE TABLE, REPAIR TABLE, ALTER TABLE ... OPTIMIZE PARTITION and
+    ALTER TABLE ... REPAIR PARTITION can rebuild the table with
+    mysql_recreate_table(). Like ALTER TABLE ... FORCE, the rebuild changes
+    no column and keeps the history, so it is not refused.
+
+    A replicated ALTER TABLE or CREATE INDEX is run on every node, whatever
+    the system_versioning_alter_history value of the thread that runs it in
+    total order isolation. The node where the statement was issued checks
+    the value before replication: the primary before it writes the binary
+    log, and a Galera node before total order isolation, in
+    wsrep_vers_alter_check(). Only the statements whose caller runs
+    wsrep_vers_alter_check() are listed. DROP INDEX is never refused.
+  */
   if (thd->slave_thread ||
+      thd->lex->sql_command == SQLCOM_OPTIMIZE ||
+      thd->lex->sql_command == SQLCOM_REPAIR ||
+      (thd->lex->alter_info.partition_flags & ALTER_PARTITION_ADMIN) ||
+#ifdef WITH_WSREP
+      (wsrep_thd_is_toi(thd) &&
+       (thd->lex->sql_command == SQLCOM_ALTER_TABLE ||
+        thd->lex->sql_command == SQLCOM_CREATE_INDEX)) ||
+#endif /* WITH_WSREP */
       thd->variables.vers_alter_history != VERS_ALTER_HISTORY_ERROR)
   {
     return false;
@@ -248,6 +271,85 @@ bool Alter_info::vers_prohibited(THD *thd) const
   }
   return false;
 }
+
+#ifdef WITH_WSREP
+/**
+  Check system_versioning_alter_history before Galera replicates
+  ALTER TABLE, CREATE INDEX or DROP INDEX.
+
+  Galera replicates the statement in total order isolation before
+  mysql_alter_table() opens the table, and every node then runs it
+  (see Alter_info::vers_prohibited()). A statement that this node refuses
+  must therefore not be replicated. It runs only on the node where it was
+  issued, and mysql_alter_table() gives the error there. When the result
+  is 1, the metadata lock is kept to the end of the statement, so that the
+  table stays system-versioned and mysql_alter_table() refuses the
+  statement.
+
+  If another statement makes the table system-versioned after this check
+  and before the replication, the statement runs on every node. Refusing
+  it only on this node would leave the nodes with different tables.
+
+  @param thd         thread
+  @param table_list  the table to alter
+  @param alter_info  the changes to the table
+
+  @retval  0  no objection, the caller replicates as usual
+  @retval  1  run the statement on this node only, where it is refused
+  @retval -1  error, the error is set
+*/
+int wsrep_vers_alter_check(THD *thd, TABLE_LIST *table_list,
+                           const Alter_info *alter_info)
+{
+  if (!WSREP(thd) || !wsrep_thd_is_local(thd) ||
+      !alter_info->vers_prohibited(thd))
+    return 0;
+
+  /*
+    The statement alters a temporary table, which cannot be
+    system-versioned.
+  */
+  if (thd->find_temporary_table(table_list))
+    return 0;
+
+  if (thd->locked_tables_mode)
+  {
+    /*
+      Under LOCK TABLES no other connection can change a locked table, so
+      no metadata lock is taken. mysql_alter_table() reports a table that
+      is not locked.
+    */
+    TABLE *table= find_locked_table(thd->open_tables, table_list->db.str,
+                                    table_list->table_name.str);
+    return !table || table->versioned();
+  }
+
+  const MDL_savepoint mdl_savepoint= thd->mdl_context.mdl_savepoint();
+  MDL_request mdl_request;
+  MDL_REQUEST_INIT(&mdl_request, MDL_key::TABLE, table_list->db.str,
+                   table_list->table_name.str, MDL_SHARED_HIGH_PRIO,
+                   MDL_STATEMENT);
+  if (thd->mdl_context.acquire_lock(&mdl_request,
+                                    thd->variables.lock_wait_timeout))
+    return -1;
+
+  /* A missing table is reported by mysql_alter_table(). */
+  No_such_table_error_handler no_such_table;
+  thd->push_internal_handler(&no_such_table);
+  TABLE_SHARE *share= tdc_acquire_share(thd, table_list,
+                                        GTS_TABLE | GTS_VIEW);
+  thd->pop_internal_handler();
+
+  const int ret= share ? share->versioned != VERS_UNDEFINED
+                       : no_such_table.safely_trapped_errors() ? 0 : -1;
+  if (share)
+    tdc_release_share(share);
+
+  if (ret != 1)
+    thd->mdl_context.rollback_to_savepoint(mdl_savepoint);
+  return ret;
+}
+#endif /* WITH_WSREP */
 
 Alter_info::enum_alter_table_algorithm
 Alter_info::algorithm(const THD *thd) const
@@ -628,7 +730,11 @@ bool Sql_cmd_alter_table::execute(THD *thd)
     DBUG_RETURN(TRUE);                  /* purecov: inspected */
 
 #ifdef WITH_WSREP
-  if (WSREP(thd) && wsrep_thd_is_local(thd) &&
+  const int vers_check= wsrep_vers_alter_check(thd, first_table, &alter_info);
+  if (vers_check < 0)
+    DBUG_RETURN(TRUE);
+
+  if (!vers_check && WSREP(thd) && wsrep_thd_is_local(thd) &&
       (!thd->is_current_stmt_binlog_format_row() ||
        !thd->find_temporary_table(first_table)))
   {

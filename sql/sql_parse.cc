@@ -4338,7 +4338,19 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
     create_info.row_type= ROW_TYPE_NOT_USED;
     create_info.alter_info= &alter_info;
 
+#ifdef WITH_WSREP
+    {
+      const int vers_check= wsrep_vers_alter_check(thd, first_table,
+                                                   &alter_info);
+      if (vers_check < 0)
+        goto error;
+      if (!vers_check)
+        WSREP_TO_ISOLATION_BEGIN(first_table->db.str,
+                                 first_table->table_name.str, NULL);
+    }
+#else
     WSREP_TO_ISOLATION_BEGIN(first_table->db.str, first_table->table_name.str, NULL);
+#endif /* WITH_WSREP */
 
     Recreate_info recreate_info;
     res= mysql_alter_table(thd, &first_table->db, &first_table->table_name,
