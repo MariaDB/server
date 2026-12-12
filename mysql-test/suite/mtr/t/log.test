@@ -1,13 +1,26 @@
 # MDEV-30281 - the reports of a child mariadb-test-run.pl:
-#   * server start: --start-and-exit with a server that cannot start
+#   * server start: a <test>-master.sh that fails
+#     (suite/mtr/misc.mastersh), and --start-and-exit with a server that
+#     cannot start
 #   * end of a run: no warning about the INT that mtr sends its workers
 --source feat.inc
 
 --echo #### server start ####
 
+# misc.mastersh has a <test>-master.sh that fails
+--echo # failed <test>-master.sh: the test fails at once
+--exec $CHILD mtr/misc.mastersh > $TAIL_OUT 2>&1 || true
+--replace_regex /'[^']*mastersh-master.sh'/'MASTER_SH'/
+--exec grep -E "misc.mastersh +[[]|Failed to execute|provided no output|Could not open test tool report" $TAIL_OUT
+
+--echo # <test>-master.sh that is killed by a signal
+--exec $CHILD_ENV MASTERSH_SIGNAL=1 HOME="$HOME" $CHILD_CMD mtr/misc.mastersh > $TAIL_OUT 2>&1 || true
+--replace_regex /'[^']*mastersh-master.sh'/'MASTER_SH'/
+--exec grep -E "misc.mastersh +[[]|Failed to execute|provided no output|Could not open test tool report" $TAIL_OUT
+
 --echo # --start-and-exit with a server that cannot start
 --exec $CHILD --start-and-exit --mysqld=--no-such-option mtr.single > $TAIL_OUT 2>&1 && echo "exit status: 0" || echo "exit status: not 0"
---exec grep -E "^mtr.single +[[]|^Failed to start" $TAIL_OUT
+--exec grep -E "^mtr.single +[[]|^Failed to start|provided no output|Could not open test tool report" $TAIL_OUT
 
 --echo #### end of a run ####
 

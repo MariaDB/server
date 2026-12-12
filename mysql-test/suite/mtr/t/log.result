@@ -1,4 +1,10 @@
 #### server start ####
+# failed <test>-master.sh: the test fails at once
+mtr/misc.mastersh                        [ fail ]
+Failed to execute 'MASTER_SH'
+# <test>-master.sh that is killed by a signal
+mtr/misc.mastersh                        [ fail ]
+Failed to execute 'MASTER_SH'
 # --start-and-exit with a server that cannot start
 exit status: not 0
 mtr.single                               [ fail ]

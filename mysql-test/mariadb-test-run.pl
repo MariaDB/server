@@ -2881,7 +2881,7 @@ sub mysql_server_start($) {
       defined $tinfo->{master_sh} and 
       run_system('/bin/sh ' . $tinfo->{master_sh}) )
   {
-    $tinfo->{'comment'}= "Failed to execute '$tinfo->{master_sh}'";
+    $tinfo->{'comment'}= "Failed to execute '$tinfo->{master_sh}'\n";
     return 1;
   }
 
@@ -2890,7 +2890,7 @@ sub mysql_server_start($) {
       defined $tinfo->{slave_sh} and
       run_system('/bin/sh ' . $tinfo->{slave_sh}))
   {
-    $tinfo->{'comment'}= "Failed to execute '$tinfo->{slave_sh}'";
+    $tinfo->{'comment'}= "Failed to execute '$tinfo->{slave_sh}'\n";
     return 1;
   }
 
@@ -2912,11 +2912,12 @@ sub mysql_server_start($) {
   if (wsrep_on($mysqld) && wsrep_is_bootstrap_server($mysqld))
   {
     mtr_verbose("Waiting for wsrep bootstrap server to start");
-    if ($mysqld->{WAIT}->($mysqld))
+    if ($mysqld->{WAIT}->($mysqld, $tinfo))
     {
       return 1;
     }
   }
+  return 0;
 }
 
 sub mysql_server_wait {
@@ -4038,7 +4039,8 @@ sub run_testcase ($$) {
 
     if (start_servers($tinfo))
     {
-      report_failure_and_restart($tinfo);
+      # mysqltest did not run, so the report must not read its log
+      report_failure_and_restart($tinfo, 1);
       unlink $path_current_testlog;
       return 1;
     }
@@ -4099,8 +4101,9 @@ sub run_testcase ($$) {
   mark_time_used('admin');
 
   if ( $opt_check_testcases and check_testcase($tinfo, "before") ){
-    # Failed to record state of server or server crashed
-    report_failure_and_restart($tinfo);
+    # Failed to record state of server or server crashed. mysqltest did
+    # not run the test yet.
+    report_failure_and_restart($tinfo, 1);
 
     return 1;
   }
@@ -4171,7 +4174,7 @@ sub run_testcase ($$) {
           get_log_from_proc($mysqld->{proc}, $tinfo->{name});
       }
       $test->kill();
-      report_failure_and_restart($tinfo);
+      report_failure_and_restart($tinfo, 0);
       return 1;
     }
 
@@ -4217,7 +4220,7 @@ sub run_testcase ($$) {
           }
           else {
             # Test case check failed fatally, probably a server crashed
-            report_failure_and_restart($tinfo);
+            report_failure_and_restart($tinfo, 0);
             return 1;
           }
         }
@@ -4242,7 +4245,7 @@ sub run_testcase ($$) {
         # Testprogram killed by signal
         $tinfo->{comment}=
           "testprogram crashed(returned code $res)";
-        report_failure_and_restart($tinfo);
+        report_failure_and_restart($tinfo, 0);
       }
       elsif ( $res == 1 )
       {
@@ -4262,14 +4265,14 @@ sub run_testcase ($$) {
         }
 
         # Test case failure reported by mysqltest
-        report_failure_and_restart($tinfo);
+        report_failure_and_restart($tinfo, 0);
       }
       else
       {
         # mysqltest failed, probably crashed
         $tinfo->{comment}=
           "mysqltest failed with unexpected return code $res\n";
-        report_failure_and_restart($tinfo);
+        report_failure_and_restart($tinfo, 0);
       }
 
       # Save info from this testcase run to mysqltest.log
@@ -4338,7 +4341,7 @@ sub run_testcase ($$) {
       # ----------------------------------------------------
       $test->kill();
 
-      report_failure_and_restart($tinfo);
+      report_failure_and_restart($tinfo, 0);
       return 1;
     }
 
@@ -4376,7 +4379,7 @@ sub run_testcase ($$) {
       $tinfo->{'timeout'}= testcase_timeout($tinfo); # Mark as timeout
       run_on_all($tinfo, 'analyze-timeout');
 
-      report_failure_and_restart($tinfo);
+      report_failure_and_restart($tinfo, 0);
       return 1;
     }
 
@@ -5077,8 +5080,10 @@ sub after_failure ($) {
 }
 
 
-sub report_failure_and_restart ($) {
-  my $tinfo= shift;
+# With $no_mysqltest mysqltest did not run the test (the servers did not
+# start, or the check before the test failed), so it left no log to show
+sub report_failure_and_restart ($$) {
+  my ($tinfo, $no_mysqltest)= @_;
 
   if ($opt_valgrind && ($tinfo->{'warnings'} || $tinfo->{'timeout'}) &&
       $opt_core_on_failure == 0)
@@ -5103,7 +5108,7 @@ sub report_failure_and_restart ($) {
     ;
   }
 
-  if ( !defined $tinfo->{logfile} )
+  if ( !defined $tinfo->{logfile} and !$no_mysqltest )
   {
     my $logfile= $path_current_testlog;
     if ( defined $logfile )
@@ -5147,8 +5152,9 @@ sub report_failure_and_restart ($) {
 
 sub run_system(@) {
   mtr_verbose("Running '$_[0]'");
-  my $ret= system(@_) >> 8;
-  return $ret;
+  my $status= system(@_);
+  # Non-zero also for a command that was killed by a signal
+  return ($status >> 8) || ($status ? 1 : 0);
 }
 
 
@@ -5696,12 +5702,19 @@ sub start_servers($) {
   my ($tinfo)= @_;
 
   for (all_servers()) {
-    $_->{START}->($_, $tinfo) if $_->{START};
+    # START returns true when the server could not be started. It may give
+    # no reason in the comment, as may WAIT below (e.g. searchd_wait() of
+    # sphinx).
+    if ($_->{START} and $_->{START}->($_, $tinfo)) {
+      $tinfo->{comment} ||= "Failed to start ". $_->name(). "\n";
+      return 1;
+    }
   }
 
   for (all_servers()) {
     next unless $_->{WAIT} and started($_);
     if ($_->{WAIT}->($_, $tinfo)) {
+      $tinfo->{comment} ||= "Failed to start ". $_->name(). "\n";
       return 1;
     }
   }
