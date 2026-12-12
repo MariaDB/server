@@ -115,8 +115,18 @@ int heap_update(HP_INFO *info, const uchar *old, const uchar *heap_new)
                sizeof(old_data));
         memcpy(&new_data, heap_new + desc->offset + desc->packlength,
                sizeof(new_data));
-        blob_changed[i]= (old_data != new_data &&
-                           memcmp(old_data, new_data, old_len) != 0);
+        /*
+          A blob the last row read left unread holds the chain pointer of
+          the stored row in 'old', which is not its data: a memcmp() of
+          old_len bytes from it could read past the run.  The caller
+          copied 'old' into 'heap_new', so the column is unchanged exactly
+          when it still holds the same pointer.
+        */
+        if (info->blob_unread[i])
+          blob_changed[i]= (old_data != new_data);
+        else
+          blob_changed[i]= (old_data != new_data &&
+                             memcmp(old_data, new_data, old_len) != 0);
       }
       any_changed|= blob_changed[i];
     }

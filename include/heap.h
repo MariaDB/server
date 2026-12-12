@@ -218,6 +218,18 @@ typedef struct st_heap_info
   uchar *blob_buff;                      /* Reassembly buffer for blob reads */
   uchar *key_blob_buff;                  /* Separate buffer for key comparison */
   uchar **pending_blob_chains;  /* Chain pointers saved by deferred delete */
+  /*
+    Blob columns a row read materializes, one flag per s->blob_descs[i].
+    The caller sets blob_read; a blob column that is part of a key
+    (blob_in_key) is materialized whatever blob_read says, because keys are
+    hashed and compared from the record.  Each row read sets blob_unread for
+    the columns it left holding the chain pointer of the stored row instead
+    of a pointer to their data; such a column must not be read from the
+    record.
+  */
+  my_bool *blob_read;
+  my_bool *blob_in_key;
+  my_bool *blob_unread;
   TREE_ELEMENT *parents[MAX_TREE_HEIGHT+1];
   TREE_ELEMENT **last_pos;
   uint key_version;                     /* Version at last read */
