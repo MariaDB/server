@@ -414,7 +414,7 @@ static bool is_semi_sync_slave(THD *thd)
   const user_var_entry *entry=
     (user_var_entry*) my_hash_search(&thd->user_vars, (uchar*) name.str,
                                      name.length);
-  return entry ? entry->val_int(&null_value) != 0 : false;
+  return entry && entry->val_int(&null_value) && !null_value;
 }
 
 static int send_file(THD *thd)
