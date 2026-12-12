@@ -372,6 +372,11 @@ static void hp_write_run_data(HP_SHARE *share, const uchar *data,
   taken would stay on top, and every following write would stop at it
   while the entries under it stay unused.
 
+  When the top entry holds the whole blob, the blob is written in the
+  format the block tail would give it: one record without a header
+  (Case A) or one run whose data is read in place (Case B).  Otherwise
+  every run is written in Case C.
+
   @param share          Table share
   @param data_ptr       Blob data
   @param data_len       Total blob data length
@@ -393,6 +398,7 @@ static void hp_take_free_list_runs(HP_SHARE *share, const uchar *data_ptr,
     uchar *run_start;
     uint16 avail;
     uint16 take;
+    uint8 format= HP_ROW_MULTIPLE_REC;
     uint32 remaining= data_len - *data_offset;
     uint32 remaining_records=
       (remaining <= first_payload ? 1 :
@@ -406,6 +412,27 @@ static void hp_take_free_list_runs(HP_SHARE *share, const uchar *data_ptr,
     take= (uint16) MY_MIN((uint32) avail,
                            MY_MIN(remaining_records, (uint32) UINT_MAX16));
 
+    if (!*first_run)
+    {
+      /*
+        Case B needs one record more than Case C when the data does not
+        fill the header record's payload, so it is used only when the
+        entry has that record to spare.
+      */
+      uint64 zerocopy_records= 1 + ((uint64) remaining + recbuffer - 1) /
+                                   recbuffer;
+      if (remaining <= share->visible)
+      {
+        take= 1;
+        format= HP_ROW_SINGLE_REC;
+      }
+      else if (zerocopy_records <= avail)
+      {
+        take= (uint16) zerocopy_records;
+        format= HP_ROW_CONT_ZEROCOPY;
+      }
+    }
+
     if (avail > 1)
       run_start= hp_take_free_block(share, take);
     else
@@ -415,7 +442,7 @@ static void hp_take_free_list_runs(HP_SHARE *share, const uchar *data_ptr,
     }
 
     hp_write_run_data(share, data_ptr, data_len, run_start,
-                      take, HP_ROW_MULTIPLE_REC, data_offset);
+                      take, format, data_offset);
 
     if (*prev_run_start)
       memcpy(*prev_run_start, &run_start, sizeof(run_start));

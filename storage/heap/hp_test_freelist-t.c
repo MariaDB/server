@@ -1969,11 +1969,185 @@ static void test_small_entry_on_top_of_large(void)
 }
 
 
+/*
+  Read row 'id' and return its blob's first run, or NULL if the row is not
+  found or its blob does not have 'expected_len' bytes of 'expected' data.
+  *read_ptr is set to where the read left the blob data.
+*/
+
+static const uchar *read_blob_chain(HP_INFO *info, int id,
+                                    const uchar *expected,
+                                    uint32 expected_len,
+                                    const uchar **read_ptr)
+{
+  uchar key[4];
+  uchar read_buf[REC_LENGTH];
+  const uchar *chain;
+
+  int4store(key, id);
+  if (heap_rkey(info, read_buf, 0, key, 4, HA_READ_KEY_EXACT) ||
+      uint2korr(read_buf + BLOB_OFFSET) != expected_len)
+    return NULL;
+  memcpy(read_ptr, read_buf + BLOB_OFFSET + BLOB_PACKLEN, sizeof(*read_ptr));
+  if (memcmp(*read_ptr, expected, expected_len))
+    return NULL;
+  memcpy(&chain, info->current_ptr + BLOB_OFFSET + BLOB_PACKLEN,
+         sizeof(chain));
+  return chain;
+}
+
+
+/*
+  MDEV-43226 Blob written whole into the top free-list entry
+
+  A blob that fits whole in the entry at the top of the free list is
+  written in the format the block tail would give it, so it is read in
+  place.  Layout: recbuffer 16, visible 15, 5 payload bytes in a Case C
+  header record.
+
+  1. A 100-byte blob is freed as a 9-record block.  A new row takes one
+     record of it for its primary record, and its 100-byte blob takes
+     the other 8 as one Case B run (1 header + 7 data records).
+  2. That row is freed the same way.  A 113-byte blob would need 9
+     records in Case B but only 8 in Case C, so it is written as one
+     Case C run in the 8 records left.
+  3. Two rows without blobs are freed as two single records.  A new row
+     takes one for its primary record, and its 12-byte blob takes the
+     other in Case A.  In Case C it would need a second record.
+
+  None of the writes grows the table.
+*/
+
+static void test_whole_blob_in_top_entry(void)
+{
+  HP_SHARE *share;
+  HP_INFO *info;
+  uchar rec[REC_LENGTH];
+  uchar blob_100[100];
+  uchar blob_113[113];
+  uchar blob_12[12];
+  const uchar *chain;
+  const uchar *read_ptr;
+  uint visible;
+  ulong alloc_before;
+  uint i;
+
+  memset(blob_100, 'x', sizeof(blob_100));
+  for (i= 0; i < sizeof(blob_113); i++)
+    blob_113[i]= (uchar) ('a' + i % 26);
+  memcpy(blob_12, "twelve bytes", sizeof(blob_12));
+
+  if (create_and_open("test_whole_in_top", &share, &info))
+  {
+    ok(0, "setup failed: %d", my_errno);
+    skip(29, "setup failed");
+    return;
+  }
+  visible= share->visible;
+
+  /* pos 0 primary, pos 1-8 chain; pos 9 guard */
+  build_record(rec, 1, blob_100, sizeof(blob_100));
+  ok(heap_write(info, rec) == 0, "insert row with 100-byte blob");
+  build_record(rec, 2, (const uchar*) "", 0);
+  ok(heap_write(info, rec) == 0, "insert guard row");
+
+  {
+    uchar key[4];
+    int4store(key, 1);
+    ok(heap_rkey(info, rec, 0, key, 4, HA_READ_KEY_EXACT) == 0 &&
+       heap_delete(info, rec) == 0, "deleted row with 100-byte blob");
+    hp_flush_pending_blob_free(info);
+  }
+  alloc_before= (ulong) share->block.last_allocated;
+
+  /* Part 1: Case B, a different 100 bytes so the freed chain is not reused */
+  memset(blob_100, 'y', sizeof(blob_100));
+  build_record(rec, 3, blob_100, sizeof(blob_100));
+  ok(heap_write(info, rec) == 0, "insert row with new 100-byte blob");
+  ok(share->block.last_allocated == alloc_before,
+     "last_allocated unchanged (before=%lu, after=%lu)",
+     alloc_before, (ulong) share->block.last_allocated);
+  chain= read_blob_chain(info, 3, blob_100, sizeof(blob_100), &read_ptr);
+  ok(chain != NULL, "found the row, blob data matches");
+  ok(chain && hp_is_zerocopy(chain, visible) &&
+     hp_cont_next(chain) == NULL && hp_cont_rec_count(chain) == 8,
+     "blob stored as one Case B run of 8 records (%u)",
+     chain ? hp_cont_rec_count(chain) : 0);
+  ok(chain && read_ptr == chain + share->block.recbuffer,
+     "blob read in place");
+  ok(heap_check_heap(info, 0) == 0, "heap_check_heap validates after Case B");
+
+  /* Part 2: one record short of Case B, so Case C */
+  {
+    uchar key[4];
+    int4store(key, 3);
+    ok(heap_rkey(info, rec, 0, key, 4, HA_READ_KEY_EXACT) == 0 &&
+       heap_delete(info, rec) == 0, "deleted row with 100-byte blob");
+    hp_flush_pending_blob_free(info);
+  }
+  ok(hp_is_free_block_end(share->del_link) &&
+     hp_free_block_start_count(hp_free_block_first(share->del_link)) == 9,
+     "top of the free list is the 9-record block");
+
+  build_record(rec, 4, blob_113, sizeof(blob_113));
+  ok(heap_write(info, rec) == 0, "insert row with 113-byte blob");
+  ok(share->block.last_allocated == alloc_before,
+     "last_allocated unchanged (before=%lu, after=%lu)",
+     alloc_before, (ulong) share->block.last_allocated);
+  chain= read_blob_chain(info, 4, blob_113, sizeof(blob_113), &read_ptr);
+  ok(chain != NULL, "found the row, blob data matches");
+  ok(chain && hp_is_multi_run(chain, visible) &&
+     hp_cont_next(chain) == NULL && hp_cont_rec_count(chain) == 8,
+     "blob stored as one Case C run of 8 records (%u)",
+     chain ? hp_cont_rec_count(chain) : 0);
+  ok(share->del_link == NULL, "free list used up");
+
+  /* Part 3: Case A in a single free record; pos 10-13 */
+  for (i= 5; i <= 8; i++)
+  {
+    build_record(rec, i, (const uchar*) "", 0);
+    ok(heap_write(info, rec) == 0, "insert row %u without blob", i);
+  }
+  {
+    uchar key[4];
+    int4store(key, 5);
+    ok(heap_rkey(info, rec, 0, key, 4, HA_READ_KEY_EXACT) == 0 &&
+       heap_delete(info, rec) == 0, "deleted row 5");
+    int4store(key, 7);
+    ok(heap_rkey(info, rec, 0, key, 4, HA_READ_KEY_EXACT) == 0 &&
+       heap_delete(info, rec) == 0, "deleted row 7");
+  }
+  ok(share->del_link && !hp_is_free_block_end(share->del_link) &&
+     *((uchar**) share->del_link) &&
+     !hp_is_free_block_end(*((uchar**) share->del_link)),
+     "free list holds two single records");
+  alloc_before= (ulong) share->block.last_allocated;
+
+  build_record(rec, 9, blob_12, sizeof(blob_12));
+  ok(heap_write(info, rec) == 0, "insert row with 12-byte blob");
+  ok(share->block.last_allocated == alloc_before,
+     "last_allocated unchanged (before=%lu, after=%lu)",
+     alloc_before, (ulong) share->block.last_allocated);
+  chain= read_blob_chain(info, 9, blob_12, sizeof(blob_12), &read_ptr);
+  ok(chain != NULL, "found the row, blob data matches");
+  ok(chain && hp_is_single_rec(chain, visible),
+     "blob stored in Case A");
+  ok(chain && read_ptr == chain, "blob read in place");
+  ok(share->del_link == NULL, "free list used up");
+
+  ok(heap_check_heap(info, 0) == 0,
+     "heap_check_heap validates after writing into the free entries");
+
+  heap_drop_table(info);
+  heap_close(info);
+}
+
+
 int main(int argc __attribute__((unused)),
          char **argv __attribute__((unused)))
 {
   MY_INIT("hp_test_freelist");
-  plan(271);
+  plan(301);
 
   diag("Test 1: free-list contiguity detects groups > 2 records");
   test_freelist_contiguity_multirecord();
@@ -2043,6 +2217,9 @@ int main(int argc __attribute__((unused)),
 
   diag("Test 23: MDEV-43226 small free-list entry on top of a large one");
   test_small_entry_on_top_of_large();
+
+  diag("Test 24: MDEV-43226 blob written whole into the top free-list entry");
+  test_whole_blob_in_top_entry();
 
   my_end(0);
   return exit_status();
