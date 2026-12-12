@@ -24,13 +24,12 @@
        continuation records as a single group and reuse them.
     4. Assert that block.last_allocated did NOT grow: all records
        came from the free list, nothing from the tail.
+    5. Assert that the blob is stored in one run, taken from the one
+       block its predecessor was freed as.
 
   With the prev_pos bug (prev_pos not updated in the contiguity loop),
-  Step 1 only detects 2-record groups.  For a 100-byte blob:
-    total_records_needed = 7
-    min_run_records = min(7, max(ceil(128/16), 2)) = 7
-  A 2-record group < 7 causes Step 1 to give up, falling to tail
-  allocation, which grows last_allocated.
+  Step 1 only detects 2-record groups, and the chain is stored in many
+  short runs instead of the one block it was freed as.
 */
 
 static void test_freelist_contiguity_multirecord(void)
@@ -48,7 +47,7 @@ static void test_freelist_contiguity_multirecord(void)
   if (create_and_open("test_freelist_cont", &share, &info))
   {
     ok(0, "setup failed: %d", my_errno);
-    skip(10, "setup failed");
+    skip(12, "setup failed");
     return;
   }
 
@@ -107,6 +106,14 @@ static void test_freelist_contiguity_multirecord(void)
     memcpy(&read_ptr, read_buf + BLOB_OFFSET + BLOB_PACKLEN, sizeof(read_ptr));
     ok(read_len == 100, "blob length == 100 (got %u)", read_len);
     ok(memcmp(read_ptr, blob_data, 100) == 0, "blob data matches after free-list reuse");
+  }
+
+  {
+    const uchar *chain;
+    memcpy(&chain, info->current_ptr + BLOB_OFFSET + BLOB_PACKLEN,
+           sizeof(chain));
+    ok(hp_cont_next(chain) == NULL,
+       "blob stored in one run (%u records)", hp_cont_rec_count(chain));
   }
 
   ok(heap_check_heap(info, 0) == 0,
@@ -174,20 +181,19 @@ static void test_freelist_contiguity_repeated_cycles(void)
 
 
 /*
-  Test: Step 3 free-list scavenge fallback when tail is full.
+  Test: a blob written into scattered single free slots when the tail is full.
 
   Fills the entire first HP_BLOCK leaf block with 0-byte-blob rows,
   then deletes every other row to create a heavily fragmented free
   list of non-contiguous individual slots.  Locks out tail allocation
   by setting max_table_size tight.
 
-  Insert a row with a 50-byte blob.  Step 1 gives up (1-slot groups
-  < min_run_records=4).  Step 2 fails (tail at block boundary with
-  tight max_table_size).  Step 3 scavenges individual free-list
-  slots, writing maximally fragmented Case C chains.
+  Insert a row with a 50-byte blob.  Step 1 takes individual free-list
+  slots, writing maximally fragmented Case C chains, and never needs
+  the tail (at block boundary with tight max_table_size).
 */
 
-static void test_freelist_scavenge_fallback(void)
+static void test_freelist_singles_tail_full(void)
 {
   HP_SHARE *share;
   HP_INFO *info;
@@ -202,7 +208,7 @@ static void test_freelist_scavenge_fallback(void)
   blob_data[0]= '<';
   blob_data[49]= '>';
 
-  if (create_and_open("test_scavenge", &share, &info))
+  if (create_and_open("test_singles_tail_full", &share, &info))
   {
     ok(0, "setup failed: %d", my_errno);
     skip(8, "setup failed");
@@ -249,14 +255,12 @@ static void test_freelist_scavenge_fallback(void)
   /*
     Insert row with 50-byte blob.
       total_records_needed = 1 + ceil((50 - 5) / 16) = 4
-      min_run_records = min(4, max(ceil(128/16), 2)) = 4
-    Step 1: free list has non-contiguous singles -> 1 < 4 -> gives up
-    Step 2: block boundary + tight max_table_size -> fails
-    Step 3: scavenges individual free-list slots -> succeeds
+    Step 1: takes 4 non-contiguous singles from the free list -> succeeds
+    Step 2: not reached (block boundary + tight max_table_size)
   */
   build_record(rec, 99999, blob_data, sizeof(blob_data));
   ok(heap_write(info, rec) == 0,
-     "insert with 50-byte blob via Step 3 scavenge fallback");
+     "insert with 50-byte blob into single free slots");
 
   ok(share->block.last_allocated == last_alloc_after_fill,
      "last_allocated unchanged: all records from free list (%lu)",
@@ -271,7 +275,7 @@ static void test_freelist_scavenge_fallback(void)
 
     int4store(key, 99999);
     ok(heap_rkey(info, read_buf, 0, key, 4, HA_READ_KEY_EXACT) == 0,
-       "found row via key lookup after scavenge insert");
+       "found row via key lookup after insert into single free slots");
     read_len= uint2korr(read_buf + BLOB_OFFSET);
     memcpy(&read_ptr, read_buf + BLOB_OFFSET + BLOB_PACKLEN, sizeof(read_ptr));
     ok(read_len == 50, "blob length == 50 (got %u)", read_len);
@@ -279,7 +283,7 @@ static void test_freelist_scavenge_fallback(void)
   }
 
   ok(heap_check_heap(info, 0) == 0,
-     "heap_check_heap validates after Step 3 scavenge insert");
+     "heap_check_heap validates after insert into single free slots");
 
   heap_drop_table(info);
   heap_close(info);
@@ -289,7 +293,7 @@ static void test_freelist_scavenge_fallback(void)
 /*
   Test: true capacity exhaustion fails correctly.
 
-  Same setup as test_freelist_scavenge_fallback, but insert a blob
+  Same setup as test_freelist_singles_tail_full, but insert a blob
   large enough to exhaust BOTH the tail AND the free list.  The
   insert must fail with HA_ERR_RECORD_FILE_FULL.
 */
@@ -1868,11 +1872,108 @@ static void test_reclaim_over_ceiling(void)
 }
 
 
+/*
+  MDEV-43226 MEMORY tables with blobs: reuse freed blob space of any size
+
+  Test: a small free-list entry on top does not hide a large one under it.
+
+  The free list is a stack consulted only at its top.  Free the chain of a
+  1000-byte blob (a block of 65 records), then the chain of a 40-byte blob
+  (a block of 5 records), with guard rows between them so that neither is
+  merged with the other or given back to the tail.  The 5-record block is
+  then on top.
+
+  A new row with a 1000-byte blob takes its primary record from the top
+  block, leaving 4 records there, and needs 64 records for its blob.  The
+  write takes the 4 records and then the 65-record block under them, so the
+  table does not grow.
+*/
+
+static void test_small_entry_on_top_of_large(void)
+{
+  HP_SHARE *share;
+  HP_INFO *info;
+  uchar rec[REC_LENGTH];
+  uchar big_blob[1000];
+  uchar small_blob[40];
+  ulong alloc_before;
+  uint i;
+
+  for (i= 0; i < sizeof(big_blob); i++)
+    big_blob[i]= (uchar) ('a' + i % 26);
+  memset(small_blob, 's', sizeof(small_blob));
+
+  if (create_and_open("test_small_on_large", &share, &info))
+  {
+    ok(0, "setup failed: %d", my_errno);
+    skip(11, "setup failed");
+    return;
+  }
+
+  /* pos 0 primary, pos 1-64 chain; pos 65 guard */
+  build_record(rec, 1, big_blob, sizeof(big_blob));
+  ok(heap_write(info, rec) == 0, "insert row with 1000-byte blob");
+  build_record(rec, 2, (const uchar*) "", 0);
+  ok(heap_write(info, rec) == 0, "insert guard row");
+  /* pos 66 primary, pos 67-70 chain; pos 71 guard */
+  build_record(rec, 3, small_blob, sizeof(small_blob));
+  ok(heap_write(info, rec) == 0, "insert row with 40-byte blob");
+  build_record(rec, 4, (const uchar*) "", 0);
+  ok(heap_write(info, rec) == 0, "insert guard row");
+
+  {
+    uchar key[4];
+    int4store(key, 1);
+    ok(heap_rkey(info, rec, 0, key, 4, HA_READ_KEY_EXACT) == 0 &&
+       heap_delete(info, rec) == 0, "deleted row with 1000-byte blob");
+    hp_flush_pending_blob_free(info);
+    int4store(key, 3);
+    ok(heap_rkey(info, rec, 0, key, 4, HA_READ_KEY_EXACT) == 0 &&
+       heap_delete(info, rec) == 0, "deleted row with 40-byte blob");
+    hp_flush_pending_blob_free(info);
+  }
+
+  ok(hp_is_free_block_end(share->del_link) &&
+     hp_free_block_start_count(hp_free_block_first(share->del_link)) == 5,
+     "top of the free list is the 5-record block");
+
+  alloc_before= (ulong) share->block.last_allocated;
+
+  build_record(rec, 5, big_blob, sizeof(big_blob));
+  ok(heap_write(info, rec) == 0, "insert row with 1000-byte blob");
+  ok(share->block.last_allocated == alloc_before,
+     "last_allocated unchanged: blob written into both free blocks "
+     "(before=%lu, after=%lu)",
+     alloc_before, (ulong) share->block.last_allocated);
+
+  {
+    uchar key[4];
+    uchar read_buf[REC_LENGTH];
+    const uchar *read_ptr;
+
+    int4store(key, 5);
+    ok(heap_rkey(info, read_buf, 0, key, 4, HA_READ_KEY_EXACT) == 0 &&
+       uint2korr(read_buf + BLOB_OFFSET) == sizeof(big_blob),
+       "found the new row, blob length 1000");
+    memcpy(&read_ptr, read_buf + BLOB_OFFSET + BLOB_PACKLEN,
+           sizeof(read_ptr));
+    ok(memcmp(read_ptr, big_blob, sizeof(big_blob)) == 0,
+       "blob data matches");
+  }
+
+  ok(heap_check_heap(info, 0) == 0,
+     "heap_check_heap validates after writing into both blocks");
+
+  heap_drop_table(info);
+  heap_close(info);
+}
+
+
 int main(int argc __attribute__((unused)),
          char **argv __attribute__((unused)))
 {
   MY_INIT("hp_test_freelist");
-  plan(258);
+  plan(271);
 
   diag("Test 1: free-list contiguity detects groups > 2 records");
   test_freelist_contiguity_multirecord();
@@ -1880,8 +1981,8 @@ int main(int argc __attribute__((unused)),
   diag("Test 2: contiguity across repeated delete-reinsert cycles");
   test_freelist_contiguity_repeated_cycles();
 
-  diag("Test 3: Step 3 free-list scavenge fallback");
-  test_freelist_scavenge_fallback();
+  diag("Test 3: blob written into single free slots when the tail is full");
+  test_freelist_singles_tail_full();
 
   diag("Test 4: true capacity exhaustion fails correctly");
   test_true_capacity_exhaustion();
@@ -1939,6 +2040,9 @@ int main(int argc __attribute__((unused)),
 
   diag("Test 22: reclaimed leaf handed back over the memory ceiling");
   test_reclaim_over_ceiling();
+
+  diag("Test 23: MDEV-43226 small free-list entry on top of a large one");
+  test_small_entry_on_top_of_large();
 
   my_end(0);
   return exit_status();

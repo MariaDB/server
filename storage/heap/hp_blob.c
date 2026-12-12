@@ -366,22 +366,22 @@ static void hp_write_run_data(HP_SHARE *share, const uchar *data,
 /*
   Take runs from the free list and write blob data into them.
 
-  Iterates the free list, accepting blocks with at least min_avail
-  records and singles (avail=1).  Stops when all data is written,
-  the free list is exhausted, or a too-small entry is found.
+  Takes the entries at the top of the free list, blocks and singles of any
+  size, until all data is written or the free list is empty.  The free list
+  is a stack that is only consulted at its top: an entry too small to be
+  taken would stay on top, and every following write would stop at it
+  while the entries under it stay unused.
 
   @param share          Table share
   @param data_ptr       Blob data
   @param data_len       Total blob data length
-  @param min_avail      Minimum block size to accept (1 = accept anything)
   @param data_offset    [in/out] Current offset into blob data
   @param first_run      [in/out] Pointer to first run
   @param prev_run_start [in/out] Pointer to previous run's start
 */
 
 static void hp_take_free_list_runs(HP_SHARE *share, const uchar *data_ptr,
-                                   uint32 data_len, uint16 min_avail,
-                                   uint32 *data_offset,
+                                   uint32 data_len, uint32 *data_offset,
                                    uchar **first_run, uchar **prev_run_start)
 {
   uint32 recbuffer= share->block.recbuffer;
@@ -402,9 +402,6 @@ static void hp_take_free_list_runs(HP_SHARE *share, const uchar *data_ptr,
       avail= hp_free_block_start_count(hp_free_block_first(pos));
     else
       avail= 1;
-
-    if (avail < min_avail)
-      break;
 
     take= (uint16) MY_MIN((uint32) avail,
                            MY_MIN(remaining_records, (uint32) UINT_MAX16));
@@ -449,61 +446,33 @@ int hp_write_one_blob(HP_SHARE *share, const uchar *data_ptr,
 {
   uint visible= share->visible;
   uint recbuffer= share->block.recbuffer;
-  uint32 min_run_bytes;
-  uint32 min_run_records;
   uchar *first_run= NULL;
   uchar *prev_run_start= NULL;
   uint32 data_offset= 0;
   uint32 first_payload= visible - HP_CONT_HEADER_SIZE;
-  uint32 total_records_needed=
-    (data_len <= first_payload ? 1 :
-     1 + (data_len - first_payload + recbuffer - 1) / recbuffer);
   my_bool is_only_run;
 
   /*
-    Calculate minimum acceptable contiguous run size for delete-list reuse.
-
-    The delete-list walk (Step 1 below) rejects contiguous groups smaller
-    than min_run_records, bailing to tail allocation instead.  This
-    prevents excessive chain fragmentation for large blobs: accepting
-    tiny fragments would produce long chains of many short runs, each
-    with its own 10-byte header overhead and pointer dereference on read.
-
-    The threshold is the larger of:
-      - 1/10 of the blob size (caps chain length at ~10 runs)
-      - 128 bytes absolute floor (HP_CONT_MIN_RUN_BYTES)
-      - 2 records minimum (a single-slot run is pure overhead)
-
-    For small blobs whose total bytes or records needed is below this
-    threshold, the fragmentation concern doesn't apply - the entire blob
-    fits in one short run.  Cap both min_run_bytes and min_run_records
-    so the delete list can satisfy the allocation without falling through
-    to the tail unnecessarily.
-  */
-  min_run_bytes= hp_blob_min_run_bytes(data_len);
-  min_run_records= (min_run_bytes + recbuffer - 1) / recbuffer;
-  if (min_run_records < 2)
-    min_run_records= 2;
-
-  if (total_records_needed < min_run_records)
-    min_run_records= total_records_needed;
-
-  /*
-    Step 1: Try to allocate contiguous runs from the top of the delete list.
+    Step 1: Take runs from the top of the delete list, whatever their size.
 
     With block-coalesced free lists, each block entry encodes contiguity
     directly (count + boundaries).  No per-record walk needed -- just
-    inspect each free-list entry and take from it if large enough.
+    take each free-list entry in turn.
 
     remaining_records is recomputed each iteration because each take
     creates a separate run with its own HP_CONT_HEADER_SIZE overhead,
     so the per-run payload is less than in a single-run estimate.
+
+    A blob written into freed space can be stored in many short runs, each
+    read back separately.  Sending it to the tail instead would leave the
+    freed space unused and grow the table by about the size of the blob.
   */
-  hp_take_free_list_runs(share, data_ptr, data_len, min_run_records,
+  hp_take_free_list_runs(share, data_ptr, data_len,
                          &data_offset, &first_run, &prev_run_start);
 
   /*
-    Step 2: Allocate remaining data from the block tail.
+    Step 2: Allocate remaining data from the block tail.  The delete list
+    is empty when we get here.
 
     Batch allocation: hp_alloc_from_tail() returns a contiguous
     batch of records within a single leaf block in one call.
@@ -581,15 +550,6 @@ int hp_write_one_blob(HP_SHARE *share, const uchar *data_ptr,
     prev_run_start= run_start;
     is_only_run= 0;
   }
-
-  /*
-    Step 3: Free-list scavenge fallback.
-
-    When the tail is full but there are deleted records on the free list,
-    take whatever blocks or singles remain, accepting any size.
-  */
-  hp_take_free_list_runs(share, data_ptr, data_len, 1,
-                         &data_offset, &first_run, &prev_run_start);
 
   if (data_offset < data_len)
   {
