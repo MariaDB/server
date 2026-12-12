@@ -674,7 +674,10 @@ int my_win_fstat(File fd, struct _stati64 *buf)
     DBUG_RETURN(-1);
   }
   if ((crt_fd= _open_osfhandle((intptr_t)hDup,0)) < 0)
+  {
+    CloseHandle(hDup);
     DBUG_RETURN(-1);
+  }
 
   retval= _fstati64(crt_fd, buf);
   if(retval == 0)

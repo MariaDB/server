@@ -118,7 +118,7 @@ SET collation_connection = 'utf8_general_ci';
 CREATE TABLE t8 (c1 TEXT character set utf8 collate utf8_general_ci);
 insert into t8 values (repeat('बांग्लादे',1200));
 insert into t8 values ('রবীন্দ্রনাথ ঠাকুর'); 
-insert into t8 values (LOAD_FILE('$MYSQLTEST_VARDIR/hindi.txt'));
+insert into t8 values (LOAD_FILE(NULL));
 ALTER TABLE t8 ADD c2 TEXT CHARACTER SET utf8 collate utf8_general_ci DEFAULT NULL; 
 INSERT INTO t8 values (repeat('রবীন্দ্রনাথ ঠাকুর',1300),'');
 ALTER TABLE t8 ADD INDEX(c1(18)); 

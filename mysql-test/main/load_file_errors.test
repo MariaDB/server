@@ -1,0 +1,52 @@
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-41000 LOAD_FILE fails to warn/error if insufficient permissions on file
+--echo #
+
+--let $file= $MYSQLTEST_VARDIR/tmp/mdev41000.txt
+--write_file $file
+hello
+EOF
+
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+eval SELECT LOAD_FILE('$file') AS f;
+
+SELECT LOAD_FILE(NULL) AS f;
+
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--replace_regex /\(Errcode: .*\)/(Errcode: ##)/
+eval SELECT LOAD_FILE('$MYSQLTEST_VARDIR/tmp/mdev41000_missing.txt') AS f;
+
+--error ER_OPTION_PREVENTS_STATEMENT
+SELECT LOAD_FILE('/etc/passwd');
+
+CREATE USER u1@localhost;
+--connect con1,localhost,u1
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--error ER_SPECIFIC_ACCESS_DENIED_ERROR
+eval SELECT LOAD_FILE('$file');
+--disconnect con1
+--connection default
+--disable_warnings
+DROP USER u1@localhost;
+--enable_warnings
+
+CREATE TABLE t1 (a BLOB);
+SET @save_sql_mode= @@sql_mode;
+SET sql_mode= '';
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--replace_regex /\(Errcode: .*\)/(Errcode: ##)/
+eval INSERT INTO t1 VALUES (LOAD_FILE('$MYSQLTEST_VARDIR/tmp/mdev41000_missing.txt'));
+SET sql_mode= 'STRICT_ALL_TABLES';
+--replace_result $MYSQLTEST_VARDIR MYSQLTEST_VARDIR
+--replace_regex /\(Errcode: .*\)/(Errcode: ##)/
+--error 29
+eval INSERT INTO t1 VALUES (LOAD_FILE('$MYSQLTEST_VARDIR/tmp/mdev41000_missing.txt'));
+SET sql_mode= @save_sql_mode;
+SELECT COUNT(*) FROM t1;
+DROP TABLE t1;
+
+--remove_file $file
+
+--echo # End of 11.4 tests

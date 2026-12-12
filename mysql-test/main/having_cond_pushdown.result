@@ -6300,7 +6300,7 @@ DROP TABLE t1;
 #
 CREATE TABLE t1 (a CHAR(3)) CHARSET=sjis;
 INSERT INTO t1 VALUES ('foo'),('bar');
-SELECT LOAD_FILE('') AS f, a FROM t1 GROUP BY f, a HAVING f = a;
+SELECT LOAD_FILE(NULL) AS f, a FROM t1 GROUP BY f, a HAVING f = a;
 f	a
 DROP TABLE t1;
 # End of 10.5 tests
