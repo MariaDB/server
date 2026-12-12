@@ -3860,6 +3860,14 @@ public:
     written for the statement. Valid when binlog_table_maps is set.
   */
   bool binlog_slot_mode;
+  /*
+    The slots of the tables of the statement, sorted and without duplicates,
+    in memory of the statement. The first Rows event of the statement
+    carries them if there are two or more, binlog_slot_set_pending.
+  */
+  uint *binlog_slot_set;
+  uint binlog_slot_set_n;
+  bool binlog_slot_set_pending;
 
   void issue_unsafe_warnings();
   void reset_unsafe_warnings()
@@ -3869,6 +3877,9 @@ public:
   {
     binlog_table_maps= 0;
     binlog_slot_mode= 0;
+    binlog_slot_set= NULL;
+    binlog_slot_set_n= 0;
+    binlog_slot_set_pending= 0;
   }
   bool binlog_table_should_be_logged(const LEX_CSTRING *db);
 

@@ -90,6 +90,13 @@ public:
   */
   void      set_slot_mode()       { m_slot_mode= true; }
   bool      in_slot_mode() const  { return m_slot_mode; }
+  /*
+    The slot is one of the tables of the statement, whether or not the table
+    is mapped: a table that is filtered out is listed, but has no TABLE.
+  */
+  int       list_slot(ulonglong table_id);
+  bool      slot_listed(ulonglong table_id) const
+  { return table_id < m_slots_size && m_slots[table_id]; }
 #endif
   ulong     count() const { return m_table_ids.records; }
   void      get_table_ids(ulonglong *table_ids, size_t n_table_ids);

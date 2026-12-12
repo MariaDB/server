@@ -28,6 +28,8 @@
 #else
 #define MAYBE_TABLE_NAME(T) ((T) ? (T)->s->table_name.str : "<>")
 #endif
+/* in m_slots: the slot is listed, but the table is not mapped */
+#define SLOT_LISTED ((TABLE*) 1)
 #define TABLE_ID_HASH_SIZE 32
 #define TABLE_ID_CHUNK 256
 
@@ -79,7 +81,8 @@ TABLE* table_mapping::get_table(ulonglong table_id)
   DBUG_PRINT("enter", ("table_id: %llu", table_id));
 #ifndef MYSQL_CLIENT
   if (m_slot_mode)
-    DBUG_RETURN(table_id < m_slots_size ? m_slots[table_id] : NULL);
+    DBUG_RETURN(table_id < m_slots_size && m_slots[table_id] != SLOT_LISTED ?
+                m_slots[table_id] : NULL);
 #endif
   entry *e= find_entry(table_id);
   if (e) 
@@ -155,6 +158,13 @@ int table_mapping::set_slot(ulonglong table_id, TABLE *table)
     m_touched[m_touched_n++]= (uint) table_id;
   m_slots[table_id]= table;
   return 0;
+}
+#endif
+
+#ifndef MYSQL_CLIENT
+int table_mapping::list_slot(ulonglong table_id)
+{
+  return slot_listed(table_id) ? 0 : set_slot(table_id, SLOT_LISTED);
 }
 #endif
 

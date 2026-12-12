@@ -3319,6 +3319,8 @@ Rows_log_event::Rows_log_event(const uchar *buf, size_t event_len)
 #endif
 {
   DBUG_ENTER("Rows_log_event::Rows_log_event(const char*,...)");
+  m_slot_set= NULL;
+  m_slot_set_n= 0;
   const uchar *buf_end= buf + event_len;
   uint8 const common_header_len= Format_description_log_event::common_header_len;
   m_cols.bitmap= 0; // Set to invalid, so it can be processed in is_valid().
@@ -3433,8 +3435,51 @@ Rows_log_event::Rows_log_event(const uchar *buf, size_t event_len)
     }
   }
 
-  uchar const *const var_start=
+  uchar const *var_start=
     (const uchar *)buf + common_header_len + post_header_len + var_header_len;
+
+  if (m_flags & TABLE_ID_SET_F)
+  {
+    /*
+      MDEV-37591: the slots of the tables of the statement. A malformed set
+      makes the event invalid, so the slave stops and does not skip rows.
+    */
+    uchar *p= (uchar*) var_start;
+    ulonglong cnt= safe_net_field_length_ll(&p, buf_end - p);
+    if (unlikely(!p || !(m_flags & TABLE_ID_IS_SLOT_F) || cnt < 2 ||
+                 cnt > TABLE_MAP_ARRAY_MAX) ||
+        unlikely(!(m_slot_set= (uint32*) my_malloc(PSI_INSTRUMENT_ME,
+                                                   cnt * sizeof(uint32),
+                                                   MYF(MY_WME)))))
+    {
+      m_cols.bitmap= 0;
+      DBUG_VOID_RETURN;
+    }
+    ulonglong prev= 0;
+    bool has_own= false;
+    for (ulonglong i= 0; i < cnt; i++)
+    {
+      ulonglong d= safe_net_field_length_ll(&p, buf_end - p);
+      ulonglong v= prev + d;
+      /* strictly ascending, so a slot is listed once */
+      if (unlikely(!p || d == 0 || v > TABLE_MAP_ARRAY_MAX))
+      {
+        m_cols.bitmap= 0;
+        DBUG_VOID_RETURN;
+      }
+      m_slot_set[i]= (uint32) v;
+      has_own|= (v == m_table_id);
+      prev= v;
+    }
+    if (unlikely(!has_own))
+    {
+      m_cols.bitmap= 0;
+      DBUG_VOID_RETURN;
+    }
+    m_slot_set_n= (uint) cnt;
+    var_start= p;
+  }
+
   uchar const *const ptr_width= var_start;
   uchar *ptr_after_width= (uchar*) ptr_width;
   DBUG_PRINT("debug", ("Reading from %p", ptr_after_width));
@@ -3572,6 +3617,29 @@ Rows_log_event::~Rows_log_event()
   my_bitmap_free(&m_cols); // To pair with my_bitmap_init().
   my_free(m_rows_buf);
   my_free(m_extra_row_data);
+  my_free(m_slot_set);
+}
+
+
+/* The size of net_store_length() of a value */
+static inline uint slot_net_len(ulonglong v)
+{
+  return v < 251 ? 1 : v < 65536 ? 3 : v < 16777216 ? 4 : 9;
+}
+
+
+uint Rows_log_event::slot_set_block_size() const
+{
+  if (!(m_flags & TABLE_ID_SET_F))
+    return 0;
+  uint size= slot_net_len(m_slot_set_n);
+  uint32 prev= 0;
+  for (uint i= 0; i < m_slot_set_n; i++)
+  {
+    size+= slot_net_len(m_slot_set[i] - prev);
+    prev= m_slot_set[i];
+  }
+  return size;
 }
 
 int Rows_log_event::get_data_size()
@@ -3602,6 +3670,7 @@ int Rows_log_event::get_data_size()
   }
   data_size+= no_bytes_in_export_map(&m_cols);
   data_size+= (uint) (end - buf);
+  data_size+= slot_set_block_size();
 
   if (general_type_code == UPDATE_ROWS_EVENT)
     data_size+= no_bytes_in_export_map(&m_cols_ai);

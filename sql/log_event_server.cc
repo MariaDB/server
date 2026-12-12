@@ -4952,6 +4952,8 @@ Rows_log_event::Rows_log_event(THD *thd_arg, TABLE *tbl_arg,
     master_had_triggers(0)
 #endif
 {
+  m_slot_set= NULL;
+  m_slot_set_n= 0;
   /*
     We allow a special form of dummy event when the table, and cols
     are null and the table id is UINT32_MAX.  This is a temporary
@@ -5230,22 +5232,39 @@ int Rows_log_event::do_apply_event(rpl_group_info *rgi)
       /*
         MDEV-37591: no Table_map event precedes this event, its table id is
         an index of the master's Table_map array, of which the slave has a
-        copy. Add the table to the tables to lock of the statement as the
-        Table_map event would, and map the table ids of the statement by index.
-        A statement of this kind has the table of this event only.
+        copy. The tables of the statement are the table of this event, or the
+        slots that the event lists if the statement has several tables. Add
+        them to the tables to lock of the statement as the Table_map events
+        would, and map the table ids of the statement by index.
       */
       Relay_log_info *const mrli= rgi->rli;
-      Table_map_log_event *def;
-      if (unlikely(rgi->tables_to_lock) ||
-          unlikely(!(def= mrli->get_tm_def(m_table_id))))
+      const uint nslots= m_slot_set_n ? m_slot_set_n : 1;
+      const char *problem= NULL;
+      ulonglong bad_slot= m_table_id;
+
+      if (unlikely(rgi->tables_to_lock))
+        problem= "the statement has a Table_map event";
+      else
+      {
+        /* All the definitions first, so a failure leaves nothing to undo */
+        for (uint i= 0; i < nslots; i++)
+        {
+          ulonglong slot= m_slot_set_n ? m_slot_set[i] : m_table_id;
+          if (!mrli->get_tm_def(slot))
+          {
+            problem= "the slave has no definition of the slot";
+            bad_slot= slot;
+            break;
+          }
+        }
+      }
+      if (unlikely(problem))
       {
         char buf[160];
         my_snprintf(buf, sizeof(buf),
                     "Rows event with table id %llu that is a Table_map array "
-                    "slot, but %s", (ulonglong) m_table_id,
-                    rgi->tables_to_lock ?
-                    "the statement has a Table_map event" :
-                    "the slave has no definition of the slot");
+                    "slot, but %s (slot %llu)", (ulonglong) m_table_id,
+                    problem, bad_slot);
         rli->report(ERROR_LEVEL, ER_SLAVE_FATAL_ERROR, rgi->gtid_info(),
                     ER_THD(thd, ER_SLAVE_FATAL_ERROR), buf);
         thd->is_slave_error= 1;
@@ -5253,10 +5272,15 @@ int Rows_log_event::do_apply_event(rpl_group_info *rgi)
         goto err;
       }
       rgi->m_table_map.set_slot_mode();
-      if (unlikely((error= def->apply_slot_def(rgi, thd))))
+      for (uint i= 0; i < nslots; i++)
       {
-        thd->is_slave_error= 1;
-        goto err;
+        ulonglong slot= m_slot_set_n ? m_slot_set[i] : m_table_id;
+        if (unlikely((error= rgi->m_table_map.list_slot(slot))) ||
+            unlikely((error= mrli->get_tm_def(slot)->apply_slot_def(rgi, thd))))
+        {
+          thd->is_slave_error= 1;
+          goto err;
+        }
       }
     }
 
@@ -5484,6 +5508,26 @@ int Rows_log_event::do_apply_event(rpl_group_info *rgi)
   }
 
   table= m_table= rgi->m_table_map.get_table(m_table_id);
+
+  if (unlikely(!table) && get_flags(TABLE_ID_IS_SLOT_F) &&
+      !rgi->m_table_map.slot_listed(m_table_id))
+  {
+    /*
+      MDEV-37591: the table of the event is not one of the statement. It is
+      not a table that is filtered out, for that one is listed. Do not skip
+      its rows silently.
+    */
+    char buf[160];
+    my_snprintf(buf, sizeof(buf),
+                "Rows event with table id %llu that is a Table_map array "
+                "slot, but the slot is not in the list of tables of the "
+                "statement", (ulonglong) m_table_id);
+    rli->report(ERROR_LEVEL, ER_SLAVE_FATAL_ERROR, rgi->gtid_info(),
+                ER_THD(thd, ER_SLAVE_FATAL_ERROR), buf);
+    thd->is_slave_error= 1;
+    error= 1;
+    goto err;
+  }
 
   DBUG_PRINT("debug", ("m_table:%p, m_table_id: %llu%s",
                        m_table, m_table_id,
@@ -5987,6 +6031,24 @@ bool Rows_log_event::write_data_header(Log_event_writer *writer)
   return write_data(writer, buf, ROWS_HEADER_LEN_V1);
 }
 
+bool Rows_log_event::set_slot_set(const uint *slots, uint n)
+{
+  DBUG_ASSERT(n >= 2);
+  my_free(m_slot_set);
+  if (!(m_slot_set= (uint32*) my_malloc(PSI_INSTRUMENT_ME, n * sizeof(uint32),
+                                        MYF(MY_WME))))
+  {
+    m_slot_set_n= 0;
+    return true;
+  }
+  for (uint i= 0; i < n; i++)
+    m_slot_set[i]= slots[i];
+  m_slot_set_n= n;
+  set_flags(TABLE_ID_SET_F);
+  return false;
+}
+
+
 bool Rows_log_event::write_data_body_metadata(Log_event_writer *writer)
 {
   /*
@@ -5995,6 +6057,27 @@ bool Rows_log_event::write_data_body_metadata(Log_event_writer *writer)
   */
   uchar sbuf[MAX_INT_WIDTH];
   bool res= false;
+
+  if (m_flags & TABLE_ID_SET_F)
+  {
+    /* The slots of the tables of the statement, see TABLE_ID_SET_F */
+    uint size= slot_set_block_size();
+    uchar *block= (uchar*) my_safe_alloca(size);
+    if (!block)
+      return true;
+    uchar *to= net_store_length(block, (size_t) m_slot_set_n);
+    uint32 prev= 0;
+    for (uint i= 0; i < m_slot_set_n; i++)
+    {
+      to= net_store_length(to, (size_t) (m_slot_set[i] - prev));
+      prev= m_slot_set[i];
+    }
+    DBUG_ASSERT((uint) (to - block) == size);
+    res= write_data(writer, block, size);
+    my_safe_afree(block, size);
+    if (res)
+      return true;
+  }
   uchar *const sbuf_end= net_store_length(sbuf, (size_t) m_width);
   uint bitmap_size= no_bytes_in_export_map(&m_cols);
   uchar *bitmap;
@@ -6597,12 +6680,25 @@ bool Rows_log_event::write_compressed(Log_event_writer *writer)
 #if defined(HAVE_REPLICATION)
 void Rows_log_event::pack_info(Protocol *protocol)
 {
-  char buf[256];
+  StringBuffer<256> str(&my_charset_bin);
   char const *const flagstr=
     get_flags(STMT_END_F) ? " flags: STMT_END_F" : "";
-  size_t bytes= my_snprintf(buf, sizeof(buf),
-                               "table_id: %llu%s", m_table_id, flagstr);
-  protocol->store(buf, bytes, &my_charset_bin);
+
+  str.append(STRING_WITH_LEN("table_id: "));
+  str.append_ulonglong(m_table_id);
+  if (m_slot_set_n)
+  {
+    /* The slots of the tables of the statement, MDEV-37591 */
+    str.append(STRING_WITH_LEN(" slots: "));
+    for (uint i= 0; i < m_slot_set_n; i++)
+    {
+      if (i)
+        str.append(',');
+      str.append_ulonglong(m_slot_set[i]);
+    }
+  }
+  str.append(flagstr, strlen(flagstr));
+  protocol->store(&str);
 }
 #endif
 
@@ -6983,7 +7079,7 @@ int Table_map_log_event::do_apply_event(rpl_group_info *rgi)
   }
 
   /* Step the query id to mark what columns that are actually used. */
-  thd->set_query_id(next_query_id());
+  rgi->thd->set_query_id(next_query_id());
 
   if (!(memory= my_multi_malloc(PSI_INSTRUMENT_ME, MYF(MY_WME),
                                 &table_list, (uint) sizeof(RPL_TABLE_LIST),
@@ -7040,7 +7136,7 @@ int Table_map_log_event::do_apply_event(rpl_group_info *rgi)
   enum_tbl_map_status tblmap_status= check_table_map(rgi, table_list);
   if (tblmap_status == OK_TO_PROCESS)
   {
-    DBUG_ASSERT(thd->lex->query_tables != table_list);
+    DBUG_ASSERT(rgi->thd->lex->query_tables != table_list);
 
     /*
       We record in the slave's information that the table should be
@@ -7077,9 +7173,9 @@ int Table_map_log_event::do_apply_event(rpl_group_info *rgi)
                   "was already mapped but with different settings.",
                   table_list->table_id);
 
-      if (thd->slave_thread)
+      if (rgi->thd->slave_thread)
         rli->report(ERROR_LEVEL, ER_SLAVE_FATAL_ERROR, rgi->gtid_info(),
-                    ER_THD(thd, ER_SLAVE_FATAL_ERROR), buf);
+                    ER_THD(rgi->thd, ER_SLAVE_FATAL_ERROR), buf);
       else
         /* 
           For the cases in which a 'BINLOG' statement is set to 

@@ -4744,10 +4744,11 @@ public:
   /*
     Apply a definition kept in the slave's Table_map array: add the table to
     the tables to lock of the statement, as if this event had just been read.
+    The event is shared by the threads that apply the statements, so it does
+    not keep the THD: do_apply_event() takes it from rgi.
   */
-  int apply_slot_def(rpl_group_info *rgi, THD *thd_arg)
+  int apply_slot_def(rpl_group_info *rgi, THD *)
   {
-    thd= thd_arg;
     return do_apply_event(rgi);
   }
 #endif
@@ -4929,7 +4930,15 @@ public:
       Table_map array. No Table_map event precedes the event; the slave finds
       the table definition in its copy of the array.
     */
-    TABLE_ID_IS_SLOT_F = (1U << 13)
+    TABLE_ID_IS_SLOT_F = (1U << 13),
+
+    /*
+      MDEV-37591: the event is the first one of a statement that changes
+      more than one table, and its body starts with the slots of all of them,
+      see slot_set_block_size(). It replaces the Table_map events of the
+      statement. Only an event with TABLE_ID_IS_SLOT_F has it.
+    */
+    TABLE_ID_SET_F = (1U << 12)
   };
 
   typedef uint16 flag_set;
@@ -5094,6 +5103,14 @@ public:
   uint     m_row_count;         /* The number of rows added to the event */
 
   const uchar* get_extra_row_data() const   { return m_extra_row_data; }
+  const uint32 *get_slot_set() const        { return m_slot_set; }
+  uint get_slot_set_n() const               { return m_slot_set_n; }
+  /* The size in the body of the slot set, 0 if the event has none */
+  uint slot_set_block_size() const;
+#ifdef MYSQL_SERVER
+  /* Copy the slots in, and mark the event. @return true if out of memory. */
+  bool set_slot_set(const uint *slots, uint n);
+#endif
 
 #if defined(MYSQL_SERVER) && defined(HAVE_REPLICATION)
   virtual uint8 get_trg_event_map() const = 0;
@@ -5157,6 +5174,13 @@ protected:
   Log_event_type m_type;        /* Actual event type */
 
   uchar    *m_extra_row_data;   /* Pointer to extra row data if any */
+  /*
+    The slots of the tables of the statement, strictly ascending, when
+    TABLE_ID_SET_F is set. They are in the body of the event as the count and
+    then the difference from the previous slot, all as net_store_length().
+  */
+  uint32   *m_slot_set;
+  uint     m_slot_set_n;
                                 /* If non null, first byte is length */
 
   bool m_vers_from_plain;

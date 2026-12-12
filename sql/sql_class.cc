@@ -909,6 +909,9 @@ THD::THD(my_thread_id id, bool is_wsrep_applier)
   binlog_evt_union.do_union= FALSE;
   binlog_table_maps= FALSE;
   binlog_slot_mode= FALSE;
+  binlog_slot_set= NULL;
+  binlog_slot_set_n= 0;
+  binlog_slot_set_pending= FALSE;
   binlog_xid= 0;
   enable_slow_log= 0;
   durability_property= HA_REGULAR_DURABILITY;

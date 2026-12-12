@@ -7893,28 +7893,34 @@ bool THD::binlog_write_annotated_row(bool use_trans_cache)
 
 
 /**
-  MDEV-37591. Can the Rows events of the statement carry the slot of the
-  Table_map array as the table id, instead of the table id of the share and a
-  Table_map event in front of them?
+  MDEV-37591. Can the Rows events of the statement carry the slots of the
+  Table_map array as the table ids, instead of the table ids of the shares and
+  Table_map events in front of them?
 
-  Only if the statement changes the rows of one table, so that the slave need
-  not look for the other tables of the statement, and if the definition of the
-  slot can be written to the binlog right away, in a GTID group of its own. In
-  the other cases the statement gets Table_map events as always.
+  Yes, unless the binlog cannot take the definition of a slot right away in a
+  GTID group of its own, or a table is one that has no stable share or has its
+  own log, or the tables of the statement log into different caches, for then
+  the statement is not one run of Rows events that ends in one STMT_END_F
+  (the slave opens the tables of the statement at its first Rows event). In
+  those cases the statement gets Table_map events as always.
 
-  @return the table that is mapped, or NULL for a statement that is not
+  @param[out] refs  the number of the tables that are logged, which are the
+                    TABLE objects, so that a share may be counted several times
+
+  @return true if the statement is mapped by the slots
 */
 
-static TABLE *tm_slot_candidate(THD *thd, MYSQL_LOCK **locks,
-                                MYSQL_LOCK **locks_end)
+static bool tm_slot_mode_ok(THD *thd, MYSQL_LOCK **locks,
+                            MYSQL_LOCK **locks_end, uint *refs)
 {
-  TABLE *first= NULL;
+  bool first= true, trans_cache= false;
 
+  *refs= 0;
   if (opt_binlog_engine_hton ||
       !mysql_bin_log.is_open() || WSREP(thd) ||
       (thd->variables.option_bits & (OPTION_GTID_BEGIN | OPTION_BIN_COMMIT_OFF)) ||
       thd->binlog_evt_union.do_union)
-    return NULL;
+    return false;
 
   for (MYSQL_LOCK **cur_lock= locks; cur_lock < locks_end ; cur_lock++)
   {
@@ -7926,18 +7932,42 @@ static TABLE *tm_slot_candidate(THD *thd, MYSQL_LOCK **locks,
       TABLE *table= *table_ptr;
       if (table->current_lock != F_WRLCK || !table->file->row_logging)
         continue;
-      if (!first)
+      /* A temporary table has no stable share, an online alter has its own log */
+      if (table->s->tmp_table != NO_TMP_TABLE || table->s->online_alter_binlog)
+        return false;
+      bool c= use_trans_cache(thd, table->file->row_logging_has_trans);
+      if (first)
       {
-        /* A temporary table has no stable share, an online alter has its own log */
-        if (table->s->tmp_table != NO_TMP_TABLE || table->s->online_alter_binlog)
-          return NULL;
-        first= table;
+        trans_cache= c;
+        first= false;
       }
-      else if (table->s != first->s)
-        return NULL;
+      else if (c != trans_cache)
+        return false;
+      (*refs)++;
     }
   }
-  return first;
+  return !first;
+}
+
+
+/* Insert v into the sorted array a of n elements, if it is not there. */
+
+static uint slot_set_insert(uint *a, uint n, uint v)
+{
+  uint lo= 0, hi= n;
+  while (lo < hi)
+  {
+    uint mid= lo + (hi - lo) / 2;
+    if (a[mid] < v)
+      lo= mid + 1;
+    else
+      hi= mid;
+  }
+  if (lo < n && a[lo] == v)
+    return n;
+  memmove(a + lo + 1, a + lo, (n - lo) * sizeof(uint));
+  a[lo]= v;
+  return n + 1;
 }
 
 
@@ -8014,16 +8044,42 @@ bool THD::binlog_write_table_maps()
     DBUG_RETURN(1);
 
   /*
-    MDEV-37591: the table of the statement may be mapped by its slot in the
-    binlog's Table_map array. Its definition is then in the binlog already,
-    or is written now, before any Rows event that uses it.
+    MDEV-37591: the tables of the statement may be mapped by their slots in
+    the binlog's Table_map array. The definition of a slot is then in the
+    binlog already, or is written now, before any Rows event that uses it.
+    The slots of the tables are collected, once for each table, in the order
+    of the slots. If there are two, or more, the first Rows event of the
+    statement carries them, so that the slave knows all the tables of the
+    statement when it gets the event.
   */
-  if (TABLE *slot_table= tm_slot_candidate(this, locks, locks_end))
+  uint nrefs;
+  if (tm_slot_mode_ok(this, locks, locks_end, &nrefs))
   {
-    uint slot= slot_table->s->array_index.load(std::memory_order_acquire);
-    if (!slot && !(slot= mysql_bin_log.tm_bind(this, slot_table)))
+    uint *set= (uint*) alloc(nrefs * sizeof(uint));
+    uint n= 0;
+
+    if (!set)
       DBUG_RETURN(1);
+    for (MYSQL_LOCK **cur_lock= locks ; cur_lock < locks_end ; cur_lock++)
+    {
+      TABLE **const end_ptr= (*cur_lock)->table + (*cur_lock)->table_count;
+      for (TABLE **table_ptr= (*cur_lock)->table;
+           table_ptr != end_ptr ;
+           table_ptr++)
+      {
+        TABLE *table= *table_ptr;
+        if (table->current_lock != F_WRLCK || !table->file->row_logging)
+          continue;
+        uint slot= table->s->array_index.load(std::memory_order_acquire);
+        if (!slot && !(slot= mysql_bin_log.tm_bind(this, table)))
+          DBUG_RETURN(1);
+        n= slot_set_insert(set, n, slot);
+      }
+    }
     binlog_slot_mode= 1;
+    binlog_slot_set= set;
+    binlog_slot_set_n= n;
+    binlog_slot_set_pending= (n >= 2);
   }
 
   for (MYSQL_LOCK **cur_lock= locks ; cur_lock < locks_end ; cur_lock++)
@@ -8640,7 +8696,21 @@ Event_log::prepare_pending_rows_event(THD *thd, TABLE* table,
     if (unlikely(!ev))
       DBUG_RETURN(NULL);
     if (slot_id)
+    {
       ev->set_flags(Rows_log_event::TABLE_ID_IS_SLOT_F);
+      if (thd->binlog_slot_set_pending)
+      {
+        /* The first event of a statement of several tables, see binlog_write_table_maps() */
+        thd->binlog_slot_set_pending= false;
+        /* Test only: leave the list out, to see that the slave does not skip rows */
+        if (!DBUG_IF("tm_slot_omit_set") &&
+            ev->set_slot_set(thd->binlog_slot_set, thd->binlog_slot_set_n))
+        {
+          delete ev;
+          DBUG_RETURN(NULL);
+        }
+      }
+    }
     ev->server_id= serv_id; // I don't like this, it's too easy to forget.
     /*
       flush the pending event and replace it with the newly created
