@@ -45,6 +45,12 @@ int wsrep_check_opts()
     return 1;
   }
 
+  if (global_system_variables.binlog_alter_two_phase)
+  {
+    WSREP_ERROR(WSREP_BINLOG_ALTER_TWO_PHASE_IGNORED);
+    global_system_variables.binlog_alter_two_phase= false;
+  }
+
   if (!strcasecmp(wsrep_sst_method, "mysqldump"))
   {
     if (my_bind_addr_str &&

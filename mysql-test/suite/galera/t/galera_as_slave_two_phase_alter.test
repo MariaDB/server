@@ -1,0 +1,83 @@
+#
+# MDEV-42891: Galera cluster as an asynchronous replica of a MariaDB
+# primary that logs ALTER TABLE in two phases (binlog_alter_two_phase=1).
+# The Galera nodes apply both ALTER TABLE statements, and all three nodes
+# have the same gtid_binlog_state.
+#
+--source include/have_innodb.inc
+--source include/have_log_bin.inc
+--source include/galera_cluster.inc
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+
+--connection node_2
+--disable_query_log
+--eval CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_SSL_VERIFY_SERVER_CERT=0, MASTER_PORT=$NODE_MYPORT_3, MASTER_USE_GTID=slave_pos
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1,1),(2,1);
+SET SESSION binlog_alter_two_phase= 1;
+SELECT @@session.binlog_alter_two_phase;
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+ALTER TABLE t1 ADD COLUMN c INT;
+--error ER_DUP_ENTRY
+ALTER TABLE t1 ADD UNIQUE KEY (b);
+INSERT INTO t1 VALUES (3,3,3);
+--replace_result $binlog_file BINLOG_FILE $binlog_start BINLOG_START
+--replace_column 1 # 2 # 5 #
+--replace_regex /GTID [0-9]+-[0-9]+-[0-9]+/GTID #/ /COMMIT \/\* xid=[0-9]+ \*\//COMMIT \/* XID *\// /id=[0-9]+/id=#/ /table_id: [0-9]+/table_id: #/
+--eval SHOW BINLOG EVENTS IN '$binlog_file' FROM $binlog_start
+--let $pos= `SELECT @@GLOBAL.gtid_binlog_pos`
+--let $state= `SELECT @@GLOBAL.gtid_binlog_state`
+
+--connection node_2
+--let $wait_condition= SELECT @@GLOBAL.gtid_slave_pos = '$pos'
+--source include/wait_condition.inc
+SELECT * FROM t1 ORDER BY a;
+SHOW CREATE TABLE t1;
+--disable_query_log
+--eval SELECT @@GLOBAL.gtid_binlog_state = '$state' AS gtid_binlog_state_equal
+--enable_query_log
+
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 3 FROM t1
+--source include/wait_condition.inc
+SELECT * FROM t1 ORDER BY a;
+SHOW CREATE TABLE t1;
+--disable_query_log
+--eval SELECT @@GLOBAL.gtid_binlog_state = '$state' AS gtid_binlog_state_equal
+--enable_query_log
+
+--connection node_3
+DROP TABLE t1;
+--let $pos= `SELECT @@GLOBAL.gtid_binlog_pos`
+
+--connection node_2
+--let $wait_condition= SELECT @@GLOBAL.gtid_slave_pos = '$pos'
+--source include/wait_condition.inc
+STOP SLAVE;
+RESET SLAVE ALL;
+SET GLOBAL gtid_slave_pos= '';
+
+--connection node_1
+--let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't1'
+--source include/wait_condition.inc
+SET GLOBAL wsrep_on= OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on= ON;
+
+--connection node_2
+SET GLOBAL wsrep_on= OFF;
+RESET MASTER;
+SET GLOBAL wsrep_on= ON;
+
+--connection node_3
+RESET MASTER;
+--disconnect node_3
+
+--echo # End of 10.11 tests
+--source include/galera_end.inc
