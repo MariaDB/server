@@ -235,3 +235,16 @@ SELECT x.getNamespace(1);
 END;
 $$
 ERROR 42000: Incorrect number of arguments for getNamespace ; expected 0, got 1
+#
+# MDEV-42422 XMLTYPE getRootElement()/getNamespace() value lost when it is the first argument of CONCAT
+#
+DECLARE
+x XMLTYPE:= '<pk xmlns="pns"/>';
+BEGIN
+SELECT CONCAT(x.getRootElement(), ',z') c1,
+CONCAT(x.getNamespace(), ',z') c2,
+CONCAT(x.getRootElement(), x.getRootElement()) c3;
+END;
+$$
+c1	c2	c3
+pk,z	pns,z	pkpk

@@ -229,3 +229,17 @@ END;
 $$
 
 --delimiter ;
+
+--echo #
+--echo # MDEV-42422 XMLTYPE getRootElement()/getNamespace() value lost when it is the first argument of CONCAT
+--echo #
+--delimiter $$
+DECLARE
+  x XMLTYPE:= '<pk xmlns="pns"/>';
+BEGIN
+  SELECT CONCAT(x.getRootElement(), ',z') c1,
+         CONCAT(x.getNamespace(), ',z') c2,
+         CONCAT(x.getRootElement(), x.getRootElement()) c3;
+END;
+$$
+--delimiter ;

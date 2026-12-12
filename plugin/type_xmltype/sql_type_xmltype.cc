@@ -895,7 +895,11 @@ String *Item_func_xml_method_getRootElement::val_str(String *str)
   my_xml_parser_free(&p);
 
   null_value= 0;
-  str->set(user_data.str, user_data.length, collation.collation);
+  if (str->copy(user_data.str, user_data.length, collation.collation))
+  {
+    null_value= 1;
+    return NULL;
+  }
   return str;
 
 err_ret:
@@ -1001,7 +1005,11 @@ String *Item_func_xml_method_getNamespace::val_str(String *str)
     goto err_ret;                       /* No namespace declared */
 
   null_value= 0;
-  str->set(user_data.name, user_data.len, collation.collation);
+  if (str->copy(user_data.name, user_data.len, collation.collation))
+  {
+    null_value= 1;
+    return NULL;
+  }
   return str;
 
 err_ret:
