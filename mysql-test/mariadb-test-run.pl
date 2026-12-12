@@ -147,6 +147,8 @@ my $opt_start_exit;
 my $start_only;
 my $file_wsrep_provider;
 my $num_saved_cores= 0;  # Number of core files saved in vardir/log/ so far.
+my $failed_children= 0;  # Number of workers that ended by a signal or with
+                         # a non-zero exit status
 
 our @global_suppressions;
 
@@ -514,7 +516,18 @@ sub main {
   my ($prefix, $fail, $completed, $extra_warnings)=
     Manager::run($server, $tests, \%children);
 
-  exit(0) if $opt_start_exit;
+  if ($opt_start_exit and not $fail)
+  {
+    # The worker exits with 0 after starting the servers. If it reported a
+    # failed start ($fail) or stopped on an error, go on to report that.
+    if (!IS_WINDOWS) {
+      foreach my $pid (keys %children)
+      {
+        reap_child(\%children, $pid, waitpid($pid, 0));
+      }
+    }
+    exit(0) unless $failed_children;
+  }
 
   # Send Ctrl-C to any children still running
   kill("INT", keys(%children));
@@ -604,9 +617,11 @@ sub reap_child
     confess("Unexpected result ${ret} of waitpid(${pid})");
   } elsif (my $signal= ($? & 127)) {
     mtr_warning("Child ${pid} was killed by signal ${signal}");
+    ++$failed_children;
   } else {
     my $exit_status= ($? >> 8);
     mtr_verbose2("Child ${pid} exited with status ${exit_status}");
+    ++$failed_children if $exit_status;
   }
   delete $children->{$pid};
   return 1;
