@@ -23,4 +23,27 @@ $$
 DELIMITER ;$$
 SHOW WARNINGS;
 
+--echo #
+--echo # MDEV-42413 CREATE VIEW in a stored procedure accepts a method call on an SP variable
+--echo #
+
+DELIMITER $$;
+--error ER_VIEW_SELECT_VARIABLE
+CREATE PROCEDURE p1 AS
+  TYPE arr_t IS TABLE OF INT INDEX BY INT;
+  arr arr_t;
+BEGIN
+  CREATE VIEW v1 AS SELECT arr.COUNT() AS c;
+END;
+$$
+--error ER_VIEW_SELECT_VARIABLE
+CREATE PROCEDURE p2 AS
+  TYPE arr_t IS TABLE OF INT INDEX BY INT;
+  arr arr_t;
+BEGIN
+  CREATE VIEW v2 AS SELECT arr(1) AS c;
+END;
+$$
+DELIMITER ;$$
+
 --echo # End of 12.1 bugs

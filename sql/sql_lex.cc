@@ -9646,6 +9646,11 @@ LEX::create_item_functor(THD *thd,
   sp_variable *spv= find_variable(&varname, &rh);
   DBUG_ASSERT(spv);
   DBUG_ASSERT(spv->type_handler()->has_functors());
+  if (unlikely(!parsing_options.allows_variable))
+  {
+    my_error(ER_VIEW_SELECT_VARIABLE, MYF(0));
+    return nullptr;
+  }
   const sp_rcontext_addr addr(rh, spv->offset);
   Item_splocal *item= spv->type_handler()->create_item_functor(thd, varname,
                                                                addr, args,

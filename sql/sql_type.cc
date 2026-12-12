@@ -292,6 +292,16 @@ Item *Type_handler::create_item_method_or_error(THD *thd,
                                                   &query_fragment)
                                                              const
 {
+  /*
+    A method call on an SP variable, e.g. x.method(), depends on the variable
+    value just like a plain SP variable does. Reject it where plain SP
+    variables are not allowed (e.g. in CREATE VIEW).
+  */
+  if (unlikely(!thd->lex->parsing_options.allows_variable))
+  {
+    my_error(ER_VIEW_SELECT_VARIABLE, MYF(0));
+    return nullptr;
+  }
   Item *item= create_item_method(thd, type, ca, cb, args, query_fragment);
   if (item)
     return item;
