@@ -1,0 +1,7 @@
+# Inner test for --print-core: leave a file named core in the datadir and
+# fail, so mtr finds it in the saved datadir.
+--let $datadir= `select @@datadir`
+--write_file $datadir/core
+not a core
+EOF
+--die core file written

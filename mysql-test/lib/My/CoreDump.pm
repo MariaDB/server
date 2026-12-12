@@ -56,7 +56,7 @@ my @print_formats= (
     codes => {}
   },
   custom => {
-    description => "Custom debugger script for printing stack"
+    description => "Custom gdb script for printing stack"
   },
   # 'no' must be last (check generated help)
   no => {
@@ -82,15 +82,26 @@ my @print_methods= (IS_WINDOWS) ? (cdb => { method => \&_cdb }) : (
   }
 );
 
+# Keys of a list of key/value pairs, in their order
+sub pair_keys(@)
+{
+  my $x= 0;
+  return grep { ++$x % 2 } @_;
+}
+
 # But we also use hash
 my %print_formats= @print_formats;
 my %print_methods= @print_methods;
 
 # and scalar
-my $x= 0;
-my $print_formats= join(', ', grep { ++$x % 2 } @print_formats);
-$x= 0;
-my $print_methods=  join(', ', grep { ++$x % 2 } @print_methods);
+my $print_formats=
+  join(', ', map { $_ eq 'custom' ? 'custom:<gdb commands>' : $_ }
+            grep { !(IS_WINDOWS and $_ eq 'custom') }
+            pair_keys(@print_formats));
+my $print_methods= join(', ', pair_keys(@print_methods));
+
+# The methods 'auto' tries, in their order
+my @auto_methods= grep { $_ ne 'auto' } pair_keys(@print_methods);
 
 # Fill 'short' and 'detailed' formats per each print_method
 # that has interface for that
@@ -108,7 +119,7 @@ for my $f (keys %print_formats)
 
 register_opt('print-core|C', ':s',
   "Print core dump format: ". $print_formats. " (for not printing cores). ".
-  "Defaults to value of MTR_PRINT_CORE or 'medium'");
+  "Defaults to value of MTR_PRINT_CORE or 'medium'. Without a value: 'short'");
 if (!IS_WINDOWS)
 {
   register_opt('print-method', '=s',
@@ -119,34 +130,81 @@ if (!IS_WINDOWS)
 sub options() { %opts }
 sub help() { $help }
 
+# --print-core or -C without a value means 'short'. Giving it the value
+# here keeps the optional value from taking the next argument (a test name).
+# The next argument is still taken as the value when it is a format, as in
+# "--print-core detailed". This covers an abbreviated --print-core and -C
+# bundled after -v (-vC).
+sub fix_options(@)
+{
+  my @args= @_;
+  my @fixed;
+  while (@args)
+  {
+    my $arg= shift @args;
+    if ($arg =~ /^-(v*)C$/) {
+      push @fixed, "-$1" if $1;
+    } elsif ($arg !~ /^--print-c(?:o(?:r(?:e)?)?)?$/i) {
+      push @fixed, $arg;
+      next;
+    }
+    my $value= 'short';
+    $value= shift @args
+      if @args and ($args[0] =~ /^custom:/s or
+                    exists $print_formats{$args[0]});
+    push @fixed, "--print-core=$value";
+  }
+  return @fixed;
+}
+
+
+# custom:<code> holds gdb commands, so only the methods that run gdb take it
+sub custom_allowed()
+{
+  return $config{print_method} =~ m/^(gdb|auto)$/;
+}
 
 sub env_or_default($$) {
   my ($default, $env)= @_;
-  if (exists $ENV{$env}) {
+  # An empty value is the same as none
+  if (($ENV{$env} // '') ne '') {
     my $f= $ENV{$env};
-    $f= 'custom'
-      if $f =~ m/^custom:/;
-    return $ENV{$env}
-      if exists $print_formats{$f};
-    mtr_verbose("$env value ignored: $ENV{$env}");
+    my $why= '';
+    if ($f =~ m/^custom:./s) {
+      return $f if custom_allowed();
+      $why= " (custom:<code> needs gdb, print method is ".
+            "$config{print_method})";
+    } elsif ($f ne 'custom' and exists $print_formats{$f}) {
+      return $f;
+    }
+    mtr_warning("$env value '$f' ignored$why, '$default' is used");
   }
   return $default;
 }
 
 sub pre_setup() {
-  $config{print_core}= env_or_default('medium', 'MTR_PRINT_CORE')
-    if not defined $config{print_core};
+  # print_method is set first: env_or_default() checks it for a custom:<code>
+  # value of MTR_PRINT_CORE
   $config{print_method}= (IS_WINDOWS) ? 'cdb' : 'auto'
     if not defined $config{print_method};
-  # If the user has specified 'custom' we fill appropriate print_format
+  $config{print_core}= env_or_default('medium', 'MTR_PRINT_CORE')
+    if not defined $config{print_core};
+  $config{print_core}= 'short'
+    if $config{print_core} eq '';
+  mtr_error "--print-core=custom:<code> needs gdb, ".
+    "print method is $config{print_method}"
+    if $config{print_core} =~ m/^custom(:|$)/ and not custom_allowed();
+  # If the user has specified custom:<code> we fill appropriate print_format
   # and that will be used automatically
   # Note: this can assign 'custom' to method 'auto'.
-  if ($config{print_core} =~ m/^custom:(.+)$/) {
+  if ($config{print_core} =~ m/^custom:(.+)$/s) {
     $config{print_core}= 'custom';
-    $print_formats{'custom'}= {
-      $config{print_method} => $1 
-    }
-  } 
+    $print_formats{'custom'}->{codes}= {
+      $config{print_method} => $1
+    };
+  } elsif ($config{print_core} eq 'custom') {
+    mtr_error "--print-core=custom needs gdb commands: custom:<code>";
+  }
   mtr_error "Wrong value for --print-core: $config{print_core}"
     if not exists $print_formats{$config{print_core}};
   mtr_error "Wrong value for --print-method: $config{print_method}"
@@ -157,11 +215,14 @@ sub pre_setup() {
     [qw(config print_formats print_methods)]));
 }
 
-my $hint_mysqld;		# Last resort guess for executable path
+# The server path mtr ran: it is the guess for a truncated path that it
+# starts with, and the last resort when no path is found
+my $hint_mysqld;
 
-# If path in core file is 79 chars we assume it's been truncated
-# Looks like we can still find the full path using 'strings'
-# If that doesn't work, use the hint (mysqld path) as last resort.
+# If path in core file is 79 chars we assume it's been truncated. The path of
+# the server mtr ran is used if it starts with the truncated path; otherwise
+# the full path is looked for with 'strings', and the server path is the last
+# resort.
 
 sub _verify_binpath {
   my ($binary, $core_name)= @_;
@@ -170,6 +231,11 @@ sub _verify_binpath {
   if (length $binary != 79) {
     $binpath= $binary;
     print "Core generated by '$binpath'\n";
+  } elsif ($hint_mysqld and index($hint_mysqld, $binary) == 0) {
+    # The truncated path is the start of the path of the server mtr ran
+    $binpath= $hint_mysqld;
+    print "Guessing that core was generated by '$binpath' (the path in the ".
+          "core is truncated)\n";
   } else {
     # Last occurrence of path ending in /mysql*, cut from first /
     if (`strings '$core_name' | grep "/mysql[^/. ]*\$" | tail -1` =~ /(\/.*)/) {
@@ -212,6 +278,18 @@ sub _gdb_format($) {
 }
 
 
+# Show why the debugger failed: how it ended (its wait status $status) and
+# its output, where it prints the error
+sub _print_failure
+{
+  my ($debugger, $status, $output)= @_;
+  my $how= $status == -1 ? "could not be run" :
+           ($status & 127) ? "was killed by signal ". ($status & 127) :
+                             "failed with exit status ". ($status >> 8);
+  print "$debugger $how\n". ($output // '');
+}
+
+
 sub _gdb {
   my ($core_name, $code)= @_;
   confess "Undefined format"
@@ -232,11 +310,25 @@ sub _gdb {
   }
 
   # Find out name of binary that generated core
-  `gdb -c '$core_name' --batch 2>&1` =~
-    /Core was generated by `([^\s\'\`]+)/;
-  my $binary= $1 or return;
+  my $gdb_info= `gdb -c '$core_name' --batch 2>&1`;
+  my $gdb_status= $?;
+  my ($binary)= $gdb_info =~ /Core was generated by `([^\s\'\`]+)/;
+  unless ($binary) {
+    # What gdb said shows why
+    print "gdb cannot tell which binary generated $core_name\n";
+    if ($gdb_status) {
+      _print_failure('gdb', $gdb_status, $gdb_info);
+    } else {
+      print $gdb_info;
+    }
+    return;
+  }
 
-  $binary= _verify_binpath ($binary, $core_name) or return;
+  $binary= _verify_binpath ($binary, $core_name);
+  unless ($binary) {
+    print "Cannot find the binary that generated $core_name\n";
+    return;
+  }
 
   # Create tempfile containing gdb commands
   my ($tmp, $tmp_name) = tempfile();
@@ -249,15 +341,23 @@ sub _gdb {
 
   unlink $tmp_name or die "Error removing $tmp_name: $!";
 
-  return if $? >> 8;
+  if ($?) {
+    _print_failure('gdb', $?, $gdb_output);
+    return;
+  }
   return unless $gdb_output;
 
-  resfile_print <<EOF . $gdb_output . "\n";
-Output from gdb follows. The first stack trace is from the failing thread.
-The following stack traces are from all threads (so the failing one is
-duplicated).
---------------------------
-EOF
+  my %banner= (
+    short => "The stack trace is from the failing thread.\n",
+    medium => "The stack traces are from all threads.\n",
+    detailed =>
+      "The first stack trace is from the failing thread.\n".
+      "The following stack traces are from all threads (so the failing one is\n".
+      "duplicated).\n"
+  );
+  resfile_print "Output from gdb follows.".
+    ($banner{$config{print_core}} ? " $banner{$config{print_core}}" : "\n").
+    "--------------------------\n". $gdb_output. "\n";
   return 1;
 }
 
@@ -437,29 +537,22 @@ EOF
 
 sub _auto
 {
-  my ($core_name, $code, $rest)= @_;
-  # We use ordered array @print_methods and omit auto itself
-  my @valid_methods= @print_methods[0 .. $#print_methods - 2];
-  my $x= 0;
-  my @methods= grep { ++$x % 2} @valid_methods;
+  my ($core_name, $code)= @_;
   my $f= $config{print_core};
-  foreach my $m (@methods)
+  foreach my $m (@auto_methods)
   {
     my $debugger= $print_methods{$m};
-    confess "Broken @print_methods"
-      if $debugger->{method} == \&_auto;
-    # If we didn't find format for 'auto' (that is only possible for 'custom')
-    # we get format for specific debugger
-    if (not defined $code && defined $print_formats{$f} and
-        exists $print_formats{$f}->{codes}->{$m})
-    {
-      $code= $print_formats{$f}->{codes}->{$m};
-    }
+    # The custom code is for gdb, the other debuggers would ignore it
+    next if $f eq 'custom' and $m ne 'gdb';
+    # 'custom' keeps its code under 'auto'. The other formats keep theirs
+    # under the debugger, and only gdb has any.
+    my $method_code= $code // $print_formats{$f}->{codes}->{$m};
     mtr_verbose2("Trying to print with method ${m}:${f}");
-    if ($debugger->{method}->($core_name, $code)) {
-      return;
+    if ($debugger->{method}->($core_name, $method_code)) {
+      return 1;
     }
   }
+  return;
 }
 
 
@@ -468,6 +561,7 @@ sub show {
   if ($config{print_core} ne 'no') {
     my $f= $config{print_core};
     my $m= $config{print_method};
+    $hint_mysqld= $exe_mysqld;
     my $code= undef;
     if (exists $print_formats{$f}->{codes} and
         exists $print_formats{$f}->{codes}->{$m}) {
@@ -475,7 +569,8 @@ sub show {
     }
     mtr_verbose2("Printing core with method ${m}:${f}");
     mtr_debug("code: ${code}");
-    $print_methods{$m}->{method}->($core_name, $code);
+    mtr_report(" - no stack trace printed (print method ${m})")
+      unless $print_methods{$m}->{method}->($core_name, $code);
   }
   return;
 }

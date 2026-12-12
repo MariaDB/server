@@ -1286,8 +1286,9 @@ sub command_line_setup {
              My::Platform::options()
            );
 
-  # fix options (that take an optional argument and *only* after = sign
-  @ARGV = My::Debugger::fix_options(@ARGV);
+  # fix options (that take an optional argument, *only* after = sign; a
+  # format of --print-core is also taken from the next argument)
+  @ARGV = My::CoreDump::fix_options(My::Debugger::fix_options(@ARGV));
   GetOptions(%options) or usage("Can't read options");
   usage("") if $opt_usage;
   list_options(\%options) if $opt_list_options;
