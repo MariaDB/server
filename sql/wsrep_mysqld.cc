@@ -2468,7 +2468,12 @@ int wsrep_to_buf_helper(
   if (wsrep_gtid_mode && !thd->variables.gtid_seq_no)
     ev.server_id= wsrep_gtid_server.server_id;
   ev.checksum_alg= current_binlog_check_alg;
+  /* DML TOI carries the sender, so the applier can check its privileges */
+  const THD::need_invoker saved_invoker= thd->need_binlog_invoker();
+  if (sql_command_flags[thd->lex->sql_command] & CF_WSREP_BASIC_DML)
+    thd->binlog_invoker(false);
   if (!ret && writer.write(&ev)) ret= 1;
+  thd->set_need_binlog_invoker(saved_invoker);
   if (!ret && wsrep_write_cache_buf(&tmp_io_cache, buf, buf_len)) ret= 1;
   close_cached_file(&tmp_io_cache);
   return ret;

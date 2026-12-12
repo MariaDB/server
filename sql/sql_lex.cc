@@ -2483,7 +2483,9 @@ int Lex_input_stream::lex_one_token(YYSTYPE *yylval, THD *thd)
           else
           {
 #ifdef WITH_WSREP
-            if (WSREP(thd) && version == 99997 && wsrep_thd_is_local(thd))
+            /* Applier skips grants; only privileged users may request it */
+            if (WSREP(thd) && version == 99997 && wsrep_thd_is_local(thd) &&
+                !check_global_access(thd, SUPER_ACL, true))
             {
               /*
                 The query is still being parsed, so it is not known whether

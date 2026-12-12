@@ -1,0 +1,104 @@
+#
+# INSERT ... SELECT refused by column privileges must not be applied on
+# other nodes
+#
+# STEPS:
+# 1. Unprivileged user sends INSERT ... SELECT with the consistency check
+#    comment, selecting a column it has no SELECT privilege on
+# 2. Same with a column it has no INSERT privilege on
+# 3. Same into a MyISAM table with wsrep_mode=REPLICATE_MYISAM, no comment
+# 4. Same into an Aria table with wsrep_mode=REPLICATE_ARIA, no comment
+# 5. Unprivileged user calls an INVOKER function reading mysql.global_priv
+#    in INSERT ... SELECT with the comment
+# 6. Check node_2 has no rows in any case
+# 7. User with SUPER (not root) uses the comment: an allowed statement
+#    replicates, one selecting a column it cannot read is not applied
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_1
+CREATE DATABASE d;
+CREATE TABLE d.t1 (id INT PRIMARY KEY, name VARCHAR(40), pw VARCHAR(40))
+  ENGINE=InnoDB;
+INSERT INTO d.t1 VALUES (1,'alice','secret-1'),(2,'bob','secret-2');
+CREATE TABLE d.mine (id INT PRIMARY KEY, v VARCHAR(40)) ENGINE=InnoDB;
+CREATE TABLE d.mine_myisam (id INT PRIMARY KEY, v VARCHAR(40)) ENGINE=MyISAM;
+CREATE TABLE d.mine_aria (id INT PRIMARY KEY, v VARCHAR(40)) ENGINE=Aria;
+CREATE TABLE d.sink (a INT) ENGINE=InnoDB;
+CREATE TABLE d.loot (user VARCHAR(80), priv LONGTEXT) ENGINE=InnoDB;
+CREATE TABLE d.mine_super (id INT PRIMARY KEY, v VARCHAR(40)) ENGINE=InnoDB;
+CREATE TABLE d.acct (id INT PRIMARY KEY, name VARCHAR(40),
+  role VARCHAR(20) DEFAULT 'user') ENGINE=InnoDB;
+CREATE USER u@localhost;
+GRANT SELECT (id, name) ON d.t1 TO u@localhost;
+GRANT ALL ON d.mine TO u@localhost;
+GRANT ALL ON d.mine_myisam TO u@localhost;
+GRANT ALL ON d.mine_aria TO u@localhost;
+GRANT ALL ON d.sink TO u@localhost;
+GRANT ALL ON d.loot TO u@localhost;
+GRANT CREATE ROUTINE, EXECUTE ON d.* TO u@localhost;
+GRANT SELECT (id, name), INSERT (id, name) ON d.acct TO u@localhost;
+SET GLOBAL wsrep_mode= 'REPLICATE_MYISAM,REPLICATE_ARIA';
+CREATE USER s@localhost;
+GRANT SUPER ON *.* TO s@localhost;
+GRANT SELECT (id, name) ON d.t1 TO s@localhost;
+GRANT ALL ON d.mine_super TO s@localhost;
+CREATE USER victim@localhost IDENTIFIED BY 'victim_pw';
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM mysql.tables_priv WHERE User = 'u' AND Table_name = 'acct'
+--source include/wait_condition.inc
+
+--connect (con_u1,127.0.0.1,u,,d,$NODE_MYPORT_1)
+
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO mine /*!99997 */ SELECT id, pw FROM t1;
+
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO acct (id, name, role) /*!99997 */ SELECT id, name, 'admin' FROM t1;
+
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO mine_myisam SELECT id, pw FROM t1;
+
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO mine_aria SELECT id, pw FROM t1;
+
+--delimiter |
+CREATE FUNCTION f() RETURNS INT DETERMINISTIC SQL SECURITY INVOKER
+BEGIN
+  INSERT INTO loot SELECT User, Priv FROM mysql.global_priv;
+  RETURN 1;
+END|
+--delimiter ;
+--error ER_TABLEACCESS_DENIED_ERROR
+INSERT INTO sink /*!99997 */ SELECT f();
+
+--connection node_2
+SELECT COUNT(*) FROM d.mine;
+SELECT COUNT(*) FROM d.acct;
+SELECT COUNT(*) FROM d.mine_myisam;
+SELECT COUNT(*) FROM d.mine_aria;
+SELECT COUNT(*) FROM d.loot;
+
+# Privileged user can still use the consistency check
+--connection node_1
+INSERT INTO d.mine /*!99997 */ SELECT id, name FROM d.t1;
+--connection node_2
+SELECT COUNT(*) FROM d.mine;
+
+# SUPER user without root: the comment is honored, privileges still apply
+--connect (con_s,127.0.0.1,s,,d,$NODE_MYPORT_1)
+INSERT INTO mine_super /*!99997 */ SELECT id, name FROM t1;
+--error ER_COLUMNACCESS_DENIED_ERROR
+INSERT INTO mine_super /*!99997 */ SELECT id + 10, pw FROM t1;
+--connection node_2
+SELECT id, v FROM d.mine_super ORDER BY id;
+
+--connection node_1
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP USER u@localhost, s@localhost, victim@localhost;
+DROP DATABASE d;
+--disconnect con_u1
+--disconnect con_s
