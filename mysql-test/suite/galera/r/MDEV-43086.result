@@ -1,0 +1,43 @@
+connection node_2;
+connection node_1;
+#
+# MDEV-43086 ALTER TABLE ... ADD FOREIGN KEY refused on first node
+# but applied on secondaries
+#
+connection node_1;
+CREATE DATABASE db1;
+CREATE TABLE db1.parent (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE db1.child (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE USER u@localhost;
+GRANT ALTER, SELECT, INSERT, CREATE, DROP, INDEX ON db1.child TO u@localhost;
+connect  con_u,127.0.0.1,u,,db1,$NODE_MYPORT_1;
+# No privilege on the parent table: refused before it is replicated
+ALTER TABLE db1.child ADD FOREIGN KEY (a) REFERENCES db1.parent(a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+connection node_1;
+CREATE TABLE db1.marker (a INT) ENGINE=InnoDB;
+connection node_2;
+# node_2 must not have the constraint
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+COUNT(*)
+0
+connection node_1;
+# nor node_1
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+COUNT(*)
+0
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+# With REFERENCES on the parent table the ALTER succeeds on both nodes
+GRANT REFERENCES ON db1.parent TO u@localhost;
+connection con_u;
+ALTER TABLE db1.child ADD FOREIGN KEY (a) REFERENCES db1.parent(a);
+connection node_2;
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+COUNT(*)
+1
+connection node_1;
+disconnect con_u;
+DROP USER u@localhost;
+DROP DATABASE db1;

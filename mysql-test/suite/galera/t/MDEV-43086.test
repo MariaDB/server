@@ -1,0 +1,45 @@
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-43086 ALTER TABLE ... ADD FOREIGN KEY refused on first node
+--echo # but applied on secondaries
+--echo #
+
+--connection node_1
+CREATE DATABASE db1;
+CREATE TABLE db1.parent (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE db1.child (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE USER u@localhost;
+GRANT ALTER, SELECT, INSERT, CREATE, DROP, INDEX ON db1.child TO u@localhost;
+
+--connect (con_u,127.0.0.1,u,,db1,$NODE_MYPORT_1)
+--echo # No privilege on the parent table: refused before it is replicated
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD FOREIGN KEY (a) REFERENCES db1.parent(a);
+
+--connection node_1
+CREATE TABLE db1.marker (a INT) ENGINE=InnoDB;
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'db1' AND TABLE_NAME = 'marker'
+--source include/wait_condition.inc
+--echo # node_2 must not have the constraint
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+--connection node_1
+--echo # nor node_1
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+SHOW STATUS LIKE 'wsrep_cluster_size';
+
+--echo # With REFERENCES on the parent table the ALTER succeeds on both nodes
+GRANT REFERENCES ON db1.parent TO u@localhost;
+--connection con_u
+ALTER TABLE db1.child ADD FOREIGN KEY (a) REFERENCES db1.parent(a);
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1'
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+
+--connection node_1
+--disconnect con_u
+DROP USER u@localhost;
+DROP DATABASE db1;

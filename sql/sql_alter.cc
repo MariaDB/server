@@ -627,6 +627,17 @@ bool Sql_cmd_alter_table::execute(THD *thd)
   if (check_grant(thd, priv_needed, first_table, FALSE, UINT_MAX, FALSE))
     DBUG_RETURN(TRUE);                  /* purecov: inspected */
 
+  /*
+    If a foreign key is added, check the privileges on the parent table.
+    Do it before TOI begins (MDEV-43086): the other nodes apply a replicated
+    statement with all privileges, so a refusal after TOI has begun would
+    leave the cluster inconsistent.
+  */
+  if ((alter_info.flags & ALTER_ADD_FOREIGN_KEY) &&
+      check_fk_parent_table_access(thd, &create_info, &alter_info,
+                                   select_lex->db.str))
+    DBUG_RETURN(TRUE);
+
 #ifdef WITH_WSREP
   if (WSREP(thd) && wsrep_thd_is_local(thd) &&
       (!thd->is_current_stmt_binlog_format_row() ||
