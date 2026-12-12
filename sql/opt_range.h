@@ -1562,9 +1562,21 @@ public:
   "index": get_next() drives TABLE::hlindex_read_first()/hlindex_read_next(),
   which look up the hlindex table and translate hits back into base
   table rows (see json_index::read_first/read_next in sql/index/json.cc).
+
+  With more than one point, the same base table row may match several
+  points. Then the rowids are first collected into a Unique (which sorts
+  and de-duplicates them, like QUICK_INDEX_MERGE_SELECT does), and the
+  base table rows are read from it through read_record.
 */
 class QUICK_RANGE_SELECT_ARRAY: public QUICK_RANGE_SELECT
 {
+  Unique *unique;
+  /* used to get rows collected in Unique */
+  READ_RECORD read_record;
+  /* true <=> rows are returned from the Unique via read_record */
+  bool reading_from_unique;
+  int collect_rowids();
+  void end_unique_read();
 public:
   /*
     Array elements concatenated.
@@ -1577,7 +1589,8 @@ public:
                           bool no_alloc, MEM_ROOT *parent_alloc,
                           bool *create_err)
     :QUICK_RANGE_SELECT(thd, table, index_arg, no_alloc, parent_alloc,
-    create_err), points(0), points_length(0)
+    create_err), unique(0), reading_from_unique(false),
+    points(0), points_length(0)
     {};
   ~QUICK_RANGE_SELECT_ARRAY();
   int reset() override;

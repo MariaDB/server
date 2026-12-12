@@ -34,8 +34,16 @@ public:
   hlindex(TABLE *t) : table(t) { my_bitmap_clear(&key_columns); }
   virtual ~hlindex();
 
+  /*
+    Start a read of base table rows matching "value".
+
+    With ref_only=true, read_first()/read_next() don't read the base table
+    row: they only put its rowid into tbl->file->ref (as handler::position()
+    would). Not every hlindex supports this (e.g. vector search doesn't).
+  */
   virtual int read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
-                         size_t value_len, ulonglong limit) = 0;
+                         size_t value_len, ulonglong limit,
+                         bool ref_only) = 0;
   virtual int read_next(TABLE *tbl) = 0;
   virtual int read_end(TABLE *tbl) = 0;
 

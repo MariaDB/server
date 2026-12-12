@@ -23,9 +23,6 @@
 #include "item_func.h"
 #include <json_lib.h>
 #include "key.h"
-#include "uniques.h"
-#include "records.h"
-#include "sql_select.h"   // refpos_order_cmp
 #include <math.h>
 #include "../../mysys/xxhash.h"
 
@@ -60,35 +57,21 @@ class json_index : public hlindex
   /* Number of points; current point index */
   uint n_keys, cur_key;
   bool match_started;
-  /*
-    With more than one point, the same base table row may match several
-    points. Then all trefs are first collected into a Unique (which sorts
-    and de-duplicates them, like QUICK_INDEX_MERGE_SELECT does), and the
-    base table rows are read from it through read_record.
-  */
-  Unique *unique;
-  READ_RECORD read_record;
-  /* true <=> rows are returned from the Unique via read_record */
-  bool reading_from_unique;
+  /* true <=> only return rowids in tbl->file->ref, don't read base rows */
+  bool ref_only;
   /*
     A second handler to do deletes during the read_next scan.
     TODO: why do we need this?
   */
   handler *delete_handler;
-  int collect_rowids(TABLE *tbl);
 public:
-  json_index(TABLE *t) :hlindex(t), match_started(false), unique(0),
-    reading_from_unique(false), delete_handler(0)
+  json_index(TABLE *t) :hlindex(t), match_started(false), ref_only(false),
+    delete_handler(0)
   {}
-  ~json_index()
-  {
-    DBUG_ASSERT(!delete_handler);
-    DBUG_ASSERT(!reading_from_unique);
-    delete unique;
-  }
+  ~json_index() { DBUG_ASSERT(!delete_handler); }
   int insert_row(TABLE *tbl, KEY *keyinfo) override;
   int read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
-                 size_t value_len, ulonglong limit) override;
+                 size_t value_len, ulonglong limit, bool ref_only) override;
   int read_next(TABLE *tbl) override;
   int read_end(TABLE *tbl) override;
   int delete_row(TABLE *tbl, const uchar *rec, KEY *keyinfo) override;
@@ -98,7 +81,7 @@ public:
   bool make_key(THD *thd, Item *value, uchar *key_buf) override;
   void print_key(String *out, const uchar *key, size_t key_len) override;
   bool reading() override
-  { return table->file->inited != handler::NONE || reading_from_unique; }
+  { return table->file->inited != handler::NONE; }
 };
 
 
@@ -539,15 +522,20 @@ int json_index::delete_all(TABLE *tbl, KEY *keyinfo, bool truncate)
 /*
   Start a read and read the first row in base table tbl matching a
   point in `value`.  @param: value is an array of values!
+
+  With several points, the same base table row may be returned more than
+  once (if it matches several points); removing the duplicates is up to the
+  caller (see QUICK_RANGE_SELECT_ARRAY, which uses ref_only=true for this).
 */
 int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
-                           size_t value_len, ulonglong limit)
+                           size_t value_len, ulonglong limit, bool ref_only_arg)
 {
   DBUG_ASSERT(keyinfo->algorithm == HA_KEY_ALG_ARRAY);
   DBUG_ASSERT(keyinfo->usable_key_parts == 1);
   DBUG_ASSERT(value && value_len && value_len % JSON_INDEX_KEY_MAX_LEN == 0);
 
   match_started= false;
+  ref_only= ref_only_arg;
 
   /*
     "value" is already the key_copy()-formatted lookup points -- built
@@ -559,7 +547,6 @@ int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
   match_keys= value;
   n_keys= (uint) (value_len / JSON_INDEX_KEY_MAX_LEN);
   cur_key= 0;
-  DBUG_ASSERT(!reading_from_unique);
 
   /*
     (typ,value,tref) is the whole table -- all three columns are in the
@@ -571,111 +558,22 @@ int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
   if (int err= table->file->ha_index_init(0, true))
     return err;
 
-  if (n_keys > 1)
+  if (!ref_only)
   {
-    /*
-      Several points: the same row may match more than one of them.
-      Collect all rowids into a Unique, then read base table rows in
-      rowid order with duplicates removed.
-    */
-    if (int err= collect_rowids(tbl))
-      return err;
-    return read_next(tbl);
+    if (int err= tbl->file->ha_rnd_init(0))
+      return err; // read_end() will still close the index cursor above
   }
-
-  /* One point: no duplicates are possible, return rows as we find them */
-  if (int err= tbl->file->ha_rnd_init(0))
-    return err; // read_end() will still close the index cursor above
   return read_next(tbl);
 }
 
 
 /*
-  Scan the hlindex table for all points, put the found rowids into the
-  Unique object, then set up read_record to read the base table rows in
-  (sorted, de-duplicated) rowid order. See read_keys_and_merge_scans() for
-  the same approach in index_merge.
-
-  The hlindex table index cursor must be open on entry; it is closed on
-  success (from then on the hlindex table is not used by this scan, so
-  delete_row() does not need a separate handler).
-*/
-int json_index::collect_rowids(TABLE *tbl)
-{
-  THD *thd= tbl->in_use;
-  handler *file= tbl->file;
-  size_t max_mem= (size_t) thd->variables.sortbuff_size;
-
-  if (unique && unique->get_max_in_memory_size() != max_mem)
-  {
-    delete unique;
-    unique= NULL;
-  }
-  if (!unique)
-  {
-    /*
-      Allocate on the base table's mem_root: it lives as long as this
-      json_index object does, so that repeated scans reuse one Unique.
-    */
-    if (!(unique= new (&tbl->mem_root) Unique(refpos_order_cmp, (void*) file,
-                                              file->ref_length, max_mem)))
-      return HA_ERR_OUT_OF_MEM;
-  }
-  else
-    unique->reset();
-
-  DBUG_ASSERT(file->ref_length == unique->get_size());
-
-  for (cur_key= 0; cur_key < n_keys; cur_key++)
-  {
-    const uchar *key= match_keys + cur_key * JSON_INDEX_KEY_MAX_LEN;
-    int err= table->file->ha_index_read_map(table->record[0], key,
-                                            (key_part_map) 3 /* typ,value */,
-                                            HA_READ_KEY_EXACT);
-    while (!err)
-    {
-      if (thd->killed)
-        return HA_ERR_ABORTED_BY_USER;
-      StringBuffer<64> tref_buf;
-      String *tref= table->field[FIELD_TREF]->val_str(&tref_buf);
-      DBUG_ASSERT(tref->length() == file->ref_length);
-      if (unique->unique_add((char*) tref->ptr()))
-        return HA_ERR_OUT_OF_MEM;
-      err= table->file->ha_index_next_same(table->record[0], key,
-                                           JSON_INDEX_KEY_MAX_LEN);
-    }
-    if (err != HA_ERR_KEY_NOT_FOUND && err != HA_ERR_END_OF_FILE)
-      return err;
-  }
-
-  table->file->ha_index_end();
-  table->file->ha_end_keyread();
-
-  if (unique->get(tbl))
-    return HA_ERR_OUT_OF_MEM;
-  if (init_read_record(&read_record, thd, tbl, (SQL_SELECT*) 0,
-                       &unique->sort, 1, 1, TRUE))
-  {
-    unique->sort.reset();
-    return HA_ERR_OUT_OF_MEM;
-  }
-  reading_from_unique= true;
-  return 0;
-}
-
-
-/*
   Read the next row in base table tbl matching the current or a
-  subsequent point (key)
+  subsequent point (key). With ref_only, only put its rowid into
+  tbl->file->ref.
 */
 int json_index::read_next(TABLE *tbl)
 {
-  if (reading_from_unique)
-  {
-    int res= read_record.read_record();
-    return res == -1 ? HA_ERR_END_OF_FILE : res;
-  }
-
   for (;;)
   {
     const uchar *key= match_keys + cur_key * JSON_INDEX_KEY_MAX_LEN;
@@ -699,7 +597,12 @@ int json_index::read_next(TABLE *tbl)
 
     StringBuffer<64> tref_buf;
     String *tref= table->field[FIELD_TREF]->val_str(&tref_buf);
-    DBUG_ASSERT(n_keys == 1); // else collect_rowids() deduplicates
+    DBUG_ASSERT(tref->length() == tbl->file->ref_length);
+    if (ref_only)
+    {
+      memcpy(tbl->file->ref, tref->ptr(), tbl->file->ref_length);
+      return 0;
+    }
     return tbl->file->ha_rnd_pos(tbl->record[0], (uchar*) tref->ptr());
   }
 }
@@ -710,12 +613,6 @@ int json_index::read_next(TABLE *tbl)
 */
 int json_index::read_end(TABLE *tbl)
 {
-  if (reading_from_unique)
-  {
-    end_read_record(&read_record); // also ends tbl->file's rnd scan
-    unique->sort.reset();          // free the sorted rowids early
-    reading_from_unique= false;
-  }
   if (table->file->inited == handler::INDEX)
     table->file->ha_index_end();
   table->file->ha_end_keyread();
