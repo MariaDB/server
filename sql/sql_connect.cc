@@ -1283,8 +1283,11 @@ void end_connection(THD *thd)
   {
     /* Error happened after the thread acquired ownership to wsrep
        client state, but before command was processed. Clean up the
-       state before wsrep_close(). */
-    wsrep_after_command_ignore_result(thd);
+       state before wsrep_close(). A BF abort while the thread had the
+       ownership makes the cleanup roll back the transaction and set a
+       deadlock error, which nobody reads, as the connection closes. */
+    wsrep_after_command_before_result(thd);
+    wsrep_after_command_after_result(thd);
   }
   wsrep_close(thd);
   thd->wsrep_client_thread= false;
