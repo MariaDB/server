@@ -31,6 +31,7 @@
 #include "sql_schema.h"
 #include "mem_root_array.h"
 #include <typeinfo>
+#include <cmath>
 
 #include "cset_narrowing.h"
 
@@ -893,7 +894,7 @@ public:
              FIELD_VARIANCE_ITEM, INSERT_VALUE_ITEM,
              SUBSELECT_ITEM, ROW_ITEM, CACHE_ITEM, TYPE_HOLDER,
              PARAM_ITEM, TRIGGER_FIELD_ITEM,
-             EXPR_CACHE_ITEM};
+             EXPR_CACHE_ITEM, FIELD_SUM_ITEM};
 
   enum cond_result { COND_UNDEF,COND_OK,COND_TRUE,COND_FALSE };
   enum traverse_order { POSTFIX, PREFIX };
@@ -2088,6 +2089,32 @@ public:
                                        QT_TO_SYSTEM_CHARSET |
                                        QT_FOR_FRM),
                      LOWEST_PRECEDENCE);
+  }
+  /*
+    Raise ER_DATA_OUT_OF_RANGE when a numeric value cannot be represented
+    in the result type. Used by regular functions and by aggregate
+    functions, which do not share a common base below Item.
+  */
+  inline void raise_numeric_overflow(const char *type_name)
+  {
+    char buf[256];
+    String str(buf, sizeof(buf), system_charset_info);
+    str.length(0);
+    print(&str, QT_NO_DATA_EXPANSION);
+    my_error(ER_DATA_OUT_OF_RANGE, MYF(0), type_name, str.c_ptr_safe());
+  }
+  inline double raise_float_overflow()
+  {
+    raise_numeric_overflow("DOUBLE");
+    return 0.0;
+  }
+  /**
+     Throw an error if the input double number is not finite, i.e. is either
+     +/-INF or NAN.
+  */
+  inline double check_float_overflow(double value)
+  {
+    return std::isfinite(value) ? value : raise_float_overflow();
   }
   virtual void print(String *str, enum_query_type query_type);
   class Print: public String
