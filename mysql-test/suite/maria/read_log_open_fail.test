@@ -1,0 +1,115 @@
+--source include/have_file_key_management.inc
+--source include/not_embedded.inc
+# aria_read_log runs through the shell
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-43169 aria_read_log destroys or keeps a table it cannot open,
+--echo # such as an encrypted table
+--echo #
+
+CREATE TABLE t1 (a INT) ENGINE=Aria TRANSACTIONAL=1;
+
+# Back up t1, and remember where the log ends, so that only the records
+# written after that are used
+--source include/shutdown_mysqld.inc
+perl;
+  use strict;
+  my $datadir= $ENV{MYSQLTEST_VARDIR} . "/mysqld.1/data";
+  my $tmp= $ENV{MYSQLTEST_VARDIR} . "/tmp";
+  my $replay= "$tmp/replay";
+  (my $read_log= $ENV{MARIA_CHK}) =~ s/\s.*//;
+  $read_log =~ s/aria_chk$/aria_read_log/;
+  system("cp '$datadir'/test/t1.MA[ID] '$tmp'/") == 0 or die "cp t1";
+  mkdir $replay or die "mkdir";
+  system("cp '$datadir'/aria_log* '$replay'/") == 0 or die "cp log";
+  my @out= `cd '$replay' && '$read_log' -d -h '$replay' 2>&1`;
+  die "aria_read_log -d failed: $?\n@out"
+    if $? || !grep { /^aria_read_log: SUCCESS/ } @out;
+  my $end= 0;
+  for (@out)
+  {
+    # LSN = file * 2^32 + offset (no <<: Perl integers may have 32 bits)
+    $end= $1 * 4294967296 + hex($2) if /Rec#\d+ LSN \((\d+),0x([0-9a-f]+)\)/;
+  }
+  die "no log record\n@out" unless $end;
+  open(my $fh, '>', "$tmp/log_end") or die "log_end";
+  print $fh "$end\n" or die "log_end";
+  close($fh) or die "log_end";
+  system("rm -rf '$replay'");
+EOF
+--source include/start_mysqld.inc
+# Keep the log files that hold the records of this test
+SET GLOBAL aria_log_purge_type= external;
+
+RENAME TABLE t1 TO t2;
+DROP TABLE t2;
+# aria_read_log has no encryption key, so it cannot open the new t2
+SET GLOBAL aria_encrypt_tables= ON;
+CREATE TABLE t2 (a INT) ENGINE=Aria TRANSACTIONAL=1;
+INSERT INTO t2 VALUES (1), (2), (3);
+--source include/shutdown_mysqld.inc
+
+# Apply the log to copies of the t1 backup and of the new t2, from the
+# REDO_RENAME_TABLE (also with a copy of the encrypted t2 as t1), the
+# REDO_DROP_TABLE and the REDO_CREATE_TABLE on. Every run starts from the
+# original files and reports each file of t1 and t2 that it changed.
+perl;
+  use strict;
+  use File::Copy;
+  use File::Compare;
+  my $datadir= $ENV{MYSQLTEST_VARDIR} . "/mysqld.1/data";
+  my $tmp= $ENV{MYSQLTEST_VARDIR} . "/tmp";
+  my $replay= "$tmp/replay";
+  (my $read_log= $ENV{MARIA_CHK}) =~ s/\s.*//;
+  $read_log =~ s/aria_chk$/aria_read_log/;
+  open(my $fh, '<', "$tmp/log_end") or die "log_end";
+  my $end= <$fh>;
+  close($fh);
+  die "log_end" unless $end && $end > 0;
+  mkdir $replay or die "mkdir";
+  system("cp '$datadir'/aria_log* '$replay'/") == 0 or die "cp log";
+  my @out= `cd '$replay' && '$read_log' -d -h '$replay' 2>&1`;
+  die "aria_read_log -d failed: $?\n@out"
+    if $? || !grep { /^aria_read_log: SUCCESS/ } @out;
+  system("rm -rf '$replay'");
+  my %lsn;
+  for (@out)
+  {
+    $lsn{$3}= $1 * 4294967296 + hex($2)
+      if /Rec#\d+ LSN \((\d+),0x([0-9a-f]+)\) .*(redo_[a-z]+_table)/ &&
+         $1 * 4294967296 + hex($2) > $end;
+  }
+  system("cp '$datadir'/test/t2.MA[ID] '$tmp'/") == 0 or die "cp t2";
+  for my $run (["redo_rename_table", "$tmp/t2", " (t1: copy of t2)"],
+               ["redo_rename_table", "$tmp/t1", ""],
+               ["redo_drop_table", "$tmp/t1", ""],
+               ["redo_create_table", "$tmp/t1", ""])
+  {
+    my ($rec, $t1, $note)= @$run;
+    die "no $rec\n@out" unless $lsn{$rec};
+    mkdir $replay and mkdir "$replay/test" or die "mkdir";
+    system("cp '$datadir'/aria_log* '$replay'/") == 0 or die "cp log";
+    # [name in the replay dir, original]
+    my @files= map { ["t1.$_", "$t1.$_"], ["t2.$_", "$tmp/t2.$_"] }
+      ("MAI", "MAD");
+    copy($_->[1], "$replay/test/$_->[0]") or die "copy $_->[0]" for @files;
+    # stdout to a file: messages on stderr would split its trace lines
+    my @err= `cd '$replay' && '$read_log' -a -o $lsn{$rec} -h . 2>&1 >trace`;
+    print "# From $rec on$note: exit status ",
+      ($? & 127 ? "signal " . ($? & 127) : $? >> 8), "\n";
+    open($fh, '<', "$replay/trace") or die "trace";
+    print map { s/\s+$//r . "\n" }
+      grep { /^Table '|^Got error|^aria_read_log: [A-Z]+$/ } <$fh>, @err;
+    close($fh);
+    compare($_->[1], "$replay/test/$_->[0]") == 0 or
+      print "$_->[0] changed\n" for @files;
+    system("rm -rf '$replay'");
+  }
+  system("rm -f '$tmp'/t[12].MA[ID] '$tmp'/log_end");
+EOF
+
+--source include/start_mysqld.inc
+DROP TABLE t2;
+
+--echo # End of 10.11 tests
