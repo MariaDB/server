@@ -547,3 +547,22 @@ TRUNCATE TABLE t2;
 
 DROP TABLE t1, t2;
 SET @@session.time_zone= @old_time_zone;
+
+--echo #
+--echo # MDEV-42839 decimal fields larger than maxint should be storable in partition tables
+--echo #
+
+create table t (f decimal(50))
+partition by range (f) (partition p0 values less than (1), partition pn values less than maxvalue);
+
+insert into t values (18446744073709551615);
+insert into t values (-18446744073709551614);
+
+SELECT 'p0' AS part, COUNT(*) AS rows_cnt FROM t PARTITION (p0)
+UNION ALL
+SELECT 'pn' AS part, COUNT(*) AS rows_cnt FROM t PARTITION (pn);
+
+select * from t;
+drop table t;
+
+--echo # End of 11.4 tests
