@@ -1,0 +1,30 @@
+--source include/have_debug.inc
+--source include/have_file_key_management.inc
+
+--echo #
+--echo # MDEV-43166 Aria: server crashes on out of memory while opening or
+--echo # creating an encrypted table
+--echo #
+
+--echo # Out of memory in ma_crypt_create()
+SET @save_dbug= @@debug_dbug;
+SET debug_dbug= '+d,maria_crypt_create_oom';
+--error ER_CANT_CREATE_TABLE
+CREATE TABLE t1 (a INT) ENGINE=Aria;
+SET debug_dbug= @save_dbug;
+
+--echo # Out of memory in ma_crypt_read()
+CREATE TABLE t1 (a INT) ENGINE=Aria;
+INSERT INTO t1 VALUES (1);
+FLUSH TABLES;
+SET debug_dbug= '+d,maria_crypt_read_oom';
+# The view protocol would open t1 in its own connection
+--disable_view_protocol
+--error ER_OUT_OF_RESOURCES
+SELECT * FROM t1;
+--enable_view_protocol
+SET debug_dbug= @save_dbug;
+SELECT * FROM t1;
+DROP TABLE t1;
+
+--echo # End of 10.11 tests
