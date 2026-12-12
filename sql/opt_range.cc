@@ -8656,11 +8656,10 @@ Item_func_between::get_mm_tree(RANGE_OPT_PARAM *param, Item **cond_ptr)
   */
   for (uint i= 1 ; i < arg_count ; i++)
   {
-    if (arguments()[i]->real_item()->type() == Item::FIELD_ITEM)
+    if (arguments()[i]->real_item()->type() == Item::FIELD_ITEM &&
+        can_optimize_range_const((Item_field*) (arguments()[i]->real_item())))
     {
       Item_field *field_item= (Item_field*) (arguments()[i]->real_item());
-      if (!can_optimize_range_const(field_item))
-        continue;
       SEL_TREE *tmp= get_full_func_mm_tree(param, field_item,
                                            (Item*)(intptr) i);
       if (negated)
@@ -8674,6 +8673,10 @@ Item_func_between::get_mm_tree(RANGE_OPT_PARAM *param, Item **cond_ptr)
     }
     else if (negated)
     {
+      /*
+        NOT BETWEEN is a disjunction over the two bounds. If no range can be
+        built for one of them, no range can be built for the pair.
+      */
       tree= 0;
       break;
     }
