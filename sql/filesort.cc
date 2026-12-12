@@ -592,7 +592,7 @@ SORT_INFO *filesort(THD *thd, TABLE *table, Filesort *filesort,
                         thd->security_ctx->host_or_ip,
                         &thd->security_ctx->priv_user[0],
                         (ulong) thd->thread_id,
-                        thd->query());
+                        thd->query_for_log().str);
     }
   }
   else
