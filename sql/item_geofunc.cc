@@ -280,9 +280,29 @@ String *Item_func_as_geojson::val_str_ascii(String *str)
 
   if (arg_count > 1)
   {
-    max_dec= (uint) args[1]->val_int();
+    /*
+      Take the whole 64-bit value: a (uint) cast would turn e.g. 2^32 + 3
+      into 3. A NULL, negative or too large value does not limit the
+      number of decimals; a negative value or one above UINT_MAX32 also
+      gives a warning.
+    */
+    Longlong_hybrid dec= args[1]->to_longlong_hybrid();
     if (args[1]->null_value)
       max_dec= FLOATING_POINT_DECIMALS;
+    else
+    {
+      if (dec.neg() || dec.abs() > UINT_MAX32)
+      {
+        THD *thd= current_thd;
+        push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                            ER_WRONG_VALUE_FOR_TYPE,
+                            ER_THD(thd, ER_WRONG_VALUE_FOR_TYPE),
+                            "max_decimals", ErrConvInteger(dec).ptr(),
+                            func_name());
+      }
+      max_dec= dec.neg() ? FLOATING_POINT_DECIMALS :
+                           dec.to_uint(FLOATING_POINT_DECIMALS);
+    }
     if (arg_count > 2)
       options= args[2]->val_int();
   }

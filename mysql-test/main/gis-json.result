@@ -294,4 +294,46 @@ a
 NULL
 Warnings:
 Warning	4048	Incorrect GeoJSON format specified for st_geomfromgeojson function.
+#
+# MDEV-42323 ST_AsGeoJSON() takes max_decimals modulo 2^32
+#
+SET @g= ST_GeomFromText('POINT(1.123456789 2.5)');
+# 0..30 limit the number of decimals
+SELECT ST_AsGeoJSON(@g, 0) AS d0, ST_AsGeoJSON(@g, 3) AS d3,
+ST_AsGeoJSON(@g, 30) AS d30;
+d0	d3	d30
+{"type": "Point", "coordinates": [1, 2]}	{"type": "Point", "coordinates": [1.123, 2.5]}	{"type": "Point", "coordinates": [1.123456789, 2.5]}
+# 31 .. 2^32-1 and NULL do not limit
+SELECT ST_AsGeoJSON(@g, 31) AS a, ST_AsGeoJSON(@g, 4294967295) AS b,
+ST_AsGeoJSON(@g, NULL) AS c;
+a	b	c
+{"type": "Point", "coordinates": [1.123456789, 2.5]}	{"type": "Point", "coordinates": [1.123456789, 2.5]}	{"type": "Point", "coordinates": [1.123456789, 2.5]}
+# negative values and values above 2^32-1 do not limit, with a warning
+SELECT ST_AsGeoJSON(@g, 4294967296) AS a, ST_AsGeoJSON(@g, 4294967299) AS b,
+ST_AsGeoJSON(@g, 8589934595) AS c;
+a	b	c
+{"type": "Point", "coordinates": [1.123456789, 2.5]}	{"type": "Point", "coordinates": [1.123456789, 2.5]}	{"type": "Point", "coordinates": [1.123456789, 2.5]}
+Warnings:
+Warning	1411	Incorrect max_decimals value: '4294967296' for function st_asgeojson
+Warning	1411	Incorrect max_decimals value: '4294967299' for function st_asgeojson
+Warning	1411	Incorrect max_decimals value: '8589934595' for function st_asgeojson
+SELECT ST_AsGeoJSON(@g, -1) AS a, ST_AsGeoJSON(@g, -4294967293) AS b,
+ST_AsGeoJSON(@g, 18446744073709551615) AS c;
+a	b	c
+{"type": "Point", "coordinates": [1.123456789, 2.5]}	{"type": "Point", "coordinates": [1.123456789, 2.5]}	{"type": "Point", "coordinates": [1.123456789, 2.5]}
+Warnings:
+Warning	1411	Incorrect max_decimals value: '-1' for function st_asgeojson
+Warning	1411	Incorrect max_decimals value: '-4294967293' for function st_asgeojson
+Warning	1411	Incorrect max_decimals value: '18446744073709551615' for function st_asgeojson
+# in strict mode the warning is an error when storing the result
+CREATE TABLE t1 (j TEXT);
+SET sql_mode=STRICT_ALL_TABLES;
+INSERT INTO t1 VALUES (ST_AsGeoJSON(@g, -1));
+ERROR HY000: Incorrect max_decimals value: '-1' for function st_asgeojson
+INSERT INTO t1 VALUES (ST_AsGeoJSON(@g, 3));
+SELECT * FROM t1;
+j
+{"type": "Point", "coordinates": [1.123, 2.5]}
+SET sql_mode=DEFAULT;
+DROP TABLE t1;
 # End of 10.11 tests
