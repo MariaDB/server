@@ -1,6 +1,13 @@
 # MDEV-30281 - the reports of a child mariadb-test-run.pl:
+#   * server start: --start-and-exit with a server that cannot start
 #   * end of a run: no warning about the INT that mtr sends its workers
 --source feat.inc
+
+--echo #### server start ####
+
+--echo # --start-and-exit with a server that cannot start
+--exec $CHILD --start-and-exit --mysqld=--no-such-option mtr.single > $TAIL_OUT 2>&1 && echo "exit status: 0" || echo "exit status: not 0"
+--exec grep -E "^mtr.single +[[]|^Failed to start" $TAIL_OUT
 
 --echo #### end of a run ####
 
