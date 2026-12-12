@@ -243,3 +243,22 @@ BEGIN
 END;
 $$
 --delimiter ;
+
+--echo #
+--echo # MDEV-42413 CREATE VIEW in a stored procedure accepts an XMLTYPE method call on an SP variable
+--echo #
+set sql_mode='';
+--delimiter $$
+--error ER_VIEW_SELECT_VARIABLE
+CREATE PROCEDURE p0()
+BEGIN
+  DECLARE x XMLTYPE DEFAULT '<root>9</root>';
+  CREATE VIEW v0 AS SELECT x AS c;
+END$$
+--error ER_VIEW_SELECT_VARIABLE
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE x XMLTYPE DEFAULT '<root>9</root>';
+  CREATE VIEW v1 AS SELECT x.getRootElement() AS c;
+END$$
+--delimiter ;

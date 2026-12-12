@@ -20,4 +20,23 @@ SHOW WARNINGS;
 Level	Code	Message
 Error	1235	This version of MariaDB doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'
 Error	1305	FUNCTION arr.t does not exist
+#
+# MDEV-42413 CREATE VIEW in a stored procedure accepts a method call on an SP variable
+#
+CREATE PROCEDURE p1 AS
+TYPE arr_t IS TABLE OF INT INDEX BY INT;
+arr arr_t;
+BEGIN
+CREATE VIEW v1 AS SELECT arr.COUNT() AS c;
+END;
+$$
+ERROR HY000: View's SELECT contains a variable or parameter
+CREATE PROCEDURE p2 AS
+TYPE arr_t IS TABLE OF INT INDEX BY INT;
+arr arr_t;
+BEGIN
+CREATE VIEW v2 AS SELECT arr(1) AS c;
+END;
+$$
+ERROR HY000: View's SELECT contains a variable or parameter
 # End of 12.1 bugs

@@ -248,3 +248,19 @@ END;
 $$
 c1	c2	c3
 pk,z	pns,z	pkpk
+#
+# MDEV-42413 CREATE VIEW in a stored procedure accepts an XMLTYPE method call on an SP variable
+#
+set sql_mode='';
+CREATE PROCEDURE p0()
+BEGIN
+DECLARE x XMLTYPE DEFAULT '<root>9</root>';
+CREATE VIEW v0 AS SELECT x AS c;
+END$$
+ERROR HY000: View's SELECT contains a variable or parameter
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE x XMLTYPE DEFAULT '<root>9</root>';
+CREATE VIEW v1 AS SELECT x.getRootElement() AS c;
+END$$
+ERROR HY000: View's SELECT contains a variable or parameter
