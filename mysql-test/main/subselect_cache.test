@@ -1741,3 +1741,54 @@ SET optimizer_switch=@save_optimizer_switch;
 
 --echo # restore default
 set @@optimizer_switch= default;
+
+--echo #
+--echo # MDEV-42996 Wrong result from correlated EXISTS with BINARY comparison
+--echo #
+CREATE TABLE t1 (c1 VARCHAR(2));
+INSERT INTO t1 VALUES ('a'),('A'),('a ');
+CREATE TABLE t2 (a INT);
+INSERT INTO t2 VALUES (1);
+SELECT HEX(c1) FROM t1 WHERE EXISTS (SELECT * WHERE BINARY t1.c1 = BINARY 'a');
+SELECT HEX(c1) FROM t1 WHERE NOT EXISTS (SELECT * FROM t2 WHERE BINARY t1.c1 = 'a');
+SELECT HEX(c1), (SELECT HEX(t1.c1) FROM t2) AS h, (SELECT LENGTH(t1.c1) FROM t2) AS l
+FROM t1;
+--echo # identical values must still be served from the cache
+INSERT INTO t1 SELECT * FROM t1;
+FLUSH STATUS;
+SELECT HEX(c1), (SELECT HEX(t1.c1) FROM t2) AS h FROM t1;
+SHOW STATUS LIKE 'Subquery_cache%';
+DROP TABLE t1,t2;
+
+--echo #
+--echo # MDEV-41348 Wrong result for correlated EXISTS with PAD SPACE collation
+--echo #
+CREATE TABLE t1 (x VARCHAR(1));
+INSERT INTO t1 VALUES (' '),('');
+SELECT COUNT(*) FROM t1 WHERE EXISTS
+  (SELECT 1 FROM (SELECT '0' AS x) r WHERE t1.x < r.x AND t1.x LIKE '');
+DROP TABLE t1;
+
+--echo #
+--echo # MDEV-42290 IN subquery result depends on the semijoin setting
+--echo #
+CREATE TABLE t1 (s VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci);
+CREATE TABLE t2 (s VARCHAR(20) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin);
+INSERT INTO t1 VALUES ('apple'),(_utf8mb4 0x6170706CC3A9);
+INSERT INTO t2 VALUES ('apple');
+SET @save_optimizer_switch=@@optimizer_switch;
+SET optimizer_switch='semijoin=off';
+SELECT HEX(s) FROM t1 WHERE s IN (SELECT s FROM t2);
+SET optimizer_switch=@save_optimizer_switch;
+DROP TABLE t1,t2;
+
+--echo #
+--echo # MDEV-42784 Correlated NOT IN drops rows
+--echo #
+CREATE TABLE t1 (id INT PRIMARY KEY, k INT,
+  s_ci VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,
+  s_bin VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin);
+INSERT INTO t1 VALUES (1,1,'abc','abc'),(2,1,'ABC ','abc');
+SELECT c.id, HEX(c.s_ci) FROM t1 c
+WHERE c.s_ci NOT IN (SELECT b.s_bin FROM t1 b WHERE b.k=c.k);
+DROP TABLE t1;

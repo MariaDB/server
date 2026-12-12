@@ -82,6 +82,43 @@ static uint field_enumerator(uchar *arg)
 
 
 /**
+  Make the cache key distinguish all parameter values that are not identical
+
+  @details
+  Strings that are equal in the collation of a parameter ('a' and 'A', or
+  'a' and 'a ') can still give different results of the cached expression,
+  e.g. if it uses BINARY, HEX() or LENGTH(). Switch the string fields of the
+  cache table to the NO PAD binary collation of the same character set.
+
+  ENUM and SET keys are compared as numbers, so they are left alone.
+
+  @retval FALSE OK
+  @retval TRUE  No suitable collation, the cache must not be used
+*/
+
+static bool use_exact_key_collations(Field **fields)
+{
+  for (Field **ptr= fields; *ptr; ptr++)
+  {
+    Field *field= *ptr;
+    if (!field->has_charset() ||
+        field->real_type() == MYSQL_TYPE_ENUM ||
+        field->real_type() == MYSQL_TYPE_SET)
+      continue;
+    CHARSET_INFO *bin= get_charset_by_csname(field->charset()->cs_name.str,
+                                             MY_CS_BINSORT, MYF(0));
+    /* 0x400 turns a collation id into the id of its NO PAD variant */
+    if (bin && !(bin->state & MY_CS_NOPAD))
+      bin= get_charset(bin->number + 0x400, MYF(0));
+    if (!bin)
+      return TRUE;
+    field->change_charset(DTCollation(bin, field->dtcollation().derivation));
+  }
+  return FALSE;
+}
+
+
+/**
   Initialize temporary table and auxiliary structures for the expression
   cache
 
@@ -140,7 +177,9 @@ void Expression_cache_tmptable::init()
 
   field_counter= 1;
 
-  if (cache_table->alloc_keys(1) ||
+  /* field[0] holds the result, the parameters follow it */
+  if (use_exact_key_collations(cache_table->field + 1) ||
+      cache_table->alloc_keys(1) ||
       cache_table->add_tmp_key(0, items.elements - 1, &field_enumerator,
                                 (uchar*)&field_counter, TRUE) ||
       ref.tmp_table_index_lookup_init(table_thd, cache_table->key_info, it,
