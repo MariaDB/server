@@ -196,7 +196,8 @@ sub help() { $help }
 sub fix_options(@) {
   my $re=join '|', keys %opts;
   $re =~ s/=s//g;
-  # FIXME: what is '=;'? What about ':s' to denote optional argument in register_opt()
+  # A debugger option without a value gets the value ';' (an empty script),
+  # so it counts as given and does not take the next argument as its value.
   map { $_ . (/^--($re)$/ and '=;') } @_;
 }
 
@@ -247,7 +248,7 @@ sub pre_setup() {
   }
 
   if ((keys %client_options) > 1) {
-    mtr_error "Multiple client debuggers specified: ",
+    mtr_error "Multiple client debuggers specified$embedded: ",
         join (" ", map { "--$_" } keys %client_options);
   }
 
