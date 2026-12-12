@@ -523,17 +523,7 @@ sub main {
     # Wait for children to exit
     foreach my $pid (keys %children)
     {
-      my $ret_pid= waitpid($pid, 0);
-      if ($ret_pid == -1) {
-        # Child was automatically reaped. Probably not possible
-        # unless you $SIG{CHLD}= 'IGNORE'
-        mtr_warning("Child ${pid} was automatically reaped (this should never happen)");
-      } elsif ($ret_pid != $pid) {
-        confess("Unexpected PID ${ret_pid} instead of expected ${pid}");
-      }
-      my $exit_status= ($? >> 8);
-      mtr_verbose2("Child ${pid} exited with status ${exit_status}");
-      delete $children{$ret_pid};
+      reap_child(\%children, $pid, waitpid($pid, 0));
     }
   }
 
@@ -595,6 +585,31 @@ sub main {
   remove_vardir_subs() if $opt_clean_vardir;
 
   exit(0);
+}
+
+
+# Handle the result $ret of waitpid($pid, ...): forget the child if it is
+# gone and log how it ended. A child killed by a signal is a warning: a
+# worker ends by exit(), also on the INT that mtr sends it. Returns true if
+# the child is gone.
+sub reap_child
+{
+  my ($children, $pid, $ret)= @_;
+  return 0 if $ret == 0;
+  if ($ret == -1) {
+    # Child was automatically reaped. Probably not possible
+    # unless you $SIG{CHLD}= 'IGNORE'
+    mtr_warning("Child ${pid} was automatically reaped (this should never happen)");
+  } elsif ($ret != $pid) {
+    confess("Unexpected result ${ret} of waitpid(${pid})");
+  } elsif (my $signal= ($? & 127)) {
+    mtr_warning("Child ${pid} was killed by signal ${signal}");
+  } else {
+    my $exit_status= ($? >> 8);
+    mtr_verbose2("Child ${pid} exited with status ${exit_status}");
+  }
+  delete $children->{$pid};
+  return 1;
 }
 
 
