@@ -1,0 +1,69 @@
+--source include/have_utf8mb4.inc
+--source include/have_ucs2.inc
+--source include/have_utf16.inc
+--source include/have_utf32.inc
+--source include/have_sequence.inc
+
+SET NAMES utf8mb4;
+
+SELECT ID, COLLATION_NAME, CHARACTER_SET_NAME
+FROM INFORMATION_SCHEMA.COLLATIONS
+WHERE COLLATION_NAME LIKE '%chuvash%'
+ORDER BY ID, COLLATION_NAME;
+
+CREATE TABLE t1 (word VARCHAR(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_chuvash_ci);
+INSERT INTO t1 VALUES ('ала'),('алӑ'),('ӑс'),('ешӗл'),('ёлка'),('ӗҫ'),('савӑнӑҫ'),('ҫӑкӑр'),('урам'),('ӳкерчӗк');
+SELECT word FROM t1 ORDER BY word;
+DROP TABLE t1;
+
+SELECT 'а'='ӑ' COLLATE utf8mb4_chuvash_ci;
+SELECT 'е'='ӗ' COLLATE utf8mb4_chuvash_ci;
+SELECT 'с'='ҫ' COLLATE utf8mb4_chuvash_ci;
+SELECT 'у'='ӳ' COLLATE utf8mb4_chuvash_ci;
+SELECT 'Ӑ'='ӑ' COLLATE utf8mb4_chuvash_ci;
+SELECT 'Ӗ'='ӗ' COLLATE utf8mb4_chuvash_ci;
+SELECT 'Ҫ'='ҫ' COLLATE utf8mb4_chuvash_ci;
+SELECT 'Ӳ'='ӳ' COLLATE utf8mb4_chuvash_ci;
+
+SELECT _utf8mb3'а' < _utf8mb3'ӑ' COLLATE utf8mb3_chuvash_ci;
+SELECT _ucs2'а' < _ucs2'ӑ' COLLATE ucs2_chuvash_ci;
+SELECT _utf16'а' < _utf16'ӑ' COLLATE utf16_chuvash_ci;
+SELECT _utf32'а' < _utf32'ӑ' COLLATE utf32_chuvash_ci;
+SELECT 'а' < 'ӑ' COLLATE utf8mb4_uca1400_chuvash_as_ci;
+
+CREATE TABLE t1 (
+  c CHAR(1) CHARACTER SET utf32
+);
+INSERT INTO t1 (c)
+SELECT CHAR(seq USING utf32)
+FROM seq_1024_to_123023
+WHERE
+  (
+    seq BETWEEN 0x0400 AND 0x052F OR
+    seq BETWEEN 0x1C80 AND 0x1C88 OR
+    seq BETWEEN 0xA640 AND 0xA69D OR
+    seq BETWEEN 0x1E030 AND 0x1E08F
+  )
+  AND seq NOT BETWEEN 0x0482 AND 0x0489
+  AND seq NOT BETWEEN 0xA66F AND 0xA67F
+  AND seq NOT BETWEEN 0x1E06E AND 0x1E08E;
+
+# Old style collation
+CREATE TABLE t2 AS SELECT CONVERT(c USING utf8mb4) COLLATE utf8mb4_chuvash_ci AS c FROM t1;
+SELECT LEFT(GROUP_CONCAT(c ORDER BY BINARY c),20) AS c1 FROM t2 GROUP BY c;
+DROP TABLE t2;
+
+# New style collation
+CREATE TABLE t2 AS SELECT CONVERT(c USING utf8mb4) COLLATE utf8mb4_uca1400_chuvash_ai_ci AS c FROM t1;
+SELECT LEFT(GROUP_CONCAT(c ORDER BY BINARY c),20) AS c1 FROM t2 GROUP BY c;
+DROP TABLE t2;
+
+CREATE TABLE t2 AS SELECT CONVERT(c USING utf8mb4) COLLATE utf8mb4_uca1400_chuvash_as_ci AS c FROM t1;
+SELECT LEFT(GROUP_CONCAT(c ORDER BY BINARY c),20) AS c1 FROM t2 GROUP BY c;
+DROP TABLE t2;
+
+CREATE TABLE t2 AS SELECT CONVERT(c USING utf8mb4) COLLATE utf8mb4_uca1400_chuvash_as_cs AS c FROM t1;
+SELECT LEFT(GROUP_CONCAT(c ORDER BY BINARY c),20) AS c1 FROM t2 GROUP BY c;
+DROP TABLE t2;
+
+DROP TABLE t1;
