@@ -724,20 +724,19 @@ static void hp_reassemble_chain(const uchar *chain, uint32 data_len,
     out+= chunk;
     remaining-= chunk;
 
-    /* Inner records: recbuffer stride, no flags byte */
+    /*
+      Inner records (rec 1..N-1) have no flags byte, so their payload is
+      contiguous, as hp_write_run_data() writes it: copy it in one piece.
+      Every inner record carries data, the last one possibly in part.
+    */
+    if (run_rec_count > 1)
     {
-      const uchar *rec_end= chain + (uint32) run_rec_count * recbuffer;
-      const uchar *rec_ptr;
-      for (rec_ptr= chain + recbuffer; rec_ptr < rec_end; rec_ptr+= recbuffer)
-      {
-        DBUG_ASSERT(remaining != 0);
-        chunk= recbuffer;
-        if (chunk > remaining)
-          chunk= remaining;
-        memcpy(out, rec_ptr, chunk);
-        out+= chunk;
-        remaining-= chunk;
-      }
+      uint32 inner= (uint32) (run_rec_count - 1) * recbuffer;
+      DBUG_ASSERT(remaining > inner - recbuffer);
+      chunk= MY_MIN(inner, remaining);
+      memcpy(out, chain + recbuffer, chunk);
+      out+= chunk;
+      remaining-= chunk;
     }
 
     chain= next_cont;
