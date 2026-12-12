@@ -3157,5 +3157,7 @@ String *Item_func_xml_update::val_str(String *str)
     return rep;
   }
 
-  return collect_result(str, nodebeg, rep) ? (String *) NULL : str;
+  if (collect_result(str, nodebeg, rep))
+    return NULL;
+  return str->alloced_length() ? str : make_empty_result(str);
 }

@@ -1445,11 +1445,6 @@ redo:
     DBUG_ASSERT(res->ptr() || !offset);
     ptr=res->ptr()+offset;
     strend=res->ptr()+res->length();
-    /*
-      In some cases val_str() can return empty string
-      with ptr() == NULL and length() == 0.
-      Let's check strend to avoid overflow.
-    */
     end= strend ? strend - from_length + 1 : NULL;
     while (ptr < end)
     {
@@ -1669,6 +1664,8 @@ String *Item_func_sformat::val_str(String *res)
                     fmt_arg->c_ptr_safe(), arg_store);
     if (!((null_value= text.size() > max_length)))
     {
+      if (!text.size() && !res->alloced_length())
+        return make_empty_result(res);
       res->length(0);
       res->set_charset(collation.collation);
       res->append(text.data(), text.size(), fmt_arg->charset());
@@ -1870,7 +1867,7 @@ String *Item_func_regexp_replace::val_str_internal(String *str,
       if (str->append(src.str + startoffset, src.length - startoffset,
                       re.library_charset()))
         goto err;
-      return str;
+      return str->alloced_length() ? str : make_empty_result(str);
     }
 
     /*
@@ -1920,15 +1917,14 @@ String *Item_func_regexp_substr::val_str(String *str)
   if (!(source= re.convert_if_needed(source, &re.subject_converter)))
     goto err;
 
-  str->length(0);
-  str->set_charset(collation.collation);
-
   if (re.exec(source->ptr(), source->length(), 0))
     goto err;
 
-  if (!re.match())
-    return str;
+  if (!re.match() || !re.subpattern_length(0))
+    return make_empty_result(str);
 
+  str->length(0);
+  str->set_charset(collation.collation);
   if (str->append(source->ptr() + re.subpattern_start(0),
                   re.subpattern_length(0), re.library_charset()))
     goto err;
@@ -2028,6 +2024,9 @@ String *Item_str_conv::val_str(String *str)
     null_value= true;
     return nullptr;
   }
+
+  // Case converters require a valid source pointer even for empty strings.
+  DBUG_ASSERT(res->ptr());
 
   size_t alloced_length= res->length() * multiply, len;
 
@@ -4538,7 +4537,7 @@ String* Item_func_export_set::val_str(String* str)
     if (ix != num_separators)
       str->append(*sep);
   }
-  return str;
+  return str->alloced_length() ? str : make_empty_result(str);
 }
 
 bool Item_func_export_set::fix_length_and_dec(THD *thd)
