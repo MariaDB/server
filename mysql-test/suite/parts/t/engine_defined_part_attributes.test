@@ -219,3 +219,25 @@ SHOW CREATE TABLE `t13`;
 SELECT name, flag FROM information_schema.innodb_sys_tablespaces WHERE name like 'test/t13%';
 
 DROP TABLE `t13`;
+
+--echo #
+--echo # MDEV-41916 CREATE TABLE LIKE loses parent compression options for
+--echo # explicitly named subpartitions
+--echo #
+CREATE TABLE `t14` (
+  `id` INT
+) ENGINE=InnoDB PARTITION BY RANGE(id) SUBPARTITION BY HASH(id) (
+  PARTITION pt1 VALUES LESS THAN MAXVALUE PAGE_COMPRESSED=1 PAGE_COMPRESSION_LEVEL=3 (
+    SUBPARTITION spt1,
+    SUBPARTITION spt2
+  )
+);
+SHOW CREATE TABLE `t14`;
+CREATE TABLE `t15` LIKE `t14`;
+SHOW CREATE TABLE `t15`;
+--sorted_result
+SELECT name, flag FROM information_schema.innodb_sys_tablespaces
+  WHERE name LIKE 'test/t14%' OR name LIKE 'test/t15%';
+DROP TABLE `t14`, `t15`;
+
+--echo # End of 10.11 tests
