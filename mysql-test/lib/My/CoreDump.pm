@@ -517,7 +517,7 @@ sub _auto
 
 
 sub show {
-  my ($core_name, $exe_mysqld, $parallel)= @_;
+  my ($core_name, $exe_mysqld)= @_;
   if ($config{print_core} ne 'no') {
     my $f= $config{print_core};
     my $m= $config{print_method};
@@ -536,9 +536,8 @@ sub show {
 }
 
 
-sub core_wanted($$$$$) {
-  my ($num_saved_cores, $opt_max_save_core, $compress,
-      $exe_mysqld, $opt_parallel)= @_;
+sub core_wanted($$$$) {
+  my ($num_saved_cores, $opt_max_save_core, $compress, $exe_mysqld)= @_;
   my $core_file= $File::Find::name;
   my $core_name= basename($core_file);
 
@@ -550,7 +549,7 @@ sub core_wanted($$$$$) {
     mtr_report(" - found '$core_name'",
                "($$num_saved_cores/$opt_max_save_core)");
 
-    show($core_file, $exe_mysqld, $opt_parallel);
+    show($core_file, $exe_mysqld);
 
     # Limit number of core files saved
     if ($$num_saved_cores >= $opt_max_save_core)
@@ -565,6 +564,23 @@ sub core_wanted($$$$$) {
       ++$$num_saved_cores;
     }
   }
+}
+
+
+# Report, print and save (or delete) the core files found under $dir
+sub find_cores($$$$$)
+{
+  my ($dir, $num_saved_cores, $opt_max_save_core, $compress, $exe_mysqld)= @_;
+  # Keep the warnings of find() about directories it cannot read
+  use warnings;
+  find({
+    no_chdir => 1,
+    wanted => sub
+    {
+      core_wanted($num_saved_cores, $opt_max_save_core, $compress,
+                  $exe_mysqld);
+    }
+  }, $dir);
 }
 
 

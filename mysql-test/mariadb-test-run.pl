@@ -601,7 +601,6 @@ sub main {
 package Manager;
 use POSIX ":sys_wait_h";
 use File::Basename;
-use File::Find;
 use IO::Socket::INET;
 use IO::Select;
 use mtr_report;
@@ -644,18 +643,9 @@ sub parse_protocol($$) {
         ::move($coref, $worker_savedir);
       }
 
-      find(
-      {
-        no_chdir => 1,
-        wanted => sub
-        {
-          My::CoreDump::core_wanted(\$num_saved_cores,
-                                    $opt_max_save_core,
-                                    @opt_cases == 0,
-                                    $exe_mysqld, $opt_parallel);
-        }
-      },
-      $worker_savedir);
+      My::CoreDump::find_cores($worker_savedir, \$num_saved_cores,
+                               $opt_max_save_core, @opt_cases == 0,
+                               $exe_mysqld);
 
       if ($num_saved_datadir >= $opt_max_save_datadir)
       {
@@ -3302,18 +3292,9 @@ sub mysql_install_db {
 	verbose       => $opt_verbose,
        ) != 0)
   {
-    find(
-    {
-      no_chdir => 1,
-      wanted => sub
-      {
-        My::CoreDump::core_wanted(\$num_saved_cores,
-                                  $opt_max_save_core,
-                                  @opt_cases == 0,
-                                  $exe_mysqld_bootstrap, $opt_parallel);
-      }
-    },
-    $install_datadir);
+    My::CoreDump::find_cores($install_datadir, \$num_saved_cores,
+                             $opt_max_save_core, @opt_cases == 0,
+                             $exe_mysqld_bootstrap);
 
     my $data= mtr_grab_file($path_bootstrap_log);
     mtr_error("Error executing mariadbd --bootstrap\n" .
