@@ -3293,9 +3293,15 @@ sub mysql_install_db {
 	verbose       => $opt_verbose,
        ) != 0)
   {
-    My::CoreDump::find_cores($install_datadir, \$num_saved_cores,
-                             $opt_max_save_core, @opt_cases == 0,
-                             $exe_mysqld_bootstrap);
+    # A failure while printing the core must not hide the bootstrap error
+    # below. The eval catches a die. gzip that fails to compress the core
+    # gives a warning: an mtr_error() would exit, which eval does not catch.
+    eval {
+      My::CoreDump::find_cores($install_datadir, \$num_saved_cores,
+                               $opt_max_save_core, @opt_cases == 0,
+                               $exe_mysqld_bootstrap);
+    };
+    mtr_warning("Could not print the bootstrap core: $@") if $@;
 
     my $data= mtr_grab_file($path_bootstrap_log);
     mtr_error("Error executing mariadbd --bootstrap\n" .

@@ -1,6 +1,7 @@
 # MDEV-30281 - debugging options of a child mariadb-test-run.pl:
-#   * core files: the forms and the errors of --print-core, and gdb that
-#     fails or does not tell the binary of the core
+#   * core files: the forms and the errors of --print-core, gdb that fails
+#     or does not tell the binary of the core, and a core of the
+#     bootstrap that cannot be compressed
 --source feat.inc
 
 --echo #### core files ####
@@ -97,6 +98,29 @@ EOF
 --exec $CHILD_GDB FAKE_GDB_FAIL=1 $CHILD_CMD --print-core=short --print-method=gdb mtr/misc.core > $TAIL_OUT 2>&1 || true
 --replace_regex $GDB_NORM
 --exec grep -E "$GDB_LINES" $TAIL_OUT
+
+# A fake bootstrap leaves a file named core in the datadir and fails, and a
+# fake gzip fails. Without a test name the cores are compressed.
+--mkdir $CONF_DIR/bin7
+--write_file $CONF_DIR/bin7/gzip
+#!/bin/sh
+exit 1
+EOF
+--write_file $CONF_DIR/bin7/bootstrap
+#!/bin/sh
+for arg; do
+  case "$arg" in --datadir=*) datadir="${arg#--datadir=}";; esac
+done
+echo crash > "$datadir/core"
+exit 1
+EOF
+--exec chmod +x $CONF_DIR/bin7/gzip $CONF_DIR/bin7/bootstrap
+
+--echo # a core of the bootstrap that cannot be compressed
+--exec $CHILD_ENV PATH="$CONF_DIR/bin7:$PATH" MYSQLD_BOOTSTRAP=$CONF_DIR/bin7/bootstrap $CHILD_CMD --suite=mtr --do-test=single > $TAIL_OUT 2>&1 || true
+--replace_regex /[^ ]*tail_child/VARDIR/
+--exec grep -E "found 'core'|gzip failed|Compressed file|Error executing|Could not print the bootstrap core" $TAIL_OUT
+--file_exists $MYSQLTEST_VARDIR/tmp/tail_child/install.db/core
 
 --remove_file $TAIL_OUT
 --exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child
