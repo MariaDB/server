@@ -3573,6 +3573,37 @@ bool run_set_statement_if_requested(THD *thd, LEX *lex)
     TRUE        Error
 */
 
+#if defined(WITH_WSREP) && !defined(NO_EMBEDDED_ACCESS_CHECKS)
+/*
+  TOI applier: run a DML statement as the account that sent it, so the usual
+  privilege checks apply. A missing invoker means an older sender: no checks.
+*/
+class Wsrep_toi_user_context
+{
+  THD *m_thd;
+  Security_context m_ctx;
+  Security_context *m_backup= nullptr;
+public:
+  bool failed= false;
+  Wsrep_toi_user_context(THD *thd) : m_thd(thd)
+  {
+    if (!thd->wsrep_applier || thd->in_sub_stmt || !thd->has_invoker() ||
+        !(sql_command_flags[thd->lex->sql_command] & CF_WSREP_BASIC_DML))
+      return;
+    m_ctx.init();
+    LEX_CSTRING user= thd->get_invoker_user();
+    LEX_CSTRING host= thd->get_invoker_host();
+    LEX_CSTRING db= thd->db.str ? thd->db : empty_clex_str;
+    failed= m_ctx.change_security_context(thd, &user, &host, &db, &m_backup);
+  }
+  ~Wsrep_toi_user_context()
+  {
+    if (m_backup)
+      m_ctx.restore_security_context(m_thd, m_backup);
+  }
+};
+#endif /* WITH_WSREP && !NO_EMBEDDED_ACCESS_CHECKS */
+
 int
 mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
 {
@@ -3594,6 +3625,12 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
   Rpl_filter *rpl_filter;
 #endif
   DBUG_ENTER("mysql_execute_command");
+
+#if defined(WITH_WSREP) && !defined(NO_EMBEDDED_ACCESS_CHECKS)
+  Wsrep_toi_user_context wsrep_user_ctx(thd);
+  if (wsrep_user_ctx.failed)
+    DBUG_RETURN(1);
+#endif
 
   // check that we correctly marked first table for data insertion
   DBUG_ASSERT(!(sql_command_flags[lex->sql_command] & CF_INSERTS_DATA) ||
