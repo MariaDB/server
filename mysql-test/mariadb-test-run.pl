@@ -1297,7 +1297,7 @@ sub command_line_setup {
            );
 
   # fix options (that take an optional argument and *only* after = sign
-  @ARGV = My::Debugger::fix_options(@ARGV);
+  @ARGV = My::CoreDump::fix_options(My::Debugger::fix_options(@ARGV));
   GetOptions(%options) or usage("Can't read options");
   usage("") if $opt_usage;
   list_options(\%options) if $opt_list_options;
