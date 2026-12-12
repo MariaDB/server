@@ -298,4 +298,426 @@ SHOW STATUS LIKE 'Created_tmp_disk_tables';
 Variable_name	Value
 Created_tmp_disk_tables	0
 DROP TABLE t_nopad, t_nopad_rev;
+#
+# MDEV-43242 DISTINCT, GROUP BY and COUNT(DISTINCT) on a TEXT column
+# in an accent-insensitive NO PAD collation keep 'a' and 'a-umlaut'
+# apart, and COUNT(DISTINCT) can fail with error 1169
+#
+# NO PAD only makes trailing spaces significant.  A NO PAD collation
+# that compares by weight calls 'a' (1 byte) and 'a-umlaut' (2 bytes)
+# one value, so every operation must find a single value, whichever
+# of the two is stored.  A binary NO PAD collation keeps them apart.
+#
+CREATE TABLE t_coll (id INT PRIMARY KEY, coll VARCHAR(64));
+INSERT INTO t_coll VALUES
+(1, 'utf8mb4_unicode_nopad_ci'),
+(2, 'utf8mb4_general_nopad_ci'),
+(3, 'utf8mb4_uca1400_nopad_ai_ci'),
+(4, 'utf8mb4_0900_ai_ci'),
+(5, 'utf8mb4_unicode_520_nopad_ci'),
+(6, 'utf8mb3_general_nopad_ci'),
+(7, 'utf8mb4_nopad_bin');
+# utf8mb4_unicode_nopad_ci
+CREATE TABLE t_w (id INT AUTO_INCREMENT PRIMARY KEY,
+t TEXT COLLATE utf8mb4_unicode_nopad_ci);
+INSERT INTO t_w (t) VALUES ('a'), (_utf8mb4 0xC3A4);
+CREATE TABLE t_w_rev LIKE t_w;
+INSERT INTO t_w_rev (t) VALUES (_utf8mb4 0xC3A4), ('a');
+FLUSH STATUS;
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+UNION SELECT t FROM t_w WHERE LENGTH(t)=2) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+INTERSECT SELECT t FROM t_w WHERE LENGTH(t)=2) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+EXCEPT SELECT t FROM t_w WHERE LENGTH(t)=2) AS e;
+COUNT(*)
+0
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w_rev) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w_rev;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+UNION SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+INTERSECT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+EXCEPT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS e;
+COUNT(*)
+0
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	0
+DROP TABLE t_w, t_w_rev;
+# utf8mb4_general_nopad_ci
+CREATE TABLE t_w (id INT AUTO_INCREMENT PRIMARY KEY,
+t TEXT COLLATE utf8mb4_general_nopad_ci);
+INSERT INTO t_w (t) VALUES ('a'), (_utf8mb4 0xC3A4);
+CREATE TABLE t_w_rev LIKE t_w;
+INSERT INTO t_w_rev (t) VALUES (_utf8mb4 0xC3A4), ('a');
+FLUSH STATUS;
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+UNION SELECT t FROM t_w WHERE LENGTH(t)=2) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+INTERSECT SELECT t FROM t_w WHERE LENGTH(t)=2) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+EXCEPT SELECT t FROM t_w WHERE LENGTH(t)=2) AS e;
+COUNT(*)
+0
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w_rev) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w_rev;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+UNION SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+INTERSECT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+EXCEPT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS e;
+COUNT(*)
+0
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	0
+DROP TABLE t_w, t_w_rev;
+# utf8mb4_uca1400_nopad_ai_ci
+CREATE TABLE t_w (id INT AUTO_INCREMENT PRIMARY KEY,
+t TEXT COLLATE utf8mb4_uca1400_nopad_ai_ci);
+INSERT INTO t_w (t) VALUES ('a'), (_utf8mb4 0xC3A4);
+CREATE TABLE t_w_rev LIKE t_w;
+INSERT INTO t_w_rev (t) VALUES (_utf8mb4 0xC3A4), ('a');
+FLUSH STATUS;
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+UNION SELECT t FROM t_w WHERE LENGTH(t)=2) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+INTERSECT SELECT t FROM t_w WHERE LENGTH(t)=2) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+EXCEPT SELECT t FROM t_w WHERE LENGTH(t)=2) AS e;
+COUNT(*)
+0
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w_rev) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w_rev;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+UNION SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+INTERSECT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+EXCEPT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS e;
+COUNT(*)
+0
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	0
+DROP TABLE t_w, t_w_rev;
+# utf8mb4_0900_ai_ci
+CREATE TABLE t_w (id INT AUTO_INCREMENT PRIMARY KEY,
+t TEXT COLLATE utf8mb4_0900_ai_ci);
+INSERT INTO t_w (t) VALUES ('a'), (_utf8mb4 0xC3A4);
+CREATE TABLE t_w_rev LIKE t_w;
+INSERT INTO t_w_rev (t) VALUES (_utf8mb4 0xC3A4), ('a');
+FLUSH STATUS;
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+UNION SELECT t FROM t_w WHERE LENGTH(t)=2) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+INTERSECT SELECT t FROM t_w WHERE LENGTH(t)=2) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+EXCEPT SELECT t FROM t_w WHERE LENGTH(t)=2) AS e;
+COUNT(*)
+0
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w_rev) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w_rev;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+UNION SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+INTERSECT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+EXCEPT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS e;
+COUNT(*)
+0
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	0
+DROP TABLE t_w, t_w_rev;
+# utf8mb4_unicode_520_nopad_ci
+CREATE TABLE t_w (id INT AUTO_INCREMENT PRIMARY KEY,
+t TEXT COLLATE utf8mb4_unicode_520_nopad_ci);
+INSERT INTO t_w (t) VALUES ('a'), (_utf8mb4 0xC3A4);
+CREATE TABLE t_w_rev LIKE t_w;
+INSERT INTO t_w_rev (t) VALUES (_utf8mb4 0xC3A4), ('a');
+FLUSH STATUS;
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+UNION SELECT t FROM t_w WHERE LENGTH(t)=2) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+INTERSECT SELECT t FROM t_w WHERE LENGTH(t)=2) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+EXCEPT SELECT t FROM t_w WHERE LENGTH(t)=2) AS e;
+COUNT(*)
+0
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w_rev) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w_rev;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+UNION SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+INTERSECT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+EXCEPT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS e;
+COUNT(*)
+0
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	0
+DROP TABLE t_w, t_w_rev;
+# utf8mb3_general_nopad_ci
+CREATE TABLE t_w (id INT AUTO_INCREMENT PRIMARY KEY,
+t TEXT COLLATE utf8mb3_general_nopad_ci);
+INSERT INTO t_w (t) VALUES ('a'), (_utf8mb4 0xC3A4);
+CREATE TABLE t_w_rev LIKE t_w;
+INSERT INTO t_w_rev (t) VALUES (_utf8mb4 0xC3A4), ('a');
+FLUSH STATUS;
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+UNION SELECT t FROM t_w WHERE LENGTH(t)=2) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+INTERSECT SELECT t FROM t_w WHERE LENGTH(t)=2) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+EXCEPT SELECT t FROM t_w WHERE LENGTH(t)=2) AS e;
+COUNT(*)
+0
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w_rev) AS d;
+COUNT(*)
+1
+SELECT COUNT(DISTINCT t) FROM t_w_rev;
+COUNT(DISTINCT t)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev GROUP BY t) AS g;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+UNION SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS un;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+INTERSECT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS i;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+EXCEPT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS e;
+COUNT(*)
+0
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	0
+DROP TABLE t_w, t_w_rev;
+# utf8mb4_nopad_bin
+CREATE TABLE t_w (id INT AUTO_INCREMENT PRIMARY KEY,
+t TEXT COLLATE utf8mb4_nopad_bin);
+INSERT INTO t_w (t) VALUES ('a'), (_utf8mb4 0xC3A4);
+CREATE TABLE t_w_rev LIKE t_w;
+INSERT INTO t_w_rev (t) VALUES (_utf8mb4 0xC3A4), ('a');
+FLUSH STATUS;
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w) AS d;
+COUNT(*)
+2
+SELECT COUNT(DISTINCT t) FROM t_w;
+COUNT(DISTINCT t)
+2
+SELECT COUNT(*) FROM (SELECT t FROM t_w GROUP BY t) AS g;
+COUNT(*)
+2
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+UNION SELECT t FROM t_w WHERE LENGTH(t)=2) AS un;
+COUNT(*)
+2
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+INTERSECT SELECT t FROM t_w WHERE LENGTH(t)=2) AS i;
+COUNT(*)
+0
+SELECT COUNT(*) FROM (SELECT t FROM t_w WHERE LENGTH(t)=1
+EXCEPT SELECT t FROM t_w WHERE LENGTH(t)=2) AS e;
+COUNT(*)
+1
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w_rev) AS d;
+COUNT(*)
+2
+SELECT COUNT(DISTINCT t) FROM t_w_rev;
+COUNT(DISTINCT t)
+2
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev GROUP BY t) AS g;
+COUNT(*)
+2
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+UNION SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS un;
+COUNT(*)
+2
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+INTERSECT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS i;
+COUNT(*)
+0
+SELECT COUNT(*) FROM (SELECT t FROM t_w_rev WHERE LENGTH(t)=2
+EXCEPT SELECT t FROM t_w_rev WHERE LENGTH(t)=1) AS e;
+COUNT(*)
+1
+SHOW STATUS LIKE 'Created_tmp_disk_tables';
+Variable_name	Value
+Created_tmp_disk_tables	0
+DROP TABLE t_w, t_w_rev;
+DROP TABLE t_coll;
+#
+# The same two values among 1000 others: the temporary table moves to
+# disk, and the on-disk unique key must not meet two rows that the
+# MEMORY table let through as different
+#
+CREATE TABLE t_w (t TEXT CHARACTER SET utf8mb4
+COLLATE utf8mb4_unicode_nopad_ci);
+INSERT INTO t_w VALUES ('a'), (_utf8mb4 0xC3A4);
+INSERT INTO t_w SELECT CONCAT('v', seq) FROM seq_1_to_1000;
+SET @save_tmp_memory_table_size= @@tmp_memory_table_size;
+SET @save_max_heap_table_size= @@max_heap_table_size;
+SET SESSION tmp_memory_table_size=16384, max_heap_table_size=16384;
+# Every count must be 1001, and every temporary table moves to disk
+FLUSH STATUS;
+SELECT COUNT(DISTINCT t) FROM t_w;
+COUNT(DISTINCT t)
+1001
+include/assert.inc [COUNT(DISTINCT) temporary table moved to disk]
+FLUSH STATUS;
+SELECT COUNT(*) FROM (SELECT DISTINCT t FROM t_w) AS d;
+COUNT(*)
+1001
+include/assert.inc [DISTINCT temporary table moved to disk]
+FLUSH STATUS;
+SELECT COUNT(*) FROM (SELECT t FROM t_w GROUP BY t) AS g;
+COUNT(*)
+1001
+include/assert.inc [GROUP BY temporary table moved to disk]
+SET SESSION tmp_memory_table_size= @save_tmp_memory_table_size;
+SET SESSION max_heap_table_size= @save_max_heap_table_size;
+DROP TABLE t_w;
 # End of MDEV-38975 blob operations tests
