@@ -1,7 +1,7 @@
 # MDEV-30281 - the reports of a child mariadb-test-run.pl:
 #   * server start: a <test>-master.sh that fails
 #     (suite/mtr/misc.mastersh), and --start-and-exit with a server that
-#     cannot start
+#     cannot start and with every test skipped
 #   * end of a run: no warning about the INT that mtr sends its workers
 --source feat.inc
 
@@ -21,6 +21,10 @@
 --echo # --start-and-exit with a server that cannot start
 --exec $CHILD --start-and-exit --mysqld=--no-such-option mtr.single > $TAIL_OUT 2>&1 && echo "exit status: 0" || echo "exit status: not 0"
 --exec grep -E "^mtr.single +[[]|^Failed to start|provided no output|Could not open test tool report" $TAIL_OUT
+
+--echo # --start-and-exit with every test skipped
+--exec $CHILD --start-and-exit --skip-test=single mtr.single > $TAIL_OUT 2>&1 && echo "exit status: 0" || echo "exit status: not 0"
+--exec grep -o "ERROR: No servers were started.*" $TAIL_OUT
 
 --echo #### end of a run ####
 

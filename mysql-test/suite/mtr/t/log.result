@@ -9,6 +9,9 @@ Failed to execute 'MASTER_SH'
 exit status: not 0
 mtr.single                               [ fail ]
 Failed to start mysqld.1
+# --start-and-exit with every test skipped
+exit status: not 0
+ERROR: No servers were started: every given test is skipped
 #### end of a run ####
 # the INT that mtr sends its worker at the end is not a warning
 mtr.single                               [ pass ]
