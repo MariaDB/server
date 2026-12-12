@@ -46,9 +46,6 @@
 
 bool move_expensive_args_last(THD *thd, Item *cond)
 {
-  if (!TEST_NEW_MODE_FLAG(thd, NEW_MODE_REORDER_EXPENSIVE_CONDS))
-    return false;
-
   if (cond->type() == Item::FUNC_ITEM &&
       ((Item_func *) cond)->functype() == Item_func::TRIG_COND_FUNC)
     return move_expensive_args_last(thd, ((Item_func *) cond)->arguments()[0]);
