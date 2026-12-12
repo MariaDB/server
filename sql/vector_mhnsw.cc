@@ -1289,10 +1289,31 @@ static int select_neighbors(MHNSW_param *p, FVectorNode *target,
     ? (FVectorNode**)my_safe_alloca(sizeof(FVectorNode*) * max_neighbor_connections)
     : neighbors.links;
 
+  /*
+    In bulk mode search_layer() can return a node twice, if a list was
+    rewritten while it was being read. Both copies have the same distance,
+    so they are popped in one run of equal distances, the copy is searched
+    only among the nodes added during the current run.
+  */
+  float run_distance= -1;
+  size_t run_num= 0, run_discarded_num= 0;
   while (pq.elements() && neighbors.num < max_neighbor_connections)
   {
     Visited *vec= pq.pop();
     FVectorNode * const node= vec->node;
+    if (vec->distance_to_target != run_distance)
+    {
+      run_distance= vec->distance_to_target;
+      run_num= neighbors.num;
+      run_discarded_num= discarded_num;
+    }
+    else if (std::find(links + run_num, links + neighbors.num, node) !=
+               links + neighbors.num ||
+             std::find_if(discarded + run_discarded_num,
+                          discarded + discarded_num,
+                          [node](Visited *v) { return v->node == node; }) !=
+               discarded + discarded_num)
+      continue;
     const float target_dista= std::max(32*FLT_EPSILON, vec->distance_to_target);
     bool discard= false;
     for (size_t i=0; i < neighbors.num; i++)
@@ -1435,11 +1456,16 @@ static int update_second_degree_neighbors(MHNSW_param *p, FVectorNode *node)
     }
 
     Neighborhood &neighneighbors= neigh->neighbors[p->layer];
+    FVectorNode **end= neighneighbors.links + neighneighbors.num;
     int err= 0;
-    if (neighneighbors.num < max_neighbors)
-      neigh->push_neighbor(p->layer, node);
-    else
-      err= select_neighbors(p, neigh, neighneighbors, node, max_neighbors);
+    /* in bulk mode q can have neigh twice, if it was copied during a change */
+    if (std::find(neighneighbors.links, end, node) == end)
+    {
+      if (neighneighbors.num < max_neighbors)
+        neigh->push_neighbor(p->layer, node);
+      else
+        err= select_neighbors(p, neigh, neighneighbors, node, max_neighbors);
+    }
 
     if (bulk)
       p->ctx->unlock_node(ticket);
