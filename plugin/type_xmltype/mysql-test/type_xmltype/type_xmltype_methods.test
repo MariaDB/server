@@ -85,6 +85,13 @@ BEGIN
   x:= '<a aa1="99">123.5</a>';
   SELECT x.getNumberVal();
 
+  x:= '<?xml version="1.0"?>
+<a>7</a>';
+  SELECT x.getNumberVal();
+
+  x:= '<a> <b>5</b></a>';
+  SELECT x.getNumberVal();
+
   x:= NULL;
   SELECT x.getNumberVal();
 END;

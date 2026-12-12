@@ -1084,6 +1084,15 @@ static int get_number_val_value(MY_XML_PARSER *st,
   if (data->in_attribute)
     return MY_XML_OK;
 
+  /* Skip whitespace-only text nodes, e.g. between the XML declaration and root */
+  for (size_t i= 0; ; i++)
+  {
+    if (i == len)
+      return MY_XML_OK;
+    if (!my_isspace(&my_charset_latin1, val[i]))
+      break;
+  }
+
   data->str= val;
   data->length= len;
   return MY_XML_ERROR;
