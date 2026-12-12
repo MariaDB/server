@@ -1,0 +1,43 @@
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-43085 ALTER EVENT ... RENAME not checking target privileges
+--echo # in applying
+--echo #
+
+--connection node_1
+CREATE DATABASE db1;
+CREATE DATABASE db2;
+CREATE USER ue@localhost;
+GRANT EVENT ON db1.* TO ue@localhost;
+
+--connect (con_e,127.0.0.1,ue,,db1,$NODE_MYPORT_1)
+CREATE EVENT db1.ev ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1;
+
+--echo # Baseline: refused
+--error ER_DBACCESS_DENIED_ERROR
+CREATE EVENT db2.ev_direct ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1;
+
+--echo # Must be refused before it is replicated
+--error ER_DBACCESS_DENIED_ERROR
+ALTER EVENT db1.ev RENAME TO db2.ev;
+
+--connection node_1
+CREATE TABLE db1.marker (a INT) ENGINE=InnoDB;
+
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'db1' AND TABLE_NAME = 'marker'
+--source include/wait_condition.inc
+--echo # node_2 must still have the event under its old name only
+SELECT event_schema, event_name FROM information_schema.EVENTS ORDER BY 1, 2;
+
+--connection node_1
+--echo # node_1 too
+SELECT event_schema, event_name FROM information_schema.EVENTS ORDER BY 1, 2;
+SHOW STATUS LIKE 'wsrep_cluster_size';
+
+--disconnect con_e
+DROP USER ue@localhost;
+DROP DATABASE db1;
+DROP DATABASE db2;
