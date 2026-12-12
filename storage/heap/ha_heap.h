@@ -121,4 +121,10 @@ public:
   int find_unique_row(uchar *record, uint unique_idx) override;
 private:
   void update_key_stats();
+  void set_blob_read_map()
+  {
+    if (file->lock_type == F_RDLCK && file->s->blob_count)
+      set_blob_read_map_impl();
+  }
+  void set_blob_read_map_impl();
 };

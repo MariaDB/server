@@ -752,6 +752,10 @@ static void hp_reassemble_chain(const uchar *chain, uint32 data_len,
   walks each chain, reassembles blob data into info->blob_buff, and
   rewrites the pointers in record[] to point into blob_buff.
 
+  Only the blob columns in info->blob_read or info->blob_in_key are
+  materialized.  Every other non-empty blob column keeps the chain pointer
+  in record[] and is flagged in info->blob_unread.
+
   @param info   Table handle
   @param record Record buffer (already has memcpy'd row data)
   @param pos    Row pointer in HP_BLOCK
@@ -768,9 +772,11 @@ int hp_read_blobs(HP_INFO *info, uchar *record, const uchar *pos)
   ulonglong total_copy_size= 0;
   my_bool force_copy= share->write_can_replace;
   uchar *buff_ptr;
+  uint i;
   DBUG_ENTER("hp_read_blobs");
 
   info->has_zerocopy_blobs= FALSE;
+  bzero(info->blob_unread, share->blob_count * sizeof(my_bool));
 
   if (!hp_has_cont(pos, share->visible))
     DBUG_RETURN(0);
@@ -783,7 +789,7 @@ int hp_read_blobs(HP_INFO *info, uchar *record, const uchar *pos)
     When write_can_replace is set (REPLACE statement), all blobs are
     copied to avoid dangling pointers after the deferred chain free.
   */
-  for (desc= share->blob_descs; desc < desc_end; desc++)
+  for (desc= share->blob_descs, i= 0; desc < desc_end; desc++, i++)
   {
     uint32 data_len;
     const uchar *chain;
@@ -791,6 +797,12 @@ int hp_read_blobs(HP_INFO *info, uchar *record, const uchar *pos)
     data_len= hp_blob_length(desc, record);
     if (data_len == 0)
       continue;
+
+    if (!info->blob_read[i] && !info->blob_in_key[i])
+    {
+      info->blob_unread[i]= TRUE;               /* Keep the chain pointer */
+      continue;
+    }
 
     memcpy(&chain, record + desc->offset + desc->packlength, sizeof(chain));
 
@@ -820,13 +832,13 @@ int hp_read_blobs(HP_INFO *info, uchar *record, const uchar *pos)
 
   /* Pass 2: process each blob column */
   buff_ptr= info->blob_buff;
-  for (desc= share->blob_descs; desc < desc_end; desc++)
+  for (desc= share->blob_descs, i= 0; desc < desc_end; desc++, i++)
   {
     uint32 data_len;
     const uchar *chain, *blob_data= buff_ptr;
 
     data_len= hp_blob_length(desc, record);
-    if (data_len == 0)
+    if (data_len == 0 || info->blob_unread[i])
       continue;
 
     memcpy(&chain, record + desc->offset + desc->packlength, sizeof(chain));

@@ -1,0 +1,331 @@
+SET @save_max_heap_table_size= @@max_heap_table_size;
+SET SESSION max_heap_table_size= 256*1024*1024;
+#
+# MDEV-43226 Materialize only the blob columns a statement reads
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b LONGBLOB, c TEXT,
+KEY (a) USING BTREE) ENGINE=MEMORY;
+INSERT INTO t1 SELECT seq, 10 - seq, '', '' FROM seq_1_to_8;
+CREATE PROCEDURE grow(n INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+WHILE i < n DO
+UPDATE t1 SET b= CONCAT(b, REPEAT(CHAR(65 + (id + i) % 26), 997 * id)),
+c= CONCAT(c, CHAR(97 + (id + i) % 26)) WHERE id <= 6;
+SET i= i + 1;
+END WHILE;
+END$$
+CALL grow(40);
+DROP PROCEDURE grow;
+# Reference values, computed by a statement that reads every column
+CREATE TABLE ref ENGINE=Aria
+SELECT id, a, LENGTH(b) AS lb, MD5(b) AS mb, c FROM t1;
+SELECT * FROM ref ORDER BY id;
+id	a	lb	mb	c
+1	9	39880	71fe09394fd038e4db7ef4b23e5049a2	bcdefghijklmnopqrstuvwxyzabcdefghijklmno
+2	8	79760	c3c553eee287e7fdd34fb65fdd219157	cdefghijklmnopqrstuvwxyzabcdefghijklmnop
+3	7	119640	c2f948c413892b8b863f87d1a5ba1a6b	defghijklmnopqrstuvwxyzabcdefghijklmnopq
+4	6	159520	cfd68092733d06e98f7d33a139224b05	efghijklmnopqrstuvwxyzabcdefghijklmnopqr
+5	5	199400	c7d012fb00a37b61a15d4e7bcb732260	fghijklmnopqrstuvwxyzabcdefghijklmnopqrs
+6	4	239280	f5915d96b338b8403fdd1e1dccda6440	ghijklmnopqrstuvwxyzabcdefghijklmnopqrst
+7	3	0	d41d8cd98f00b204e9800998ecf8427e	
+8	2	0	d41d8cd98f00b204e9800998ecf8427e	
+#
+# Table scan and index reads that read no blob, some blobs, all blobs
+#
+SELECT id, a FROM t1 ORDER BY id;
+id	a
+1	9
+2	8
+3	7
+4	6
+5	5
+6	4
+7	3
+8	2
+SELECT id, c FROM t1 WHERE id IN (2, 5) ORDER BY id;
+id	c
+2	cdefghijklmnopqrstuvwxyzabcdefghijklmnop
+5	fghijklmnopqrstuvwxyzabcdefghijklmnopqrs
+SELECT t1.id FROM t1 JOIN ref ON ref.id = t1.id
+WHERE LENGTH(t1.b) = ref.lb AND MD5(t1.b) = ref.mb AND t1.c = ref.c
+ORDER BY t1.id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+SELECT id, MD5(b) = (SELECT mb FROM ref WHERE ref.id = t1.id) AS same
+FROM t1 WHERE id = 6;
+id	same
+6	1
+SELECT id FROM t1 FORCE INDEX (a) WHERE a BETWEEN 3 AND 7 ORDER BY a;
+id
+7
+6
+5
+4
+3
+SELECT id, MD5(b) FROM t1 FORCE INDEX (a) WHERE a BETWEEN 3 AND 7
+ORDER BY a DESC;
+id	MD5(b)
+3	c2f948c413892b8b863f87d1a5ba1a6b
+4	cfd68092733d06e98f7d33a139224b05
+5	c7d012fb00a37b61a15d4e7bcb732260
+6	f5915d96b338b8403fdd1e1dccda6440
+7	d41d8cd98f00b204e9800998ecf8427e
+#
+# Filesort: the sort reads the sort key, the result is read again by
+# position with the blob columns
+#
+SET @save_max_length_for_sort_data= @@max_length_for_sort_data;
+SET SESSION max_length_for_sort_data= 4;
+SELECT id, LENGTH(b), MD5(b), c FROM t1 ORDER BY a;
+id	LENGTH(b)	MD5(b)	c
+8	0	d41d8cd98f00b204e9800998ecf8427e	
+7	0	d41d8cd98f00b204e9800998ecf8427e	
+6	239280	f5915d96b338b8403fdd1e1dccda6440	ghijklmnopqrstuvwxyzabcdefghijklmnopqrst
+5	199400	c7d012fb00a37b61a15d4e7bcb732260	fghijklmnopqrstuvwxyzabcdefghijklmnopqrs
+4	159520	cfd68092733d06e98f7d33a139224b05	efghijklmnopqrstuvwxyzabcdefghijklmnopqr
+3	119640	c2f948c413892b8b863f87d1a5ba1a6b	defghijklmnopqrstuvwxyzabcdefghijklmnopq
+2	79760	c3c553eee287e7fdd34fb65fdd219157	cdefghijklmnopqrstuvwxyzabcdefghijklmnop
+1	39880	71fe09394fd038e4db7ef4b23e5049a2	bcdefghijklmnopqrstuvwxyzabcdefghijklmno
+SELECT id, c FROM t1 ORDER BY a DESC, id LIMIT 3;
+id	c
+1	bcdefghijklmnopqrstuvwxyzabcdefghijklmno
+2	cdefghijklmnopqrstuvwxyzabcdefghijklmnop
+3	defghijklmnopqrstuvwxyzabcdefghijklmnopq
+SET SESSION max_length_for_sort_data= @save_max_length_for_sort_data;
+#
+# Joins and subqueries over the same table
+#
+SELECT x.id, y.id FROM t1 x JOIN t1 y ON x.a = y.id ORDER BY x.id;
+id	id
+2	8
+3	7
+4	6
+5	5
+6	4
+7	3
+8	2
+SELECT x.id, MD5(y.b) FROM t1 x JOIN t1 y ON x.a = y.id ORDER BY x.id;
+id	MD5(y.b)
+2	d41d8cd98f00b204e9800998ecf8427e
+3	d41d8cd98f00b204e9800998ecf8427e
+4	f5915d96b338b8403fdd1e1dccda6440
+5	c7d012fb00a37b61a15d4e7bcb732260
+6	cfd68092733d06e98f7d33a139224b05
+7	c2f948c413892b8b863f87d1a5ba1a6b
+8	c3c553eee287e7fdd34fb65fdd219157
+SELECT id FROM t1 WHERE EXISTS
+(SELECT 1 FROM t1 y WHERE y.id = t1.a AND LENGTH(y.b) > 10000)
+ORDER BY id;
+id
+4
+5
+6
+7
+8
+SELECT id, (SELECT MD5(y.b) FROM t1 y WHERE y.id = t1.a) AS m
+FROM t1 ORDER BY id;
+id	m
+1	NULL
+2	d41d8cd98f00b204e9800998ecf8427e
+3	d41d8cd98f00b204e9800998ecf8427e
+4	f5915d96b338b8403fdd1e1dccda6440
+5	c7d012fb00a37b61a15d4e7bcb732260
+6	cfd68092733d06e98f7d33a139224b05
+7	c2f948c413892b8b863f87d1a5ba1a6b
+8	c3c553eee287e7fdd34fb65fdd219157
+SELECT COUNT(*), SUM(LENGTH(b)), COUNT(DISTINCT MD5(b)) FROM t1;
+COUNT(*)	SUM(LENGTH(b))	COUNT(DISTINCT MD5(b))
+8	837480	7
+SELECT MD5(b), COUNT(*) FROM t1 GROUP BY b ORDER BY 1;
+MD5(b)	COUNT(*)
+71fe09394fd038e4db7ef4b23e5049a2	1
+c2f948c413892b8b863f87d1a5ba1a6b	1
+c3c553eee287e7fdd34fb65fdd219157	1
+c7d012fb00a37b61a15d4e7bcb732260	1
+cfd68092733d06e98f7d33a139224b05	1
+d41d8cd98f00b204e9800998ecf8427e	2
+f5915d96b338b8403fdd1e1dccda6440	1
+#
+# LOCK TABLES ... READ: every statement holds a read lock
+#
+LOCK TABLES t1 READ, ref READ;
+SELECT id FROM t1 ORDER BY id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+SELECT t1.id FROM t1 JOIN ref ON ref.id = t1.id
+WHERE MD5(t1.b) = ref.mb AND t1.c = ref.c ORDER BY t1.id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+UNLOCK TABLES;
+#
+# Writes read the whole row: UPDATE and DELETE of other columns keep
+# the blobs, also under LOCK TABLES ... WRITE
+#
+UPDATE t1 SET a= a + 100;
+UPDATE t1 SET c= CONCAT(c, '!') WHERE id = 3;
+UPDATE t1 SET a= a - 100;
+LOCK TABLES t1 WRITE, ref READ;
+SELECT id FROM t1 ORDER BY id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+UPDATE t1 SET a= a + 100 WHERE id > 2;
+UPDATE t1 SET a= a - 100 WHERE id > 2;
+UNLOCK TABLES;
+UPDATE t1 SET c= LEFT(c, LENGTH(c) - 1) WHERE id = 3;
+SELECT t1.id FROM t1 JOIN ref ON ref.id = t1.id
+WHERE LENGTH(t1.b) = ref.lb AND MD5(t1.b) = ref.mb AND t1.c = ref.c
+AND t1.a = ref.a
+ORDER BY t1.id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+REPLACE INTO t1 SELECT id + 100, a, b, c FROM t1 WHERE id <= 2;
+INSERT INTO t1 SELECT s.id, s.a, s.b, s.c FROM t1 s WHERE s.id <= 2
+ON DUPLICATE KEY UPDATE c= VALUES(c);
+DELETE FROM t1 WHERE id > 100;
+SELECT t1.id FROM t1 JOIN ref ON ref.id = t1.id
+WHERE LENGTH(t1.b) = ref.lb AND MD5(t1.b) = ref.mb AND t1.c = ref.c
+AND t1.a = ref.a
+ORDER BY t1.id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+#
+# HANDLER reads every column
+#
+CREATE TABLE t2 (id INT PRIMARY KEY, b BLOB) ENGINE=MEMORY;
+INSERT INTO t2 VALUES (1, REPEAT('x', 100)), (2, REPEAT('y', 120));
+HANDLER t2 OPEN;
+HANDLER t2 READ FIRST;
+id	b
+1	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+HANDLER t2 READ NEXT;
+id	b
+2	yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+HANDLER t2 READ `PRIMARY` = (2);
+id	b
+2	yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+HANDLER t2 CLOSE;
+DROP TABLE t2;
+#
+# CHECKSUM TABLE, copies to other tables, ALTER TABLE
+#
+CREATE TABLE t2 LIKE t1;
+INSERT INTO t2 SELECT * FROM t1;
+CREATE TABLE t3 ENGINE=Aria SELECT * FROM t1;
+CHECKSUM TABLE t1, t2, t3;
+Table	Checksum
+test.t1	3313466105
+test.t2	3313466105
+test.t3	3313466105
+SELECT t2.id FROM t2 JOIN ref ON ref.id = t2.id
+WHERE MD5(t2.b) = ref.mb AND t2.c = ref.c ORDER BY t2.id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+SELECT t3.id FROM t3 JOIN ref ON ref.id = t3.id
+WHERE MD5(t3.b) = ref.mb AND t3.c = ref.c ORDER BY t3.id;
+id
+1
+2
+3
+4
+5
+6
+7
+8
+DROP TABLE t2, t3;
+ALTER TABLE t1 ADD COLUMN d INT DEFAULT 7, ALGORITHM=COPY;
+SELECT t1.id, t1.d FROM t1 JOIN ref ON ref.id = t1.id
+WHERE MD5(t1.b) = ref.mb AND t1.c = ref.c ORDER BY t1.id;
+id	d
+1	7
+2	7
+3	7
+4	7
+5	7
+6	7
+7	7
+8	7
+ALTER TABLE t1 DROP COLUMN d;
+#
+# Prepared statements executed with different columns
+#
+PREPARE s FROM 'SELECT id FROM t1 WHERE a > ? ORDER BY id';
+EXECUTE s USING 4;
+id
+1
+2
+3
+4
+5
+EXECUTE s USING 6;
+id
+1
+2
+3
+DEALLOCATE PREPARE s;
+PREPARE s FROM 'SELECT id, MD5(b) FROM t1 WHERE a > ? ORDER BY id';
+EXECUTE s USING 4;
+id	MD5(b)
+1	71fe09394fd038e4db7ef4b23e5049a2
+2	c3c553eee287e7fdd34fb65fdd219157
+3	c2f948c413892b8b863f87d1a5ba1a6b
+4	cfd68092733d06e98f7d33a139224b05
+5	c7d012fb00a37b61a15d4e7bcb732260
+EXECUTE s USING 6;
+id	MD5(b)
+1	71fe09394fd038e4db7ef4b23e5049a2
+2	c3c553eee287e7fdd34fb65fdd219157
+3	c2f948c413892b8b863f87d1a5ba1a6b
+DEALLOCATE PREPARE s;
+DROP TABLE t1, ref;
+SET SESSION max_heap_table_size= @save_max_heap_table_size;
+# End of 13.3 tests
