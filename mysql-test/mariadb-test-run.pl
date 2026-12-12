@@ -2863,7 +2863,7 @@ sub mysql_server_start($) {
       defined $tinfo->{master_sh} and 
       run_system('/bin/sh ' . $tinfo->{master_sh}) )
   {
-    $tinfo->{'comment'}= "Failed to execute '$tinfo->{master_sh}'";
+    $tinfo->{'comment'}= "Failed to execute '$tinfo->{master_sh}'\n";
     return 1;
   }
 
@@ -2872,7 +2872,7 @@ sub mysql_server_start($) {
       defined $tinfo->{slave_sh} and
       run_system('/bin/sh ' . $tinfo->{slave_sh}))
   {
-    $tinfo->{'comment'}= "Failed to execute '$tinfo->{slave_sh}'";
+    $tinfo->{'comment'}= "Failed to execute '$tinfo->{slave_sh}'\n";
     return 1;
   }
 
@@ -2894,11 +2894,12 @@ sub mysql_server_start($) {
   if (wsrep_on($mysqld) && wsrep_is_bootstrap_server($mysqld))
   {
     mtr_verbose("Waiting for wsrep bootstrap server to start");
-    if ($mysqld->{WAIT}->($mysqld))
+    if ($mysqld->{WAIT}->($mysqld, $tinfo))
     {
       return 1;
     }
   }
+  return 0;
 }
 
 sub mysql_server_wait {
@@ -5128,8 +5129,9 @@ sub report_failure_and_restart ($) {
 
 sub run_system(@) {
   mtr_verbose("Running '$_[0]'");
-  my $ret= system(@_) >> 8;
-  return $ret;
+  my $status= system(@_);
+  # Non-zero also for a command that was killed by a signal
+  return ($status >> 8) || ($status ? 1 : 0);
 }
 
 
@@ -5677,7 +5679,10 @@ sub start_servers($) {
   my ($tinfo)= @_;
 
   for (all_servers()) {
-    $_->{START}->($_, $tinfo) if $_->{START};
+    # START returns true when the server could not be started
+    if ($_->{START} and $_->{START}->($_, $tinfo)) {
+      return 1;
+    }
   }
 
   for (all_servers()) {
