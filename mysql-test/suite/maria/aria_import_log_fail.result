@@ -1,0 +1,35 @@
+#
+# MDEV-43171 Aria: after a log write error, recovery can apply old log
+# records to a table repaired with aria_chk
+#
+# SQL layer: open after aria_chk -rq
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=Aria TRANSACTIONAL=1;
+INSERT INTO t1 VALUES (1),(2);
+# restart
+SET @save_dbug= @@debug_dbug;
+SET debug_dbug= '+d,maria_fail_imported_table_log';
+SELECT * FROM t1;
+ERROR HY000: Got error 168 "Unknown (generic) error from engine" from storage engine Aria
+SET debug_dbug= @save_dbug;
+SELECT * FROM t1;
+a
+1
+2
+FLUSH TABLE t1;
+LSNs: create_rename (LSN), state_horizon (LSN), skip_redo (LSN)
+DROP TABLE t1;
+# Recovery: open after a crash and aria_chk -r
+SET GLOBAL aria_checkpoint_interval= 0;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=Aria TRANSACTIONAL=1;
+INSERT INTO t1 VALUES (1);
+INSERT INTO t1 VALUES (2);
+FLUSH TABLE t1;
+# Kill the server
+# restart: --debug-dbug=+d,maria_fail_imported_table_log
+FOUND 1 /t1 could not be opened: Error: 168/ in mysqld.1.err
+SELECT * FROM t1;
+a
+1
+2
+DROP TABLE t1;
+# End of 10.11 tests
