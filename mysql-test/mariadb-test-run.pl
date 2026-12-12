@@ -829,8 +829,8 @@ sub run ($$$) {
     {
       if (mtr_wait_lock_file($opt_stop_file, $opt_stop_keep_alive))
       {
-        # We were waiting so restart timer process
-        my $suite_timeout= main::start_timer(main::suite_timeout());
+        # We were waiting so restart the suite timer
+        $suite_timeout= main::start_timer(main::suite_timeout());
       }
     }
 
