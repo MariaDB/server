@@ -2691,6 +2691,13 @@ static Sys_var_mybool Sys_named_pipe(
        "named_pipe", "Enable the named pipe (NT)",
        READ_ONLY GLOBAL_VAR(opt_enable_named_pipe), CMD_LINE(OPT_ARG),
        DEFAULT(FALSE));
+
+static Sys_var_mybool Sys_named_pipe_remote_access(
+       "named_pipe_remote_access",
+       "Allow clients from other computers (over SMB) to connect "
+       "to the named pipe",
+       READ_ONLY GLOBAL_VAR(opt_named_pipe_remote_access), CMD_LINE(OPT_ARG),
+       DEFAULT(FALSE));
 #endif
 
 

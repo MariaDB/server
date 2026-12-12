@@ -1,0 +1,15 @@
+#
+# MDEV-42584 named_pipe_remote_access
+#
+SELECT @@named_pipe_remote_access;
+@@named_pipe_remote_access
+0
+# Local clients can connect
+1
+1
+1
+1
+# Clients that use the computer name or an IP address are rejected, unless remote access is on
+ERROR 2017 (HY000): Can't open named pipe to host: COMPUTERNAME  pipe: named_pipe_remote_access_MASTER_MYPORT (5)
+ERROR 2017 (HY000): Can't open named pipe to host: 127.0.0.1  pipe: named_pipe_remote_access_MASTER_MYPORT (5)
+# End of 10.11 tests
