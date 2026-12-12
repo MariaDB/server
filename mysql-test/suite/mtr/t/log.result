@@ -1,0 +1,4 @@
+#### end of a run ####
+# the INT that mtr sends its worker at the end is not a warning
+mtr.single                               [ pass ]
+0

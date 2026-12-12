@@ -1,0 +1,13 @@
+# MDEV-30281 - the reports of a child mariadb-test-run.pl:
+#   * end of a run: no warning about the INT that mtr sends its workers
+--source feat.inc
+
+--echo #### end of a run ####
+
+--echo # the INT that mtr sends its worker at the end is not a warning
+--exec $CHILD mtr.single > $TAIL_OUT 2>&1 || true
+--exec grep -oE "^mtr.single +[[] pass []]" $TAIL_OUT
+--exec grep -c "was killed by signal" $TAIL_OUT || true
+
+--remove_file $TAIL_OUT
+--exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child
