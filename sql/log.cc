@@ -1755,9 +1755,9 @@ static int binlog_close_connection(handlerton *hton, THD *thd)
   all data is flushed to the temporary file. Otherwise, the data is in-memory
   by default, and we don't need to do anything.
 
-  Returns TRUE on success, FALSE on error.
+  Returns FALSE on success, TRUE on error.
 */
-inline my_bool flush_write_buffer_if_file_backed(IO_CACHE *info)
+my_bool flush_write_buffer_if_file_backed(IO_CACHE *info)
 {
   my_bool ret= 0;
   DBUG_ENTER("binlog_flush_cache_log_to_disk");
@@ -8087,16 +8087,20 @@ int Event_log::write_cache_raw(THD *thd, IO_CACHE *cache)
     DBUG_RETURN(ER_ERROR_ON_WRITE);
 
   IO_CACHE *file= get_log_file();
-  IF_DBUG(size_t total= cache->end_of_file,);
+  my_off_t left= cache->end_of_file;
   do
   {
     size_t read_len= cache->read_end - cache->read_pos;
     int res= my_b_safe_write(file, cache->read_pos, read_len);
     if (unlikely(res))
       DBUG_RETURN(res);
-    IF_DBUG(total-= read_len,);
+    left-= read_len;
+    DBUG_EXECUTE_IF("online_alter_copy_error",
+                    { my_errno= EIO; DBUG_RETURN(ER_ERROR_ON_WRITE); });
   } while (my_b_fill(cache));
-  DBUG_ASSERT(total == 0);
+  // my_b_fill() returns 0 also on a read error
+  if (unlikely(left))
+    DBUG_RETURN(ER_ERROR_ON_WRITE);
   DBUG_RETURN(0);
 }
 
