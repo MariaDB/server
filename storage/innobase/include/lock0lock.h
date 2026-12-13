@@ -762,6 +762,11 @@ public:
   ulint deadlocks;
   /** number of lock wait timeouts; protected by wait_mutex */
   ulint timeouts;
+#ifdef UNIV_DEBUG
+  /** number of waiting record locks that lock_rec_dequeue_from_page()
+  checked for a grant; protected by wait_mutex */
+  ulint rec_grant_checks;
+#endif /* UNIV_DEBUG */
   /**
     Constructor.
 

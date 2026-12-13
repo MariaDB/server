@@ -912,11 +912,17 @@ lock_rec_find_set_bit(
 /*==================*/
 	const lock_t*	lock)	/*!< in: record lock with at least one bit set */
 {
-	for (ulint i = 0; i < lock_rec_get_n_bits(lock); ++i) {
+	const byte*	b = reinterpret_cast<const byte*>(&lock[1]);
+	const ulint	n_bytes = lock_rec_get_n_bits(lock) / 8;
 
-		if (lock_rec_get_nth_bit(lock, i)) {
+	ut_ad((lock_rec_get_n_bits(lock) % 8) == 0);
 
-			return(i);
+	/* Test a byte at a time. lock_rec_dequeue_from_page() calls this
+	for every waiting lock on the page, and the set bit can be far
+	into the bitmap. */
+	for (ulint i = 0; i < n_bytes; ++i) {
+		if (const byte v = b[i]) {
+			return(i * 8 + my_find_first_bit(v));
 		}
 	}
 
@@ -2410,6 +2416,14 @@ static void lock_rec_dequeue_from_page(lock_t *in_lock, bool owns_wait_mutex)
 			continue;
 		}
 
+		/* A waiting lock is on one record. Removing in_lock can
+		only change the queues of the records that in_lock covers,
+		so a waiting lock on any other record still has to wait. */
+		if (!lock_rec_get_nth_bit(in_lock,
+					  lock_rec_find_set_bit(lock))) {
+			continue;
+		}
+
 		if (!owns_wait_mutex) {
 			mysql_mutex_lock(&lock_sys.wait_mutex);
 			acquired = owns_wait_mutex = true;
@@ -2417,6 +2431,7 @@ static void lock_rec_dequeue_from_page(lock_t *in_lock, bool owns_wait_mutex)
 
 		ut_ad(lock->trx->lock.wait_trx);
 		ut_ad(lock->trx->lock.wait_lock);
+		ut_d(lock_sys.rec_grant_checks++);
 
 		if (const lock_t* c = lock_rec_has_to_wait_in_queue(
 			    cell, lock)) {
@@ -4255,7 +4270,15 @@ static void lock_rec_rebuild_waiting_queue(
     ut_ad(lock->trx->lock.wait_lock);
 
     if (const lock_t *c= lock_rec_has_to_wait_in_queue(cell, lock))
-      lock->trx->lock.wait_trx= c->trx;
+    {
+      /* The waiting lock may now wait for another transaction, which
+      may close a cycle. */
+      trx_t *c_trx= c->trx;
+      lock->trx->lock.wait_trx= c_trx;
+      if (c_trx->lock.wait_trx && innodb_deadlock_detect &&
+          Deadlock::to_check.emplace(c_trx).second)
+        Deadlock::to_be_checked= true;
+    }
     else
     {
       /* Grant the lock */

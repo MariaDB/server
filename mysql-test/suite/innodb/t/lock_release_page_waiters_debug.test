@@ -1,0 +1,143 @@
+--source include/have_innodb.inc
+--source include/have_debug.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # Releasing a record lock checks for a grant only the waiting locks
+--echo # on the records that the released lock covers. Waiting locks on the
+--echo # other records of the page are not checked. Innodb_lock_rec_grant_checks
+--echo # (debug builds only) counts the waiting locks that were checked.
+--echo #
+
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0),(5,0),(6,0),(7,0),(8,0);
+
+--echo #
+--echo # Commit: h1 holds row 1, h2 holds rows 2 to 5, one waiter per row.
+--echo #
+connect (h1,localhost,root,,);
+BEGIN;
+UPDATE t SET v= v + 1 WHERE id= 1;
+connect (h2,localhost,root,,);
+BEGIN;
+UPDATE t SET v= v + 1 WHERE id= 2;
+UPDATE t SET v= v + 1 WHERE id= 3;
+UPDATE t SET v= v + 1 WHERE id= 4;
+UPDATE t SET v= v + 1 WHERE id= 5;
+
+let $i= 1;
+while ($i <= 5)
+{
+  connect (w$i,localhost,root,,);
+  send_eval UPDATE t SET v= v + 1 WHERE id= $i;
+  inc $i;
+}
+
+connection default;
+let $wait_condition= SELECT COUNT(*) = 5 FROM information_schema.INNODB_TRX
+  WHERE trx_state = 'LOCK WAIT';
+--source include/wait_condition.inc
+
+--echo # The commit of h1 checks only the waiter on row 1, and the commit
+--echo # of that waiter checks no waiting lock.
+let $c0= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1);
+connection h1;
+COMMIT;
+connection w1;
+reap;
+connection default;
+let $c1= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1);
+let $checks= `SELECT $c1 - $c0`;
+--echo waiting locks checked: $checks
+
+--echo # The commit of h2 checks and grants the 4 waiters on rows 2 to 5.
+connection h2;
+COMMIT;
+let $i= 2;
+while ($i <= 5)
+{
+  connection w$i;
+  reap;
+  inc $i;
+}
+connection default;
+let $c2= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1);
+let $checks= `SELECT $c2 - $c1`;
+--echo waiting locks checked: $checks
+
+SELECT * FROM t;
+
+--echo #
+--echo # Cancel: h1 holds a shared lock on row 7 and an exclusive lock on
+--echo # row 8. wa waits for an exclusive lock on row 7, wb waits behind wa
+--echo # for a shared lock on row 7, and wc waits for row 8.
+--echo #
+connection h1;
+BEGIN;
+SELECT v FROM t WHERE id= 7 LOCK IN SHARE MODE;
+UPDATE t SET v= v + 1 WHERE id= 8;
+
+connect (wa,localhost,root,,);
+let $wa_id= `SELECT CONNECTION_ID()`;
+send UPDATE t SET v= v + 1 WHERE id= 7;
+
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.INNODB_TRX
+  WHERE trx_state = 'LOCK WAIT';
+--source include/wait_condition.inc
+
+connect (wb,localhost,root,,);
+send SELECT v FROM t WHERE id= 7 LOCK IN SHARE MODE;
+connect (wc,localhost,root,,);
+send UPDATE t SET v= v + 1 WHERE id= 8;
+
+connection default;
+let $wait_condition= SELECT COUNT(*) = 3 FROM information_schema.INNODB_TRX
+  WHERE trx_state = 'LOCK WAIT';
+--source include/wait_condition.inc
+
+--echo # Cancelling the lock wait of wa checks and grants wb, whose shared
+--echo # lock is compatible with the one of h1. The waiter on row 8 is not
+--echo # checked.
+let $c0= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1);
+evalp KILL QUERY $wa_id;
+connection wa;
+--error ER_QUERY_INTERRUPTED
+reap;
+connection wb;
+reap;
+connection default;
+let $c1= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1);
+let $checks= `SELECT $c1 - $c0`;
+--echo waiting locks checked: $checks
+
+--echo # The commit of h1 checks and grants the waiter on row 8.
+connection h1;
+COMMIT;
+connection wc;
+reap;
+connection default;
+let $c2= query_get_value(SHOW GLOBAL STATUS LIKE 'Innodb_lock_rec_grant_checks', Value, 1);
+let $checks= `SELECT $c2 - $c1`;
+--echo waiting locks checked: $checks
+
+SELECT * FROM t;
+
+disconnect h1;
+disconnect h2;
+let $i= 1;
+while ($i <= 5)
+{
+  disconnect w$i;
+  inc $i;
+}
+disconnect wa;
+disconnect wb;
+disconnect wc;
+
+DROP TABLE t;
+--source include/wait_until_count_sessions.inc
