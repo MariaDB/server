@@ -398,6 +398,8 @@ void ssux_lock_impl<spinloop>::rd_lock_spin() noexcept
 template<bool spinloop>
 void ssux_lock_impl<spinloop>::rd_lock_nospin() noexcept
 {
+  if (rd_lock_try())
+    return;
   const unsigned delay= srw_pause_delay();
   /* Subscribe to writer.wake() or write.wake_all() calls of
   concurrently executing rd_wait() or writer.wr_unlock(). */

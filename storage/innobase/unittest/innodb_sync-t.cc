@@ -14,6 +14,9 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 #include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include "tap.h"
 #include "my_sys.h"
 #include "sux_lock.h"
@@ -114,6 +117,27 @@ static void test_ssux_lock()
   }
 }
 
+/* MDEV-43288 Since MDEV-37244, every shared acquisition of a
+non-spinning InnoDB latch takes the slow path even when the latch
+is free, and each mini-transaction commit pays for it on
+log_sys.latch
+
+A shared lock is compatible with an update lock, so rd_lock() must
+be granted at once while another thread holds u_lock(). The slow
+path waits for the update lock holder to release writer. */
+static std::mutex rd_granted_mutex;
+static std::condition_variable rd_granted_cond;
+static bool rd_granted;
+
+static void test_rd_lock_while_u_locked()
+{
+  ssux.rd_lock();
+  ssux.rd_unlock();
+  std::lock_guard<std::mutex> g{rd_granted_mutex};
+  rd_granted= true;
+  rd_granted_cond.notify_one();
+}
+
 static sux_lock<ssux_lock_impl<true>> sux;
 
 static void test_sux_lock()
@@ -166,7 +190,7 @@ int main(int argc __attribute__((unused)), char **argv)
 
   MY_INIT(argv[0]);
 
-  plan(4);
+  plan(5);
 
   m.init();
   for (auto i= N_THREADS; i--; )
@@ -198,6 +222,17 @@ int main(int argc __attribute__((unused)), char **argv)
     t[i].join();
 
   ok(true, "ssux_lock");
+
+  ssux.u_lock();
+  t[0]= std::thread(test_rd_lock_while_u_locked);
+  std::unique_lock<std::mutex> g{rd_granted_mutex};
+  const bool granted=
+    rd_granted_cond.wait_for(g, std::chrono::seconds(10),
+                             []{ return rd_granted; });
+  g.unlock();
+  ssux.u_unlock();
+  t[0].join();
+  ok(granted, "ssux_lock_impl<false>::rd_lock() while u_lock() is held");
   ssux.destroy();
 
   sux.init();
