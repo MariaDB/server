@@ -2969,7 +2969,6 @@ int print_explain_message_line(select_result_sink *result,
                                const char *select_type,
                                ha_rows *rows,
                                const char *message);
-void explain_append_mrr_info(QUICK_RANGE_SELECT *quick, String *res);
 int append_possible_keys(MEM_ROOT *alloc, String_list &list, TABLE *table, 
                          key_map possible_keys);
 void unpack_to_base_table_fields(TABLE *table);

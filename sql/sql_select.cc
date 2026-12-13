@@ -32103,26 +32103,6 @@ int print_explain_message_line(select_result_sink *result,
 }
 
 
-/*
-  Append MRR information from quick select to the given string
-*/
-
-void explain_append_mrr_info(QUICK_RANGE_SELECT *quick, String *res)
-{
-  char mrr_str_buf[128];
-  mrr_str_buf[0]=0;
-  int len;
-  handler *h= quick->head->file;
-  len= h->multi_range_read_explain_info(quick->mrr_flags, mrr_str_buf,
-                                        sizeof(mrr_str_buf));
-  if (len > 0)
-  {
-    //res->append(STRING_WITH_LEN("; "));
-    res->append(mrr_str_buf, len);
-  }
-}
-
-
 ///////////////////////////////////////////////////////////////////////////////
 int append_possible_keys(MEM_ROOT *alloc, String_list &list, TABLE *table, 
                          key_map possible_keys)
@@ -32583,8 +32563,8 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
 
     if (quick_type == QUICK_SELECT_I::QS_TYPE_RANGE)
     {
-      explain_append_mrr_info((QUICK_RANGE_SELECT*)(tab_select->quick),
-                              &eta->mrr_type);
+      static_cast<QUICK_SINGLE_INDEX_SELECT*>(tab_select->quick)->
+        append_mrr_info(&eta->mrr_type);
       if (eta->mrr_type.length() > 0)
         eta->push_extra(ET_USING_MRR);
     }

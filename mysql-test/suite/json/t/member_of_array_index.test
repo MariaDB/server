@@ -1115,4 +1115,53 @@ SELECT COUNT(*) FROM t25 IGNORE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]')
 SELECT COUNT(*) FROM t25;
 DROP TABLE t25;
 
+--echo #
+--echo # 26. QUICK_RANGE_SELECT_ARRAY as part of index_merge, and re-execution
+--echo # of a scan that was stopped before its end
+--echo #
+CREATE TABLE t26 (
+  id INT PRIMARY KEY,
+  j JSON NOT NULL,
+  c INT,
+  INDEX arr_idx (CAST(j AS UNSIGNED ARRAY)),
+  INDEX cidx (c)
+);
+INSERT INTO t26 SELECT seq, JSON_ARRAY(MOD(seq,100), MOD(seq,100) + 1), seq
+  FROM seq_1_to_1000;
+--replace_result "Table is already up to date" OK
+ANALYZE TABLE t26;
+
+--echo # sort_union of a several-point array index scan and a range scan
+SET optimizer_switch='index_merge=on,index_merge_sort_union=on';
+--replace_column 9 #
+EXPLAIN SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)
+  WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+SELECT COUNT(*), SUM(id) FROM t26 FORCE INDEX (arr_idx, cidx)
+  WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+SELECT COUNT(*), SUM(id) FROM t26 IGNORE INDEX (arr_idx, cidx)
+  WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+SET optimizer_switch=DEFAULT;
+
+--echo # The subquery is re-executed for each row of t26o, and LIMIT 1 stops
+--echo # the one-point array index scan before its end each time
+CREATE TABLE t26o (x INT);
+INSERT INTO t26o VALUES (0), (100), (200), (300);
+SET @save_optimizer_switch= @@optimizer_switch;
+SET optimizer_switch='subquery_cache=off';
+--replace_column 9 #
+EXPLAIN SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
+                   WHERE 5 MEMBER OF (j) AND t26.c > t26o.x
+                   ORDER BY NULL LIMIT 1) AS r
+  FROM t26o;
+SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
+           WHERE 5 MEMBER OF (j) AND t26.c > t26o.x LIMIT 1) IS NOT NULL AS r
+  FROM t26o;
+--echo # same with several points
+SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
+           WHERE JSON_OVERLAPS(j, '[5, 7]') AND t26.c > t26o.x
+           LIMIT 1) AS r
+  FROM t26o;
+SET optimizer_switch= @save_optimizer_switch;
+DROP TABLE t26, t26o;
+
 --echo # End of 13.3 tests
