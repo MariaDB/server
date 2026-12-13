@@ -2348,3 +2348,236 @@ EXECUTE s0 USING @a;
 ERROR HY000: Illegal parameter data type row for operation 'EXECUTE ... USING ?'
 DROP FUNCTION f0;
 # End of 10.6 tests
+#
+# Start of 11.4 tests
+#
+#
+# MDEV-43063 SIGSEGV in Item_in_subselect::Item_in_subselect on <ROW variable> IN (SELECT ...)
+#
+CREATE TABLE t1 (a INT, b INT);
+INSERT INTO t1 VALUES (1,2),(3,3);
+CREATE TABLE t2 (a INT, b INT);
+INSERT INTO t2 VALUES (1,NULL),(4,4);
+BEGIN NOT ATOMIC
+DECLARE r ROW (a INT, b INT) DEFAULT (1,2);
+SELECT r IN (SELECT a, b FROM t1) AS c1,
+r NOT IN (SELECT a, b FROM t1) AS c2,
+r = ANY (SELECT a, b FROM t1) AS c3,
+r <> ALL (SELECT a, b FROM t1) AS c4;
+SELECT * FROM t1 WHERE r IN (SELECT a, b FROM t1) ORDER BY a, b;
+SELECT * FROM t1 WHERE r NOT IN (SELECT a, b FROM t1) ORDER BY a, b;
+END;
+$$
+c1	c2	c3	c4
+1	0	1	0
+a	b
+1	2
+3	3
+a	b
+BEGIN NOT ATOMIC
+DECLARE r ROW TYPE OF t1;
+SET r= ROW(3,3);
+SELECT r IN (SELECT a, b FROM t1) AS c1;
+SELECT * FROM t1 WHERE r IN (SELECT a, b FROM t1 WHERE a > 1) ORDER BY a, b;
+END;
+$$
+c1
+1
+a	b
+1	2
+3	3
+# NULLs on either side
+BEGIN NOT ATOMIC
+DECLARE r ROW (a INT, b INT) DEFAULT (1,NULL);
+DECLARE r2 ROW (a INT, b INT) DEFAULT (1,2);
+DECLARE r3 ROW (a INT, b INT) DEFAULT (5,5);
+SELECT r IN (SELECT a, b FROM t1) AS c1,
+r NOT IN (SELECT a, b FROM t1) AS c2,
+r2 IN (SELECT a, b FROM t2) AS c3,
+r2 NOT IN (SELECT a, b FROM t2) AS c4,
+r3 IN (SELECT a, b FROM t2) AS c5,
+r3 NOT IN (SELECT a, b FROM t1) AS c6,
+r2 IN (SELECT a, b FROM t1 WHERE a > 10) AS c7,
+r2 NOT IN (SELECT a, b FROM t1 WHERE a > 10) AS c8;
+SELECT * FROM t1 WHERE r NOT IN (SELECT a, b FROM t1) ORDER BY a, b;
+SELECT * FROM t1 WHERE r2 NOT IN (SELECT a, b FROM t2) ORDER BY a, b;
+SELECT * FROM t1 WHERE r3 NOT IN (SELECT a, b FROM t1) ORDER BY a, b;
+END;
+$$
+c1	c2	c3	c4	c5	c6	c7	c8
+NULL	NULL	NULL	NULL	0	1	0	1
+a	b
+a	b
+a	b
+1	2
+3	3
+BEGIN NOT ATOMIC
+DECLARE r ROW (a INT, b INT) DEFAULT (1,2);
+SELECT r < ANY (SELECT a, b FROM t1);
+END;
+$$
+ERROR 21000: Operand should contain 1 column(s)
+# One-field ROW variable compared with a one-column subquery
+BEGIN NOT ATOMIC
+DECLARE r ROW (a INT);
+SELECT r IN (SELECT a FROM t1);
+END;
+$$
+ERROR 21000: Operand should contain 1 column(s)
+BEGIN NOT ATOMIC
+DECLARE r ROW (a INT);
+SELECT * FROM t1 WHERE r = ANY (SELECT a FROM t1);
+END;
+$$
+ERROR 21000: Operand should contain 1 column(s)
+# Subqueries that could use the subquery cache, semi-join or
+# materialization
+CREATE PROCEDURE p1(x INT, y INT)
+BEGIN
+DECLARE r ROW (a INT, b INT) DEFAULT (x,y);
+SELECT * FROM t1 WHERE r IN (SELECT a, MAX(b) FROM t1 GROUP BY a) ORDER BY a, b;
+SELECT * FROM t1 WHERE r IN (SELECT DISTINCT a, b FROM t1) ORDER BY a, b;
+SELECT r IN (SELECT * FROM (SELECT a, MAX(b) FROM t1 GROUP BY a) d) AS c1;
+SELECT a, b, r IN (SELECT * FROM (SELECT a, MAX(b) FROM t1 GROUP BY a) d) AS c1,
+r = ANY (SELECT a, b FROM t2) AS c2
+FROM t1 ORDER BY a, b;
+END;
+$$
+CALL p1(3,3);
+a	b
+1	2
+3	3
+a	b
+1	2
+3	3
+c1
+1
+a	b	c1	c2
+1	2	1	0
+3	3	1	0
+CALL p1(1,5);
+a	b
+a	b
+c1
+0
+a	b	c1	c2
+1	2	0	NULL
+3	3	0	NULL
+CALL p1(3,3);
+a	b
+1	2
+3	3
+a	b
+1	2
+3	3
+c1
+1
+a	b	c1	c2
+1	2	1	0
+3	3	1	0
+SET @save_optimizer_switch= @@optimizer_switch;
+SET optimizer_switch='semijoin=on,materialization=on,in_to_exists=off';
+CALL p1(3,3);
+a	b
+1	2
+3	3
+a	b
+1	2
+3	3
+c1
+1
+a	b	c1	c2
+1	2	1	0
+3	3	1	0
+SET optimizer_switch='semijoin=off,materialization=on,in_to_exists=off';
+CALL p1(3,3);
+a	b
+1	2
+3	3
+a	b
+1	2
+3	3
+c1
+1
+a	b	c1	c2
+1	2	1	0
+3	3	1	0
+CALL p1(1,5);
+a	b
+a	b
+c1
+0
+a	b	c1	c2
+1	2	0	NULL
+3	3	0	NULL
+SET optimizer_switch= @save_optimizer_switch;
+DROP PROCEDURE p1;
+# Single-table UPDATE and DELETE, which can use semi-join too
+CREATE TABLE t3 AS SELECT * FROM t1;
+BEGIN NOT ATOMIC
+DECLARE r ROW (a INT, b INT) DEFAULT (3,3);
+DECLARE r2 ROW (a INT, b INT) DEFAULT (1,5);
+UPDATE t3 SET b= b + 10 WHERE r IN (SELECT a, b FROM t1);
+DELETE FROM t3 WHERE r2 IN (SELECT a, b FROM t1);
+SELECT * FROM t3 ORDER BY a, b;
+DELETE FROM t3 WHERE r IN (SELECT a, b FROM t1);
+SELECT COUNT(*) FROM t3;
+END;
+$$
+a	b
+1	12
+3	13
+COUNT(*)
+0
+DROP TABLE t3;
+# An IN list in WHERE converted to a subquery
+SET @save_threshold= @@in_predicate_conversion_threshold;
+SET in_predicate_conversion_threshold= 2;
+CREATE PROCEDURE p2(x INT, y INT)
+BEGIN
+DECLARE r ROW (a INT, b INT) DEFAULT (x,y);
+SELECT * FROM t1 WHERE r IN ((1,2),(3,3),(4,4)) ORDER BY a, b;
+END;
+$$
+CALL p2(3,3);
+a	b
+1	2
+3	3
+CALL p2(1,5);
+a	b
+DROP PROCEDURE p2;
+SET in_predicate_conversion_threshold= @save_threshold;
+# Variable based on a cursor
+BEGIN NOT ATOMIC
+DECLARE c CURSOR FOR SELECT a, b FROM t1;
+BEGIN
+DECLARE r ROW TYPE OF c;
+SET r= ROW(3,3);
+SELECT r IN (SELECT a, b FROM t1) AS c1;
+SELECT * FROM t1 WHERE r IN (SELECT a, MAX(b) FROM t1 GROUP BY a) ORDER BY a, b;
+END;
+END;
+$$
+c1
+1
+a	b
+1	2
+3	3
+# %ROWTYPE variable
+SET sql_mode=ORACLE;
+DECLARE
+r t1%ROWTYPE;
+BEGIN
+r:= ROW(3,3);
+SELECT r IN (SELECT a, b FROM t1) AS c1;
+SELECT * FROM t1 WHERE r IN (SELECT a, MAX(b) FROM t1 GROUP BY a) ORDER BY a, b;
+END;
+$$
+c1
+1
+a	b
+1	2
+3	3
+SET sql_mode=DEFAULT;
+DROP TABLE t1, t2;
+# End of 11.4 tests

@@ -983,10 +983,16 @@ inline bool Item_in_subselect::left_expr_has_null()
 
 bool Item_in_subselect::expr_cache_is_needed(THD *thd)
 {
+  /*
+    A ROW SP variable can not be a cache parameter: its elements are fields
+    of the routine's ROW variable, and the cache would read them as if they
+    were columns of an outer table (MDEV-43063).
+  */
   return (optimizer_flag(thd, OPTIMIZER_SWITCH_SUBQUERY_CACHE) &&
           !(engine->uncacheable() & (UNCACHEABLE_RAND |
                                      UNCACHEABLE_SIDEEFFECT)) &&
-          !with_recursive_reference);
+          !with_recursive_reference &&
+          !left_expr_orig->is_row_sp_variable());
 }
 
 
@@ -1679,6 +1685,19 @@ bool Item_in_subselect::test_limit(st_select_lex_unit *unit_arg)
   return(0);
 }
 
+/*
+  Copy a row left expression of IN/ALL/ANY, to prepare for its possible
+  disassembling in convert_subq_to_sj(). Only an Item_row is copied: a ROW
+  SP variable also has type() ROW_ITEM, but it is not an Item_row.
+*/
+static Item *copy_left_expr_row(THD *thd, Item *left_exp)
+{
+  if (left_exp->type() == Item::ROW_ITEM && !left_exp->is_row_sp_variable())
+    return new (thd->mem_root) Item_row(thd, static_cast<Item_row*>(left_exp));
+  return left_exp;
+}
+
+
 Item_in_subselect::Item_in_subselect(THD *thd, Item * left_exp,
 				     st_select_lex *select_lex):
   Item_exists_subselect(thd), left_expr_cache(0), first_execution(TRUE),
@@ -1693,11 +1712,8 @@ Item_in_subselect::Item_in_subselect(THD *thd, Item * left_exp,
   DBUG_ENTER("Item_in_subselect::Item_in_subselect");
   DBUG_PRINT("info", ("in_strategy: %u", (uint)in_strategy));
 
-  left_expr_orig= left_expr= left_exp;
-  /* prepare to possible disassembling the item in convert_subq_to_sj() */
-  if (left_exp->type() == Item::ROW_ITEM)
-    left_expr_orig= new (thd->mem_root)
-      Item_row(thd, static_cast<Item_row*>(left_exp));
+  left_expr= left_exp;
+  left_expr_orig= copy_left_expr_row(thd, left_exp);
   func= &eq_creator;
   init(select_lex, new (thd->mem_root) select_exists_subselect(thd, this));
   select_lex->distinct= 1;
@@ -1753,11 +1769,8 @@ Item_allany_subselect::Item_allany_subselect(THD *thd, Item * left_exp,
   Item_in_subselect(thd), func_creator(fc), all(all_arg)
 {
   DBUG_ENTER("Item_allany_subselect::Item_allany_subselect");
-  left_expr_orig= left_expr= left_exp;
-  /* prepare to possible disassembling the item in convert_subq_to_sj() */
-  if (left_exp->type() == Item::ROW_ITEM)
-    left_expr_orig= new (thd->mem_root)
-      Item_row(thd, static_cast<Item_row*>(left_exp));
+  left_expr= left_exp;
+  left_expr_orig= copy_left_expr_row(thd, left_exp);
   func= func_creator(all_arg);
   init(select_lex, new (thd->mem_root) select_exists_subselect(thd, this));
   select_lex->distinct= 1;
@@ -3512,6 +3525,17 @@ Item_in_subselect::select_in_like_transformer(JOIN *join)
   DBUG_ENTER("Item_in_subselect::select_in_like_transformer");
   DBUG_ASSERT(thd == join->thd);
   thd->where= THD_WHERE::IN_ALL_ANY_SUBQUERY;
+
+  /*
+    A one-field ROW SP variable is still a ROW: it can not be compared with
+    a scalar subquery column. Item_splocal::check_cols() gives the error.
+  */
+  if (left_expr_orig->is_row_sp_variable() &&
+      left_expr_orig->check_cols(left_expr_orig->cols()))
+  {
+    thd->where= save_where;
+    DBUG_RETURN(true);
+  }
 
   /*
     In some optimisation cases we will not need this Item_in_optimizer
