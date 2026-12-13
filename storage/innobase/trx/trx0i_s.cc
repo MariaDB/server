@@ -122,6 +122,8 @@ struct trx_i_s_cache_t {
 	bool		is_truncated;	/*!< this is true if the memory
 					limit was hit and thus the data
 					in the cache is truncated */
+	/** the locks ahead of the waiting locks in their queues */
+	lock_queues_ahead queues_ahead;
 
   /** Adds an element.
   @param lock     element to be added
@@ -897,7 +899,6 @@ add_trx_relevant_locks_to_cache(
 
 		const lock_t*		curr_lock;
 		i_s_locks_row_t*	blocking_lock_row;
-		lock_queue_iterator_t	iter;
 
 		uint16_t heap_no = wait_lock_get_heap_no(wait_lock);
 
@@ -913,11 +914,28 @@ add_trx_relevant_locks_to_cache(
 		/* then iterate over the locks before the wait lock and
 		add the ones that are blocking it */
 
-		lock_queue_iterator_reset(&iter, wait_lock, ULINT_UNDEFINED);
+		/* The locks are visited from the one nearest to wait_lock
+		backward: add() keeps the row of the first lock that it gets
+		for a transaction and record, and that row must show the
+		mode of the newest of those locks. */
+		const lock_t* const*	begin;
+		const lock_t* const*	end;
+		/* The queues are built anew in each refresh, so they get
+		a limit of their own instead of sharing the one of the
+		rows, whose memory is kept from refresh to refresh. */
+		size_t			max_mem = TRX_I_S_MEM_LIMIT;
+		DBUG_EXECUTE_IF("innodb_i_s_lock_queues_no_mem",
+				max_mem = 0;);
 
-		for (curr_lock = lock_queue_iterator_get_prev(&iter);
-		     curr_lock != NULL;
-		     curr_lock = lock_queue_iterator_get_prev(&iter)) {
+		if (!cache->queues_ahead.get(wait_lock, max_mem,
+					     begin, end)) {
+
+			/* memory limit exceeded */
+			return(FALSE);
+		}
+
+		while (end != begin) {
+			curr_lock = *--end;
 
 			if (lock_has_to_wait(wait_lock, curr_lock)) {
 
@@ -1059,6 +1077,7 @@ static void fetch_data_into_cache(trx_i_s_cache_t *cache)
       trx.mutex_unlock();
     }
   });
+  cache->queues_ahead.clear();
 }
 
 
@@ -1119,6 +1138,7 @@ void trx_i_s_cache_free()
   table_cache_free(&cache.innodb_trx);
   table_cache_free(&cache.innodb_locks);
   table_cache_free(&cache.innodb_lock_waits);
+  cache.queues_ahead= lock_queues_ahead();
 }
 
 void trx_i_s_cache_start_read() noexcept
