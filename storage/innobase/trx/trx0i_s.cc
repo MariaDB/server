@@ -776,7 +776,8 @@ fill_lock_waits_row(
 Calculates a hash fold for a lock. For a record lock the fold is
 calculated from 4 elements, which uniquely identify a lock at a given
 point in time: transaction id, space id, page number, record number.
-For a table lock the fold is table's id.
+For a table lock the fold is calculated from the transaction id and the
+table's id.
 @return fold */
 static
 ulint
@@ -789,7 +790,7 @@ fold_lock(
 {
   ut_ad((heap_no == 0xFFFF) == lock.is_table());
   if (heap_no == 0xFFFF)
-    return ulint(lock.un_member.tab_lock.table->id);
+    return ulint(lock.un_member.tab_lock.table->id ^ lock.trx->id);
   char buf[8 + 8];
   memcpy(buf, &lock.trx->id, 8);
   memcpy(buf + 8, &lock.un_member.rec_lock.page_id, 8);
@@ -884,6 +885,8 @@ ibool
 add_trx_relevant_locks_to_cache(
 /*============================*/
 	trx_i_s_cache_t*	cache,	/*!< in/out: cache */
+	lock_queues_ahead&	queues_ahead,/*!< in/out: the locks ahead of
+					the waiting locks in their queues */
 	const trx_t*		trx,	/*!< in: transaction */
 	i_s_locks_row_t**	requested_lock_row)/*!< out: pointer to the
 					requested lock row, or NULL or
@@ -897,7 +900,6 @@ add_trx_relevant_locks_to_cache(
 
 		const lock_t*		curr_lock;
 		i_s_locks_row_t*	blocking_lock_row;
-		lock_queue_iterator_t	iter;
 
 		uint16_t heap_no = wait_lock_get_heap_no(wait_lock);
 
@@ -913,11 +915,21 @@ add_trx_relevant_locks_to_cache(
 		/* then iterate over the locks before the wait lock and
 		add the ones that are blocking it */
 
-		lock_queue_iterator_reset(&iter, wait_lock, ULINT_UNDEFINED);
+		const lock_t* const*	begin;
+		const lock_t* const*	end;
 
-		for (curr_lock = lock_queue_iterator_get_prev(&iter);
-		     curr_lock != NULL;
-		     curr_lock = lock_queue_iterator_get_prev(&iter)) {
+		if (!queues_ahead.get(wait_lock, begin, end)) {
+
+			/* memory limit exceeded */
+			return(FALSE);
+		}
+
+		/* The locks are visited from the one nearest to wait_lock
+		backward: add() keeps the row of the first lock that it gets
+		for a transaction and record, and that row must show the
+		mode of the newest of those locks. */
+		while (end != begin) {
+			curr_lock = *--end;
 
 			if (lock_has_to_wait(wait_lock, curr_lock)) {
 
@@ -996,7 +1008,9 @@ trx_i_s_cache_clear(
   innodb_locks' and innodb_lock_waits' caches.
 */
 
-static void fetch_data_into_cache_low(trx_i_s_cache_t *cache, const trx_t *trx)
+static void fetch_data_into_cache_low(trx_i_s_cache_t *cache,
+                                      lock_queues_ahead &queues_ahead,
+                                      const trx_t *trx)
 {
   i_s_locks_row_t *requested_lock_row;
 
@@ -1019,7 +1033,8 @@ static void fetch_data_into_cache_low(trx_i_s_cache_t *cache, const trx_t *trx)
   }
 #endif /* UNIV_DEBUG */
 
-  if (add_trx_relevant_locks_to_cache(cache, trx, &requested_lock_row))
+  if (add_trx_relevant_locks_to_cache(cache, queues_ahead, trx,
+                                      &requested_lock_row))
   {
     if (i_s_trx_row_t *trx_row= reinterpret_cast<i_s_trx_row_t*>(
         table_cache_create_empty_row(&cache->innodb_trx, cache)))
@@ -1046,16 +1061,24 @@ static void fetch_data_into_cache(trx_i_s_cache_t *cache)
   trx_i_s_cache_clear(cache);
   /* this flag may be set by fetch_data_into_cache_low() below */
   cache->is_truncated= false;
+  /* The queues are built anew in each refresh, so they get a limit of
+  their own instead of sharing the one of the rows, whose memory is kept
+  from refresh to refresh. */
+  size_t max_mem= TRX_I_S_MEM_LIMIT;
+  DBUG_EXECUTE_IF("innodb_i_s_lock_queues_no_mem", max_mem= 0;);
+  /* Declared before g, so that the memory of the queues is freed after
+  lock_sys.latch has been released */
+  lock_queues_ahead queues_ahead{max_mem};
   LockMutexGuard g{SRW_LOCK_CALL};
 
   /* Capture the state of transactions */
-  trx_sys.trx_list.for_each([cache](trx_t &trx) {
+  trx_sys.trx_list.for_each([cache, &queues_ahead](trx_t &trx) {
     if (!cache->is_truncated && trx.state != TRX_STATE_NOT_STARTED &&
         &trx != (purge_sys.query ? purge_sys.query->trx : nullptr))
     {
       trx.mutex_lock();
       if (trx.is_started())
-        fetch_data_into_cache_low(cache, &trx);
+        fetch_data_into_cache_low(cache, queues_ahead, &trx);
       trx.mutex_unlock();
     }
   });

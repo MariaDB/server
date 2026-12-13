@@ -1,0 +1,92 @@
+--source include/not_embedded.inc
+--source include/have_innodb.inc
+--source include/have_debug.inc
+
+--echo #
+--echo # MDEV-43270 Refreshing the InnoDB INFORMATION_SCHEMA lock views
+--echo # takes time cubic in the number of locks on a page or table, and all
+--echo # row locking and new connections wait for it
+--echo #
+--echo # The queues of the locks ahead of the waiting locks count against
+--echo # the memory limit of the lock views. When they do not fit, the
+--echo # views are truncated, as when their rows do not fit.
+--echo #
+
+# The warning names the view as the query wrote it, in lower case
+# under lower_case_table_names=1.
+call mtr.add_suppression("(?i)InnoDB: Data in INNODB_TRX truncated due to memory limit");
+
+SET @save_timeout= @@GLOBAL.innodb_lock_wait_timeout;
+SET GLOBAL innodb_lock_wait_timeout= 100000000;
+
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 0), (2, 0);
+--echo # The connections of this test: other transactions in the server, such
+--echo # as those of background threads, must not be counted
+CREATE TABLE conn (id BIGINT UNSIGNED PRIMARY KEY) ENGINE=MyISAM;
+
+--source include/count_sessions.inc
+
+--echo # holder holds X on id=1 and id=2; w1 and w2 wait for it
+--connect (holder,localhost,root,,)
+INSERT INTO conn VALUES (CONNECTION_ID());
+BEGIN;
+SELECT v FROM t WHERE id= 1 FOR UPDATE;
+SELECT v FROM t WHERE id= 2 FOR UPDATE;
+
+--connect (w1,localhost,root,,)
+INSERT INTO conn VALUES (CONNECTION_ID());
+--send UPDATE t SET v= 1 WHERE id= 1
+
+--connect (w2,localhost,root,,)
+INSERT INTO conn VALUES (CONNECTION_ID());
+--send UPDATE t SET v= 2 WHERE id= 2
+
+--connection default
+let $wait_condition=
+  SELECT COUNT(*) = 2 FROM information_schema.INNODB_TRX
+  WHERE trx_state = 'LOCK WAIT';
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM information_schema.INNODB_TRX
+WHERE trx_mysql_thread_id IN (SELECT id FROM conn);
+
+--echo # Without memory for the queues, the refresh stops at the first
+--echo # waiting record lock that it visits. Each refresh with the views
+--echo # truncated writes one warning, and the wait below ends at the
+--echo # first of them, so no other read may follow before the search.
+SET @save_dbug= @@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug= '+d,innodb_i_s_lock_queues_no_mem';
+let $wait_condition=
+  SELECT COUNT(*) = 0 FROM information_schema.INNODB_TRX
+  WHERE trx_mysql_thread_id IN (SELECT id FROM conn);
+--source include/wait_condition.inc
+SET GLOBAL debug_dbug= @save_dbug;
+
+let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err;
+let SEARCH_PATTERN= (?i)InnoDB: Data in INNODB_TRX truncated due to memory limit;
+--source include/search_pattern_in_file.inc
+
+--echo # With the memory back, the views are complete again
+let $wait_condition=
+  SELECT COUNT(*) = 3 FROM information_schema.INNODB_TRX
+  WHERE trx_mysql_thread_id IN (SELECT id FROM conn);
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM information_schema.INNODB_TRX
+WHERE trx_mysql_thread_id IN (SELECT id FROM conn);
+
+--connection holder
+ROLLBACK;
+--disconnect holder
+--connection w1
+--reap
+--disconnect w1
+--connection w2
+--reap
+--disconnect w2
+
+--connection default
+--source include/wait_until_count_sessions.inc
+DROP TABLE t, conn;
+SET GLOBAL innodb_lock_wait_timeout= @save_timeout;
+
+--echo # End of 10.11 tests
