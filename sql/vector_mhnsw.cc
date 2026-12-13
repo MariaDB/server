@@ -444,7 +444,8 @@ public:
   const FVector *vec= nullptr;
   Neighborhood *neighbors= nullptr;
   uint8_t max_layer;
-  bool stored:1, deleted:1, dirty:1;
+  bool stored:1, deleted:1;
+  bool dirty:1; // was modified in MHNSW_Trx, tell MHNSW_Share to reload it
 
   FVectorNode(MHNSW_Share *ctx_, const void *gref_);
   FVectorNode(MHNSW_Share *ctx_, const void *tref_, uint8_t layer,
@@ -810,15 +811,11 @@ int MHNSW_Trx::do_commit(THD *thd, bool all)
             ctx->reset(share);
           else
           {
-            // consider copying nodes from trx to shared cache when it makes
-            // sense. for ann_benchmarks it does not.
+            // instead of invalidating, we could directly copy to MHNSW_Share
+            // but MDEV-39832 says that is brings no benefits
             for (FVectorNode &from : trx->get_cache())
-            {
-              if (!from.dirty)
-                continue;
-              if (FVectorNode *node= ctx->find_node(from.gref()))
+              if (FVectorNode *node= from.dirty ? ctx->find_node(from.gref()) : 0)
                 node->vec= nullptr;
-            }
             ctx->start= nullptr;
           }
           ctx->release(true, share);
@@ -1220,11 +1217,9 @@ int FVectorNode::save(TABLE *graph)
   DBUG_ASSERT(vec);
   DBUG_ASSERT(neighbors);
 
-  // Mark as dirty BEFORE touching disk: any path that calls save()
-  // is mutating this node. do_commit's partial invalidation
-  // uses this flag to skip read-only trx-cache entries and only
-  // invalidate the share-cache copies that are now actually stale.
-  // Set even on save() error paths so a partially-written node still
+  // MHNSW_Trx::do_commit() uses this flag to only invalidate the
+  // MHNSW_Share copies that are now actually stale.
+  // Mark as dirty BEFORE touching disk so a partially-written node still
   // forces share to reload.
   dirty= true;
 
