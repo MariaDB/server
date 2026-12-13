@@ -174,7 +174,7 @@ bool store_table_definitions_in_trace(THD *thd)
     return false;
 
   List_iterator li(tables_list);
-  my_hash_init(key_memory_trace_ddl_info, &hash, system_charset_info, 16, 0, 0,
+  my_hash_init(key_memory_trace_ddl_info, &hash, table_alias_charset, 16, 0, 0,
                get_rec_key, NULL, HASH_UNIQUE);
   bool res= false;
   for (TABLE_LIST *tbl= li++; tbl; li.remove(), tbl= li++)
