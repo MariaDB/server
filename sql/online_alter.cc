@@ -52,6 +52,8 @@ public:
   handlerton *hton;
   Cache_flip_event_log *sink_log;
   ilist<table_savepoint> sv_list;
+  /* Set if rows that the engine keeps could not be written to the cache */
+  int lost_errno= 0;
   /**
     Finds savepoint with specified id and returns its associated data.
     Cleans up all the savepoints up to the found one.
@@ -204,6 +206,38 @@ static void cleanup_cache_list(ilist<online_alter_cache_data> &list)
 }
 
 
+/* Changes of such a table can't be rolled back, so they are logged at once */
+static bool is_non_trans(const online_alter_cache_data &cache)
+{
+  return cache.hton->flags & HTON_NO_ROLLBACK // Aria
+         || !cache.hton->rollback;
+}
+
+
+/* Write the last rows events of the statement, before any engine commits */
+int online_alter_flush_stmt(THD *thd)
+{
+  if (unlikely(!online_alter_hton)) // not initialized, e.g. with --help
+    return 0;
+  auto *cache_list= (Online_alter_cache_list*)
+                    thd_get_ha_data(thd, online_alter_hton);
+  if (!cache_list)
+    return 0;
+
+  for (auto &cache: *cache_list)
+  {
+    // Not rolled back, see online_alter_end_trans()
+    if (is_non_trans(cache))
+      continue;
+    // Do not set STMT_END for last event to leave table open in altering thd
+    if (binlog_flush_pending_rows_event(thd, false, true, cache.sink_log,
+                                        &cache))
+      return 1;
+  }
+  return 0;
+}
+
+
 static
 int online_alter_end_trans(Online_alter_cache_list &cache_list, THD *thd,
                            bool is_ending_transaction, bool commit)
@@ -218,28 +252,50 @@ int online_alter_end_trans(Online_alter_cache_list &cache_list, THD *thd,
   {
     auto *binlog= cache.sink_log;
     DBUG_ASSERT(binlog);
-    bool non_trans= cache.hton->flags & HTON_NO_ROLLBACK // Aria
-                    || !cache.hton->rollback;
+    bool non_trans= is_non_trans(cache);
     bool do_commit= (commit && is_ending_transaction) || non_trans;
+    int cache_error= 0;
 
     if (commit || non_trans)
     {
       // Do not set STMT_END for last event to leave table open in altering thd
-      error= binlog_flush_pending_rows_event(thd, false, true, binlog, &cache);
+      cache_error= binlog_flush_pending_rows_event(thd, false, true, binlog,
+                                                   &cache);
+      // The engine keeps the rows, and the cache may end with a part of them
+      if (cache_error)
+        cache.lost_errno= my_errno ? my_errno : EIO;
     }
 
     if (do_commit)
     {
+      if (cache.lost_errno)
+      {
+        binlog->set_lost_changes(cache.lost_errno);
+        // Nothing of it is copied anymore
+        if (!is_ending_transaction)
+          cache.reset();
+      }
       /*
         If the cache wasn't reinited to write, then it remains empty after
         the last write.
       */
-      if (my_b_bytes_in_cache(&cache.cache_log) && likely(!error))
+      // Not my_b_bytes_in_cache(): it's the free space of a write cache
+      else if (cache.cache_log.type == WRITE_CACHE &&
+               my_b_write_tell(&cache.cache_log))
       {
-        DBUG_ASSERT(cache.cache_log.type != READ_CACHE);
+        int copy_errno= 0;
         mysql_mutex_lock(binlog->get_log_lock());
-        error= binlog->write_cache_raw(thd, &cache.cache_log);
+        if (binlog->write_cache_raw(thd, &cache.cache_log))
+        {
+          copy_errno= my_errno ? my_errno : EIO;
+          // Before the unlock, so that flip() sees it with the partial copy
+          binlog->set_lost_changes(copy_errno);
+        }
         mysql_mutex_unlock(binlog->get_log_lock());
+        // The engines commit anyway: only the ALTER fails
+        if (copy_errno)
+          my_error(ER_ERROR_ON_WRITE, MYF(ME_WARNING | ME_ERROR_LOG),
+                   binlog->get_name(), copy_errno);
         if (!is_ending_transaction)
           cache.reset();
       }
@@ -257,12 +313,12 @@ int online_alter_end_trans(Online_alter_cache_list &cache_list, THD *thd,
       cache.store_prev_position();
     }
 
-
-    if (error)
+    // Keep the first error, but end the transaction in the other caches too
+    if (cache_error && !error)
     {
       my_error(ER_ERROR_ON_WRITE, MYF(ME_ERROR_LOG),
                binlog->get_name(), errno);
-      break;
+      error= cache_error;
     }
   }
 

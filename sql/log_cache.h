@@ -266,9 +266,13 @@ private:
       delete pending();
       set_pending(0);
     }
+    /* No disk write: everything from pos on is dropped anyway */
     my_bool res __attribute__((unused))=
-      reinit_io_cache(&cache_log, WRITE_CACHE, pos, 0, reset_cache);
+      reinit_io_cache(&cache_log, WRITE_CACHE, pos, 0,
+                      reset_cache || pos < cache_log.pos_in_file);
     DBUG_ASSERT(res == 0);
+    /* A failed write may have moved the file offset */
+    cache_log.seek_not_done= (cache_log.file != -1);
     cache_log.end_of_file= saved_max_binlog_cache_size;
   }
 
