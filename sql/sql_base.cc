@@ -9157,10 +9157,14 @@ static bool vers_update_or_validate_fields(TABLE *table)
   MYSQL_TIME ltime;
 
   /*
-     Inserting the history row directly, check ROW_START < ROW_END and
-     ROW_START is non-zero.
+     Inserting the history row directly, check ROW_START <= ROW_END and
+     ROW_START is non-zero. The server itself keeps history rows with
+     ROW_START = ROW_END (e.g. DELETE at the timestamp of the INSERT), so
+     they must be accepted to load a dump back. The current row must still
+     have ROW_START < ROW_END.
   */
-  if ((row_start->cmp(row_start->ptr, row_end->ptr) < 0) &&
+  int cmp= row_start->cmp(row_start->ptr, row_end->ptr);
+  if ((cmp < 0 || (cmp == 0 && !row_end->is_max())) &&
       !row_start->get_date(&ltime, Datetime::Options(
          TIME_NO_ZERO_DATE, time_round_mode_t(time_round_mode_t::FRAC_NONE))))
     return 0;

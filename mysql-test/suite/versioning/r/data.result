@@ -212,3 +212,64 @@ CREATE TABLE `t1` (
 INSERT INTO `t1` VALUES
 (2,XXX,18446744073709551615);
 drop table t1;
+#
+# MDEV-42981 History row with row_start = row_end left by DELETE makes
+# mariadb-dump --dump-history output fail to reload
+#
+create database db1;
+create database db2;
+use db1;
+create table t1 (a int primary key, b int) with system versioning;
+create table parent (id int primary key) engine=innodb;
+create table child (id int primary key, pid int,
+foreign key (pid) references parent (id) on delete cascade)
+engine=innodb with system versioning;
+set timestamp= unix_timestamp('2020-01-01 00:00:00');
+insert t1 values (1, 1), (2, 1);
+delete from t1 where a = 1;
+replace t1 values (2, 2);
+insert parent values (1);
+insert child values (1, 1);
+delete from parent;
+set timestamp= default;
+insert t1 values (3, 1);
+select a, b, row_start = row_end as zero_length
+from t1 for system_time all order by a, b;
+a	b	zero_length
+1	1	1
+2	1	1
+2	2	0
+3	1	0
+select id, pid, row_start = row_end as zero_length
+from child for system_time all order by id;
+id	pid	zero_length
+1	1	1
+use db2;
+select a, b, row_start = row_end as zero_length
+from t1 for system_time all order by a, b;
+a	b	zero_length
+1	1	1
+2	1	1
+2	2	0
+3	1	0
+select id, pid, row_start = row_end as zero_length
+from child for system_time all order by id;
+id	pid	zero_length
+1	1	1
+# All values, row_start and row_end included, are the same as in db1
+select count(*) from db1.t1 for system_time all as a
+join db2.t1 for system_time all as b
+on a.a = b.a and a.b = b.b
+and a.row_start = b.row_start and a.row_end = b.row_end;
+count(*)
+4
+select count(*) from db1.child for system_time all as a
+join db2.child for system_time all as b
+on a.id = b.id and a.pid = b.pid
+and a.row_start = b.row_start and a.row_end = b.row_end;
+count(*)
+1
+use test;
+drop database db1;
+drop database db2;
+# End of 10.11 tests
