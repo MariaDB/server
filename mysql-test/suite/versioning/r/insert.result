@@ -170,7 +170,6 @@ insert into t1 set x= 5, row_start= '1980-01-01 00:00:00', row_end= '1980-01-01 
 insert into t1(x, row_start, row_end) values (6, '1980-01-01 00:00:01', '1980-01-01 00:00:00');
 ERROR HY000: Incorrect row_start value: '1980-01-01 00:00:01.000000'
 insert into t1(x, row_start, row_end) values (7, '1980-01-01 00:00:11', '1980-01-01 00:00:11');
-ERROR HY000: Incorrect row_start value: '1980-01-01 00:00:11.000000'
 insert into t1(x, row_start) values (8, '1980-01-01 00:00:22');
 insert into t1(x, row_end) values (9, '1980-01-01 00:00:33');
 ERROR HY000: Incorrect row_start value: 'now'
@@ -182,6 +181,7 @@ x	check_row_ts(row_start, row_end)
 3	HISTORICAL ROW
 4	CURRENT ROW
 5	HISTORICAL ROW
+7	HISTORICAL ROW
 8	CURRENT ROW
 10	CURRENT ROW
 select x, row_start, row_end from t1 for system_time all
@@ -189,6 +189,7 @@ where x > 1 and row_end < TIMESTAMP'2038-01-19 03:14:07.999999' order by x, row_
 x	row_start	row_end
 3	1980-01-01 00:00:00.000000	1980-01-01 00:00:01.000000
 5	1980-01-01 00:00:00.000000	1980-01-01 00:00:01.000000
+7	1980-01-01 00:00:11.000000	1980-01-01 00:00:11.000000
 # Direct insert is not possible for TRX_ID versioning
 create or replace table t2(y int primary key,
 row_start bigint unsigned as row start,
@@ -209,6 +210,7 @@ x	check_row_ts(row_start, row_end)
 3	HISTORICAL ROW
 4	CURRENT ROW
 5	HISTORICAL ROW
+7	HISTORICAL ROW
 8	CURRENT ROW
 10	CURRENT ROW
 select x, row_start, row_end from t2 for system_time all
@@ -216,6 +218,7 @@ where x > 1 and row_end < TIMESTAMP'2038-01-19 03:14:07.999999' order by x, row_
 x	row_start	row_end
 3	1980-01-01 00:00:00.000000	1980-01-01 00:00:01.000000
 5	1980-01-01 00:00:00.000000	1980-01-01 00:00:01.000000
+7	1980-01-01 00:00:11.000000	1980-01-01 00:00:11.000000
 set @@system_versioning_insert_history= 0;
 # REPLACE / REPLACE .. SELECT
 create or replace table t2(a int primary key,
@@ -264,6 +267,7 @@ x	check_row_ts(row_start, row_end)
 3	HISTORICAL ROW
 4	CURRENT ROW
 5	HISTORICAL ROW
+7	HISTORICAL ROW
 8	CURRENT ROW
 10	CURRENT ROW
 select row_start = '1980-01-01 00:00:00', row_end = '1980-01-01 00:00:01' from t2 for system_time all where x = 3;
@@ -319,3 +323,32 @@ a	row_start	row_end
 1	2022-01-01 00:00:00.000000	2023-01-01 00:00:00.000000
 drop table t1;
 set sql_mode=default;
+#
+# MDEV-42981 History row with row_start = row_end can be inserted
+#
+# The server restarts above reset the time zone set by common.inc
+set @@session.time_zone='+00:00';
+set sql_mode='';
+set @@system_versioning_insert_history= 1;
+create table t1 (x int) with system versioning;
+insert into t1 (x, row_start, row_end)
+values (1, '2020-01-01 00:00:00.000001', '2020-01-01 00:00:00.000001');
+# The current row must still have row_start < row_end
+insert into t1 (x, row_start, row_end)
+values (2, TIMESTAMP'2038-01-19 03:14:07.999999', TIMESTAMP'2038-01-19 03:14:07.999999');
+ERROR HY000: Incorrect row_start value: '2038-01-19 03:14:07.999999'
+# Negative lifetime is still refused
+insert into t1 (x, row_start, row_end)
+values (3, '2020-01-01 00:00:00.000002', '2020-01-01 00:00:00.000001');
+ERROR HY000: Incorrect row_start value: '2020-01-01 00:00:00.000002'
+# Zero row_start is still refused
+insert into t1 (x, row_start, row_end) values (4, 0, 0);
+ERROR HY000: Incorrect row_start value: '0000-00-00 00:00:00.000000'
+select x, row_start, row_end from t1 for system_time all;
+x	row_start	row_end
+1	2020-01-01 00:00:00.000001	2020-01-01 00:00:00.000001
+drop table t1;
+set @@system_versioning_insert_history= 0;
+set sql_mode=default;
+set @@session.time_zone=default;
+# End of 10.11 tests

@@ -90,8 +90,6 @@ deterministic
 begin
   if row_end < row_start then
     return "ERROR: row_end < row_start";
-  elseif row_end = row_start then
-    return "ERROR: row_end == row_start";
   elseif $current_row(row_end) then
     return "CURRENT ROW";
   end if;
@@ -118,8 +116,6 @@ deterministic
 begin
   if row_end < row_start then
     return "ERROR: row_end < row_start";
-  elseif row_end = row_start then
-    return "ERROR: row_end == row_start";
   elseif current_row_ts(row_end) then
     return "CURRENT ROW";
   end if;
