@@ -1692,8 +1692,11 @@ Item_in_subselect::Item_in_subselect(THD *thd, Item * left_exp,
   DBUG_PRINT("info", ("in_strategy: %u", (uint)in_strategy));
 
   left_expr_orig= left_expr= left_exp;
-  /* prepare to possible disassembling the item in convert_subq_to_sj() */
-  if (left_exp->type() == Item::ROW_ITEM)
+  /*
+    Prepare to possible disassembling the item in convert_subq_to_sj().
+    A ROW SP variable is not an Item_row and must not be copied as one.
+  */
+  if (left_exp->type() == Item::ROW_ITEM && !is_row_sp_variable(left_exp))
     left_expr_orig= new (thd->mem_root)
       Item_row(thd, static_cast<Item_row*>(left_exp));
   func= &eq_creator;
@@ -1719,8 +1722,11 @@ Item_allany_subselect::Item_allany_subselect(THD *thd, Item * left_exp,
 {
   DBUG_ENTER("Item_allany_subselect::Item_allany_subselect");
   left_expr_orig= left_expr= left_exp;
-  /* prepare to possible disassembling the item in convert_subq_to_sj() */
-  if (left_exp->type() == Item::ROW_ITEM)
+  /*
+    Prepare to possible disassembling the item in convert_subq_to_sj().
+    A ROW SP variable is not an Item_row and must not be copied as one.
+  */
+  if (left_exp->type() == Item::ROW_ITEM && !is_row_sp_variable(left_exp))
     left_expr_orig= new (thd->mem_root)
       Item_row(thd, static_cast<Item_row*>(left_exp));
   func= func_creator(all_arg);
@@ -3466,6 +3472,17 @@ Item_in_subselect::select_in_like_transformer(JOIN *join)
     note: we won't need Item_in_optimizer when handling degenerate cases
     like "... IN (SELECT 1)"
   */
+  /*
+    A one-field ROW SP variable is still a ROW: it can not be compared with
+    a scalar subquery column.
+  */
+  if (is_row_sp_variable(left_expr_orig) && left_expr_orig->cols() == 1)
+  {
+    my_error(ER_OPERAND_COLUMNS, MYF(0), 1);
+    thd->where= save_where;
+    DBUG_RETURN(true);
+  }
+
   arena= thd->activate_stmt_arena_if_needed(&backup);
   if (!optimizer)
   {
