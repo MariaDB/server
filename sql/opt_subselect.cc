@@ -511,6 +511,11 @@ bool is_materialization_applicable(THD *thd, Item_in_subselect *in_subs,
          Subquery !contains {GROUP BY, ORDER BY [LIMIT],
          aggregate functions}) && subquery predicate is not under "NOT IN"))
     5. Subquery does not contain recursive references
+    6. The left expression is not a ROW SP variable. Its elements are
+       Item_field objects of the routine's ROW variable, which
+       materialization would compare against the temporary table as if
+       they were columns of an outer table, and the server crashes
+       (MDEV-43063).
 
   A note about prepared statements: we want the if-branch to be taken on
   PREPARE and each EXECUTE. The rewrites are only done once, but we need 
@@ -529,7 +534,8 @@ bool is_materialization_applicable(THD *thd, Item_in_subselect *in_subs,
          optimizer_flag(thd,
                         OPTIMIZER_SWITCH_PARTIAL_MATCH_TABLE_SCAN)) && //3
         !in_subs->is_correlated &&                                     //4
-        !in_subs->with_recursive_reference)                            //5
+        !in_subs->with_recursive_reference &&                          //5
+        !in_subs->left_exp()->is_row_sp_variable())                    //6
    {
      return TRUE;
    }
@@ -740,6 +746,10 @@ int check_and_do_in_subquery_rewrites(JOIN *join)
             on the second when it is too late)
         13. Subquery does not set UNCACHEABLE_RAND.  RAND() and ROWNUM
             set it.
+        14. The left expression is not a ROW SP variable. Its elements are
+            Item_field objects of the routine's ROW variable, not columns of
+            an outer table: semi-join conversion would put them into
+            join-level equalities and the server crashes (MDEV-43063).
 
       There are also other requirements which cannot be checked at this phase,
       yet. They are checked later in convert_join_subqueries_to_semijoins(),
@@ -759,7 +769,8 @@ int check_and_do_in_subquery_rewrites(JOIN *join)
            select_lex->outer_select()->join->select_options)          // 10
           & SELECT_STRAIGHT_JOIN) &&                                  // 10
         select_lex->first_cond_optimization &&                        // 11
-        !(select_lex->uncacheable & UNCACHEABLE_RAND))                // 13
+        !(select_lex->uncacheable & UNCACHEABLE_RAND) &&              // 13
+        !in_subs->left_exp()->is_row_sp_variable())                   // 14
     {
       DBUG_PRINT("info", ("Subquery is semi-join conversion candidate"));
 

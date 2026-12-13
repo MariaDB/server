@@ -2660,6 +2660,11 @@ public:
 
   virtual const Item_const *get_item_const() const { return NULL; }
   virtual Item_splocal *get_item_splocal() { return 0; }
+  /*
+    TRUE for a ROW SP variable. Its type() is ROW_ITEM, but it is not an
+    Item_row: its elements are fields of the routine's ROW variable.
+  */
+  bool is_row_sp_variable() { return type() == ROW_ITEM && get_item_splocal(); }
   virtual Rewritable_query_parameter *get_rewritable_query_parameter()
   { return 0; }
 
