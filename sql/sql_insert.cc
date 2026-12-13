@@ -3911,7 +3911,7 @@ bool Delayed_insert::handle_inserts(void)
     if (unlikely(table->vfield))
     {
       /*
-        Virtual fields where not calculated by caller as the temporary
+        Virtual fields were not calculated by caller as the temporary
         TABLE object used had vcol_set empty. Better to calculate them
         here to make the caller faster.
       */

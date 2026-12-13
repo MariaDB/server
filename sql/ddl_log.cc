@@ -2335,7 +2335,7 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
 
 end:
   delete file;
-  /* We are only interested in errors that where not ignored */
+  /* We are only interested in errors that were not ignored */
   if ((error= (no_such_table_handler.unhandled_errors > 0)))
     my_errno= no_such_table_handler.first_error;
   thd->pop_internal_handler();

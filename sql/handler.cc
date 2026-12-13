@@ -6568,7 +6568,7 @@ void st_ha_check_opt::init()
   This code is only relevant for ISAM/MyISAM tables
 
   key_cache->cache may be 0 only in the case where a key cache is not
-  initialized or when we where not able to init the key cache in a previous
+  initialized or when we were not able to init the key cache in a previous
   call to ha_init_key_cache() (probably out of memory)
 *****************************************************************************/
 

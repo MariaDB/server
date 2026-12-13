@@ -20875,7 +20875,7 @@ bool cond_has_datetime_is_null(Item *cond)
 }
 
 /*
-  Check if passed condition has for of
+  Check if passed condition uses
 
     not_null_date_col IS NULL
 
