@@ -313,39 +313,51 @@ ha_rows check_quick_select_array(PARAM *param, uint keynr, SEL_ARG *tree,
 
 
 /*
-  Fill quick fields with points in a SEL_ARG_ARRAY, including
-  quick->points/points_length for hlindex_read_first.
+  Create a QUICK_RANGE_SELECT_ARRAY for the points in a SEL_ARG_ARRAY.
+  This is the HA_KEY_ALG_ARRAY counterpart of get_quick_select().
+
+  @return NULL on error
 */
-bool get_quick_keys_array(PARAM *param, QUICK_RANGE_SELECT_ARRAY *quick,
-                          SEL_ARG *key_tree)
+QUICK_RANGE_SELECT_ARRAY *get_quick_select_array(PARAM *param, uint idx,
+                                                 SEL_ARG *key_tree,
+                                                 MEM_ROOT *parent_alloc)
 {
+  QUICK_RANGE_SELECT_ARRAY *quick;
+  DBUG_ENTER("get_quick_select_array");
+  DBUG_ASSERT(param->table->key_info[param->real_keynr[idx]].algorithm ==
+              HA_KEY_ALG_ARRAY);
+
   if (!SEL_ARG_ARRAY::is_array(key_tree))
   {
     DBUG_ASSERT(0);
-    return 1;
+    DBUG_RETURN(NULL);
   }
+
+  if (!(quick= new QUICK_RANGE_SELECT_ARRAY(param->thd, param->table,
+                                            param->real_keynr[idx],
+                                            MY_TEST(parent_alloc),
+                                            parent_alloc)))
+    DBUG_RETURN(NULL);
+
   SEL_ARG_ARRAY *array= static_cast<SEL_ARG_ARRAY*>(key_tree);
   array->normalize();
   uint len= array->point_len;
   size_t n= array->points.size();
+  DBUG_ASSERT(n >= 1);
 
+  /* The quick select's mem_root, set by its constructor */
   if (!(quick->points= (uchar*) param->thd->alloc(n * len)))
-    return 1;
-  for (size_t i= 0; i < n; i++)
   {
-    QUICK_RANGE *range;
-    memcpy(quick->points + i * len, array->points.at(i), len);
-    memcpy(param->min_key, array->points.at(i), len);
-    if (!(range= new (param->thd->mem_root)
-          QUICK_RANGE(param->thd, param->min_key, len, make_keypart_map(0),
-                      param->min_key, len, make_keypart_map(0), GEOM_FLAG)) ||
-        insert_dynamic(&quick->ranges, (uchar*) &range))
-      return 1;
+    delete quick;
+    DBUG_RETURN(NULL);
   }
+  for (size_t i= 0; i < n; i++)
+    memcpy(quick->points + i * len, array->points.at(i), len);
+  quick->n_points= (uint) n;
   quick->points_length= (uint) (n * len);
-  set_if_bigger(quick->max_used_key_length, len);
-  set_if_bigger(quick->used_key_parts, 1U);
-  return 0;
+  quick->max_used_key_length= len;
+  quick->used_key_parts= 1;
+  DBUG_RETURN(quick);
 }
 
 
@@ -358,16 +370,30 @@ bool get_quick_keys_array(PARAM *param, QUICK_RANGE_SELECT_ARRAY *quick,
   entirely via the hlindex overlay. MyISAM/Aria happen to tolerate opening
   it anyway, but InnoDB's dictionary genuinely has no such key and
   change_active_index() fails outright ("could not find key no N ... from
-  dict cache"). All actual reads go through head->hlindex_read_first() in
+  dict cache"). All hlindex reads go through head->hlindex_read_first() in
   get_next() below, on a completely different handler (the hlindex's own
-  backing table), so head->file is simply never touched here.
+  backing table).
+
+  A previous scan may have been stopped before the end (e.g. by LIMIT),
+  so end it first.
 */
 int QUICK_RANGE_SELECT_ARRAY::reset()
 {
-  end_unique_read();
-  last_range= NULL;
-  cur_range= (QUICK_RANGE**) ranges.buffer;
+  range_end();
   return 0;
+}
+
+
+/*
+  End the current scan, if any: stop reading rows from the Unique and/or
+  from the hlindex.
+*/
+void QUICK_RANGE_SELECT_ARRAY::range_end()
+{
+  end_unique_read();
+  if (head->hli && head->hli->reading())
+    head->hlindex_read_end();
+  scan_started= false;
 }
 
 
@@ -448,12 +474,11 @@ int QUICK_RANGE_SELECT_ARRAY::collect_rowids()
   Get next for a JSON array (HA_KEY_ALG_ARRAY / hlindex) "index": drives
   TABLE::hlindex_read_first()/hlindex_read_next(), which look up the
   hlindex table and translate hits back into base table rows (see
-  json_index::read_first/read_next in sql/index/json.cc). Unlike ordinary
-  QUICK_RANGE_SELECT/_GEOM, this never touches "file"/"record" directly --
-  rows are read straight into head->record[0].
+  json_index::read_first/read_next in sql/index/json.cc). Rows are read
+  straight into head->record[0].
 
-  All points (ranges) are passed to the hlindex in one read. With one point,
-  rows are returned as the hlindex finds them. With several points, the same
+  All points are passed to the hlindex in one read. With one point, rows
+  are returned as the hlindex finds them. With several points, the same
   row may match more than one of them, so the rowids are first collected
   and de-duplicated in collect_rowids().
 */
@@ -461,16 +486,16 @@ int QUICK_RANGE_SELECT_ARRAY::get_next()
 {
   int result;
   DBUG_ENTER("QUICK_RANGE_SELECT_ARRAY::get_next");
-  DBUG_ASSERT(ranges.elements >= 1 && points);
+  DBUG_ASSERT(n_points >= 1 && points);
 
-  if (ranges.elements > 1)
+  if (n_points > 1)
   {
-    if (!last_range)
+    if (!scan_started)
     {
-      last_range= *((QUICK_RANGE**) ranges.buffer);
+      scan_started= true;
       if ((result= collect_rowids()))
       {
-        last_range= 0;
+        scan_started= false;
         DBUG_RETURN(result);
       }
     }
@@ -478,15 +503,15 @@ int QUICK_RANGE_SELECT_ARRAY::get_next()
     {
       result= HA_ERR_END_OF_FILE;
       end_unique_read();
-      last_range= 0;
+      scan_started= false;
     }
     DBUG_RETURN(result);
   }
 
   /* One point: no duplicates are possible, return rows as we find them */
-  if (!last_range)
+  if (!scan_started)
   {
-    last_range= *((QUICK_RANGE**) ranges.buffer);
+    scan_started= true;
     result= head->hlindex_read_first(index, points, points_length,
                                      HA_POS_ERROR);
   }
@@ -495,17 +520,34 @@ int QUICK_RANGE_SELECT_ARRAY::get_next()
   if (result == HA_ERR_END_OF_FILE)
   {
     head->hlindex_read_end();
-    last_range= 0;
+    scan_started= false;
   }
   DBUG_RETURN(result);
 }
 
+
+void QUICK_RANGE_SELECT_ARRAY::add_used_key_part_to_set()
+{
+  /* The only key part is the indexed JSON column */
+  Field *field= head->field[head->key_info[index].key_part->field->field_index];
+  field->register_field_in_read_map();
+}
+
+
+#ifndef DBUG_OFF
+void QUICK_RANGE_SELECT_ARRAY::dbug_dump(int indent, bool verbose)
+{
+  fprintf(DBUG_FILE, "%*squick range array select, key %s, length: %d, "
+          "points: %u\n", indent, "", head->key_info[index].name.str,
+          max_used_key_length, n_points);
+}
+#endif
+
+
 QUICK_RANGE_SELECT_ARRAY::~QUICK_RANGE_SELECT_ARRAY()
 {
-  end_unique_read();
+  range_end();
   delete unique;
-  if (head->hli && head->hli->reading())
-    head->hlindex_read_end();
 }
 
 

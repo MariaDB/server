@@ -1372,4 +1372,70 @@ SELECT COUNT(*) FROM t25;
 COUNT(*)
 2100
 DROP TABLE t25;
+#
+# 26. QUICK_RANGE_SELECT_ARRAY as part of index_merge, and re-execution
+# of a scan that was stopped before its end
+#
+CREATE TABLE t26 (
+id INT PRIMARY KEY,
+j JSON NOT NULL,
+c INT,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY)),
+INDEX cidx (c)
+);
+INSERT INTO t26 SELECT seq, JSON_ARRAY(MOD(seq,100), MOD(seq,100) + 1), seq
+FROM seq_1_to_1000;
+ANALYZE TABLE t26;
+Table	Op	Msg_type	Msg_text
+test.t26	analyze	status	Engine-independent statistics collected
+test.t26	analyze	Warning	Engine-independent statistics are not collected for column 'j'
+test.t26	analyze	status	OK
+# sort_union of a several-point array index scan and a range scan
+SET optimizer_switch='index_merge=on,index_merge_sort_union=on';
+EXPLAIN SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t26	index_merge	cidx,arr_idx	arr_idx,cidx	19,5	NULL	#	Using sort_union(arr_idx,cidx); Using where
+SELECT COUNT(*), SUM(id) FROM t26 FORCE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+COUNT(*)	SUM(id)
+51	23554
+SELECT COUNT(*), SUM(id) FROM t26 IGNORE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+COUNT(*)	SUM(id)
+51	23554
+SET optimizer_switch=DEFAULT;
+# The subquery is re-executed for each row of t26o, and LIMIT 1 stops
+# the one-point array index scan before its end each time
+CREATE TABLE t26o (x INT);
+INSERT INTO t26o VALUES (0), (100), (200), (300);
+SET @save_optimizer_switch= @@optimizer_switch;
+SET optimizer_switch='subquery_cache=off';
+EXPLAIN SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
+WHERE 5 MEMBER OF (j) AND t26.c > t26o.x
+ORDER BY NULL LIMIT 1) AS r
+FROM t26o;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	PRIMARY	t26o	ALL	NULL	NULL	NULL	NULL	#	
+2	DEPENDENT SUBQUERY	t26	range	arr_idx	arr_idx	19	NULL	#	Using where
+SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
+WHERE 5 MEMBER OF (j) AND t26.c > t26o.x LIMIT 1) IS NOT NULL AS r
+FROM t26o;
+x	r
+0	1
+100	1
+200	1
+300	1
+# same with several points
+SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
+WHERE JSON_OVERLAPS(j, '[5, 7]') AND t26.c > t26o.x
+LIMIT 1) AS r
+FROM t26o;
+x	r
+0	4
+100	104
+200	204
+300	304
+SET optimizer_switch= @save_optimizer_switch;
+DROP TABLE t26, t26o;
 # End of 13.3 tests

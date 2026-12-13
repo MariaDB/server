@@ -444,7 +444,12 @@ void TABLE::init_cost_info_for_usable_range_rowid_filters(THD *thd)
 
 bool TABLE::key_can_be_used_as_rowid_filter(THD *thd, uint index) const
 {
-  return (key_info[index].index_flags &
+  /*
+    hlindex keys are excluded: Range_rowid_filter::build() needs a
+    QUICK_RANGE_SELECT, while they use other quick selects.
+  */
+  return !key_info[index].is_hlindex() &&
+         (key_info[index].index_flags &
           (HA_DO_RANGE_FILTER_PUSHDOWN | HA_CLUSTERED_INDEX)) ==
              HA_DO_RANGE_FILTER_PUSHDOWN &&
          hint_key_state(thd, this, index, ROWID_FILTER_HINT_ENUM,

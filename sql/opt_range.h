@@ -1429,22 +1429,54 @@ range_seq_t quick_range_seq_init(void *init_param, uint n_ranges, uint flags);
 bool quick_range_seq_next(range_seq_t rseq, KEY_MULTI_RANGE *range);
 
 
-class QUICK_RANGE_SELECT_ARRAY;
-
 /*
-  Quick select that does a range scan on a single key. The records are
-  returned in key order.
+  Base class for quick selects that read rows using a single index:
+  QUICK_RANGE_SELECT (and its descendants) and QUICK_RANGE_SELECT_ARRAY.
+
+  These are the quick selects that can be merged by index_merge
+  (QUICK_INDEX_MERGE_SELECT and QUICK_INDEX_INTERSECT_SELECT). get_type()
+  returns QS_TYPE_RANGE for them (unless a descendant overrides it).
 */
-class QUICK_RANGE_SELECT : public QUICK_SELECT_I
+class QUICK_SINGLE_INDEX_SELECT : public QUICK_SELECT_I
 {
 protected:
   THD *thd;
   bool no_alloc;
   MEM_ROOT *parent_alloc;
-
-  /* true if we enabled key only reads */
+  bool dont_free; /* Used by QUICK_SELECT_DESC */
+public:
+  /*
+    The handler used to read rows. index_merge sets it to NULL for the
+    quick selects it owns before deleting them, as they share the
+    handler with the table.
+  */
   handler *file;
+  MEM_ROOT alloc;
 
+  QUICK_SINGLE_INDEX_SELECT(THD *thd, TABLE *table, uint index_arg,
+                            bool no_alloc, MEM_ROOT *parent_alloc);
+  ~QUICK_SINGLE_INDEX_SELECT();
+
+  bool reverse_sorted() override { return 0; }
+  int get_type() override { return QS_TYPE_RANGE; }
+  void add_keys_and_lengths(String *key_names, String *used_lengths) override;
+  Explain_quick_select *get_explain(MEM_ROOT *alloc) override;
+
+  /*
+    Append the description of the Multi-Range-Read implementation used
+    (if any) to res, for EXPLAIN.
+  */
+  virtual void append_mrr_info(String *res) {}
+};
+
+
+/*
+  Quick select that does a range scan on a single key. The records are
+  returned in key order.
+*/
+class QUICK_RANGE_SELECT : public QUICK_SINGLE_INDEX_SELECT
+{
+protected:
   /* Members to deal with case when this quick select is a ROR-merged scan */
   bool in_ror_merged_scan;
   MY_BITMAP column_bitmap;
@@ -1468,15 +1500,11 @@ protected:
   
   KEY_PART *key_parts;
   KEY_PART_INFO *key_part_info;
-  
-  bool dont_free; /* Used by QUICK_SELECT_DESC */
 
   int cmp_next(QUICK_RANGE *range);
   int cmp_prev(QUICK_RANGE *range);
   bool row_in_ranges();
 public:
-  MEM_ROOT alloc;
-
   QUICK_RANGE_SELECT(THD *thd, TABLE *table,uint index_arg,bool no_alloc,
                      MEM_ROOT *parent_alloc, bool *create_err);
   ~QUICK_RANGE_SELECT();
@@ -1488,14 +1516,11 @@ public:
   void range_end() override;
   int get_next_prefix(uint prefix_length, uint group_key_parts, 
                       uchar *cur_prefix);
-  bool reverse_sorted() override { return 0; }
   bool unique_key_range() override;
   int init_ror_merged_scan(bool reuse_handler, MEM_ROOT *alloc) override;
   void save_last_pos() override
   { file->position(record); }
-  int get_type() override { return QS_TYPE_RANGE; }
-  void add_keys_and_lengths(String *key_names, String *used_lengths) override;
-  Explain_quick_select *get_explain(MEM_ROOT *alloc) override;
+  void append_mrr_info(String *res) override;
 #ifndef DBUG_OFF
   void dbug_dump(int indent, bool verbose) override;
 #endif
@@ -1515,9 +1540,6 @@ private:
                              KEY_PART *key, SEL_ARG *key_tree, 
                              uchar *min_key, uint min_key_flag,
                              uchar *max_key, uint max_key_flag);
-  friend bool get_quick_keys_array(PARAM *param,
-                                   QUICK_RANGE_SELECT_ARRAY *quick,
-                                   SEL_ARG *key_tree);
   friend QUICK_RANGE_SELECT *get_quick_select(PARAM*,uint idx,
                                               SEL_ARG *key_tree,
                                               uint mrr_flags,
@@ -1534,7 +1556,7 @@ private:
                                           uint n_ranges, uint flags);
   friend 
   int read_keys_and_merge_scans(THD *thd, TABLE *head,
-                                List<QUICK_RANGE_SELECT> quick_selects,
+                                List<QUICK_SINGLE_INDEX_SELECT> quick_selects,
                                 QUICK_RANGE_SELECT *pk_quick_select,
                                 READ_RECORD *read_record,
                                 bool intersection,
@@ -1568,13 +1590,15 @@ public:
   and de-duplicates them, like QUICK_INDEX_MERGE_SELECT does), and the
   base table rows are read from it through read_record.
 */
-class QUICK_RANGE_SELECT_ARRAY: public QUICK_RANGE_SELECT
+class QUICK_RANGE_SELECT_ARRAY: public QUICK_SINGLE_INDEX_SELECT
 {
   Unique *unique;
   /* used to get rows collected in Unique */
   READ_RECORD read_record;
   /* true <=> rows are returned from the Unique via read_record */
   bool reading_from_unique;
+  /* true <=> get_next() has started the scan */
+  bool scan_started;
   int collect_rowids();
   void end_unique_read();
 public:
@@ -1585,17 +1609,31 @@ public:
   uchar *points;
   /* Total length of the concatenated elements */
   uint points_length;
+  /* Number of elements in points */
+  uint n_points;
+
   QUICK_RANGE_SELECT_ARRAY(THD *thd, TABLE *table, uint index_arg,
-                          bool no_alloc, MEM_ROOT *parent_alloc,
-                          bool *create_err)
-    :QUICK_RANGE_SELECT(thd, table, index_arg, no_alloc, parent_alloc,
-    create_err), unique(0), reading_from_unique(false),
-    points(0), points_length(0)
+                           bool no_alloc, MEM_ROOT *parent_alloc)
+    :QUICK_SINGLE_INDEX_SELECT(thd, table, index_arg, no_alloc, parent_alloc),
+     unique(0), reading_from_unique(false), scan_started(false),
+     points(0), points_length(0), n_points(0)
     {};
   ~QUICK_RANGE_SELECT_ARRAY();
+  int init() override { return 0; }
   int reset() override;
   int get_next() override;
+  void range_end() override;
+  /* The rows are not returned in index order, and can't be */
+  void need_sorted_output() override { DBUG_ASSERT(0); }
+  void add_used_key_part_to_set() override;
+#ifndef DBUG_OFF
+  void dbug_dump(int indent, bool verbose) override;
+#endif
 };
+
+QUICK_RANGE_SELECT_ARRAY *get_quick_select_array(PARAM *param, uint idx,
+                                                 SEL_ARG *key_tree,
+                                                 MEM_ROOT *parent_alloc);
 
 
 /*
@@ -1605,7 +1643,7 @@ public:
     
 
     QUICK_INDEX_SORT_SELECT uses
-     * QUICK_RANGE_SELECTs to get rows
+     * QUICK_SINGLE_INDEX_SELECTs to get rows
      * Unique class
        - to remove duplicate rows for QUICK_INDEX_MERGE_SELECT
        - to intersect rows for QUICK_INDEX_INTERSECT_SELECT
@@ -1681,10 +1719,10 @@ public:
 #endif
   Explain_quick_select *get_explain(MEM_ROOT *alloc) override;
 
-  bool push_quick_back(QUICK_RANGE_SELECT *quick_sel_range);
+  bool push_quick_back(QUICK_SINGLE_INDEX_SELECT *quick_sel_range);
 
   /* range quick selects this index merge/intersect consists of */
-  List<QUICK_RANGE_SELECT> quick_selects;
+  List<QUICK_SINGLE_INDEX_SELECT> quick_selects;
 
   /* quick select that uses clustered primary key (NULL if none) */
   QUICK_RANGE_SELECT* pk_quick_select;
@@ -1693,8 +1731,8 @@ public:
   THD *thd;
   bool is_valid() override
   {
-    List_iterator_fast<QUICK_RANGE_SELECT> it(quick_selects);
-    QUICK_RANGE_SELECT *quick;
+    List_iterator_fast<QUICK_SINGLE_INDEX_SELECT> it(quick_selects);
+    QUICK_SINGLE_INDEX_SELECT *quick;
     bool valid= true;
     while ((quick= it++))
     {
