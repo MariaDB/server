@@ -4800,7 +4800,10 @@ int create_table_impl(THD *thd,
         /*
           We are using CREATE OR REPLACE on an existing temporary table
           Remove the old table so that we can re-create it.
+          Mark if binlogged table was deleted for
+          select_insert::prepare_eof()
         */
+        create_info->org_tmp_table_dropped= table_creation_was_logged;
         if (thd->drop_temporary_table(tmp_table, NULL, true))
           goto err;
       }
@@ -5408,7 +5411,10 @@ err:
     /*
       Note that mark_created_temp_table was not called and thus
       table->s->table_creation_was_logged is not set!
+      If a logged temporary table was replaced, log the drop of it.
     */
+    if (create_info->org_tmp_table_dropped)
+      result= binlog_drop_replaced_tmp_table(thd, create_info->table);
     DBUG_RETURN(result);
   }
 
@@ -6010,9 +6016,21 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
   /*
     We have to write the query before we unlock the tables.
   */
-  if (thd->is_current_stmt_binlog_disabled() ||
-      (create_info->tmp_table() && !thd->binlog_create_tmp_table()))
+  if (thd->is_current_stmt_binlog_disabled())
     goto err;
+  if (create_info->tmp_table() && !thd->binlog_create_tmp_table())
+  {
+    /*
+      The new temporary table is not logged. If a logged temporary
+      table was replaced, log the drop of it instead of the statement.
+    */
+    if (local_create_info.org_tmp_table_dropped)
+    {
+      do_logging= FALSE;
+      res= binlog_drop_replaced_tmp_table(thd, local_create_info.table);
+    }
+    goto err;
+  }
 
 #ifdef ENABLE_WHEN_S3_CAN_CREATE_TABLES
   /*
@@ -12092,7 +12110,7 @@ alter_copy:
       new_table->s->can_do_row_logging= 1;
       thd->binlog_start_trans_and_stmt();
       thd->variables.option_bits|= OPTION_BIN_COMMIT_OFF;
-      res= (binlog_drop_table(thd, table) ||
+      res= (binlog_drop_table(thd, table, null_clex_str, false) ||
             binlog_create_table(thd, new_table, 1));
       new_table->s->tmp_table= org_tmp_table;
       if (res)
