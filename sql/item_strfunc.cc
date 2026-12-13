@@ -3309,6 +3309,82 @@ void Item_func_char::append_char(String *str, int32 num)
 }
 
 
+/*
+  Do not duplicate volatile functions or view columns that may expand
+  to them. Duplicating nested CHR calls would also grow the definition
+  exponentially.
+*/
+static bool chr_can_test_null(Item *arg)
+{
+  if (arg->basic_const_item())
+    return true;
+  if (arg->type() == Item::FIELD_ITEM)
+  {
+    Field *field= static_cast<Item_field *>(arg)->field;
+    return !field || (field->table && !field->table->s->tmp_table);
+  }
+  if (arg->type() != Item::FUNC_ITEM || dynamic_cast<Item_func_chr *>(arg))
+    return false;
+  Item::vcol_func_processor_result res;
+  if (arg->check_vcol_func_processor(&res) || res.errors)
+    return false;
+  Item_func *func= static_cast<Item_func *>(arg);
+  for (uint i= 0; i < func->argument_count(); i++)
+  {
+    Item *a= func->arguments()[i];
+    // NULLIF can share its first and third arguments (MDEV-9712).
+    if (i && a == func->arguments()[0])
+      continue;
+    if (!a || !chr_can_test_null(a) ||
+        (a->fixed() && a->type() != Item::NULL_ITEM &&
+         a->result_type() == STRING_RESULT))
+      return false;
+  }
+  return true;
+}
+
+
+void Item_func_chr::print(String *str, enum_query_type query_type)
+{
+  if (!(query_type & QT_FOR_FRM))
+  {
+    Item_func::print(str, query_type);
+    return;
+  }
+
+  /*
+    CHAR ... USING keeps the creation character set on older servers,
+    but skips NULL. Check the input when possible: in non-strict mode
+    ill-formed bytes can also give an empty string.
+  */
+  if (args[0]->basic_const_item() && !args[0]->maybe_null())
+  {
+    Item_func_char::print(str, query_type);
+    return;
+  }
+  if (chr_can_test_null(args[0]))
+  {
+    str->append(STRING_WITH_LEN("if(isnull("));
+    args[0]->print(str, query_type);
+    str->append(STRING_WITH_LEN("),NULL,"));
+    Item_func_char::print(str, query_type);
+    str->append(')');
+    return;
+  }
+
+  /*
+    Evaluate expressions such as NEXT VALUE FOR once. Oracle TRIM with
+    an empty removal string maps empty to NULL without removing spaces
+    or changing the character set.
+  */
+  str->append(STRING_WITH_LEN("trim_oracle(char(NULL using "));
+  str->append(collation.collation->cs_name);
+  str->append(STRING_WITH_LEN(") from "));
+  Item_func_char::print(str, query_type);
+  str->append(')');
+}
+
+
 String *Item_func_chr::val_str(String *str)
 {
   DBUG_ASSERT(fixed());

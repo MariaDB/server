@@ -2665,4 +2665,43 @@ select hex(max(c)) as h, max(c) as m from t1
   having insert(m, 1, 0, cast('x' as binary)) <> '' and char_length(m) = 1;
 drop table t1;
 
+--echo #
+--echo # MDEV-42268 Preserve NULL and the character set of stored CHR() calls
+--echo #
+SET NAMES latin1;
+SELECT CHR(NULL) AS c, CHR(NULL) IS NULL, CHAR(NULL) IS NULL;
+CREATE VIEW v1 AS SELECT CHR(NULL) AS c;
+CREATE TABLE t1 (a INT, b VARCHAR(4) DEFAULT (CHR(NULL)),
+                 c VARBINARY(4) AS (CHR(a)), KEY (c),
+                 CHECK (CHR(a) IS NULL OR COALESCE(a, 0) > 0)) ENGINE=MyISAM;
+FLUSH TABLES;
+SELECT c, c IS NULL FROM v1;
+SHOW CREATE VIEW v1;
+SHOW CREATE TABLE t1;
+INSERT INTO t1 (a) VALUES (NULL),(32),(65),(233);
+--error ER_CONSTRAINT_FAILED
+INSERT INTO t1 (a) VALUES (0);
+SELECT a, b IS NULL, HEX(c), c IS NULL FROM t1 ORDER BY a;
+CREATE DATABASE db_chr CHARACTER SET utf8mb4;
+USE db_chr;
+FLUSH TABLES;
+SELECT a, HEX(c) FROM test.t1 WHERE a=233;
+CHECK TABLE test.t1;
+SET sql_mode='';
+CREATE TABLE t1 (a INT, c VARBINARY(4) AS (CHR(a+0)));
+INSERT INTO t1(a) VALUES (NULL),(255);
+SELECT a, LENGTH(c), LENGTH(CHR(a)) FROM t1 ORDER BY a;
+DROP TABLE t1;
+SET sql_mode=DEFAULT;
+USE test;
+DROP DATABASE db_chr;
+DROP TABLE t1;
+DROP VIEW v1;
+CREATE SEQUENCE s1 START WITH 65;
+CREATE VIEW v1 AS SELECT CHR(NEXT VALUE FOR s1) AS c;
+SELECT HEX(c) FROM v1;
+SELECT PREVIOUS VALUE FOR s1;
+DROP VIEW v1;
+DROP SEQUENCE s1;
+
 --echo # End of 10.11 tests
