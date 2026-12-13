@@ -2474,7 +2474,7 @@ static int ddl_log_execute_action(THD *thd, MEM_ROOT *mem_root,
 end:
   delete file;
   /*
-    We are only interested in errors that where not ignored
+    We are only interested in errors that where not ignored.
     The old value of error is only needed for debugging and can be
     ignored.
     no_such_table_handler has recorded all relevant errors

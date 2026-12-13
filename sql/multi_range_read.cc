@@ -350,8 +350,8 @@ handler::multi_range_read_info_const(uint keyno, RANGE_SEQ_IF *seq,
     total_rows+= rows;
   }
   /*
-    Count the number of io_blocks that where not yet read and thus not cached.
-    The number of equal read blocks that where not read are:
+    Count the number of io_blocks that were not yet read and thus not cached.
+    The number of equal read blocks that were not read are:
 
     (single_point_ranges - assigned_single_point_ranges).
 

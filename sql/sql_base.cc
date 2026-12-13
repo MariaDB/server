@@ -2952,7 +2952,7 @@ void Locked_tables_list::mark_table_for_reopen(TABLE *table)
       some_table_marked_for_reopen= 1;
     }
   }
-  /* This is needed in the case where lock tables where not used */
+  /* This is needed in the case where lock tables were not used */
   table->internal_set_needs_reopen(true);
 }
 
