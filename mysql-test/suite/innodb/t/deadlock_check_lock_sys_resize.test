@@ -1,0 +1,82 @@
+--source include/have_innodb.inc
+--source include/have_innodb_16k.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # Resizing the lock hash table with the buffer pool changes the order
+--echo # of the granted locks. A deadlock must be found both through a, which
+--echo # was the first transaction that w was waiting for, and through b,
+--echo # which is the first one after the resize.
+--echo #
+
+SET @save_size= @@GLOBAL.innodb_buffer_pool_size;
+let $round= 1;
+while ($round <= 2)
+{
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0);
+
+connect (a,localhost,root,,);
+BEGIN;
+SELECT * FROM t WHERE id = 1 LOCK IN SHARE MODE;
+connect (b,localhost,root,,);
+BEGIN;
+SELECT * FROM t WHERE id = 1 LOCK IN SHARE MODE;
+connect (w,localhost,root,,);
+BEGIN;
+UPDATE u SET v= v + 1;
+send UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+
+if ($round == 1)
+{
+--echo # b waits for w.
+connection b;
+send UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 2 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+SET GLOBAL innodb_buffer_pool_size= @save_size * 4;
+--echo # The release of the lock on another record finds the deadlock of b
+--echo # and w.
+UPDATE t SET v= v + 1 WHERE id = 2;
+connection b;
+--error ER_LOCK_DEADLOCK
+reap;
+connection a;
+COMMIT;
+}
+if ($round == 2)
+{
+SET GLOBAL innodb_buffer_pool_size= @save_size;
+--echo # The lock request of a finds the deadlock of a and w.
+connection a;
+--error ER_LOCK_DEADLOCK
+UPDATE u SET v= v + 1 WHERE id = 1;
+connection b;
+COMMIT;
+}
+connection w;
+reap;
+COMMIT;
+
+connection default;
+SELECT * FROM t;
+SELECT * FROM u;
+disconnect a;
+disconnect b;
+disconnect w;
+DROP TABLE t, u;
+inc $round;
+}
+--source include/wait_until_count_sessions.inc

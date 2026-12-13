@@ -1,0 +1,70 @@
+--source include/have_innodb.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # When a READ COMMITTED scan unlocks a row that does not match the
+--echo # WHERE clause, w starts to wait for b, which closes a cycle. The next
+--echo # transaction that releases its locks finds the deadlock.
+--echo #
+
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO u VALUES (1,0),(2,0);
+SELECT GET_LOCK('scan', 0);
+
+--echo # The scan stops in GET_LOCK() while it holds a lock on the row 1.
+connect (a,localhost,root,,);
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+BEGIN;
+send SELECT id FROM t WHERE id < 3 AND GET_LOCK('scan', 600) = 0
+LOCK IN SHARE MODE;
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.PROCESSLIST
+  WHERE state = 'User lock';
+--source include/wait_condition.inc
+
+connect (b,localhost,root,,);
+BEGIN;
+SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE;
+connect (w,localhost,root,,);
+BEGIN;
+UPDATE u SET v= v + 1;
+send UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+connection b;
+send UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 2 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+
+SELECT RELEASE_LOCK('scan');
+connection a;
+reap;
+connection default;
+UPDATE t SET v= v + 1 WHERE id = 4;
+connection b;
+--error ER_LOCK_DEADLOCK
+reap;
+connection w;
+reap;
+COMMIT;
+connection a;
+COMMIT;
+
+connection default;
+SELECT * FROM t;
+SELECT * FROM u;
+disconnect a;
+disconnect b;
+disconnect w;
+DROP TABLE t, u;
+--source include/wait_until_count_sessions.inc

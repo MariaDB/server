@@ -1,0 +1,85 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# A deadlock was formed while innodb_deadlock_detect=OFF. After it is
+# set to ON, the release of a lock on another record of the page finds
+# the deadlock.
+#
+SET @save_detect= @@GLOBAL.innodb_deadlock_detect;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0);
+SET GLOBAL innodb_deadlock_detect= OFF;
+# c1 has modified more rows, so c2 is the victim.
+connect  c1,localhost,root,,;
+BEGIN;
+UPDATE t SET v= v + 1 WHERE id= 1;
+UPDATE t SET v= v + 1 WHERE id= 3;
+connect  c2,localhost,root,,;
+BEGIN;
+UPDATE t SET v= v + 10 WHERE id= 2;
+connection c1;
+UPDATE t SET v= v + 1 WHERE id= 2;
+connection c2;
+UPDATE t SET v= v + 10 WHERE id= 1;
+connection default;
+SET GLOBAL innodb_deadlock_detect= ON;
+UPDATE t SET v= v + 1 WHERE id = 4;
+connection c2;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection c1;
+COMMIT;
+connection default;
+SELECT * FROM t;
+id	v
+1	1
+2	1
+3	1
+4	1
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# innodb_deadlock_detect is set to ON while a transaction is waiting
+# for a table lock. c1 holds the AUTO-INC lock of ai and is waiting for
+# row 2 of t, and c2 is waiting for the AUTO-INC lock. The statement of
+# c2 is killed while c1 still holds that lock, and then executed again.
+#
+SET GLOBAL innodb_deadlock_detect= OFF;
+CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=InnoDB;
+connect  h,localhost,root,,;
+BEGIN;
+SELECT id FROM t WHERE id = 2 FOR UPDATE;
+id
+2
+connection c1;
+INSERT INTO ai (v) SELECT id FROM t FORCE INDEX(PRIMARY) LOCK IN SHARE MODE;
+connection default;
+connection c2;
+INSERT INTO ai (v) SELECT id + 10 FROM t FORCE INDEX(PRIMARY) WHERE id < 2;
+connection default;
+SET GLOBAL innodb_deadlock_detect= ON;
+KILL QUERY $c2_id;
+connection c2;
+ERROR HY000: Failed to read auto-increment value from storage engine
+INSERT INTO ai (v) SELECT id + 10 FROM t FORCE INDEX(PRIMARY) WHERE id < 2;
+connection default;
+connection h;
+COMMIT;
+connection c1;
+connection c2;
+connection default;
+SELECT v FROM ai ORDER BY v;
+v
+1
+2
+3
+4
+11
+disconnect h;
+disconnect c1;
+disconnect c2;
+DROP TABLE t, ai;
+SET GLOBAL innodb_deadlock_detect= @save_detect;

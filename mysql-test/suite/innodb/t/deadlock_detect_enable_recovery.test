@@ -1,0 +1,56 @@
+--source include/have_innodb.inc
+# innodb_force_recovery=5 needs a restart
+--source include/not_embedded.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # Locking reads are possible with innodb_force_recovery=5. A deadlock
+--echo # that was formed while innodb_deadlock_detect=OFF must be found by the
+--echo # release of a lock on another record of the page after the value has
+--echo # been set to ON.
+--echo #
+
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0);
+let $restart_parameters= --innodb-force-recovery=5;
+--source include/restart_mysqld.inc
+
+SET GLOBAL innodb_deadlock_detect= OFF;
+connect (a,localhost,root,,);
+BEGIN;
+SELECT * FROM t WHERE id = 1 FOR UPDATE;
+connect (b,localhost,root,,);
+BEGIN;
+SELECT * FROM t WHERE id = 3 FOR UPDATE;
+SELECT * FROM t WHERE id = 2 FOR UPDATE;
+connection a;
+send SELECT * FROM t WHERE id = 2 FOR UPDATE;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+connection b;
+send SELECT * FROM t WHERE id = 1 FOR UPDATE;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 2 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+
+SET GLOBAL innodb_deadlock_detect= ON;
+SELECT * FROM t WHERE id = 4 FOR UPDATE;
+connection a;
+--error ER_LOCK_DEADLOCK
+reap;
+connection b;
+reap;
+COMMIT;
+
+connection default;
+disconnect a;
+disconnect b;
+let $restart_parameters=;
+--source include/restart_mysqld.inc
+DROP TABLE t;

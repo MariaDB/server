@@ -1,0 +1,78 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# An insert waits for the predicate locks of two transactions. It is
+# granted when both have released their locks, and the wait can be
+# cancelled.
+#
+CREATE TABLE t (id INT PRIMARY KEY, g GEOMETRY NOT NULL, SPATIAL INDEX(g))
+ENGINE=InnoDB;
+INSERT INTO t VALUES (1,Point(1,1)),(2,Point(5,5)),(3,Point(20,20));
+connect  s1,localhost,root,,;
+SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+BEGIN;
+SELECT id, ST_AsText(g) FROM t FORCE INDEX(g)
+WHERE MBRWithin(g, ST_GeomFromText('POLYGON((0 0,0 10,10 10,10 0,0 0))'));
+id	ST_AsText(g)
+1	POINT(1 1)
+2	POINT(5 5)
+connect  s2,localhost,root,,;
+SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+BEGIN;
+SELECT id, ST_AsText(g) FROM t FORCE INDEX(g)
+WHERE MBRWithin(g, ST_GeomFromText('POLYGON((0 0,0 10,10 10,10 0,0 0))'));
+id	ST_AsText(g)
+1	POINT(1 1)
+2	POINT(5 5)
+connect  w,localhost,root,,;
+# An insert outside the predicate does not wait.
+INSERT INTO t VALUES (4,Point(30,30));
+INSERT INTO t VALUES (5,Point(7,7));
+connection default;
+# The insert waits for s2 after s1 has released its lock.
+connection s1;
+COMMIT;
+connection default;
+SHOW GLOBAL STATUS LIKE 'Innodb_row_lock_current_waits';
+Variable_name	Value
+Innodb_row_lock_current_waits	1
+connection s2;
+COMMIT;
+connection w;
+# Cancel the wait for a predicate lock.
+connection s1;
+BEGIN;
+SELECT id, ST_AsText(g) FROM t FORCE INDEX(g)
+WHERE MBRWithin(g, ST_GeomFromText('POLYGON((0 0,0 10,10 10,10 0,0 0))'));
+id	ST_AsText(g)
+1	POINT(1 1)
+2	POINT(5 5)
+5	POINT(7 7)
+connection w;
+INSERT INTO t VALUES (6,Point(8,8));
+connection default;
+KILL QUERY $w_id;
+connection w;
+ERROR 70100: Query execution was interrupted
+connection s1;
+COMMIT;
+connection w;
+INSERT INTO t VALUES (6,Point(8,8));
+connection default;
+SELECT id, ST_AsText(g) FROM t;
+id	ST_AsText(g)
+1	POINT(1 1)
+2	POINT(5 5)
+3	POINT(20 20)
+4	POINT(30 30)
+5	POINT(7 7)
+6	POINT(8 8)
+CHECK TABLE t;
+Table	Op	Msg_type	Msg_text
+test.t	check	status	OK
+disconnect s1;
+disconnect s2;
+disconnect w;
+DROP TABLE t;

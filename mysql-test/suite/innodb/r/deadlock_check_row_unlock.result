@@ -1,0 +1,64 @@
+#
+# MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+# the page once for every waiting lock on the page, and a few hundred
+# lock waits on one page stop all updates of that page
+#
+# When a READ COMMITTED scan unlocks a row that does not match the
+# WHERE clause, w starts to wait for b, which closes a cycle. The next
+# transaction that releases its locks finds the deadlock.
+#
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0);
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO u VALUES (1,0),(2,0);
+SELECT GET_LOCK('scan', 0);
+GET_LOCK('scan', 0)
+1
+# The scan stops in GET_LOCK() while it holds a lock on the row 1.
+connect  a,localhost,root,,;
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+BEGIN;
+SELECT id FROM t WHERE id < 3 AND GET_LOCK('scan', 600) = 0
+LOCK IN SHARE MODE;
+connection default;
+connect  b,localhost,root,,;
+BEGIN;
+SELECT id FROM t WHERE id = 1 LOCK IN SHARE MODE;
+id
+1
+connect  w,localhost,root,,;
+BEGIN;
+UPDATE u SET v= v + 1;
+UPDATE t SET v= v + 1 WHERE id = 1;
+connection default;
+connection b;
+UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+SELECT RELEASE_LOCK('scan');
+RELEASE_LOCK('scan')
+1
+connection a;
+id
+connection default;
+UPDATE t SET v= v + 1 WHERE id = 4;
+connection b;
+ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
+connection w;
+COMMIT;
+connection a;
+COMMIT;
+connection default;
+SELECT * FROM t;
+id	v
+1	1
+2	0
+3	0
+4	1
+SELECT * FROM u;
+id	v
+1	1
+2	1
+disconnect a;
+disconnect b;
+disconnect w;
+DROP TABLE t, u;

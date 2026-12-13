@@ -1,0 +1,98 @@
+--source include/have_innodb.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # A deadlock was formed while innodb_deadlock_detect=OFF. After it is
+--echo # set to ON, the release of a lock on another record of the page finds
+--echo # the deadlock.
+--echo #
+
+SET @save_detect= @@GLOBAL.innodb_deadlock_detect;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1,0),(2,0),(3,0),(4,0);
+SET GLOBAL innodb_deadlock_detect= OFF;
+
+--echo # c1 has modified more rows, so c2 is the victim.
+connect (c1,localhost,root,,);
+BEGIN;
+UPDATE t SET v= v + 1 WHERE id= 1;
+UPDATE t SET v= v + 1 WHERE id= 3;
+connect (c2,localhost,root,,);
+BEGIN;
+UPDATE t SET v= v + 10 WHERE id= 2;
+connection c1;
+send UPDATE t SET v= v + 1 WHERE id= 2;
+connection c2;
+send UPDATE t SET v= v + 10 WHERE id= 1;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 2 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+SET GLOBAL innodb_deadlock_detect= ON;
+UPDATE t SET v= v + 1 WHERE id = 4;
+connection c2;
+--error ER_LOCK_DEADLOCK
+reap;
+connection c1;
+reap;
+COMMIT;
+connection default;
+SELECT * FROM t;
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # innodb_deadlock_detect is set to ON while a transaction is waiting
+--echo # for a table lock. c1 holds the AUTO-INC lock of ai and is waiting for
+--echo # row 2 of t, and c2 is waiting for the AUTO-INC lock. The statement of
+--echo # c2 is killed while c1 still holds that lock, and then executed again.
+--echo #
+SET GLOBAL innodb_deadlock_detect= OFF;
+CREATE TABLE ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=InnoDB;
+connect (h,localhost,root,,);
+BEGIN;
+SELECT id FROM t WHERE id = 2 FOR UPDATE;
+connection c1;
+send INSERT INTO ai (v) SELECT id FROM t FORCE INDEX(PRIMARY) LOCK IN SHARE MODE;
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.INNODB_TRX
+  WHERE trx_state = 'LOCK WAIT' AND trx_query LIKE 'INSERT INTO ai%';
+--source include/wait_condition.inc
+connection c2;
+let $c2_id= `SELECT CONNECTION_ID()`;
+send INSERT INTO ai (v) SELECT id + 10 FROM t FORCE INDEX(PRIMARY) WHERE id < 2;
+connection default;
+let $wait_condition= SELECT COUNT(*) = 1 FROM information_schema.INNODB_LOCKS
+  WHERE lock_mode = 'AUTO_INC' AND lock_type = 'TABLE'
+  AND lock_trx_id IN (SELECT trx_id FROM information_schema.INNODB_TRX
+                      WHERE trx_query LIKE 'INSERT INTO ai%id + 10%');
+--source include/wait_condition.inc
+SET GLOBAL innodb_deadlock_detect= ON;
+evalp KILL QUERY $c2_id;
+connection c2;
+--error ER_AUTOINC_READ_FAILED
+reap;
+send INSERT INTO ai (v) SELECT id + 10 FROM t FORCE INDEX(PRIMARY) WHERE id < 2;
+connection default;
+--source include/wait_condition.inc
+connection h;
+COMMIT;
+connection c1;
+reap;
+connection c2;
+reap;
+connection default;
+SELECT v FROM ai ORDER BY v;
+
+disconnect h;
+disconnect c1;
+disconnect c2;
+DROP TABLE t, ai;
+SET GLOBAL innodb_deadlock_detect= @save_detect;
+--source include/wait_until_count_sessions.inc

@@ -1,0 +1,130 @@
+--source include/have_innodb.inc
+--source include/have_innodb_16k.inc
+--source include/count_sessions.inc
+
+--echo #
+--echo # MDEV-43271 Releasing an InnoDB record lock walks the lock list of
+--echo # the page once for every waiting lock on the page, and a few hundred
+--echo # lock waits on one page stop all updates of that page
+--echo #
+--echo # When a page is split, a lock is merged into an earlier lock object
+--echo # that its transaction has on the new page. This changes the order of
+--echo # the locks of a and b that w is waiting for. A deadlock must be
+--echo # found both through a, which was the first one before the split, and
+--echo # through b, which is the first one after it.
+--echo #
+
+SET GLOBAL innodb_monitor_enable= 'index_page_splits';
+let $round= 1;
+while ($round <= 2)
+{
+CREATE TABLE t (id INT PRIMARY KEY, f VARCHAR(4000)) ENGINE=InnoDB
+CHARACTER SET latin1 STATS_PERSISTENT=0;
+INSERT INTO t VALUES (1,REPEAT('a',3000)),(2,REPEAT('a',3000)),
+  (4,REPEAT('a',3000)),(5,REPEAT('a',3000)),(6,REPEAT('a',3000)),
+  (10,''),(20,''),(30,'');
+CREATE TABLE u (id INT PRIMARY KEY, v INT) ENGINE=InnoDB STATS_PERSISTENT=0;
+INSERT INTO u VALUES (1,0),(2,0),(3,0),(4,0),(5,0);
+
+--echo # Gap locks before 30 (b) and before 20 (a)
+connect (b,localhost,root,,);
+BEGIN;
+SELECT id FROM t WHERE id = 25 FOR UPDATE;
+connect (a,localhost,root,,);
+BEGIN;
+SELECT id FROM t WHERE id = 15 FOR UPDATE;
+
+--echo # While x is waiting for a, b gets a separate lock object for the
+--echo # gap before 20.
+connect (x,localhost,root,,);
+let $x_id= `SELECT CONNECTION_ID()`;
+send INSERT INTO t VALUES (16,'');
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+connection b;
+SELECT id FROM t WHERE id = 17 FOR UPDATE;
+connection default;
+--replace_result $x_id X_ID
+eval KILL QUERY $x_id;
+connection x;
+--error ER_QUERY_INTERRUPTED
+reap;
+disconnect x;
+
+--echo # w waits for a first, and then for b.
+connect (w,localhost,root,,);
+BEGIN;
+UPDATE u SET v= v + 1;
+send INSERT INTO t VALUES (16,'');
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 1 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+
+if ($round == 1)
+{
+--echo # b waits for w.
+connection b;
+send UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+let $wait_condition= SELECT VARIABLE_VALUE = 2 FROM information_schema.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'INNODB_ROW_LOCK_CURRENT_WAITS';
+--source include/wait_condition.inc
+}
+
+--echo # Split the page, without releasing any lock. The records 10, 20, 30
+--echo # are moved to the new page.
+BEGIN;
+SELECT id FROM t WHERE id = 10 FOR UPDATE;
+let $s0= `SELECT COUNT FROM information_schema.INNODB_METRICS
+  WHERE NAME = 'index_page_splits'`;
+INSERT INTO t VALUES (3,REPEAT('b',3000));
+--disable_query_log
+eval SELECT COUNT > $s0 AS page_was_split
+FROM information_schema.INNODB_METRICS WHERE NAME = 'index_page_splits';
+--enable_query_log
+
+if ($round == 1)
+{
+--echo # The release of the lock on 10 finds the deadlock of b and w.
+COMMIT;
+connection b;
+--error ER_LOCK_DEADLOCK
+reap;
+connection a;
+COMMIT;
+}
+if ($round == 2)
+{
+--echo # The lock request of a finds the deadlock of a and w.
+connection a;
+--error ER_LOCK_DEADLOCK
+UPDATE u SET v= v + 1 WHERE id = 1;
+connection default;
+COMMIT;
+connection b;
+COMMIT;
+}
+connection w;
+reap;
+COMMIT;
+
+connection default;
+SELECT id, LENGTH(f) FROM t;
+SELECT * FROM u;
+disconnect a;
+disconnect b;
+disconnect w;
+DROP TABLE t, u;
+inc $round;
+}
+SET GLOBAL innodb_monitor_disable= 'index_page_splits';
+SET GLOBAL innodb_monitor_reset_all= 'index_page_splits';
+--disable_warnings
+SET GLOBAL innodb_monitor_enable= default;
+SET GLOBAL innodb_monitor_disable= default;
+SET GLOBAL innodb_monitor_reset_all= default;
+--enable_warnings
+--source include/wait_until_count_sessions.inc

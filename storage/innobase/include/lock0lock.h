@@ -485,7 +485,7 @@ Looks for a set bit in a record lock bitmap. Returns ULINT_UNDEFINED,
 if none found.
 @return bit index == heap number of the record, or ULINT_UNDEFINED if
 none found */
-ulint
+size_t
 lock_rec_find_set_bit(
 /*==================*/
 	const lock_t*	lock);	/*!< in: record lock with at least one
@@ -762,6 +762,11 @@ public:
   ulint deadlocks;
   /** number of lock wait timeouts; protected by wait_mutex */
   ulint timeouts;
+#ifdef UNIV_DEBUG
+  /** number of waiting record locks that lock_rec_dequeue_from_page()
+  checked for a grant; protected by wait_mutex */
+  size_t rec_grant_checks;
+#endif /* UNIV_DEBUG */
   /**
     Constructor.
 
@@ -858,6 +863,11 @@ public:
   void close();
 
 
+  /** Set innodb_deadlock_detect=ON, and let the next release of any lock on
+  the page of a waiting record lock check that lock, also if the released
+  lock is on other records. This finds the deadlocks that were formed while
+  it was OFF. */
+  void enable_deadlock_detect();
   /** Check for deadlocks while holding only lock_sys.wait_mutex. */
   void deadlock_check();
 
