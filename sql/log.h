@@ -726,7 +726,7 @@ class MYSQL_BIN_LOG: public TC_LOG, public Event_log
   mysql_cond_t  COND_relay_log_updated, COND_bin_log_updated;
 
   /*
-    MDEV-37591. The Table_map array of the binlog:
+    The Table_map array of the binlog:
     the slot index is the table id of a Rows event, and the record of a slot
     is the Table_map event that defines it. The array has its fixed capacity
     TABLE_MAP_ARRAY_MAX, is allocated once, and a record never moves, so a
@@ -1511,6 +1511,7 @@ int online_alter_log_row(TABLE* table, const uchar *before_record,
                          const uchar *after_record, Log_func *log_func);
 binlog_cache_data* binlog_get_cache_data(binlog_cache_mngr *cache_mngr,
                                          bool use_trans_cache);
+void binlog_reset_slot_mode(binlog_cache_mngr *cache_mngr);
 
 extern MYSQL_PLUGIN_IMPORT MYSQL_BIN_LOG mysql_bin_log;
 extern transaction_participant binlog_tp;

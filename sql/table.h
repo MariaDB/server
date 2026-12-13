@@ -1025,7 +1025,7 @@ struct TABLE_SHARE
 
   ulonglong table_map_id;               /* for row-based replication */
   /*
-    MDEV-37591: the index of the share in the binlog's Table_map array, which
+    The index of the share in the binlog's Table_map array, which
     is the table id of its Rows events, or 0 if the share has no slot yet. It is set, with release, only after
     the definition of the slot is in the binlog, and read with acquire.
     A share is zeroed when it is allocated.

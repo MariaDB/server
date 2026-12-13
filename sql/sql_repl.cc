@@ -2385,7 +2385,7 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
   {
   case GTID_SKIP_STANDALONE:
     /*
-      MDEV-37591: the Table_map event that defines a slot of the Table_map
+      The Table_map event that defines a slot of the Table_map
       array ends its standalone group, although a Table_map event is part of a
       group in other places. Otherwise the skip would go on into the
       transaction that follows.

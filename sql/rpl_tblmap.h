@@ -55,7 +55,7 @@ void free_table_map_log_event(TABLE *table);
 #include "hash.h"                               /* HASH */
 
 /*
-  MDEV-37591: capacity of the master's Table_map array and of the slave's copy.
+  Capacity of the master's Table_map array and of the slave's copy.
   The slot index, which is the table id on the wire, is 1 .. the capacity.
 */
 #define TABLE_MAP_ARRAY_MAX 10000
@@ -83,7 +83,7 @@ public:
   void      clear_tables();
 #ifndef MYSQL_CLIENT
   /*
-    MDEV-37591: slot mode, for a statement whose table ids are indexes of the
+    Slot mode, for a statement whose table ids are indexes of the
     master's Table_map array. The TABLE pointers are kept in an array indexed
     by the id instead of the hash. clear_tables() clears only the entries the
     statement has set, and leaves the slot mode.

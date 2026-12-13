@@ -349,7 +349,7 @@ public:
   enum_gtid_skip_type gtid_skip_flag;
 
   /*
-    MDEV-37591: the slave's copy of the master's Table_map array. The index
+    The slave's copy of the master's Table_map array. The index
     is the slot, which is the table id of a Rows_log_event with
     TABLE_ID_IS_SLOT_F, and 1-based. An entry is the definition of the slot,
     a Table_map event that is owned by the array. The array is filled by

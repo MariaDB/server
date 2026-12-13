@@ -3441,7 +3441,7 @@ Rows_log_event::Rows_log_event(const uchar *buf, size_t event_len)
   if (m_flags & TABLE_ID_SET_F)
   {
     /*
-      MDEV-37591: the slots of the tables of the statement. A malformed set
+      The slots of the tables of the statement. A malformed set
       makes the event invalid, so the slave stops and does not skip rows.
     */
     uchar *p= (uchar*) var_start;

@@ -797,7 +797,7 @@ enum Log_event_type
   PARTIAL_ROW_DATA_EVENT = 172,
 
   /*
-    MDEV-37591: the definitions of the table ids (Table_map array) that the
+    The definitions of the table ids (Table_map array) that the
     master has bound so far. Written at the start of every binlog file, right
     after the Gtid_list event.
   */
@@ -3722,7 +3722,7 @@ public:
 
 
 /**
-  A record of the master's Table_map array (MDEV-37591): the table id the
+  A record of the master's Table_map array: the table id the
   slot stands for and the serialized Table_map event that defines the slot.
 */
 struct Tm_array_record
@@ -3741,7 +3741,7 @@ struct Tm_array_record
 /**
   @class Table_map_list_log_event
 
-  MDEV-37591. Logged at the start of every binlog file, right after the
+  Logged at the start of every binlog file, right after the
   Gtid_list event. It lists the slots of
   the master's Table_map array that are bound at that moment, so that a slave
   that starts reading from the head of the file knows the table behind the
@@ -4687,7 +4687,7 @@ public:
     TM_BIT_LEN_EXACT_F = (1U << 0),
     // MariaDB flags (we starts from the other end)
     /*
-      MDEV-37591: the event defines (or redefines) the slot of the Table_map
+      The event defines (or redefines) the slot of the Table_map
       array that is its table id. It is written in a GTID group of its own and
       never precedes a Rows event of the same statement.
     */
@@ -4926,14 +4926,14 @@ public:
     NO_CHECK_CONSTRAINT_CHECKS_F = (1U << 7),
 
     /*
-      MDEV-37591: the table id of this event is an index in the master's
+      The table id of this event is an index in the master's
       Table_map array. No Table_map event precedes the event; the slave finds
       the table definition in its copy of the array.
     */
     TABLE_ID_IS_SLOT_F = (1U << 13),
 
     /*
-      MDEV-37591: the event is the first one of a statement that changes
+      The event is the first one of a statement that changes
       more than one table, and its body starts with the slots of all of them,
       see slot_set_block_size(). It replaces the Table_map events of the
       statement. Only an event with TABLE_ID_IS_SLOT_F has it.

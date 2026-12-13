@@ -329,6 +329,30 @@ public:
   /* Context for engine-implemented binlogging. */
   handler_binlog_event_group_info engine_binlog_info;
 
+  /*
+    The slot mapping of the statement that is being logged into
+    this cache. It is set by THD::binlog_write_table_maps(), which knows the
+    cache of each table, and cleared at the end of the statement by
+    binlog_reset_slot_mode(). If slot_mode, the Rows events of the
+    statement in this cache carry the slot of the table in the Table_map
+    array as the table id, and no Table_map event is written for them.
+    slot_set has the slots of the tables that log into this cache, sorted and
+    without duplicates, slot_set_n of them, in the memory of the statement. The
+    first Rows event of the statement in this cache carries them if there are
+    two or more, slot_set_pending.
+  */
+  bool slot_mode= false;
+  bool slot_set_pending= false;
+  uint slot_set_n= 0;
+  uint *slot_set= nullptr;
+
+  void reset_slot_mode()
+  {
+    slot_mode= slot_set_pending= false;
+    slot_set_n= 0;
+    slot_set= nullptr;
+  }
+
 protected:
   /*
     Binlog position before the start of the current statement.

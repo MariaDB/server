@@ -5230,7 +5230,7 @@ int Rows_log_event::do_apply_event(rpl_group_info *rgi)
     if (get_flags(TABLE_ID_IS_SLOT_F))
     {
       /*
-        MDEV-37591: no Table_map event precedes this event, its table id is
+        No Table_map event precedes this event, its table id is
         an index of the master's Table_map array, of which the slave has a
         copy. The tables of the statement are the table of this event, or the
         slots that the event lists if the statement has several tables. Add
@@ -5513,7 +5513,7 @@ int Rows_log_event::do_apply_event(rpl_group_info *rgi)
       !rgi->m_table_map.slot_listed(m_table_id))
   {
     /*
-      MDEV-37591: the table of the event is not one of the statement. It is
+      The table of the event is not one of the statement. It is
       not a table that is filtered out, for that one is listed. Do not skip
       its rows silently.
     */
@@ -6688,7 +6688,7 @@ void Rows_log_event::pack_info(Protocol *protocol)
   str.append_ulonglong(m_table_id);
   if (m_slot_set_n)
   {
-    /* The slots of the tables of the statement, MDEV-37591 */
+    /* The slots of the tables of the statement */
     str.append(STRING_WITH_LEN(" slots: "));
     for (uint i= 0; i < m_slot_set_n; i++)
     {
@@ -7055,7 +7055,7 @@ int Table_map_log_event::do_apply_event(rpl_group_info *rgi)
   if (is_slot_def())
   {
     /*
-      MDEV-37591: not a Table_map of a statement, but the definition of a slot
+      Not a Table_map of a statement, but the definition of a slot
       of the master's Table_map array, in a GTID group of its own. Keep a copy
       of the event, which is deleted after it is applied, in the slave's array.
     */

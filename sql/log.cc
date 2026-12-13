@@ -530,6 +530,17 @@ public:
   {
   }
 
+  /*
+    The end of a statement: the slot mapping of its tables in the caches, see
+    binlog_cache_data::slot_mode, is over, and the slots of it are in the
+    memory of the statement.
+  */
+  void reset_slot_mode()
+  {
+    stmt_cache.reset_slot_mode();
+    trx_cache.reset_slot_mode();
+  }
+
   void reset(bool do_stmt, bool do_trx)
   {
     if (do_stmt)
@@ -4852,7 +4863,7 @@ bool MYSQL_BIN_LOG::open(const char *log_name,
           gtid_index= nullptr;
 
         /*
-          MDEV-37591: the definitions of the slots of the Table_map array that
+          The definitions of the slots of the Table_map array that
           are bound so far. The first offset of the GTID index is before the
           event, so a slave that starts from it gets the event too.
         */
@@ -7892,64 +7903,6 @@ bool THD::binlog_write_annotated_row(bool use_trans_cache)
 }
 
 
-/**
-  MDEV-37591. Can the Rows events of the statement carry the slots of the
-  Table_map array as the table ids, instead of the table ids of the shares and
-  Table_map events in front of them?
-
-  Yes, unless the binlog cannot take the definition of a slot right away in a
-  GTID group of its own, or a table is one that has no stable share or has its
-  own log, or the tables of the statement log into different caches, for then
-  the statement is not one run of Rows events that ends in one STMT_END_F
-  (the slave opens the tables of the statement at its first Rows event). In
-  those cases the statement gets Table_map events as always.
-
-  @param[out] refs  the number of the tables that are logged, which are the
-                    TABLE objects, so that a share may be counted several times
-
-  @return true if the statement is mapped by the slots
-*/
-
-static bool tm_slot_mode_ok(THD *thd, MYSQL_LOCK **locks,
-                            MYSQL_LOCK **locks_end, uint *refs)
-{
-  bool first= true, trans_cache= false;
-
-  *refs= 0;
-  if (opt_binlog_engine_hton ||
-      !mysql_bin_log.is_open() || WSREP(thd) ||
-      (thd->variables.option_bits & (OPTION_GTID_BEGIN | OPTION_BIN_COMMIT_OFF)) ||
-      thd->binlog_evt_union.do_union)
-    return false;
-
-  for (MYSQL_LOCK **cur_lock= locks; cur_lock < locks_end ; cur_lock++)
-  {
-    TABLE **const end_ptr= (*cur_lock)->table + (*cur_lock)->table_count;
-    for (TABLE **table_ptr= (*cur_lock)->table;
-         table_ptr != end_ptr ;
-         table_ptr++)
-    {
-      TABLE *table= *table_ptr;
-      if (table->current_lock != F_WRLCK || !table->file->row_logging)
-        continue;
-      /* A temporary table has no stable share, an online alter has its own log */
-      if (table->s->tmp_table != NO_TMP_TABLE || table->s->online_alter_binlog)
-        return false;
-      bool c= use_trans_cache(thd, table->file->row_logging_has_trans);
-      if (first)
-      {
-        trans_cache= c;
-        first= false;
-      }
-      else if (c != trans_cache)
-        return false;
-      (*refs)++;
-    }
-  }
-  return !first;
-}
-
-
 /* Insert v into the sorted array a of n elements, if it is not there. */
 
 static uint slot_set_insert(uint *a, uint n, uint v)
@@ -8044,42 +7997,42 @@ bool THD::binlog_write_table_maps()
     DBUG_RETURN(1);
 
   /*
-    MDEV-37591: the tables of the statement may be mapped by their slots in
-    the binlog's Table_map array. The definition of a slot is then in the
-    binlog already, or is written now, before any Rows event that uses it.
-    The slots of the tables are collected, once for each table, in the order
-    of the slots. If there are two, or more, the first Rows event of the
-    statement carries them, so that the slave knows all the tables of the
-    statement when it gets the event.
-  */
-  uint nrefs;
-  if (tm_slot_mode_ok(this, locks, locks_end, &nrefs))
-  {
-    uint *set= (uint*) alloc(nrefs * sizeof(uint));
-    uint n= 0;
+    The tables of the statement are mapped by their slots in the
+    binlog's Table_map array, and no Table_map event is written. The
+    definition of a slot is in the binlog already, or is written now, before
+    any Rows event that uses it. The slots of the tables are collected, once
+    for each table, in the order of the slots, in the cache that the Rows
+    events of the table go to. If there are two, or more, in a cache, the
+    first Rows event of the statement in it carries them, so that the slave
+    knows all the tables of the statement when it gets the event.
 
-    if (!set)
-      DBUG_RETURN(1);
+    The statement keeps Table_map events when the binlog cannot take a
+    definition in a group of its own now: the binlog is in the engine, the
+    thread applies a replicated group (OPTION_GTID_BEGIN, a slave that logs
+    the updates) or is in the middle of an online ALTER, there is a union of
+    events, or it is a Galera thread. A group of a definition of its own would
+    take a GTID of its own, see write_gtid_event(), which a strict GTID mode
+    and a strict slave execution mode do not allow.
+
+    The mapping is a state of the cache, either of the two, see
+    binlog_cache_data::slot_mode. ver0 is tested with the transactional one
+    only. It does not look at the tables otherwise: a statement whose tables
+    log into different caches, or that has an online altered table, is not
+    supported.
+  */
+  const bool slot_mode= !(opt_binlog_engine_hton || WSREP(this) ||
+                          (variables.option_bits &
+                           (OPTION_GTID_BEGIN | OPTION_BIN_COMMIT_OFF)) ||
+                          binlog_evt_union.do_union);
+  binlog_cache_mngr *const cache_mngr= binlog_get_cache_mngr();
+  uint refs= 0;
+
+  DBUG_ASSERT(cache_mngr);
+  if (slot_mode)
+  {
+    /* An upper bound of the number of the slots of a cache: of the tables */
     for (MYSQL_LOCK **cur_lock= locks ; cur_lock < locks_end ; cur_lock++)
-    {
-      TABLE **const end_ptr= (*cur_lock)->table + (*cur_lock)->table_count;
-      for (TABLE **table_ptr= (*cur_lock)->table;
-           table_ptr != end_ptr ;
-           table_ptr++)
-      {
-        TABLE *table= *table_ptr;
-        if (table->current_lock != F_WRLCK || !table->file->row_logging)
-          continue;
-        uint slot= table->s->array_index.load(std::memory_order_acquire);
-        if (!slot && !(slot= mysql_bin_log.tm_bind(this, table)))
-          DBUG_RETURN(1);
-        n= slot_set_insert(set, n, slot);
-      }
-    }
-    binlog_slot_mode= 1;
-    binlog_slot_set= set;
-    binlog_slot_set_n= n;
-    binlog_slot_set_pending= (n >= 2);
+      refs+= (*cur_lock)->table_count;
   }
 
   for (MYSQL_LOCK **cur_lock= locks ; cur_lock < locks_end ; cur_lock++)
@@ -8092,7 +8045,26 @@ bool THD::binlog_write_table_maps()
       TABLE *table= *table_ptr;
       if (table->current_lock != F_WRLCK || ! table->file->row_logging)
         continue;
-      if (!binlog_slot_mode && mysql_bin_log.write_table_map(this, table))
+      if (slot_mode)
+      {
+        uint slot= table->s->array_index.load(std::memory_order_acquire);
+        if (!slot && !(slot= mysql_bin_log.tm_bind(this, table)))
+          DBUG_RETURN(1);
+
+        /* The cache of the Rows events of the table, as binlog_log_row_to_binlog() */
+        binlog_cache_data *const cache= cache_mngr->get_binlog_cache_data(
+          use_trans_cache(this, table->file->row_logging_has_trans));
+        if (!cache->slot_mode)
+        {
+          if (!(cache->slot_set= (uint*) alloc(refs * sizeof(uint))))
+            DBUG_RETURN(1);
+          cache->slot_mode= true;
+        }
+        cache->slot_set_n= slot_set_insert(cache->slot_set, cache->slot_set_n,
+                                           slot);
+        cache->slot_set_pending= (cache->slot_set_n >= 2);
+      }
+      else if (mysql_bin_log.write_table_map(this, table))
         DBUG_RETURN(1);
       if (table->restore_row_logging)
       {
@@ -8181,7 +8153,7 @@ write_err:
 
 
 /*
-  MDEV-37591: the master's Table_map array.
+  The master's Table_map array.
 */
 
 bool MYSQL_BIN_LOG::tm_array_init()
@@ -8444,6 +8416,11 @@ binlog_cache_data* binlog_get_cache_data(binlog_cache_mngr *cache_mngr,
   return cache_mngr->get_binlog_cache_data(use_trans_cache);
 }
 
+void binlog_reset_slot_mode(binlog_cache_mngr *cache_mngr)
+{
+  cache_mngr->reset_slot_mode();
+}
+
 int binlog_flush_pending_rows_event(THD *thd, bool stmt_end,
                                     bool is_transactional,
                                     Event_log *bin_log,
@@ -8653,12 +8630,11 @@ Event_log::prepare_pending_rows_event(THD *thd, TABLE* table,
   DBUG_ASSERT(table->s->table_map_id != ~0UL);
 
   /*
-    MDEV-37591: the id of the table in the events of the main binlog is the
-    slot of its share if the statement is mapped that way. The other logs, the
-    ones of online alter, keep the table id of the share.
+    The id of the table in the events of the cache is the slot of
+    its share if the statement is mapped that way into the cache. The caches
+    of online alter are not, they keep the table id of the share.
   */
-  const bool slot_id= thd->binlog_slot_mode &&
-                      this == mysql_bin_log.as_event_log();
+  const bool slot_id= cache_data->slot_mode;
   const ulonglong tid= slot_id ?
                        (ulonglong) table->s->array_index.load(std::memory_order_relaxed) :
                        table->s->table_map_id;
@@ -8698,13 +8674,13 @@ Event_log::prepare_pending_rows_event(THD *thd, TABLE* table,
     if (slot_id)
     {
       ev->set_flags(Rows_log_event::TABLE_ID_IS_SLOT_F);
-      if (thd->binlog_slot_set_pending)
+      if (cache_data->slot_set_pending)
       {
         /* The first event of a statement of several tables, see binlog_write_table_maps() */
-        thd->binlog_slot_set_pending= false;
+        cache_data->slot_set_pending= false;
         /* Test only: leave the list out, to see that the slave does not skip rows */
         if (!DBUG_IF("tm_slot_omit_set") &&
-            ev->set_slot_set(thd->binlog_slot_set, thd->binlog_slot_set_n))
+            ev->set_slot_set(cache_data->slot_set, cache_data->slot_set_n))
         {
           delete ev;
           DBUG_RETURN(NULL);
@@ -14806,7 +14782,7 @@ int TC_LOG_BINLOG::recover(LOG_INFO *linfo, const char *last_log_name,
       if (ctx.last_gtid_valid &&
           ((ctx.last_gtid_standalone &&
             (!ev->is_part_of_group(typ) ||
-             /* MDEV-37591: the definition of a slot ends its group */
+             /* The definition of a slot ends its group */
              (typ == TABLE_MAP_EVENT &&
               static_cast<Table_map_log_event*>(ev)->is_slot_def()))) ||
            (!ctx.last_gtid_standalone &&

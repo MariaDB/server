@@ -3854,20 +3854,6 @@ public:
 
   /* 1 if binlog table maps has been written */
   bool binlog_table_maps;
-  /*
-    1 if the Rows events of the statement are logged with the slot of the
-    binlog's Table_map array as the table id, and no Table_map event is
-    written for the statement. Valid when binlog_table_maps is set.
-  */
-  bool binlog_slot_mode;
-  /*
-    The slots of the tables of the statement, sorted and without duplicates,
-    in memory of the statement. The first Rows event of the statement
-    carries them if there are two or more, binlog_slot_set_pending.
-  */
-  uint *binlog_slot_set;
-  uint binlog_slot_set_n;
-  bool binlog_slot_set_pending;
 
   void issue_unsafe_warnings();
   void reset_unsafe_warnings()
@@ -3876,10 +3862,9 @@ public:
   void reset_binlog_for_next_statement()
   {
     binlog_table_maps= 0;
-    binlog_slot_mode= 0;
-    binlog_slot_set= NULL;
-    binlog_slot_set_n= 0;
-    binlog_slot_set_pending= 0;
+    /* The slot mapping of the statement is a state of the binlog caches */
+    if (binlog_cache_mngr *cache_mngr= binlog_get_cache_mngr())
+      binlog_reset_slot_mode(cache_mngr);
   }
   bool binlog_table_should_be_logged(const LEX_CSTRING *db);
 

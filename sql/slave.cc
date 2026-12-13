@@ -7014,7 +7014,7 @@ dbug_gtid_accept:
          (LOG_EVENT_IS_QUERY((Log_event_type)(uchar)
                              buf[EVENT_TYPE_OFFSET]) ||
           (uchar)buf[EVENT_TYPE_OFFSET] == INCIDENT_EVENT ||
-          /* MDEV-37591: the definition of a slot of the Table_map array */
+          /* The definition of a slot of the Table_map array */
           ((uchar)buf[EVENT_TYPE_OFFSET] == TABLE_MAP_EVENT &&
            event_len >= LOG_EVENT_HEADER_LEN + TABLE_MAP_HEADER_LEN &&
            (uint2korr(buf + LOG_EVENT_HEADER_LEN + TM_FLAGS_OFFSET) &
