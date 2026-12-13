@@ -1125,7 +1125,7 @@ struct Visited : public Sql_alloc
 };
 
 /*
-  a factory to create Visited and keep track of already seen nodes
+  a factory to keep track of already seen nodes
 
   note that PatternedSimdBloomFilter works in blocks of 8 elements,
   so on insert they're accumulated in nodes[], on search the caller
@@ -1134,19 +1134,12 @@ struct Visited : public Sql_alloc
 */
 class VisitedSet
 {
-  MEM_ROOT *root;
   PatternedSimdBloomFilter<FVectorNode> map;
   const FVectorNode *nodes[8]= {0,0,0,0,0,0,0,0};
   size_t idx= 1; // to record 0 in the filter
   public:
   uint count= 0;
-  VisitedSet(MEM_ROOT *root, uint size) : root(root), map(size, 0.01f) {}
-  Visited *create(FVectorNode *node, float dist)
-  {
-    auto *v= new (root) Visited(node, dist);
-    insert(node);
-    return v;
-  }
+  VisitedSet(uint size) : map(size, 0.01f) {}
   void insert(const FVectorNode *n)
   {
     count++;
@@ -1332,7 +1325,7 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
   const double est_heuristic= 8 * std::sqrt(p->ctx->max_neighbors(p->layer));
   double est_size= est_heuristic * std::pow(ef, p->acc.ef_power);
   est_size= std::min(est_size, p->max_est_size);
-  VisitedSet visited(root, static_cast<uint>(est_size));
+  VisitedSet visited(static_cast<uint>(est_size));
 
   candidates.init(max_ef, false, Visited::cmp);
   best.init(ef, true, Visited::cmp);
@@ -1341,7 +1334,8 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
   for (size_t i=0; i < inout->num; i++)
   {
     auto node= inout->links[i];
-    Visited *v= visited.create(node, node->distance_to(target));
+    visited.insert(node);
+    Visited *v= new (root) Visited(node, node->distance_to(target));
     p->acc.diameter= std::max(p->acc.diameter, v->distance_to_target);
     candidates.push(v);
     if ((skip_deleted && v->node->deleted) || threshold > NEAREST)
@@ -1386,16 +1380,14 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
           continue;
         if (int err= links[i]->load(p->graph))
           return err;
+        visited.insert(links[i]);
         if (!best.is_full())
         {
           float distance= links[i]->distance_to(target);
           if (distance <= threshold)
-          {
-            visited.insert(links[i]);
             continue;
-          }
           p->acc.diameter= std::max(p->acc.diameter, distance);
-          Visited *v= visited.create(links[i], distance);
+          Visited *v= new (root) Visited(links[i], distance);
           candidates.safe_push(v);
           if (skip_deleted && v->node->deleted)
             continue;
@@ -1407,11 +1399,8 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
           float distance= links[i]->distance_greater_than(target, furthest_best,
                                                           p->mode, &p->acc);
           if (distance <= threshold || distance >= furthest_best)
-          {
-            visited.insert(links[i]);
             continue;
-          }
-          Visited *v= visited.create(links[i], distance);
+          Visited *v= new (root) Visited(links[i], distance);
           candidates.safe_push(v);
           if (skip_deleted && v->node->deleted)
             continue;
