@@ -484,18 +484,15 @@ Events::update_event(THD *thd, Event_parse_data *parse_data,
       check_access(thd, EVENT_ACL, new_dbname->str, NULL, NULL, 0, 0))
     DBUG_RETURN(TRUE);
 
-  WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
-
-  if (lock_object_name(thd, MDL_key::EVENT,
-                       parse_data->dbname.str, parse_data->name.str))
-    DBUG_RETURN(TRUE);
-
+  /*
+    Do the checks that do not need the locks before TOI begins, so that a
+    statement that is bound to fail is not replicated (MDEV-43085).
+  */
   if (check_db_dir_existence(parse_data->dbname.str))
   {
     my_error(ER_BAD_DB_ERROR, MYF(0), parse_data->dbname.str);
     DBUG_RETURN(TRUE);
   }
-
 
   if (new_dbname)                               /* It's a rename */
   {
@@ -507,19 +504,28 @@ Events::update_event(THD *thd, Event_parse_data *parse_data,
       DBUG_RETURN(TRUE);
     }
 
-    /*
-     Acquire mdl exclusive lock on target database name.
-    */
-    if (lock_object_name(thd, MDL_key::EVENT,
-                         new_dbname->str, new_name->str))
-      DBUG_RETURN(TRUE);
-
     /* Check that the target database exists */
     if (check_db_dir_existence(new_dbname->str))
     {
       my_error(ER_BAD_DB_ERROR, MYF(0), new_dbname->str);
       DBUG_RETURN(TRUE);
     }
+  }
+
+  WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
+
+  if (lock_object_name(thd, MDL_key::EVENT,
+                       parse_data->dbname.str, parse_data->name.str))
+    DBUG_RETURN(TRUE);
+
+  if (new_dbname)
+  {
+    /*
+     Acquire mdl exclusive lock on target database name.
+    */
+    if (lock_object_name(thd, MDL_key::EVENT,
+                         new_dbname->str, new_name->str))
+      DBUG_RETURN(TRUE);
   }
 
   /*

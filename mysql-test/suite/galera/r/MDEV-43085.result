@@ -16,9 +16,22 @@ Warning	1105	Event scheduler is switched off, use SET GLOBAL event_scheduler=ON 
 # Baseline: refused
 CREATE EVENT db2.ev_direct ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1;
 ERROR 42000: Access denied for user 'ue'@'localhost' to database 'db2'
-# Must be refused before it is replicated
+connection node_1;
+GRANT EVENT ON nodb.* TO ue@localhost;
+# The statements below must be refused before they are replicated,
+# so the global seqno must not advance.
+connection con_e;
+# No EVENT privilege on the target database
 ALTER EVENT db1.ev RENAME TO db2.ev;
 ERROR 42000: Access denied for user 'ue'@'localhost' to database 'db2'
+# Same name
+ALTER EVENT db1.ev RENAME TO db1.ev;
+ERROR HY000: Same old and new event name
+# No such target database
+ALTER EVENT db1.ev RENAME TO nodb.ev;
+ERROR 42000: Unknown database 'nodb'
+connection node_1;
+include/assert.inc [Refused statements were not replicated]
 connection node_1;
 CREATE TABLE db1.marker (a INT) ENGINE=InnoDB;
 connection node_2;
