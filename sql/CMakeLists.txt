@@ -242,6 +242,10 @@ RECOMPILE_FOR_EMBEDDED)
 MYSQL_ADD_PLUGIN(online_alter_log online_alter.cc STORAGE_ENGINE MANDATORY
 STATIC_ONLY NOT_EMBEDDED)
 
+# gcc13, -O2, vector(512), 20000 calls:
+# VEC_DISTANCE_EUCLIDEAN() 12ms->4ms, VEC_DISTANCE_COSINE() 14ms->7.5ms
+ADD_COMPILE_FLAGS(item_vectorfunc.cc COMPILE_FLAGS
+  -funsafe-math-optimizations -fvect-cost-model=cheap)
 
 ADD_LIBRARY(sql STATIC ${SQL_SOURCE})
 MAYBE_DISABLE_IPO(sql)
