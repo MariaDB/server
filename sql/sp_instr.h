@@ -1250,22 +1250,28 @@ public:
 static inline LEX_CSTRING get_cursor_query(const LEX_CSTRING &cursor_stmt)
 {
   /*
-    Lexer on processing the clause CURSOR FOR / CURSOR IS doesn't
-    move a pointer on cpp_buf after the token FOR/IS so skip it explicitly
-    in order to get correct value of cursor's query string.
+    The cursor's query string starts with the token in front of the query:
+    FOR / IS of CURSOR FOR / CURSOR IS, or '(' of FOR rec IN (query).
+    The token may be followed by the query, a space or a comment.
+    Skip it and one space after it.
   */
+  size_t skip= 0;
 
-  if (strncasecmp(cursor_stmt.str, "FOR", 3) == 0 &&
+  if (cursor_stmt.length >= 1 && cursor_stmt.str[0] == '(')
+    skip= 1;
+  else if (cursor_stmt.length >= 3 &&
+           strncasecmp(cursor_stmt.str, "FOR", 3) == 0)
+    skip= 3;
+  else if (cursor_stmt.length >= 2 &&
+           strncasecmp(cursor_stmt.str, "IS", 2) == 0)
+    skip= 2;
+
+  if (skip && skip < cursor_stmt.length &&
       my_isspace(current_thd->variables.character_set_client,
-                 cursor_stmt.str[3]))
-    return LEX_CSTRING{cursor_stmt.str + 4, cursor_stmt.length - 4};
+                 cursor_stmt.str[skip]))
+    skip++;
 
-  if (strncasecmp(cursor_stmt.str, "IS", 2) == 0 &&
-      my_isspace(current_thd->variables.character_set_client,
-                 cursor_stmt.str[2]))
-    return LEX_CSTRING{cursor_stmt.str + 3, cursor_stmt.length - 3};
-
-  return cursor_stmt;
+  return LEX_CSTRING{cursor_stmt.str + skip, cursor_stmt.length - skip};
 }
 
 
