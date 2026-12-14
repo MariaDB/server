@@ -793,7 +793,11 @@ public:
   Item_sum_int(THD *thd, Item *item_par): Item_sum_num(thd, item_par) {}
   Item_sum_int(THD *thd, List<Item> &list): Item_sum_num(thd, list) {}
   Item_sum_int(THD *thd, Item_sum_int *item) :Item_sum_num(thd, item) {}
-  double val_real() override { DBUG_ASSERT(fixed()); return (double) val_int(); }
+  double val_real() override
+  {
+    DBUG_ASSERT(fixed());
+    return ulonglong2double(to_longlong_hybrid().val_int_unsigned().value());
+  }
   String *val_str(String*str) override;
   my_decimal *val_decimal(my_decimal *) override;
   bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override
