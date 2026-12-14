@@ -1,0 +1,44 @@
+#
+# Initialize test data
+#
+set @old_binlog_checksum= @@global.binlog_checksum;
+set @@global.binlog_checksum= CRC32;
+create table t1 (b varbinary(200));
+create user rs@localhost, rs@'127.0.0.1';
+grant replication slave on *.* to rs@localhost, rs@'127.0.0.1';
+grant insert on test.t1 to rs@localhost, rs@'127.0.0.1';
+create user victim@localhost identified by 'victim_pw';
+flush tables mysql.global_priv;
+#
+# rs, which has no FILE privilege, plants the header of an event
+# of type 6 in a row of t1. rs then dumps the binlog from that
+# header, and names mysql/global_priv.MAD the way a slave named
+# the file of a LOAD DATA event. rs must receive no file
+# content.
+#
+connect  con_rs,127.0.0.1,rs,,test,$MASTER_MYPORT;
+insert into t1 values (concat(x'5A5A4D41524B5A5A',
+x'00000000', x'06', x'01000000', x'1B000000', x'00000000', x'0000',
+x'00000000'));
+disconnect con_rs;
+connection default;
+# Step 1: find the offset of the planted header.
+# Step 2: define the packet helpers.
+# Step 3: connect and log in as rs.
+# Step 4: set the session variables a slave sets
+# before a dump.
+# Step 5: start the dump at the planted header, and read up
+# to the planted event.
+# Step 6: name mysql/global_priv.MAD, and read everything
+# the master sends until the connection ends.
+# Step 7: fail if the master sent any file content, that is
+# an empty packet that ended a file transfer, or the
+# password hash of victim.
+# rs received the planted event, and no file content after it
+#
+# Cleanup
+#
+drop table t1;
+drop user rs@localhost, rs@'127.0.0.1', victim@localhost;
+set @@global.binlog_checksum= @old_binlog_checksum;
+# End of binlog_dump_send_file.test
