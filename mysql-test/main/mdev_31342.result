@@ -266,7 +266,7 @@ WHERE TABLE_SCHEMA = 'mysql';
 TABLE_SCHEMA
 mysql
 #
-# Test 8: HAVING clause - should use fallback path
+# Test 8: HAVING without GROUP BY - fast path
 #
 EXPLAIN FORMAT=JSON SELECT TABLE_SCHEMA, TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql'
@@ -287,7 +287,8 @@ EXPLAIN
           "cost": 0.01423506,
           "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mysql'",
           "skip_open_table": true,
-          "scanned_databases": 1
+          "scanned_databases": 1,
+          "is_fast_path": true
         }
       }
     ]
@@ -329,8 +330,7 @@ SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' AND TABLE_CATALOG = 'nope';
 TABLE_NAME
 #
-# Test 10: LIMIT n > 1 without ORDER BY - not the single-row early-exit
-# case, so is_simple_is_query() rejects it -> fallback path
+# Test 10: LIMIT n > 1 without ORDER BY - fast path
 #
 EXPLAIN FORMAT=JSON SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' LIMIT 3;
@@ -349,20 +349,20 @@ EXPLAIN
           "cost": 0.01423506,
           "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mysql'",
           "skip_open_table": true,
-          "scanned_databases": 1
+          "scanned_databases": 1,
+          "is_fast_path": true
         }
       }
     ]
   }
 }
-SELECT COUNT(*) FROM (
 SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
-WHERE TABLE_SCHEMA = 'mysql' LIMIT 3
-) t;
-COUNT(*)
-3
-# Test 11: LIMIT 1 OFFSET 1 - offset_limit set -> fallback path
-# (regression coverage: fast path must not skip the offset row)
+WHERE TABLE_SCHEMA = 'mysql' LIMIT 3;
+TABLE_NAME
+columns_priv
+column_stats
+db
+# Test 11: LIMIT with OFFSET - fast path
 #
 EXPLAIN FORMAT=JSON SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' LIMIT 1 OFFSET 1;
@@ -381,21 +381,18 @@ EXPLAIN
           "cost": 0.01423506,
           "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mysql'",
           "skip_open_table": true,
-          "scanned_databases": 1
+          "scanned_databases": 1,
+          "is_fast_path": true
         }
       }
     ]
   }
 }
-SELECT COUNT(*) FROM (
 SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
-WHERE TABLE_SCHEMA = 'mysql' LIMIT 1 OFFSET 1
-) t;
-COUNT(*)
-1
-# Test 12: SQL_CALC_FOUND_ROWS - OPTION_FOUND_ROWS set -> fallback path
-# (regression coverage: fast path must not short-circuit the full scan
-# needed for an accurate FOUND_ROWS() count)
+WHERE TABLE_SCHEMA = 'mysql' LIMIT 1 OFFSET 1;
+TABLE_NAME
+column_stats
+# Test 12: SQL_CALC_FOUND_ROWS on the fast path
 #
 EXPLAIN FORMAT=JSON SELECT SQL_CALC_FOUND_ROWS TABLE_NAME
 FROM INFORMATION_SCHEMA.TABLES
@@ -415,7 +412,8 @@ EXPLAIN
           "cost": 0.01423506,
           "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mysql'",
           "skip_open_table": true,
-          "scanned_databases": 1
+          "scanned_databases": 1,
+          "is_fast_path": true
         }
       }
     ]
@@ -423,11 +421,13 @@ EXPLAIN
 }
 SELECT SQL_CALC_FOUND_ROWS TABLE_NAME FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' LIMIT 1;
+TABLE_NAME
+columns_priv
 SELECT FOUND_ROWS();
 FOUND_ROWS()
 31
 #
-# Test 13: SELECT * - non-field item shape rejected -> fallback path
+# Test 13: SELECT * - fast path
 #
 EXPLAIN FORMAT=JSON SELECT * FROM INFORMATION_SCHEMA.TABLES
 WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'user';
@@ -1163,4 +1163,35 @@ SET GLOBAL slow_query_log=@save_slow_query_log;
 SET GLOBAL log_output=@save_log_output;
 TRUNCATE mysql.slow_log;
 DROP TABLE t1, t2, t3;
+#
+# MDEV-42161: projections and constants on the fast path
+#
+EXPLAIN FORMAT=JSON SELECT TABLE_NAME, 'x' AS tag FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'user';
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": 0.01423506,
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "TABLES",
+          "access_type": "ALL",
+          "key": "TABLE_SCHEMA,TABLE_NAME",
+          "loops": 1,
+          "cost": 0.01423506,
+          "attached_condition": "information_schema.`TABLES`.TABLE_SCHEMA = 'mysql' and information_schema.`TABLES`.`TABLE_NAME` = 'user'",
+          "skip_open_table": true,
+          "scanned_databases": 0,
+          "is_fast_path": true
+        }
+      }
+    ]
+  }
+}
+SELECT TABLE_NAME, 'x' AS tag FROM INFORMATION_SCHEMA.TABLES
+WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'user';
+TABLE_NAME	tag
+user	x
 # End of 13.2 tests
