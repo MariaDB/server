@@ -1,0 +1,254 @@
+#
+#   Verify that a binlog dump never makes the master send the content of
+# a file. A dump may start at any byte offset within a binlog file, so a
+# client can make the master read bytes the client inserted itself as
+# the header of an event of type 6, the LOAD DATA event of MySQL 3.23.
+# MDEV-43231 reported that the master read a path from the client after
+# such an event and sent the file, to an account without the FILE
+# privilege.
+#
+# Methodology
+#
+#   The master checks only that the start offset of a dump lies between
+# 4 and the length of the binlog file, and reads an event header from
+# whatever bytes lie at that offset. A client that can write bytes into
+# the binlog can therefore build an event inside an event the master
+# wrote, and make the master read that event. With binlog_format=ROW, a
+# VARBINARY value is stored byte for byte inside the Write_rows event:
+#
+#   |<----------------------- Write_rows event ----------------------->|
+#   | header | post header | ... | ZZMARKZZ | 19 byte header | 4 | CRC |
+#                                           |<---- planted event ----->|
+#                                           ^
+#                                           start offset of the dump
+#
+#   The planted event is 27 bytes long: its 19 byte header, the 4 bytes
+# after it in the value, and the CRC32 that ends the Write_rows event.
+# The dump therefore resumes at the next real event after it.
+#
+#   The test:
+#
+#   1) Sets binlog_checksum=CRC32, so that every event ends with a
+#      CRC32. Creates rs, with REPLICATION SLAVE and INSERT on t1 only,
+#      and victim, whose password hash rs must never see. FLUSH TABLES
+#      writes mysql.global_priv to its .MAD file.
+#   2) As rs, inserts the value: the marker ZZMARKZZ, the 19 byte header
+#      of an event of type 6 and length 27, then 4 bytes.
+#   3) Finds the offset of the planted header in the binlog file. rs
+#      could compute the same offset from its own dump of the binlog.
+#   4) Logs in as rs from a Perl client, and sends COM_BINLOG_DUMP from
+#      that offset. The master sends the planted bytes as an event of
+#      type 6.
+#   5) Answers the way a slave answered a LOAD DATA event of type 6:
+#      with one packet holding the byte 0xFB and the path of
+#      mysql/global_priv.MAD.
+#   6) Fails if the client then receives any file content. A master
+#      vulnerable to MDEV-43231 sends the file, which holds the password
+#      hash of victim. A fixed master sends the rest of the binlog and
+#      ends the dump.
+#
+#
+# References:
+#
+#   * MDEV-43231: Binlog dump lets a REPLICATION SLAVE account read any
+#     file the server can read
+#
+
+--source include/not_embedded.inc
+--source include/have_log_bin.inc
+--source include/have_binlog_format_row.inc
+
+--echo #
+--echo # Initialize test data
+--echo #
+# The planted header below sizes its event on the CRC32 that ends the
+# Write_rows event holding it.
+set @old_binlog_checksum= @@global.binlog_checksum;
+set @@global.binlog_checksum= CRC32;
+create table t1 (b varbinary(200));
+create user rs@localhost, rs@'127.0.0.1';
+grant replication slave on *.* to rs@localhost, rs@'127.0.0.1';
+grant insert on test.t1 to rs@localhost, rs@'127.0.0.1';
+create user victim@localhost identified by 'victim_pw';
+flush tables mysql.global_priv;
+
+--let VICTIM_HASH= `select password('victim_pw')`
+--let MAD= `select concat(@@datadir, 'mysql/global_priv.MAD')`
+--let BINLOG_BASE= `select @@log_bin_basename`
+--let BINLOG_FILE= query_get_value(SHOW MASTER STATUS, File, 1)
+
+--echo #
+--echo # rs, which has no FILE privilege, plants the header of an event
+--echo # of type 6 in a row of t1. rs then dumps the binlog from that
+--echo # header, and names mysql/global_priv.MAD the way a slave named
+--echo # the file of a LOAD DATA event. rs must receive no file
+--echo # content.
+--echo #
+--connect (con_rs,127.0.0.1,rs,,test,$MASTER_MYPORT)
+# The marker ZZMARKZZ, then a 19 byte event header of type 6 and length
+# 27. The 27 bytes cover the header, the 4 bytes after it, and the CRC32
+# that ends the Write_rows event, so the dump resumes at the next real
+# event.
+insert into t1 values (concat(x'5A5A4D41524B5A5A',
+  x'00000000', x'06', x'01000000', x'1B000000', x'00000000', x'0000',
+  x'00000000'));
+--disconnect con_rs
+--connection default
+
+--perl
+# The Perl client following the Methodology in the header.
+use strict;
+use warnings;
+use IO::Socket::INET;
+
+# A write to a closed connection must not kill the script, and a dump
+# that never ends must fail the test rather than hang it.
+$SIG{PIPE}= 'IGNORE';
+$SIG{ALRM}= sub { die "The dump did not end within 120 seconds\n" };
+alarm 120;
+
+# Prints a step banner into the test output, the way an --echo block
+# does.
+sub echo_step {
+  print (map { "# $_\n" } @_);
+}
+
+echo_step('Step 1: find the offset of the planted header.');
+# The planted header starts right after the marker. rs can compute the
+# same offset from a dump that starts at offset 4 and sets flag 2, so
+# that the master also sends the Annotate_rows events.
+(my $path= $ENV{BINLOG_BASE}) =~ s{[^/\\]*$}{$ENV{BINLOG_FILE}};
+open(my $bl, '<:raw', $path) or die "$path: $!\n";
+my $binlog= do { local $/; <$bl> };
+close($bl);
+my $planted= index($binlog, 'ZZMARKZZ');
+die "The planted value is not in the binlog\n" if $planted < 0;
+$planted+= 8;
+
+echo_step('Step 2: define the packet helpers.');
+# A packet of the client protocol is a 3 byte length, a 1 byte sequence
+# number, then the payload. $seq holds the sequence number of the last
+# packet read or written, and the next packet written carries $seq + 1.
+my ($s, $seq);
+
+sub rd {
+  my ($n)= @_;
+  my $b= '';
+  while (length($b) < $n) {
+    my $got= sysread($s, $b, $n - length($b), length($b));
+    return undef if !$got;
+  }
+  return $b;
+}
+
+# Reads one packet of the client protocol. Returns undef once the
+# connection is closed or reset.
+sub rd_pkt {
+  my $h= rd(4);
+  return undef if !defined $h;
+  $seq= ord(substr($h, 3));
+  my $len= unpack('V', substr($h, 0, 3) . "\0");
+  return $len ? rd($len) : '';
+}
+
+sub wr_pkt {
+  my ($p)= @_;
+  $seq= ($seq + 1) & 0xff;
+  syswrite($s, substr(pack('V', length($p)), 0, 3) . chr($seq) . $p);
+}
+
+# Sends a command, which starts a new sequence at 0, and returns the
+# first packet of the reply. Dies on an error packet.
+sub command {
+  my ($cmd)= @_;
+  $seq= -1;
+  wr_pkt($cmd);
+  my $r= rd_pkt();
+  die "The master closed the connection\n" if !defined $r;
+  die substr($r, 3) . "\n" if $r ne '' && ord($r) == 0xff;
+  return $r;
+}
+
+echo_step('Step 3: connect and log in as rs.');
+$s= IO::Socket::INET->new(PeerAddr => '127.0.0.1',
+                          PeerPort => $ENV{MASTER_MYPORT})
+  or die "connect: $!\n";
+rd_pkt();
+# PROTOCOL_41, SECURE_CONNECTION, PLUGIN_AUTH.
+# rs has no password, so the auth response is empty.
+my $caps= 0x200 | 0x8000 | 0x80000;
+wr_pkt(pack('VVC', $caps, 0xffffff, 33) . ("\0" x 23) .
+       "rs\0\0mysql_native_password\0");
+my $r= rd_pkt();
+if (defined $r && $r ne '' && ord($r) == 0xfe) {    # auth switch
+  wr_pkt('');
+  $r= rd_pkt();
+}
+die "Login as rs failed\n" if !defined $r || $r eq '' || ord($r) != 0;
+# Connection state: logged in as rs, and waiting for a command.
+
+echo_step('Step 4: set the session variables a slave sets',
+          'before a dump.');
+command("\x03SET \@master_binlog_checksum= \@\@global.binlog_checksum");
+command("\x03SET \@mariadb_slave_capability= 4");
+# Connection state: logged in as rs, and waiting for a command.
+
+echo_step('Step 5: start the dump at the planted header, and read up',
+          'to the planted event.');
+# COM_BINLOG_DUMP carries the start position, flags, server_id and file
+# name. With server_id 0 the master ends the dump at the end of the
+# binlog instead of waiting for new events.
+my $ev= command("\x12" . pack('VvV', $planted, 0, 0) . $ENV{BINLOG_FILE});
+while (ord(substr($ev, 5, 1)) != 6) {
+  $ev= rd_pkt();
+  die "The dump ended before the planted event\n"
+    if !defined $ev || $ev eq '' || ord($ev) != 0;
+}
+# Connection state: the master has sent the planted event of type 6.
+# A master vulnerable to MDEV-43231 now expects a file name: it waits
+# for one packet, and takes the bytes after the first one as the path
+# of a file. A fixed master goes on sending events.
+
+echo_step('Step 6: name mysql/global_priv.MAD, and read everything',
+          'the master sends until the connection ends.');
+# The packet is the one a slave sent after a LOAD DATA event of type 6:
+# the byte 0xFB, then the name of the file to load. A master vulnerable
+# to MDEV-43231 opens the file, sends its content and then an empty
+# packet, and waits for one more packet before it goes on with the
+# dump. A fixed master never reads the packet. It sends the rest of the
+# binlog, and closes the connection at the end of the binlog.
+wr_pkt("\xfb$ENV{MAD}");
+
+my ($received, $transfers)= ('', 0);
+while (defined(my $p= rd_pkt())) {
+  # An empty packet ends a file transfer. Send the one packet, of any
+  # content, that the master waits for after it.
+  if ($p eq '') {
+    $transfers++;
+    wr_pkt('');
+    next;
+  }
+  $received.= $p;
+}
+close($s);
+alarm 0;
+# Connection state: closed.
+
+echo_step('Step 7: fail if the master sent any file content, that is',
+          'an empty packet that ended a file transfer, or the',
+          'password hash of victim.');
+my $has_hash= index($received, $ENV{VICTIM_HASH}) >= 0;
+die "BUG: rs, with REPLICATION SLAVE and no FILE privilege, received the content of mysql/global_priv.MAD" .
+    ($has_hash ? ", with the password hash of victim" : '') . "\n"
+  if $transfers || $has_hash;
+print "# rs received the planted event, and no file content after it\n";
+EOF
+
+--echo #
+--echo # Cleanup
+--echo #
+drop table t1;
+drop user rs@localhost, rs@'127.0.0.1', victim@localhost;
+set @@global.binlog_checksum= @old_binlog_checksum;
+
+--echo # End of binlog_dump_send_file.test
