@@ -4920,7 +4920,6 @@ struct SSL_ACCEPTOR_STATS
   const char *session_cache_mode;
   char cert_types[sizeof("RSA") + sizeof("ECDSA") + sizeof("EdDSA") +
                   2 * sizeof(", ")];
-  uchar fprint[256/8];
 
   SSL_ACCEPTOR_STATS():
     accept(),accept_good(),cache_size(),verify_mode(),verify_depth(),zero(),
@@ -4955,10 +4954,6 @@ struct SSL_ACCEPTOR_STATS
     default:
       session_cache_mode= "Unknown"; break;
     }
-    X509 *cert= SSL_CTX_get0_certificate(ctx);
-    uint fplen= sizeof(fprint);
-    X509_digest(cert, EVP_sha256(), fprint, &fplen);
-
     /* Build list of loaded certificate types */
     cert_types[0]= 0;
     {
@@ -5006,11 +5001,6 @@ void ssl_acceptor_stats_update(int sslaccept_ret)
   statistic_increment(ssl_acceptor_stats.accept, &LOCK_status);
   if (!sslaccept_ret)
     statistic_increment(ssl_acceptor_stats.accept_good,&LOCK_status);
-}
-
-LEX_CUSTRING ssl_acceptor_fingerprint()
-{
-  return { ssl_acceptor_stats.fprint, sizeof(ssl_acceptor_stats.fprint) };
 }
 
 static void init_ssl()
