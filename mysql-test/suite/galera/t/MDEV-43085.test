@@ -19,9 +19,31 @@ CREATE EVENT db1.ev ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1;
 --error ER_DBACCESS_DENIED_ERROR
 CREATE EVENT db2.ev_direct ON SCHEDULE EVERY 1 DAY DISABLE DO SELECT 1;
 
---echo # Must be refused before it is replicated
+--connection node_1
+GRANT EVENT ON nodb.* TO ue@localhost;
+
+--echo # The statements below must be refused before they are replicated,
+--echo # so the global seqno must not advance.
+--let $seqno_before = query_get_value(SHOW STATUS LIKE 'wsrep_last_committed', Value, 1)
+
+--connection con_e
+--echo # No EVENT privilege on the target database
 --error ER_DBACCESS_DENIED_ERROR
 ALTER EVENT db1.ev RENAME TO db2.ev;
+
+--echo # Same name
+--error ER_EVENT_SAME_NAME
+ALTER EVENT db1.ev RENAME TO db1.ev;
+
+--echo # No such target database
+--error ER_BAD_DB_ERROR
+ALTER EVENT db1.ev RENAME TO nodb.ev;
+
+--connection node_1
+--let $seqno_after = query_get_value(SHOW STATUS LIKE 'wsrep_last_committed', Value, 1)
+--let $assert_text = Refused statements were not replicated
+--let $assert_cond = $seqno_after = $seqno_before
+--source include/assert.inc
 
 --connection node_1
 CREATE TABLE db1.marker (a INT) ENGINE=InnoDB;
