@@ -30,6 +30,38 @@ alnum	[digit7]<[letter7_cs3_LowerFirst]
 ident	_<[digit7]<[letter7_cs3_LowerFirst]
 ascii	[version 14.0.0]ascii7_uca_cs
 ---	---
+name	utf16_uca1400_chuvash_ai_cs
+none	
+digits	[digit7]
+minus_dot_digits	[version 14.0.0]-<.<[digit7]
+alnum	[digit7]<[letter7_cs3_LowerFirst]
+ident	_<[digit7]<[letter7_cs3_LowerFirst]
+ascii	[version 14.0.0]ascii7_uca_cs
+---	---
+name	utf16_uca1400_chuvash_as_cs
+none	
+digits	[digit7]
+minus_dot_digits	[version 14.0.0]-<.<[digit7]
+alnum	[digit7]<[letter7_cs3_LowerFirst]
+ident	_<[digit7]<[letter7_cs3_LowerFirst]
+ascii	[version 14.0.0]ascii7_uca_cs
+---	---
+name	utf16_uca1400_chuvash_nopad_ai_cs
+none	[nopad]
+digits	[nopad][digit7]
+minus_dot_digits	[nopad][version 14.0.0]-<.<[digit7]
+alnum	[nopad][digit7]<[letter7_cs3_LowerFirst]
+ident	[nopad]_<[digit7]<[letter7_cs3_LowerFirst]
+ascii	[nopad][version 14.0.0]ascii7_uca_cs
+---	---
+name	utf16_uca1400_chuvash_nopad_as_cs
+none	[nopad]
+digits	[nopad][digit7]
+minus_dot_digits	[nopad][version 14.0.0]-<.<[digit7]
+alnum	[nopad][digit7]<[letter7_cs3_LowerFirst]
+ident	[nopad]_<[digit7]<[letter7_cs3_LowerFirst]
+ascii	[nopad][version 14.0.0]ascii7_uca_cs
+---	---
 name	utf16_uca1400_croatian_ai_cs
 none	
 digits	[digit7]
@@ -790,6 +822,38 @@ alnum	[digit7]<[letter7_ci]
 ident	_<[digit7]<[letter7_ci]
 ascii	[version 14.0.0]ascii7_uca_ci
 ---	---
+name	utf16_uca1400_chuvash_ai_ci
+none	
+digits	[digit7]
+minus_dot_digits	[version 14.0.0]-<.<[digit7]
+alnum	[digit7]<[letter7_ci]
+ident	_<[digit7]<[letter7_ci]
+ascii	[version 14.0.0]ascii7_uca_ci
+---	---
+name	utf16_uca1400_chuvash_as_ci
+none	
+digits	[digit7]
+minus_dot_digits	[version 14.0.0]-<.<[digit7]
+alnum	[digit7]<[letter7_ci]
+ident	_<[digit7]<[letter7_ci]
+ascii	[version 14.0.0]ascii7_uca_ci
+---	---
+name	utf16_uca1400_chuvash_nopad_ai_ci
+none	[nopad]
+digits	[nopad][digit7]
+minus_dot_digits	[nopad][version 14.0.0]-<.<[digit7]
+alnum	[nopad][digit7]<[letter7_ci]
+ident	[nopad]_<[digit7]<[letter7_ci]
+ascii	[nopad][version 14.0.0]ascii7_uca_ci
+---	---
+name	utf16_uca1400_chuvash_nopad_as_ci
+none	[nopad]
+digits	[nopad][digit7]
+minus_dot_digits	[nopad][version 14.0.0]-<.<[digit7]
+alnum	[nopad][digit7]<[letter7_ci]
+ident	[nopad]_<[digit7]<[letter7_ci]
+ascii	[nopad][version 14.0.0]ascii7_uca_ci
+---	---
 name	utf16_uca1400_croatian_ai_ci
 none	
 digits	[digit7]
@@ -1509,6 +1573,14 @@ minus_dot_digits	[nopad][version 14.0.0]-<.<[digit7]
 alnum	[nopad][digit7]<[letter7_ci]
 ident	[nopad]_<[digit7]<[letter7_ci]
 ascii	[nopad][version 14.0.0]ascii7_uca_ci
+---	---
+name	utf16_chuvash_ci
+none	
+digits	[digit7]
+minus_dot_digits	[version 4.0.0]-<.<[digit7]
+alnum	[digit7]<[letter7_ci]
+ident	_<[digit7]<[letter7_ci]
+ascii	[version 4.0.0]ascii7_uca_ci
 ---	---
 name	utf16_croatian_ci
 none	
