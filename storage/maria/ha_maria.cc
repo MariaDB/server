@@ -3937,7 +3937,9 @@ static bool maria_backup_copy(const backup_target &target,
       read_failed= true;
       break;
     }
-    err= backup_sink::write(dst, buf, size_t(n));
+    err= sink.stream == backup_sink::NO_STREAM
+      ? backup_sink::write(dst, buf, size_t(n))
+      : sink.write(buf, size_t(n), pos);
     pos+= my_off_t(n);
   }
 
@@ -4112,7 +4114,9 @@ static bool maria_backup_log_tail(const backup_target &target,
   if (buf)
   {
     if (!err)
-      err= sink.write(dst, buf, TRANSLOG_PAGE_SIZE);
+      err= sink.stream == backup_sink::NO_STREAM
+        ? backup_sink::write(dst, buf, TRANSLOG_PAGE_SIZE)
+        : sink.write(buf, TRANSLOG_PAGE_SIZE, size - TRANSLOG_PAGE_SIZE);
     aligned_free(buf);
   }
   if (sink.stream == backup_sink::NO_STREAM && target.close(dst))
@@ -4165,11 +4169,7 @@ static bool maria_backup_control_file(const backup_target &target,
   if (err > 0)
     return true;
   if (sink.stream != backup_sink::NO_STREAM)
-  {
-    /* Write the image followed by zero padding to a 512-byte block */
-    bzero(buf + size, sizeof buf - size);
-    err= err || sink.write(buf, sizeof buf);
-  }
+    err= err || sink.write(buf, size, 0);
   else
   {
     err= sink.write(dst, buf, size);

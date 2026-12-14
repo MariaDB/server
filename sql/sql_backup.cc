@@ -26,6 +26,9 @@
 #include "aligned.h"
 #include <unordered_map>
 
+/** The name of the backup configuration file */
+static const char BACKUP_CNF[]{"backup.cnf"};
+
 static bool backup_execute(THD *thd, const char *target, const char *command,
                            int threads,
                            Sql_cmd_backup::enum_binlog_option binlog_opt);
@@ -270,6 +273,9 @@ static int pread_write(IF_WIN(native_file_handle, int) in_fd,
   return int(ret);
 }
 
+static int backup_send_file(THD *thd, IF_WIN(native_file_handle,int) src,
+                            uint64_t start, uint64_t end) noexcept;
+
 namespace backup {
 
 #ifdef _WIN32
@@ -411,7 +417,9 @@ int copy_or_stream(const backup_target &target, const backup_sink &sink,
 int backup_sink::append(IF_WIN(native_file_handle,int) src,
                         uint64_t start, uint64_t end) const noexcept
 {
-  return pread_write<true>(src, stream, start, end);
+  return thd
+    ? backup_send_file(thd, src, start, end)
+    : pread_write<true>(src, stream, start, end);
 }
 
 #ifdef _WIN32
@@ -443,6 +451,8 @@ int backup_sink::append_async(int src, uint64_t start, uint64_t end)
 {
   assert(stream != NO_STREAM);
   assert(end >= start);
+  if (thd)
+    return append(src, start, end);
   for (off_t offset{off_t(start)};;)
   {
     const size_t c{size_t(std::min<off_t>(end - offset, INT_MAX >> 20 << 20))};
@@ -471,7 +481,129 @@ int backup_sink::zeropad(size_t written) const noexcept
 {
   static constexpr const char zerobuf[511]{'\0'};
   written&= 511;
-  return written ? write(zerobuf, 512 - written) : 0;
+  return written && !thd ? write(stream, zerobuf, 512 - written) : 0;
+}
+
+/**
+   Append data to a client connection.
+   @param thd    connection handle
+   @param data   data to be appended
+   @param len    lenght of the data, in bytes
+   @return whether the operation failed
+*/
+static bool backup_send_row(THD *thd, const void *data, size_t len) noexcept
+{
+  String *const row{thd->protocol->storage_packet()};
+  {
+    uchar buf[9];
+    const ptrdiff_t buf_size{net_store_length(buf, len) - buf};
+    if (row->append(reinterpret_cast<const char*>(buf), buf_size))
+      return true;
+  }
+  const uchar *p{reinterpret_cast<const uchar*>(row->ptr())};
+  return net_write_command(&thd->net, *p, p + 1, row->length() - 1,
+                           static_cast<const uchar*>(data), len);
+}
+
+/**
+   Append a file name to a client connection.
+   @param thd    connection handle
+   @param name   file name to be appended
+   @return whether the operation failed
+*/
+static bool backup_send_name(THD *thd, const char *name) noexcept
+{
+  Protocol &p{*thd->protocol};
+  p.prepare_for_resend();
+  return p.store_null() || backup_send_row(thd, name, strlen(name));
+}
+
+/**
+   Append a file chunk to a client connection.
+   @param thd    connection handle
+   @param offset file offset
+   @param data   data to be appended
+   @param len    lenght of the data, in bytes
+   @return whether the operation failed
+*/
+static bool backup_send_chunk(THD *thd, uint64_t offset,
+                              const void *data, size_t len) noexcept
+{
+  Protocol &p{*thd->protocol};
+  p.prepare_for_resend();
+  return p.store_longlong(offset, true) || backup_send_row(thd, data, len);
+}
+
+/**
+   Write data to the stream.
+   @param buf     source buffer
+   @param size    length of the buffer
+   @param start   start offset of the underlying file
+   @return error code (non-positive)
+   @retval 0 on success
+*/
+int backup_sink::write(const void *buf, size_t size, uint64_t start) const noexcept
+{
+  if (thd)
+    return backup_send_chunk(thd, start, buf, size);
+  if (int err{write(stream, buf, size)})
+    return err;
+  return zeropad(size);
+}
+
+static int backup_send_file(THD *thd, IF_WIN(native_file_handle,int) src,
+                            uint64_t start, uint64_t end) noexcept
+{
+  assert(end >= start);
+  uint64_t count{end - start};
+  if (!count)
+    return 0;
+  constexpr size_t max_size{4 << 20};
+  /* An integer multiple of 4096 bytes, up to max_size */
+  size_t size{count >= max_size ? max_size : (size_t(count) + 4095) & ~4095};
+  char *b= static_cast<char*>(aligned_malloc(size, 4096));
+  if (!b)
+  {
+    /*
+      _aligned_malloc() and memalign() set errno, but posix_memalign()
+      returns the error number. The alignment is valid, so it is ENOMEM.
+    */
+    errno= ENOMEM;
+    return -1;
+  }
+  ssize_t ret;
+  for (;;)
+  {
+    if (count < size)
+      size= count;
+    ret= pread(src, b, ssize_t(size), start);
+    if (ret < 0)
+    {
+      IF_WIN(my_osmaperr(GetLastError()),);
+      break;
+    }
+    if (ret > 0)
+    {
+      const uint64_t offset{start};
+      start+= ret;
+      count-= uint64_t(ret);
+      ret= backup_send_chunk(thd, offset, b, size_t(ret));
+      if (ret < 0)
+        break;
+    }
+    if (!count)
+    {
+      ret= 0;
+      break;
+    }
+    if (!ret)
+    {
+      ret= -1;
+      break;
+    }
+  }
+  aligned_free(b);
+  return int(ret);
 }
 
 /** Append to the configuration file.
@@ -484,14 +616,14 @@ int backup_target::config_append(const char *config, size_t size)
   const noexcept
 {
   /* FIXME: append to a pre-created configuration file */
-  my_native_file dst{create_file("backup.cnf")};
+  my_native_file dst{create_file(BACKUP_CNF)};
   if (IF_WIN(dst != INVALID_HANDLE_VALUE, dst >= 0))
   {
     int err{backup_sink::write(dst, config, size)};
     if (!(close(dst) | err))
       return 0;
   }
-  my_error(ER_CANT_CREATE_FILE, MYF(ME_ERROR_LOG), "backup.cnf", errno);
+  my_error(ER_CANT_CREATE_FILE, MYF(ME_ERROR_LOG), BACKUP_CNF, errno);
   return -1;
 }
 
@@ -1068,24 +1200,32 @@ static bool backup_execute(THD *thd, const char *target, const char *command,
                            int threads,
                            Sql_cmd_backup::enum_binlog_option binlog_opt)
 {
-  assert(!!target == !command);
+  assert(!target || !command);
   assert(threads > 0);
   bool binlog_skip= (binlog_opt == Sql_cmd_backup::BINLOG_NONE);
   bool binlog_minimal= (binlog_opt == Sql_cmd_backup::BINLOG_MINIMAL);
 
   if (!target)
   {
+    if (!command)
+    {
+      if (threads != 1)
+      {
+        my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "CONCURRENT", "BACKUP SERVER");
+        return true;
+      }
+    }
     /*
       Disallow path separators and the quote character.
     */
-    if (false ||
+    else if (false ||
 #ifndef _WIN32
-        strchr(command, '\'') /* quote */ ||
+             strchr(command, '\'') /* quote */ ||
 #else
-        strchr(command, '"') /* quote */ ||
-        strchr(command, '\\') /* special inside quotes */ ||
+             strchr(command, '"') /* quote */ ||
+             strchr(command, '\\') /* special inside quotes */ ||
 #endif
-        strchr(command, '/') /* disallow path separator */)
+             strchr(command, '/') /* disallow path separator */)
     {
       my_error(ER_WRONG_ARGUMENTS, MYF(0), "BACKUP SERVER WITH");
       return true;
@@ -1185,8 +1325,32 @@ static bool backup_execute(THD *thd, const char *target, const char *command,
       new (&target_stage[threads - t])
         backup_target_stage{backup_target{IF_WIN(nullptr, -1),
                                           binlog_skip, binlog_minimal},
-          BACKUP_START, backup_sink{t - 1, sink, nullptr}, f, 0, context};
+          BACKUP_START, backup_sink{t - 1, sink}, f, 0, context};
     }
+  }
+  else if (!target)
+  {
+    /* Send the metadata header */
+    do
+    {
+      constexpr uint flags{Protocol::SEND_NUM_ROWS | Protocol::SEND_EOF};
+      List<Item> list;
+      Item
+        *const offset= new (thd->mem_root)
+        Item_int(thd, "offset", 0, MY_INT64_NUM_DECIMAL_DIGITS, true),
+        *const data= new (thd->mem_root)
+        Item_string(thd, C_STRING_WITH_LEN("data"), &my_charset_bin);
+      if (offset && data && !list.push_back(offset) && !list.push_back(data) &&
+          !thd->protocol->send_result_set_metadata(&list, flags))
+        continue;
+      goto oor;
+    }
+    while (false);
+
+    new (target_stage)
+      backup_target_stage{backup_target{IF_WIN(nullptr, -1),
+                                        binlog_skip, binlog_minimal},
+        BACKUP_START, backup_sink{0, thd}, nullptr, 0, context};
   }
   else if (my_mkdir(target, 0755, MYF(MY_WME)))
     goto err_exit;
@@ -1201,13 +1365,11 @@ static bool backup_execute(THD *thd, const char *target, const char *command,
     }
 #endif
     for (int t{threads}; t--; )
-    {
       new (&target_stage[threads - 1 - t])
         backup_target_stage{backup_target{IF_WIN(target, dir),
                                           binlog_skip, binlog_minimal},
-          BACKUP_START, backup_sink{t, backup_sink::NO_STREAM, nullptr},
-          nullptr, 0, context};
-    }
+          BACKUP_START,
+          backup_sink{t, backup_sink::NO_STREAM}, nullptr, 0, context};
   }
 
   int stage{BACKUP_START};
@@ -1273,6 +1435,14 @@ static bool backup_execute(THD *thd, const char *target, const char *command,
       pfail|= my_pclose(target_stage[t].stream);
     if (!fail && (fail= !!pfail))
       my_error(ER_NET_ERROR_ON_WRITE, MYF(0));
+  }
+  else if (!target)
+  {
+    if (!fail)
+    {
+      my_eof(thd);
+      return false;
+    }
   }
 #ifndef _WIN32
   else
@@ -1429,6 +1599,8 @@ int backup_sink::create_file(const char *name, mode_t mode, uint64_t size,
                              const backup_chunk *chunks, size_t n_chunks)
   const noexcept
 {
+  if (thd)
+    return backup_send_name(thd, name);
 #ifndef NDEBUG
   if (size_t n{n_chunks})
   {
@@ -1449,15 +1621,15 @@ int backup_sink::create_file(const char *name, mode_t mode, uint64_t size,
     ustar_block_init(buf, "././@LongLink", 0644, s + 1);
     buf[156]= 'L';
     ustar_block_checksum(buf);
-    if (int err= write(buf, sizeof buf))
+    if (int err= write(stream, buf, sizeof buf))
       return err;
     const size_t whole{s & ~((sizeof buf) - 1)};
     if (whole)
-      if (int err= write(name, whole))
+      if (int err= write(stream, name, whole))
         return err;
     /* After 512*n bytes of file name there will be a zerofilled block. */
     ustar_zeropad(buf, name + whole, sizeof buf);
-    if (int err= write(buf, sizeof buf))
+    if (int err= write(stream, buf, sizeof buf))
       return err;
   }
 
@@ -1479,7 +1651,7 @@ int backup_sink::create_file(const char *name, mode_t mode, uint64_t size,
                       chunks[n_chunks - 1].length);
   }
   ustar_block_checksum(buf);
-  return write(buf, sizeof buf);
+  return write(stream, buf, sizeof buf);
 }
 
 /**
@@ -1492,15 +1664,17 @@ int backup_sink::create_file(const char *name, mode_t mode, uint64_t size,
 int backup_sink::config_append(const char *config, size_t size) const noexcept
 {
   /* FIXME: append to a pre-created configuration file */
-  if (int ret= create_file("backup.cnf", 0644, size, nullptr, 0))
+  if (int ret= create_file(BACKUP_CNF, 0644, size, nullptr, 0))
     return ret;
+  if (thd)
+    return backup_send_chunk(thd, 0, config, size);
   char buf[512];
   const size_t whole{size & ~((sizeof buf) - 1)};
   if (whole)
-    if (int err= write(config, whole))
+    if (int err= write(stream, config, whole))
       return err;
   if (size == whole)
     return 0;
   ustar_zeropad(buf, config + whole, sizeof buf);
-  return write(buf, sizeof buf);
+  return write(stream, buf, sizeof buf);
 }
