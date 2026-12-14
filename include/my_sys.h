@@ -719,6 +719,7 @@ extern void my_once_free(void);
 extern char *my_once_strdup(const char *src,myf myflags);
 extern void *my_once_memdup(const void *src, size_t len, myf myflags);
 extern File my_open(const char *FileName,int Flags,myf MyFlags);
+extern File my_open_nowait(const char *FileName, int Flags, myf MyFlags);
 extern File my_register_filename(File fd, const char *FileName,
 				 enum file_type type_of_file,
 				 uint error_message_number, myf MyFlags);
@@ -816,8 +817,9 @@ enum logger_rotate_step
   /* No failure */
   LOGGER_ROTATE_NONE= 0,
   /*
-    A rename failed. Nothing is lost: the current file stays in use, or,
-    when it cannot be opened again, the next write opens it
+    A rename, or the resolution of the log file name before it, failed.
+    Nothing is lost: the log file is opened again by name, or, when it
+    cannot be opened, the next write opens it
   */
   LOGGER_ROTATE_RENAME,
   /* The buffer could not be written. The data stays in the buffer */
@@ -835,6 +837,7 @@ extern enum logger_rotate_step
 logger_rotate_error(struct logger_handle_st *log, int *error);
 extern int logger_write_buffer_to_err_stream(struct logger_handle_st *log);
 extern size_t logger_buffer_size(struct logger_handle_st *log);
+extern my_bool logger_is_regular_file(struct logger_handle_st *log);
 
 extern int my_vfprintf(FILE *stream, const char* format, va_list args)
   ATTRIBUTE_FORMAT(printf, 2, 0);

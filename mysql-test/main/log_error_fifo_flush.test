@@ -1,0 +1,17 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-43307 Buffered error log: rotation breaks a symlinked error log,
+--echo # and hangs the server when the log is a named pipe
+--echo #
+
+--echo # With the buffered writer
+--let $buffer_size= 1024
+--source log_error_fifo_flush.inc
+
+--echo # Without the buffer
+--let $buffer_size= 0
+--source log_error_fifo_flush.inc
+
+--echo # End of 13.3 tests

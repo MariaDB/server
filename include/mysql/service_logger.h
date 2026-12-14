@@ -55,6 +55,11 @@
   As the size of the logfile grows over the specified limit,
   it is renamed to `logfile.1`. The former `logfile.1` becomes
   `logfile.2`, etc. The file `logfile.rotations` is removed.
+  When `logfile` is a symbolic link to `target`, the files are rotated
+  as `target.1`, `target.2`, etc. in the directory of `target`, and the
+  new file is created through the link, which is not changed. A log that
+  is not a regular file, such as a named pipe, is not rotated, and
+  @ref logger_rotate() returns 0 for it.
 
   That's how the rotation works.
 

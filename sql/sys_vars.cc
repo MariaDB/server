@@ -1682,7 +1682,9 @@ static Sys_var_ulonglong Sys_log_error_file_buffer_size(
 static Sys_var_uint Sys_log_error_file_rotations(
   "log_error_file_rotations",
   "Number of rotated error log files to keep. 0 turns rotation off. "
-  "Rotation works only with log_error_file_buffer_size > 0",
+  "Rotation works only with log_error_file_buffer_size > 0, and only for "
+  "an error log that is a regular file. When the error log is a symbolic "
+  "link, the file that it points to is rotated",
   READ_ONLY GLOBAL_VAR(log_error_file_rotations),
   CMD_LINE(REQUIRED_ARG), VALID_RANGE(0, 999), DEFAULT(0), BLOCK_SIZE(1));
 

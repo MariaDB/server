@@ -1,0 +1,26 @@
+#
+# MDEV-43307 Buffered error log: rotation breaks a symlinked error log,
+# and hangs the server when the log is a named pipe
+#
+# The error log is a symbolic link: the rotation renames the file that
+# it points to, and the link stays
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/sl_link/err.log --log-error-file-buffer-size=1024 --log-error-file-rotate-size=2048 --log-error-file-rotations=2 --log-warnings=2
+connection default;
+FLUSH ERROR LOGS;
+err.log is a symbolic link
+err.log
+real.log
+real.log.1
+real.log.2
+# The error log is a named pipe: it is not rotated
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/err_fifo.log --log-error-file-buffer-size=1024 --log-error-file-rotate-size=2048 --log-error-file-rotations=2 --log-warnings=2
+connection default;
+FLUSH ERROR LOGS;
+err_fifo.log is a named pipe
+err_fifo.log
+# Shutdown closes the pipe: check what the reader copied
+# restart
+the pipe has the warning: 1
+the pipe has every message: 1
+the pipe has the shutdown message: 1
+# End of 13.3 tests
