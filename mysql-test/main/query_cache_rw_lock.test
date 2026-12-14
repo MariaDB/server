@@ -13,7 +13,10 @@ SET LOCAL query_cache_type= ON;
 CREATE TABLE t1 (a INT);
 INSERT INTO t1 VALUES (1),(2),(3);
 # Put the query into the cache
-SELECT * FROM t1;
+# Here and twice later we use send/reap to avoid query distortion when
+# the test is run with protocols
+send SELECT * FROM t1;
+reap;
 --echo # Expect 1: the query must be cached or con1 below will not stop
 --echo # at the debug sync point
 SHOW STATUS LIKE 'Qcache_queries_in_cache';
@@ -35,13 +38,18 @@ connection default;
 SET DEBUG_SYNC= 'now WAIT_FOR parked';
 
 connect (con2,localhost,root,,test);
-SELECT * FROM t1;
+send SELECT * FROM t1;
+reap;
 disconnect con2;
 
 connection default;
 --echo # Expect 1: con2 was served from the query cache
-SELECT VARIABLE_VALUE - @hits AS hits FROM information_schema.GLOBAL_STATUS
+# Here and once later we use send/reap to avoid of the statement to SP
+# when the test is run with sp-protocol, because then it waits for query
+# cache lock and eventually hangs
+send SELECT VARIABLE_VALUE - @hits AS hits FROM information_schema.GLOBAL_STATUS
   WHERE VARIABLE_NAME= 'Qcache_hits';
+reap;
 SET DEBUG_SYNC= 'now SIGNAL go';
 connection con1;
 --reap
@@ -65,13 +73,15 @@ connection default;
 SET DEBUG_SYNC= 'now WAIT_FOR parked';
 
 connect (con2,localhost,root,,test);
-SELECT * FROM t1;
+send SELECT * FROM t1;
+reap;
 disconnect con2;
 
 connection default;
 --echo # Expect 0: con2 timed out on the lock and ran the query itself
-SELECT VARIABLE_VALUE - @hits AS hits FROM information_schema.GLOBAL_STATUS
+send SELECT VARIABLE_VALUE - @hits AS hits FROM information_schema.GLOBAL_STATUS
   WHERE VARIABLE_NAME= 'Qcache_hits';
+reap;
 SET DEBUG_SYNC= 'now SIGNAL go';
 connection con1;
 --reap
