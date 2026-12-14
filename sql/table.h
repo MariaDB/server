@@ -97,11 +97,19 @@ typedef ulonglong nested_join_map;
 #define VIEW_MD5_LEN 32
 #define MD5_BUFF_LENGTH (VIEW_MD5_LEN + 1) /* hex digest + NUL */
 
-
-#define tmp_file_prefix "#sql"			/**< Prefix for tmp tables */
+/*
+  Prefix for tmp tables, starts with #
+ */
+extern MYSQL_PLUGIN_IMPORT char tmp_file_prefix[];
 #define tmp_file_prefix_length 4
 #define TMP_TABLE_KEY_EXTRA 8
 #define ROCKSDB_DIRECTORY_NAME "#rocksdb"
+
+static inline bool is_tmp_table(const char *filename)
+{
+  return (filename[0] == '#' &&
+          !strncmp(filename+1, tmp_file_prefix+1, tmp_file_prefix_length-1));
+}
 
 #define HLINDEX_TEMPLATE "#i#%02u"
 #define HLINDEX_BUF_LEN  16 /* with extension .ibd/.MYI/etc and safety margin */
@@ -390,8 +398,12 @@ typedef struct st_grant_info
 
 enum tmp_table_type
 {
-  NO_TMP_TABLE= 0, NON_TRANSACTIONAL_TMP_TABLE, TRANSACTIONAL_TMP_TABLE,
-  INTERNAL_TMP_TABLE, SYSTEM_TMP_TABLE
+  NO_TMP_TABLE= 0,                  // Normal table
+  NON_TRANSACTIONAL_TMP_TABLE,      // CREATE TEMPORARY ... TRANSACTIONAL=0
+  TRANSACTIONAL_TMP_TABLE,	    // CREATE TEMPORARY ... TRANSACTIONAL=1
+  INTERNAL_TMP_TABLE,               // Table created for different purposes
+  RESULT_TMP_TABLE,                 // Holds intermediate SELECT results
+  SYSTEM_TMP_TABLE                  // Created by mysql_schema_table
 };
 enum release_type { RELEASE_NORMAL, RELEASE_WAIT_FOR_DROP };
 
@@ -411,11 +423,88 @@ enum vcol_init_mode
 
 enum enum_vcol_update_mode
 {
+  /*
+    VCOL_UPDATE_FOR_READ
+
+    Engine-driven mode: invoked by the handler read methods (ha_rnd_next,
+    ha_rnd_pos, ha_index_*, ha_ft_read) for every row read into record[0].
+    Also used by MyISAM check, repair and index rebuild (compute_vcols()) and
+    InnoDB online ALTER.
+
+    Compute every non-stored vcol in the read_set. With keyread enabled,
+    update_virtual_fields() computes nothing, in any mode.
+
+    Blob values are stored into read_value (see swap_value_and_read_value()).
+    Errors are downgraded to warnings.
+  */
   VCOL_UPDATE_FOR_READ= 0,
+  /*
+    VCOL_UPDATE_FOR_WRITE
+
+    Mode for the row being written: INSERT, the new record in UPDATE,
+    row-based replication apply, ALTER ... copy, history rows.
+
+    Compute every vcol in the read_set, both stored and non-stored.
+
+    Blob values are stored into value.
+    Errors are reported.
+  */
   VCOL_UPDATE_FOR_WRITE,
+  /*
+    VCOL_UPDATE_FOR_DELETE
+
+    Invoked only from record_should_be_deleted() while deciding whether to
+    delete a row, so the DELETE condition can reference virtual columns.
+
+    Same fields as VCOL_UPDATE_FOR_WRITE: every vcol in the read_set, both
+    stored and non-stored.
+
+    Blob values are stored into value.
+    As on read, errors are downgraded to warnings.
+  */
   VCOL_UPDATE_FOR_DELETE,
+  /*
+    VCOL_UPDATE_INDEXED
+
+    Used only by MyISAM check, repair and index rebuild (compute_vcols()).
+    Complements VCOL_UPDATE_FOR_READ.
+
+    Compute non-stored vcols that are part of a key (PART_KEY_FLAG or
+    PART_INDIRECT_KEY_FLAG) and are not in the read_set -- the indexed vcols
+    that VCOL_UPDATE_FOR_READ skips.
+
+    Blob values are stored into read_value.
+    Errors are downgraded to warnings.
+  */
   VCOL_UPDATE_INDEXED,
+  /*
+    VCOL_UPDATE_INDEXED_FOR_UPDATE
+
+    Used only by multi-table UPDATE, on the old row re-read via rnd_pos so
+    its indexed vcols match the stored index entries before the new values
+    overwrite them.
+
+    Same fields as VCOL_UPDATE_INDEXED.
+
+    Blob values are stored into read_value.
+    Being part of an update, errors are reported instead of downgraded.
+  */
   VCOL_UPDATE_INDEXED_FOR_UPDATE,
+  /*
+    VCOL_UPDATE_FOR_REPLACE
+
+    Used by REPLACE and INSERT ... ON DUPLICATE KEY UPDATE
+    (Write_record::locate_dup_record()) on the conflicting row.
+
+    Compute every vcol: update_all_columns is initialized to 1, so the
+    narrower condition (non-stored, part-of-key vcols in the read_set; all
+    vcols only for row-based binary logging with a non-minimal row image)
+    is never applied.
+
+    Blob values are stored into read_value; the record[0] blob held in value
+    is preserved.
+    Errors are reported.
+  */
   VCOL_UPDATE_FOR_REPLACE
 };
 
@@ -844,7 +933,7 @@ struct TABLE_SHARE
   enum Table_type table_type;
   enum tmp_table_type tmp_table;
 
-  /** Transactional or not. */
+  /** Created transactional or not. */
   enum ha_choice transactional;
   /** Per-page checksums or not. */
   enum ha_choice page_checksum;
@@ -862,7 +951,8 @@ struct TABLE_SHARE
   uint fields;                          /* number of fields */
   /* number of stored fields, purely virtual not included */
   uint stored_fields;
-  uint virtual_fields;                  /* number of purely virtual fields */
+  /* number of generated (virtual and stored) fields, entries of vfield */
+  uint virtual_fields;
   /* number of purely virtual not stored blobs */
   uint virtual_not_stored_blob_fields;
   uint null_fields;                     /* number of null fields */
@@ -1196,7 +1286,7 @@ struct TABLE_SHARE
 
   bool is_optimizer_tmp_table()
   {
-    return tmp_table == INTERNAL_TMP_TABLE && !db.length && table_name.length;
+    return tmp_table == RESULT_TMP_TABLE;
   }
 
   bool visit_subgraph(Wait_for_flush *waiting_ticket,
@@ -1315,20 +1405,56 @@ public:
     free_root(&storage, MYF(MY_MARK_BLOCKS_FREE));
     truncated_value= false;
   }
+  /*
+    Every value is stored behind one byte that records whether the value
+    was cut on its way in. The byte is not part of the value and the
+    returned pointer is what the record holds, so a reader that has the
+    record can ask was_cut() about a value without knowing which row it
+    came from.
+  */
+  char *store_with_cut_mark(const char *from, size_t length, bool cut,
+                            size_t prefix)
+  {
+    char *res= (char*) alloc_root(&storage, length + prefix + 1);
+    if (res)
+    {
+      *res++= (char) cut;
+      if (prefix)
+        res[0]= 0;
+      memcpy(res + prefix, from, length);
+    }
+    return res;
+  }
   /**
      Function creates duplicate of 'from'
      string in 'storage' MEM_ROOT.
 
      @param from           string to copy
      @param length         string length
+     @param cut            'from' was cut to fit the limit
 
      @retval Pointer to the copied string.
      @retval 0 if an error occurred.
   */
-  char *store(const char *from, size_t length)
+  char *store(const char *from, size_t length, bool cut)
   {
-    return (char*) memdup_root(&storage, from, length);
+    return store_with_cut_mark(from, length, cut, 0);
   }
+  /*
+    Store string with a 0 prefix. This is used for storing
+    Field_blob_compressed fields in a not compressed format.
+  */
+  char *store_with_zero_prefix(const char *from, size_t length, bool cut)
+  {
+    return store_with_cut_mark(from, length, cut, 1);
+  }
+  /*
+    Whether the value at 'ptr' was cut on its way in. 'ptr' must be a
+    pointer this storage handed out, which is the case for every blob in
+    a table that has a Blob_mem_storage: Field_blob::store() sends all of
+    them through Field_blob::handle_group_concat().
+  */
+  static bool was_cut(const char *ptr) { return ptr[-1] != 0; }
   void set_truncated_value(bool is_truncated_value)
   {
     truncated_value= is_truncated_value;
@@ -1838,8 +1964,11 @@ public:
   { return (my_ptrdiff_t) (s->default_values - record[0]); }
 
   void move_fields(Field **ptr, const uchar *to, const uchar *from);
-  void remember_blob_values(String *blob_storage);
-  void restore_blob_values(String *blob_storage);
+  void remember_blob_values(String *blob_storage, bool with_stored= false);
+  void restore_blob_values(String *blob_storage, bool with_stored= false);
+  void remember_all_blob_values(String *blob_storage);
+  void restore_all_blob_values(String *blob_storage);
+  void free_blob_values(String *blob_storage, bool with_stored);
 
   uint actual_n_key_parts(KEY *keyinfo);
   ulong actual_key_flags(KEY *keyinfo);
@@ -2043,6 +2172,8 @@ public:
   inline int delete_row(){ return delete_row<false>(versioned(VERS_TIMESTAMP)); }
   template <bool replace>
   int delete_row(bool versioned);
+  /* vers_update_fields() and update_virtual_fields(VCOL_UPDATE_FOR_WRITE) */
+  int vers_update_fields_vcols();
   /* Used in majority of DML (called from fill_record()) */
   bool vers_update_fields();
   /* Used in DELETE, DUP REPLACE and insert history row */
@@ -2377,17 +2508,52 @@ public:
   void empty() { unit= VERS_TIMESTAMP; item= NULL; }
   void print(String *str, enum_query_type, const char *prefix, size_t plen) const;
   bool check_unit(THD *thd, vers_select_conds_t *vers_conds);
-  bool has_param() const;
   bool eq(const vers_history_point_t &point) const;
 };
 
 struct vers_select_conds_t
 {
+  /*
+    Effective system-time selection used to build the actual row condition
+    (row_start/row_end predicate). is_set() tests it against SYSTEM_TIME_UNSPECIFIED.
+    set_all() forces it to SYSTEM_TIME_ALL in three situations:
+
+      1) once the row_start/row_end predicate for the requested time has been
+         generated and attached to the query - marking it applied so a later pass
+         or the next prepared-statement execution neither rebuilds nor re-applies
+         it (guarded by "if (type == SYSTEM_TIME_ALL) continue");
+
+      2) a versioned table whose history is stored in partitions is queried with
+         an explicit PARTITION(...) clause - the named partitions are read as-is,
+         without a versioning predicate;
+
+      3) the same kind of table accessed without FOR SYSTEM_TIME, PARTITION(...)
+         and @@system_versioning_asof -
+         read_partitions is narrowed to the now-partition, which takes the place
+         of the row_end predicate.
+  */
   vers_system_time_t type;
+  /*
+    Originally requested system-time selection, set by init() from an explicit
+    FOR SYSTEM_TIME or DELETE HISTORY clause, or copied with the conditions of
+    an outer derived table or view. Unlike 'type' it is NOT overwritten by
+    set_all(), so it still reflects the request after the predicate has been
+    applied.
+    Tested by was_set(); used by print() to reconstruct the FOR SYSTEM_TIME
+    clause.
+  */
   vers_system_time_t orig_type;
   bool used:1;
   bool delete_history:1;
   bool has_param:1;
+  /*
+    Set by init_from_sysvar() when @@system_versioning_asof supplied the
+    selection. Tested to keep the now-partition narrowing off, so the query
+    still reads history. Unlike orig_type it affects neither print() nor
+    the write lock check, and it persists to prepared-statement
+    re-execution, where init_from_sysvar() is skipped.
+  */
+  bool from_sysvar:1;
   Vers_history_point start;
   Vers_history_point end;
   Lex_ident_column name;
@@ -2404,6 +2570,7 @@ struct vers_select_conds_t
     used= false;
     delete_history= false;
     has_param= false;
+    from_sysvar= false;
     start.empty();
     end.empty();
   }
@@ -2419,6 +2586,7 @@ struct vers_select_conds_t
     delete_history= (type == SYSTEM_TIME_HISTORY ||
       type == SYSTEM_TIME_BEFORE);
     has_param= false;
+    from_sysvar= false;
     start= _start;
     end= _end;
     name= _name;
@@ -2619,6 +2787,7 @@ struct TABLE_LIST
   /* link in a global list of all queries tables */
   TABLE_LIST *next_global, **prev_global;
   TABLE_LIST *linked_table;             // For sequence tables used in default
+  TABLE_LIST *linked_table_owner;       // Table whose default uses the above
   Lex_ident_db db;
   Lex_ident_table table_name;
   Lex_ident_i_s_table schema_table_name;
@@ -2901,7 +3070,48 @@ struct TABLE_LIST
   uint		shared;			/* Used in multi-upd */
   bool          updatable;		/* VIEW/TABLE can be updated now */
   bool          straight;		/* optimize with prev table */
-  bool          updating;               /* for replicate-do/ignore table */
+  /*
+    Set when this statement changes the table rather than merely reading it
+    (DML *or* DDL) - i.e. the table is a target the statement modifies or
+    operates on. This is a SQL-layer/semantic flag and is deliberately
+    distinct from "a write lock will be taken" (lock_type >= TL_FIRST_WRITE):
+    SELECT ... FOR UPDATE / LOCK IN SHARE MODE take a write lock (especially on
+    engines without row locks, e.g. MyISAM) yet only read, so their tables
+    have updating == false; conversely a table can be flagged for replication
+    reasons without a write lock (see below).
+
+    Set by:
+      - the parser, via the TL_OPTION_UPDATING table option, for tables a
+        statement changes:
+          * DDL targets: CREATE/ALTER/RENAME TABLE, CREATE/DROP INDEX,
+            CREATE/DROP SEQUENCE, CREATE TRIGGER;
+          * DML targets of DELETE (single and multi) and LOAD;
+          * LOCK TABLES ... WRITE;
+      - set_lock_for_tables(for_update=true) for INSERT/REPLACE/UPDATE targets
+        (these do not use the parser option);
+      - the init_one_table() / TABLE_LIST(.., lock_type) ctors, which derive it
+        as (lock_type >= TL_FIRST_WRITE) for internally built table refs
+        (system tables, row-event replication apply, etc.);
+      - multi-UPDATE, which refines it per table during prelocking once the set
+        of updated tables is known;
+      - NEXTVAL() / SETVAL(), which mark the modified sequence table (it is
+        changed even though it carries no TL_OPTION_UPDATING);
+      - replication, which forces it independently of the lock, e.g. DROP
+        TRIGGER, and the table_map_for_update filtering of multi-UPDATE.
+
+    Read by:
+      - Rpl_filter::tables_ok() - replicate-do-table / replicate-ignore-table
+        filtering on the slave (the field's original purpose). This is why DDL
+        must set it: otherwise tables_ok() would skip the table and the slave
+        would wrongly ignore the statement.
+      - some_non_temp_table_to_be_updated() - read_only enforcement and related
+        binlog decisions.
+      - extend_table_list() - prelocking; paired with lock_type >= TL_FIRST_WRITE
+        so only genuinely-written, write-locked tables pull in triggers/FKs.
+      - THD::decide_logging_format() - distinguishes a genuine write from a
+        FOR UPDATE read when setting the STMT_WRITES_* accessed-table flags.
+  */
+  bool          updating;
   bool          ignore_leaves;          /* preload only non-leaf nodes */
   bool          crashed;                /* Table was found crashed */
   bool          skip_locked;            /* Skip locked in view definition */
@@ -3237,7 +3447,6 @@ struct TABLE_LIST
   {
     derived_type|= DTYPE_MULTITABLE;
   }
-  bool set_as_with_table(THD *thd, With_element *with_elem);
   void reset_const_table();
   bool handle_derived(LEX *lex, uint phases);
 
@@ -3648,7 +3857,6 @@ bool validate_comment_length(THD *thd, LEX_CSTRING *comment, size_t max_len,
 int closefrm(TABLE *table);
 void free_blobs(TABLE *table);
 void free_field_buffers_larger_than(TABLE *table, uint32 size);
-ulong get_form_pos(File file, uchar *head, TYPELIB *save_names);
 void append_unescaped(String *res, const char *pos, size_t length,
                       bool in_comment= false);
 static inline void append_unescaped(String *res, const LEX_CSTRING &str,

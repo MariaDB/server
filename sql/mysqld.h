@@ -291,6 +291,7 @@ extern struct my_option my_long_options[];
 int handle_early_options();
 extern int MYSQL_PLUGIN_IMPORT mysqld_server_started;
 extern int mysqld_server_initialized;
+extern my_bool plugins_are_initialized;
 extern "C" MYSQL_PLUGIN_IMPORT int orig_argc;
 extern "C" MYSQL_PLUGIN_IMPORT char **orig_argv;
 extern pthread_attr_t connection_attrib;
@@ -397,8 +398,8 @@ extern PSI_cond_key key_TABLE_SHARE_COND_rotation;
 extern PSI_thread_key key_thread_delayed_insert,
   key_thread_handle_manager, key_thread_main,
   key_thread_one_connection, key_thread_signal_hand,
-  key_thread_slave_deadlock_handler, key_rpl_parallel_thread;
-
+  key_thread_slave_deadlock_handler, key_rpl_parallel_thread,
+  key_thread_backup_worker;
 extern PSI_file_key key_file_binlog, key_file_binlog_cache,
        key_file_binlog_index, key_file_binlog_index_cache, key_file_casetest,
   key_file_dbopt, key_file_ERRMSG, key_select_to_file,
@@ -775,6 +776,7 @@ enum options_mysqld
   OPT_COSTS_ROWID_COPY_COST,
   OPT_EXPIRE_LOGS_DAYS,
   OPT_BINLOG_EXPIRE_LOGS_SECONDS,
+  OPT_SLAVE_CONNECTIONS_NEEDED_FOR_PURGE,
   OPT_CONSOLE,
   OPT_DEBUG_SYNC_TIMEOUT,
   OPT_REMOVED_OPTION,
@@ -817,7 +819,6 @@ enum options_mysqld
   OPT_TLS_VERSION,
   OPT_MYSQL_TO_BE_IMPLEMENTED,
   OPT_SEQURE_FILE_PRIV,
-  OPT_MASTER_HEARTBEAT_PERIOD,
   OPT_which_is_always_the_last
 };
 #endif
@@ -960,6 +961,7 @@ extern char server_uid[SERVER_UID_SIZE+1];
 
 extern uint volatile global_disable_checkpoint;
 extern my_bool opt_help;
+extern my_bool validate_config_has_warnings;
 
 extern int mysqld_main(int argc, char **argv);
 

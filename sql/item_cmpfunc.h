@@ -819,6 +819,9 @@ public:
   void set_sub_test(Item_maxmin_subselect *item) { test_sub_item= item; test_sum_item= 0;};
   bool empty_underlying_subquery();
   Item *neg_transformer(THD *thd) override;
+  /* true for "<not>" (ALL), false for "<nop>" (ANY/SOME) */
+  virtual bool is_all_wrapper() const { return true; }
+  bool has_original_allany() const;
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_not_all>(thd, this); }
@@ -836,6 +839,7 @@ public:
     return name;
   }
   Item *neg_transformer(THD *thd) override;
+  bool is_all_wrapper() const override { return false; }
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_func_nop_all>(thd, this); }
@@ -1213,7 +1217,6 @@ struct interval_range
 
 class Item_func_interval :public Item_long_func
 {
-  Item_row *row;
   bool use_decimal_comparison;
   interval_range *intervals;
   bool check_arguments() const override
@@ -1222,8 +1225,9 @@ class Item_func_interval :public Item_long_func
   }
 public:
   Item_func_interval(THD *thd, Item_row *a):
-    Item_long_func(thd, a), row(a), intervals(0)
+    Item_long_func(thd, a), intervals(0)
   { }
+  Item_row *row() const { return static_cast<Item_row*>(args[0]->real_item()); }
   longlong val_int() override;
   bool fix_length_and_dec(THD *thd) override;
   LEX_CSTRING func_name_cstring() const override
@@ -1699,6 +1703,8 @@ class in_string :public in_vector
       str_value= *str;
       collation.set(str->charset());
     }
+  protected:
+    ITEM_SHALLOW_COPY(Item_string_for_in_vector)
   };
 public:
   in_string(THD *thd, uint elements, qsort_cmp2 cmp_func, CHARSET_INFO *cs);
@@ -3005,6 +3011,8 @@ public:
   table_map used_tables() const override
     { return used_tables_cache | RAND_TABLE_BIT; }
   bool const_item() const override { return FALSE; }
+protected:
+  ITEM_SHALLOW_COPY(Item_is_not_null_test)
 };
 
 
@@ -3452,6 +3460,7 @@ public:
   Item *deep_copy(THD *thd) const override;
   bool excl_dep_on_table(table_map tab_map) override;
   bool excl_dep_on_grouping_fields(st_select_lex *sel) override;
+  bool eq(const Item *item, const Eq_config &config) const override;
 
 private:
   void merge_sub_condition(List_iterator<Item>& li);

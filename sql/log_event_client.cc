@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2018, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2021, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -928,7 +928,14 @@ Rows_log_event::print_verbose_one_row(IO_CACHE *file, table_def *td,
     columns. Master writes one bit for each affected column.
    */
 
-  value+= (bitmap_bits_set(cols_bitmap) + 7) / 8;
+  int bitmap_size= (bitmap_bits_set(cols_bitmap) + 7) / 8;
+  if (unlikely(m_rows_end - value < bitmap_size))
+  {
+    my_b_printf(file, "***Corrupted replication event was detected."
+                " Not printing the value***\n");
+    goto err;
+  }
+  value+= bitmap_size;
 
   if (my_b_printf(file, "%s", prefix))
       goto err;
@@ -947,7 +954,8 @@ Rows_log_event::print_verbose_one_row(IO_CACHE *file, table_def *td,
 
     if (!is_null)
     {
-      size_t fsize= td->calc_field_size((uint)i, (uchar*) value);
+      size_t fsize= td->calc_field_size((uint)i, (uchar*) value,
+                                        (size_t) (m_rows_end - value));
       if (value + fsize > m_rows_end)
       {
         if (my_b_printf(file, "***Corrupted replication event was detected."
@@ -1386,7 +1394,10 @@ Rows_log_event::calc_row_event_length(table_def *td,
     columns. Master writes one bit for each affected column.
    */
 
-  value+= (bitmap_bits_set(cols_bitmap) + 7) / 8;
+  int bitmap_size= (bitmap_bits_set(cols_bitmap) + 7) / 8;
+  if (unlikely(m_rows_end - value < bitmap_size))
+    return 0;
+  value+= bitmap_size;
 
   for (uint i= 0; i < (uint)td->size(); i ++)
   {
@@ -1701,28 +1712,23 @@ bool Log_event::print_base64(IO_CACHE* file,
     switch (ev_type) {
       case WRITE_ROWS_EVENT:
         ptr[EVENT_TYPE_OFFSET]= DELETE_ROWS_EVENT;
-        ev= new Delete_rows_log_event(ptr, tmp_size,
-                                       glob_description_event);
+        ev= new Delete_rows_log_event(ptr, tmp_size);
         break;
       case WRITE_ROWS_EVENT_V1:
         ptr[EVENT_TYPE_OFFSET]= DELETE_ROWS_EVENT_V1;
-        ev= new Delete_rows_log_event(ptr, tmp_size,
-                                       glob_description_event);
+        ev= new Delete_rows_log_event(ptr, tmp_size);
         break;
       case DELETE_ROWS_EVENT:
         ptr[EVENT_TYPE_OFFSET]= WRITE_ROWS_EVENT;
-        ev= new Write_rows_log_event(ptr, tmp_size,
-                                       glob_description_event);
+        ev= new Write_rows_log_event(ptr, tmp_size);
         break;
       case DELETE_ROWS_EVENT_V1:
         ptr[EVENT_TYPE_OFFSET]= WRITE_ROWS_EVENT_V1;
-        ev= new Write_rows_log_event(ptr, tmp_size,
-                                       glob_description_event);
+        ev= new Write_rows_log_event(ptr, tmp_size);
         break;
       case UPDATE_ROWS_EVENT:
       case UPDATE_ROWS_EVENT_V1:
-        ev= new Update_rows_log_event(ptr, tmp_size,
-                                       glob_description_event);
+        ev= new Update_rows_log_event(ptr, tmp_size);
         break;
       default:
         break;
@@ -1783,43 +1789,37 @@ bool Log_event::print_base64(IO_CACHE* file,
     case WRITE_ROWS_EVENT:
     case WRITE_ROWS_EVENT_V1:
     {
-      ev= new Write_rows_log_event(ptr, size,
-                                   glob_description_event);
+      ev= new Write_rows_log_event(ptr, size);
       break;
     }
     case DELETE_ROWS_EVENT:
     case DELETE_ROWS_EVENT_V1:
     {
-      ev= new Delete_rows_log_event(ptr, size,
-                                    glob_description_event);
+      ev= new Delete_rows_log_event(ptr, size);
       break;
     }
     case UPDATE_ROWS_EVENT:
     case UPDATE_ROWS_EVENT_V1:
     {
-      ev= new Update_rows_log_event(ptr, size,
-                                    glob_description_event);
+      ev= new Update_rows_log_event(ptr, size);
       break;
     }
     case WRITE_ROWS_COMPRESSED_EVENT:
     case WRITE_ROWS_COMPRESSED_EVENT_V1:
     {
-      ev= new Write_rows_compressed_log_event(ptr, size,
-                                              glob_description_event);
+      ev= new Write_rows_compressed_log_event(ptr, size);
       break;
     }
     case UPDATE_ROWS_COMPRESSED_EVENT:
     case UPDATE_ROWS_COMPRESSED_EVENT_V1:
     {
-      ev= new Update_rows_compressed_log_event(ptr, size,
-                                               glob_description_event);
+      ev= new Update_rows_compressed_log_event(ptr, size);
       break;
       }
     case DELETE_ROWS_COMPRESSED_EVENT:
     case DELETE_ROWS_COMPRESSED_EVENT_V1:
     {
-      ev= new Delete_rows_compressed_log_event(ptr, size,
-                                               glob_description_event);
+      ev= new Delete_rows_compressed_log_event(ptr, size);
       break;
     }
     default:
@@ -2353,6 +2353,25 @@ bool Binlog_checkpoint_log_event::print(FILE *file,
   return cache.flush_data();
 }
 
+/*
+  Constructor for Gtid_list_log_event.
+  Used in mysqlbinlog to generate GTID_LIST_EVENT while converting the engine
+  binlog to legacy binlog.
+*/
+Gtid_list_log_event::Gtid_list_log_event(rpl_binlog_state_base *gtid_set)
+    : count(gtid_set->count_nolock()), gl_flags(0), list(0), sub_id_list(0)
+{
+  cache_type= EVENT_NO_CACHE;
+  /* Failure to allocate memory will be caught by is_valid() returning false.
+   */
+  if (count < (1 << 28) &&
+      (list= (rpl_gtid *) my_malloc(PSI_INSTRUMENT_ME,
+                                    count * sizeof(*list) + (count == 0),
+                                    MYF(MY_WME))))
+  {
+    gtid_set->get_gtid_list_nolock(list, count);
+  }
+}
 
 bool
 Gtid_list_log_event::print(FILE *file, PRINT_EVENT_INFO *print_event_info)
@@ -3081,13 +3100,12 @@ err:
     other - Error
 */
 
-int Table_map_log_event::rewrite_db(const char* new_db, size_t new_len,
-                                    const Format_description_log_event* desc)
+int Table_map_log_event::rewrite_db(const char* new_db, size_t new_len)
 {
   DBUG_ENTER("Table_map_log_event::rewrite_db");
   DBUG_ASSERT(temp_buf);
 
-  uint header_len= MY_MIN(desc->common_header_len,
+  uint header_len= MY_MIN(Format_description_log_event::common_header_len,
                        LOG_EVENT_MINIMAL_HEADER_LEN) + TABLE_MAP_HEADER_LEN;
   int len_diff;
 
@@ -3591,8 +3609,7 @@ bool Write_rows_compressed_log_event::print(FILE *file,
   uchar *new_buf;
   ulong len;
   bool is_malloc = false;
-  if(!row_log_event_uncompress(glob_description_event,
-                               read_checksum_alg == BINLOG_CHECKSUM_ALG_CRC32,
+  if(!row_log_event_uncompress(read_checksum_alg == BINLOG_CHECKSUM_ALG_CRC32,
                                temp_buf, UINT_MAX32, NULL, 0, &is_malloc,
                                &new_buf, &len))
   {
@@ -3628,8 +3645,7 @@ bool Delete_rows_compressed_log_event::print(FILE *file,
   uchar *new_buf;
   ulong len;
   bool is_malloc = false;
-  if(!row_log_event_uncompress(glob_description_event,
-                               read_checksum_alg == BINLOG_CHECKSUM_ALG_CRC32,
+  if(!row_log_event_uncompress(read_checksum_alg == BINLOG_CHECKSUM_ALG_CRC32,
                                temp_buf, UINT_MAX32, NULL, 0, &is_malloc,
                                &new_buf, &len))
   {
@@ -3665,8 +3681,7 @@ Update_rows_compressed_log_event::print(FILE *file,
   uchar *new_buf;
   ulong len;
   bool is_malloc= false;
-  if(!row_log_event_uncompress(glob_description_event,
-                               read_checksum_alg == BINLOG_CHECKSUM_ALG_CRC32,
+  if(!row_log_event_uncompress(read_checksum_alg == BINLOG_CHECKSUM_ALG_CRC32,
                                temp_buf, UINT_MAX32, NULL, 0, &is_malloc,
                                &new_buf, &len))
   {

@@ -142,7 +142,7 @@ in
   "noble"|"oracular"|"plucky")
     remove_columnstore_boost_deps
     ;&
-  "questing"|"resolute")
+  "questing"|"resolute"|"stonking"|"tenacious")
     # mariadb-plugin-rocksdb s390x not supported by us (yet)
     # ubuntu doesn't support mips64el yet, so keep this just
     # in case something changes.
@@ -179,13 +179,13 @@ then
 fi
 
 # Enable DuckDB storage engine plugin packaging
-if grep -q "$architecture" storage/duckdb/debian/control && \
-  [[ ! -f debian/mariadb-plugin-duckdb.install ]]
-then
-  echo >> debian/control
-  cat storage/duckdb/debian/control >> debian/control
-  cp -v storage/duckdb/debian/mariadb-plugin-duckdb.install debian/
-fi
+#if grep -q "$architecture" storage/duckdb/debian/control && \
+#  [[ ! -f debian/mariadb-plugin-duckdb.install ]]
+#then
+#  echo >> debian/control
+#  cat storage/duckdb/debian/control >> debian/control
+#  cp -v storage/duckdb/debian/mariadb-plugin-duckdb.install debian/
+#fi
 
 if [ -n "${AUTOBAKE_PREP_CONTROL_RULES_ONLY:-}" ]
 then
@@ -222,7 +222,7 @@ fi
 
 # If running autobake-debs.sh inside docker/podman host machine which
 # has 64 bits cpu but container image is 32 bit make sure that we set
-# correct arch with linux32 for 32 bit enviroment
+# correct arch with linux32 for 32 bit environment
 if [ "$architecture" = "i386" ] && [ "$uname_machine" = "x86_64" ]
 then
   BUILDPACKAGE_DPKGCMD+=("linux32")

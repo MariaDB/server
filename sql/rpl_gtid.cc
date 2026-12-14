@@ -699,6 +699,26 @@ rpl_slave_state::record_gtid(THD *thd, const rpl_gtid *gtid, uint64 sub_id,
   */
   suspended_wfc= thd->suspend_subsequent_commits();
   thd->lex->reset_n_backup_query_tables_list(&lex_backup);
+
+  /*
+    Clear OPTION_NOT_AUTOCOMMIT/OPTION_BEGIN *before* opening the table below,
+    not after. A storage engine may register itself into the "all"
+    transaction as part of the table open/lock (e.g. InnoDB's
+    external_lock()), depending on those bits. Clearing them only after the
+    table is open is too late: the engine has already registered into "all"
+    using the still-set bits, and since this is meant to be a standalone
+    autocommit-style write, nothing will later issue the matching "all"-level
+    commit to clear that registration and the performance-schema transaction
+    handle, and it leaks into whatever runs on this THD next.
+  */
+  if (!in_transaction)
+  {
+    DBUG_PRINT("info", ("resetting OPTION_BEGIN"));
+    thd->variables.option_bits&=
+      ~(ulonglong)(OPTION_NOT_AUTOCOMMIT |OPTION_BEGIN |OPTION_BIN_LOG |
+                   OPTION_GTID_BEGIN);
+  }
+
   tlist.init_one_table(&MYSQL_SCHEMA_NAME, &gtid_pos_table_name, NULL, TL_WRITE);
   if ((err= open_and_lock_tables(thd, &tlist, FALSE, 0)))
     goto end;
@@ -714,14 +734,7 @@ rpl_slave_state::record_gtid(THD *thd, const rpl_gtid *gtid, uint64 sub_id,
   thd->wsrep_ignore_table= true; // Do not replicate mysql.gtid_slave_pos table
 #endif
 
-  if (!in_transaction)
-  {
-    DBUG_PRINT("info", ("resetting OPTION_BEGIN"));
-    thd->variables.option_bits&=
-      ~(ulonglong)(OPTION_NOT_AUTOCOMMIT |OPTION_BEGIN |OPTION_BIN_LOG |
-                   OPTION_GTID_BEGIN);
-  }
-  else
+  if (in_transaction)
     thd->variables.option_bits&= ~(ulonglong)OPTION_BIN_LOG;
 
   bitmap_set_all(table->write_set);
@@ -1411,6 +1424,7 @@ rpl_slave_state::load(THD *thd, const char *state_from_master, size_t len,
   }
   if (state_from_master == end)
     return 0;
+  int err= 0;
   for (;;)
   {
     rpl_gtid gtid;
@@ -1421,14 +1435,26 @@ rpl_slave_state::load(THD *thd, const char *state_from_master, size_t len,
         !(sub_id= next_sub_id(gtid.domain_id)) ||
         record_gtid(thd, &gtid, sub_id, false, in_statement, &hton) ||
         update(gtid.domain_id, gtid.server_id, sub_id, gtid.seq_no, hton, NULL))
-      return 1;
+    {
+      err= 1;
+      break;
+    }
     if (state_from_master == end)
       break;
     if (*state_from_master != ',')
-      return 1;
+    {
+      err= 1;
+      break;
+    }
     ++state_from_master;
   }
-  return 0;
+
+  if (unlikely(err))
+    trans_rollback(thd);
+  else
+    err= trans_commit(thd);
+
+  return err;
 }
 
 
@@ -1517,6 +1543,7 @@ rpl_slave_state::alloc_gtid_pos_table(LEX_CSTRING *table_name, void *hton,
   return p;
 }
 
+#endif
 
 void
 rpl_binlog_state_base::init()
@@ -1694,6 +1721,50 @@ rpl_binlog_state_base::find_nolock(uint32 domain_id, uint32 server_id)
                                     sizeof(server_id));
 }
 
+
+/* Helper functions for update. */
+int
+rpl_binlog_state_base::element::update_element(const rpl_gtid *gtid)
+{
+  rpl_gtid *lookup_gtid;
+
+  /*
+    By far the most common case is that successive events within same
+    replication domain have the same server id (it changes only when
+    switching to a new master). So save a hash lookup in this case.
+  */
+  if (likely(last_gtid && last_gtid->server_id == gtid->server_id))
+  {
+    last_gtid->seq_no= gtid->seq_no;
+    return 0;
+  }
+
+  lookup_gtid= (rpl_gtid *)
+    my_hash_search(&hash, (const uchar *)&gtid->server_id,
+                           sizeof(gtid->server_id));
+  if (lookup_gtid)
+  {
+    lookup_gtid->seq_no= gtid->seq_no;
+    last_gtid= lookup_gtid;
+    return 0;
+  }
+
+  /* Allocate a new GTID and insert it. */
+  lookup_gtid= (rpl_gtid *)my_malloc(PSI_INSTRUMENT_ME, sizeof(*lookup_gtid),
+                                     MYF(MY_WME));
+  if (!lookup_gtid)
+    return 1;
+  memcpy(lookup_gtid, gtid, sizeof(*lookup_gtid));
+  if (my_hash_insert(&hash, (const uchar *)lookup_gtid))
+  {
+    my_free(lookup_gtid);
+    return 1;
+  }
+  last_gtid= lookup_gtid;
+  return 0;
+}
+
+#ifndef MYSQL_CLIENT
 
 /*
   Return true if this binlog state is before the position specified by the
@@ -1893,49 +1964,6 @@ rpl_binlog_state::update_with_next_gtid(uint32 domain_id, uint32 server_id,
 end:
   mysql_mutex_unlock(&LOCK_binlog_state);
   return res;
-}
-
-
-/* Helper functions for update. */
-int
-rpl_binlog_state::element::update_element(const rpl_gtid *gtid)
-{
-  rpl_gtid *lookup_gtid;
-
-  /*
-    By far the most common case is that successive events within same
-    replication domain have the same server id (it changes only when
-    switching to a new master). So save a hash lookup in this case.
-  */
-  if (likely(last_gtid && last_gtid->server_id == gtid->server_id))
-  {
-    last_gtid->seq_no= gtid->seq_no;
-    return 0;
-  }
-
-  lookup_gtid= (rpl_gtid *)
-    my_hash_search(&hash, (const uchar *)&gtid->server_id,
-                           sizeof(gtid->server_id));
-  if (lookup_gtid)
-  {
-    lookup_gtid->seq_no= gtid->seq_no;
-    last_gtid= lookup_gtid;
-    return 0;
-  }
-
-  /* Allocate a new GTID and insert it. */
-  lookup_gtid= (rpl_gtid *)my_malloc(PSI_INSTRUMENT_ME, sizeof(*lookup_gtid),
-                                     MYF(MY_WME));
-  if (!lookup_gtid)
-    return 1;
-  memcpy(lookup_gtid, gtid, sizeof(*lookup_gtid));
-  if (my_hash_insert(&hash, (const uchar *)lookup_gtid))
-  {
-    my_free(lookup_gtid);
-    return 1;
-  }
-  last_gtid= lookup_gtid;
-  return 0;
 }
 
 

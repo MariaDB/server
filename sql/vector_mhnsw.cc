@@ -1,5 +1,5 @@
 /*
-   Copyright (c) 2024, 2025, MariaDB plc
+   Copyright (c) 2024, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -22,6 +22,7 @@
 #include "vector_mhnsw.h"
 #include <scope.h>
 #include <my_atomic_wrapper.h>
+#include <my_cpu.h>                            // my_prefetch()
 #include "bloom_filters.h"
 #include "sql_show.h"                           // get_all_tables, etc
 #include "sql_acl.h"                            // get_column_grant
@@ -106,7 +107,7 @@ static MYSQL_THDVAR_UINT(ef_search, PLUGIN_VAR_RQCMDARG,
 static MYSQL_THDVAR_UINT(default_m, PLUGIN_VAR_RQCMDARG,
        "Larger values mean slower SELECTs and INSERTs, larger index size "
        "and higher memory consumption but more accurate results",
-       nullptr, nullptr, 6, 3, 200, 1);
+       nullptr, nullptr, 6, 3, 127, 1);
 
 enum metric_type : uint { EUCLIDEAN, COSINE };
 static const char *distance_names[]= { "euclidean", "cosine", nullptr };
@@ -1059,7 +1060,8 @@ int FVectorNode::load_from_record(TABLE *graph)
     if (unlikely(ptr >= end))
       return my_errno= HA_ERR_CRASHED;
     size_t grefs= *ptr++;
-    if (unlikely(ptr + grefs * gref_len() > end))
+    if (unlikely(grefs > ctx->max_neighbors(i)
+                 || ptr + grefs * gref_len() > end))
       return my_errno= HA_ERR_CRASHED;
     neighbors[i].num= grefs;
     for (size_t j=0; j < grefs; j++, ptr+= gref_len())
@@ -1364,6 +1366,19 @@ static int search_layer(MHNSW_param *p, const FVector *target, float threshold,
       uint8_t res= visited.seen(links);
       if (res == 0xff)
         continue;
+
+      // A node and its vector share one allocation. Prefetch unseen nodes before
+      // computing distances so later loads can overlap with work on earlier ones.
+      for (size_t i= 0; i < 8; i++)
+      {
+        FVectorNode *link= links[i];
+        if (!(res & (1 << i)) && link)
+        {
+          my_prefetch(link);
+          my_prefetch(reinterpret_cast<const char*>(link)
+                      + CPU_LEVEL1_DCACHE_LINESIZE);
+        }
+      }
 
       for (size_t i= 0; i < 8; i++)
       {

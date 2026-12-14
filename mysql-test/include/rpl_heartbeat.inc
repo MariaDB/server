@@ -119,6 +119,9 @@ connection master;
 --source include/save_master_gtid.inc
 connection slave;
 --source include/sync_with_master_gtid.inc
+--source include/stop_slave.inc
+CHANGE MASTER TO master_heartbeat_period= DEFAULT, master_ssl_verify_server_cert= DEFAULT;
+--source include/start_slave.inc
 set @@global.slave_net_timeout= @restore_slave_net_timeout;
 
 --disable_prepare_warnings

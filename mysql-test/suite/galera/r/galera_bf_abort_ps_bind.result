@@ -36,3 +36,5 @@ i	j
 5	node1
 7	node1
 drop table t;
+disconnect node_2;
+disconnect node_1;

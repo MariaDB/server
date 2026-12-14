@@ -59,6 +59,7 @@ class String_list: public List<char>
 {
 public:
   const char *append_str(MEM_ROOT *mem_root, const char *str);
+  const char *append_str(MEM_ROOT *mem_root, const Lex_ident_column *str);
 };
 
 class Json_writer;
@@ -250,7 +251,6 @@ public:
   /* Expensive constant condition */
   Item *exec_const_cond;
   Item *outer_ref_cond;
-  Item *pseudo_bits_cond;
 
   /* HAVING condition */
   Item *having;
@@ -345,8 +345,10 @@ public:
 
 extern const char *unit_operation_text[4];
 extern const char *pushed_unit_operation_text[4];
-extern const char *pushed_derived_text;
-extern const char *pushed_select_text;
+extern const char * const pushed_derived_text;
+extern const char * const pushed_select_text;
+extern const char * const pushed_update_text;
+extern const char * const pushed_delete_text;
 
 /*
   Explain structure for a UNION [ALL].
@@ -587,6 +589,7 @@ enum explain_extra_tag
   ET_SCANNED_0_DATABASES,
   ET_SCANNED_1_DATABASE,
   ET_SCANNED_ALL_DATABASES,
+  ET_IS_FAST_PATH,
 
   ET_USING_INDEX_FOR_GROUP_BY,
 
@@ -663,7 +666,7 @@ public:
     filter_len= (uint)-1;
   }
   bool set(MEM_ROOT *root, KEY *key_name, uint key_len_arg);
-  bool set_pseudo_key(MEM_ROOT *root, const char *key_name);
+  bool set_pseudo_key(MEM_ROOT *root, const Lex_ident_column *key_name);
 
   inline const char *get_key_name() const { return key_name; }
   inline uint get_key_len() const { return key_len; }

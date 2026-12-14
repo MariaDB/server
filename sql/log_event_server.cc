@@ -1544,6 +1544,22 @@ Query_compressed_log_event::Query_compressed_log_event(THD* thd_arg, const char*
 
 #if defined(HAVE_REPLICATION)
 
+/**
+  Return the query text to be written to the error log by the apply code.
+
+  When the query is applied by a wsrep applier, sensitive statements
+  (passwords etc.) must be masked in the log. This is only possible after the
+  query has been parsed.
+*/
+static inline const char *query_for_log(THD *thd, const char *query)
+{
+#ifdef WITH_WSREP
+  if (WSREP(thd))
+    return wsrep_thd_query(thd);
+#endif
+  return query;
+}
+
 int Query_log_event::do_apply_event(rpl_group_info *rgi)
 {
   return do_apply_event(rgi, query, q_len);
@@ -1901,8 +1917,13 @@ int Query_log_event::do_apply_event(rpl_group_info *rgi,
 #ifdef WITH_WSREP
     if (WSREP(thd))
     {
-      WSREP_DEBUG("Query_log_event thread=%llu for query=%s",
-		  thd_get_thread_id(thd), wsrep_thd_query(thd));
+      /*
+        The query can't be logged here: it has not been parsed yet, so it
+        is not known whether it contains sensitive details that must be
+        masked. It is logged (masked) by mysql_execute_command().
+      */
+      WSREP_DEBUG("Query_log_event thread=%llu",
+                  thd_get_thread_id(thd));
     }
 #endif
 
@@ -2178,7 +2199,8 @@ Query partially completed on the master (error on master: %d) \
 and was aborted. There is a chance that your master is inconsistent at this \
 point. If you are sure that your master is ok, run this query manually on the \
 slave and then restart the slave with SET GLOBAL SQL_SLAVE_SKIP_COUNTER=1; \
-START SLAVE; . Query: '%s'", expected_error, thd->query());
+START SLAVE; . Query: '%s'", expected_error,
+                    query_for_log(thd, thd->query()));
         thd->is_slave_error= 1;
       }
       goto end;
@@ -2240,7 +2262,7 @@ compare_errors:
                   expected_error,
                   actual_error ? thd->get_stmt_da()->message() : "no error",
                   actual_error,
-                  safe_str(db), query_arg);
+                  safe_str(db), query_for_log(thd, query_arg));
       thd->is_slave_error= 1;
     }
     /*
@@ -2277,7 +2299,7 @@ compare_errors:
                     "Error '%s' on query. Default database: '%s'. Query: '%s'",
                     (actual_error ? thd->get_stmt_da()->message() :
                      "unexpected success or fatal error"),
-                    thd->get_db(), query_arg);
+                    thd->get_db(), query_for_log(thd, query_arg));
       thd->is_slave_error= 1;
 #ifdef WITH_WSREP
       if (wsrep_thd_is_toi(thd) && wsrep_must_ignore_error(thd))
@@ -2361,7 +2383,16 @@ end:
   thd->first_successful_insert_id_in_prev_stmt_for_binlog= 0;
   thd->first_successful_insert_id_in_prev_stmt= 0;
   thd->stmt_depends_on_first_successful_insert_id_in_prev_stmt= 0;
-  free_root(thd->mem_root,MYF(MY_KEEP_PREALLOC));
+  /*
+    Not for BINLOG statement: thd->mem_root holds memory of the statement
+    itself (e.g. Items of EXECUTE IMMEDIATE).
+  */
+  if (thd->slave_thread
+#ifdef WITH_WSREP
+      || (WSREP(thd) && wsrep_thd_is_applying(thd))
+#endif /* WITH_WSREP */
+     )
+    free_root(thd->mem_root,MYF(MY_KEEP_PREALLOC));
   DBUG_RETURN(thd->is_slave_error);
 }
 
@@ -2434,7 +2465,8 @@ Query_log_event::peek_is_commit_rollback(const uchar *event_start,
     DBUG_ASSERT(checksum_alg == BINLOG_CHECKSUM_ALG_UNDEF ||
                 checksum_alg == BINLOG_CHECKSUM_ALG_OFF);
 
-  if (event_len < LOG_EVENT_HEADER_LEN + QUERY_HEADER_LEN || event_len < 9)
+  if (unlikely(event_len < LOG_EVENT_HEADER_LEN + QUERY_HEADER_LEN ||
+               event_len < 9))
     return false;
   return !memcmp(event_start + (event_len-7), "\0COMMIT", 7) ||
          !memcmp(event_start + (event_len-9), "\0ROLLBACK", 9);
@@ -2455,66 +2487,6 @@ void Format_description_log_event::pack_info(Protocol *protocol)
 }
 #endif /* defined(HAVE_REPLICATION) */
 
-bool
-Format_description_log_event::to_packet(String *packet)
-{
-  uchar *p;
-  uint32 needed_length=
-    packet->length() + DBUG_IF("truncate_fde_common_header_len") ?
-      ST_COMMON_HEADER_LEN_OFFSET : ST_POST_HEADER_LEN_OFFSET;
-  if (!DBUG_IF("truncate_fde_post_header_len"))
-    needed_length += number_of_event_types;
-  if (!DBUG_IF("truncate_fde_used_checksum_alg"))
-    needed_length += BINLOG_CHECKSUM_ALG_DESC_LEN;
-  if (packet->reserve(needed_length))
-    return true;
-  p= (uchar *)packet->ptr() + packet->length();;
-  packet->length(needed_length);
-  int2store(p, binlog_version);
-  p += 2;
-  memcpy(p, server_version, ST_SERVER_VER_LEN);
-  p+= ST_SERVER_VER_LEN;
-  if (!dont_set_created)
-    created= get_time();
-  int4store(p, created);
-  p+= 4;
-  if (!DBUG_IF("truncate_fde_common_header_len"))
-    *p++= common_header_len;
-  if (!DBUG_IF("truncate_fde_post_header_len"))
-  {
-    memcpy(p, post_header_len, number_of_event_types);
-    p+= number_of_event_types;
-  }
-
-  /*
-    if checksum is requested
-    record the checksum-algorithm descriptor next to
-    post_header_len vector which will be followed by the checksum value.
-    Master is supposed to trigger checksum computing by binlog_checksum_options,
-    slave does it via marking the event according to
-    FD_queue checksum_alg value.
-  */
-  compile_time_assert(BINLOG_CHECKSUM_ALG_DESC_LEN == 1);
-  uint8 checksum_byte= (uint8) (used_checksum_alg != BINLOG_CHECKSUM_ALG_UNDEF ?
-                                used_checksum_alg : BINLOG_CHECKSUM_ALG_OFF);
-  DBUG_ASSERT(used_checksum_alg != BINLOG_CHECKSUM_ALG_UNDEF);
-  /* 
-     FD of checksum-aware server is always checksum-equipped, (V) is in,
-     regardless of @@global.binlog_checksum policy.
-     Thereby a combination of (A) == 0, (V) != 0 means
-     it's the checksum-aware server's FD event that heads checksum-free binlog
-     file. 
-     Here 0 stands for checksumming OFF to evaluate (V) as 0 is that case.
-     A combination of (A) != 0, (V) != 0 denotes FD of the checksum-aware server
-     heading the checksummed binlog.
-     (A), (V) presence in FD of the checksum-aware server makes the event
-     1 + 4 bytes bigger comparing to the former FD.
-  */
-  if (!DBUG_IF("truncate_fde_used_checksum_alg"))
-    *p++= checksum_byte;
-
-  return false;
-}
 
 bool Format_description_log_event::write(Log_event_writer *writer)
 {
@@ -2650,6 +2622,14 @@ int Format_description_log_event::do_apply_event(rpl_group_info *rgi)
     copy_crypto_data(rli->relay_log.description_event_for_sql_thread);
     delete rli->relay_log.description_event_for_sql_thread;
     rli->relay_log.description_event_for_sql_thread= this;
+    /*
+      The start of the relay log has our own generated format description
+      event followed by the real format description from the master.
+      Don't re-compute the bug bitmask from the generated event so we don't
+      leave a window where a wrong value is temporarily set.
+    */
+    if (!is_relay_log_event())
+      rli->calc_master_bug_bitmask(this);
   }
 
   DBUG_RETURN(ret);
@@ -3019,7 +2999,7 @@ bool
 Gtid_log_event::peek(const uchar *event_start, size_t event_len,
                      enum_binlog_checksum_alg checksum_alg,
                      uint32 *domain_id, uint32 *server_id, uint64 *seq_no,
-                     uchar *flags2, const Format_description_log_event *fdev)
+                     uchar *flags2)
 {
   const uchar *p;
 
@@ -3034,10 +3014,12 @@ Gtid_log_event::peek(const uchar *event_start, size_t event_len,
     DBUG_ASSERT(checksum_alg == BINLOG_CHECKSUM_ALG_UNDEF ||
                 checksum_alg == BINLOG_CHECKSUM_ALG_OFF);
 
-  if (event_len < (uint32)fdev->common_header_len + GTID_HEADER_LEN)
+  if (unlikely(event_len <
+               (uint32)Format_description_log_event::common_header_len +
+               GTID_HEADER_LEN))
     return true;
   *server_id= uint4korr(event_start + SERVER_ID_OFFSET);
-  p= event_start + fdev->common_header_len;
+  p= event_start + Format_description_log_event::common_header_len;
   *seq_no= uint8korr(p);
   p+= 8;
   *domain_id= uint4korr(p);
@@ -3460,36 +3442,6 @@ Gtid_list_log_event::Gtid_list_log_event(slave_connection_state *gtid_set,
 
 
 #if defined(HAVE_REPLICATION)
-bool
-Gtid_list_log_event::to_packet(String *packet)
-{
-  uint32 i;
-  uchar *p;
-  uint32 needed_length;
-
-  DBUG_ASSERT(count < 1<<28);
-
-  needed_length= packet->length() + get_data_size();
-  if (packet->reserve(needed_length))
-    return true;
-  p= (uchar *)packet->ptr() + packet->length();;
-  packet->length(needed_length);
-  int4store(p, (count & ((1<<28)-1)) | gl_flags);
-  p += 4;
-  /* Initialise the padding for empty Gtid_list. */
-  if (count == 0)
-    int2store(p, 0);
-  for (i= 0; i < count; ++i)
-  {
-    int4store(p, list[i].domain_id);
-    int4store(p+4, list[i].server_id);
-    int8store(p+8, list[i].seq_no);
-    p += 16;
-  }
-
-  return false;
-}
-
 
 bool
 Gtid_list_log_event::write(Log_event_writer *writer)
@@ -6839,8 +6791,6 @@ int Table_map_log_event::do_apply_event(rpl_group_info *rgi)
   enum_tbl_map_status tblmap_status= check_table_map(rgi, table_list);
   if (tblmap_status == OK_TO_PROCESS)
   {
-    DBUG_ASSERT(thd->lex->query_tables != table_list);
-
     /*
       We record in the slave's information that the table should be
       locked by linking the table into the list of tables to lock.
@@ -7793,15 +7743,22 @@ Write_rows_log_event::write_row(rpl_group_info *rgi,
   if (table->versioned(VERS_TIMESTAMP))
   {
     ulong sec_part;
-    // Check whether a row came from unversioned table and fix vers fields.
+    /*
+      If the row came from an unversioned table or the system fields from the
+      master are not trusted, set the system fields here. Then compute
+      vcols, which may depend on them.
+    */
     if (opt_secure_timestamp > SECTIME_REPL)
     {
       table->vers_start_field()->clear_has_explicit_value();
       table->vers_end_field()->clear_has_explicit_value();
-      table->vers_update_fields();
+      if (table->vers_update_fields_vcols())
+        DBUG_RETURN(HA_ERR_GENERIC);
     }
-    else if (table->vers_start_field()->get_timestamp(&sec_part) == 0 && sec_part == 0)
-      table->vers_update_fields();
+    else if (table->vers_start_field()->get_timestamp(&sec_part) == 0 &&
+             sec_part == 0 &&
+             table->vers_update_fields_vcols())
+      DBUG_RETURN(HA_ERR_GENERIC);
     table->vers_fix_old_timestamp(rgi);
   }
 
@@ -7819,9 +7776,27 @@ Write_rows_log_event::write_row(rpl_group_info *rgi,
     error= update_sequence();
   else
   {
+    int ret_err;
     error= m_write_record->write_record();
+    /*
+      A failure during after-trigger can result in an error being returned
+      without m_write_record->last_errno() set. Our return value functions
+      both as a true/false error indication and as an error code, so we return
+      HA_ERR_GENERIC in this case.
 
-    DBUG_RETURN(error ? m_write_record->last_errno() : 0);
+      To the code return style, here a suggestion from knielsen to how
+      to improve:
+         It would be better if write_row() would return just a boolean
+         error indication, and then output the actual error code (if
+         any) in some output variable. Then this check and conversion
+         to HA_ERR_GENERIC could be put in a central place in
+         Rows_log_event::do_apply_event().
+    */
+    ret_err= error ?
+	     (m_write_record->last_errno() ?
+	      m_write_record->last_errno() : HA_ERR_GENERIC): 0;
+
+    DBUG_RETURN(ret_err);
   }
 
   if (invoke_triggers && !trg_skip_row &&
@@ -7853,8 +7828,8 @@ int Rows_log_event::update_sequence()
       (table_rgi &&
        !(table_rgi->gtid_ev_flags2 & Gtid_log_event::FL_DDL) &&
        !(old_master=
-         rpl_master_has_bug(thd_rgi->rli,
-                            29621, FALSE, FALSE, FALSE, TRUE))))
+         rpl_master_has_bug(thd_rgi->rli, RPL_BUG_MDEV_29621, FALSE,
+                            NULL, NULL))))
   {
     /* This event come from a setval function executed on the master.
        Update the sequence next_number and round, like we do with setval()
@@ -8152,6 +8127,7 @@ int Rows_log_event::find_key(const rpl_group_info *rgi)
     {
       const uchar *curr_row_end= m_curr_row_end;
       Check_level_instant_set clis(m_table->in_use, CHECK_FIELD_IGNORE);
+      m_table->reset_default_fields();
       if (int err= unpack_row(rgi, m_table, m_width, m_curr_row, &m_cols,
                               &curr_row_end, m_rows_end))
         DBUG_RETURN(err);
@@ -8351,6 +8327,8 @@ int Rows_log_event::find_row(rpl_group_info *rgi)
   */
   
   restore_record(table, s->default_values);
+  /* Drop the explicit value marks left by the previously unpacked row */
+  table->reset_default_fields();
   error= unpack_current_row(rgi);
 
   m_vers_from_plain= false;
@@ -8869,7 +8847,11 @@ Update_rows_log_event::do_exec_row(rpl_group_info *rgi)
       {
         m_table->vers_start_field()->clear_has_explicit_value();
         m_table->vers_end_field()->clear_has_explicit_value();
-        m_table->vers_update_fields();
+        if (m_table->vers_update_fields_vcols())
+        {
+          error= HA_ERR_GENERIC;
+          goto err;
+        }
       }
       m_table->vers_fix_old_timestamp(rgi);
     }
@@ -8886,7 +8868,7 @@ Update_rows_log_event::do_exec_row(rpl_group_info *rgi)
   tl->trg_event_map= trg_event_map_save;
   if (unlikely(error == HA_ERR_RECORD_IS_THE_SAME))
     error= 0;
-  if (m_vers_from_plain && m_table->versioned(VERS_TIMESTAMP))
+  if (!error && m_vers_from_plain && m_table->versioned(VERS_TIMESTAMP))
   {
     store_record(m_table, record[2]);
     error= vers_insert_history_row(m_table);
@@ -9026,12 +9008,12 @@ void Ignorable_log_event::pack_info(Protocol *protocol)
 #endif
 
 #if defined(HAVE_REPLICATION)
-Heartbeat_log_event::Heartbeat_log_event(const uchar *buf, uint event_len,
-                    const Format_description_log_event* description_event)
-  :Log_event(buf, description_event), ident_len(0), log_ident(NULL)
+Heartbeat_log_event::Heartbeat_log_event(const uchar *buf, size_t event_len)
+  :Log_event(buf, event_len), ident_len(0), log_ident(NULL)
 {
+  uint8 header_size= Format_description_log_event::common_header_len;
   uint sub_header_len= (log_pos == 0) ? HB_SUB_HEADER_LEN : 0;
-  uint all_headers_len= description_event->common_header_len + sub_header_len;
+  uint all_headers_len= header_size + sub_header_len;
 
   /*
     The comparison is <= rather than <, so an event whose length stops exactly
@@ -9052,10 +9034,10 @@ Heartbeat_log_event::Heartbeat_log_event(const uchar *buf, uint event_len,
     return;
 
   if (log_pos == 0)
-    log_pos= uint8korr(buf + description_event->common_header_len);
+    log_pos= uint8korr(buf + header_size);
 
   log_ident= buf + all_headers_len;
-  ident_len= event_len - all_headers_len;
+  ident_len= (uint)(event_len - all_headers_len);
 }
 #endif
 

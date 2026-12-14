@@ -29,6 +29,14 @@
 # Setup
 #
 --connection node_2
+# MDEV-42396 decrements wsrep_applier_thread_count the moment an
+# applier commits to exit, under the same lock a wsrep_slave_threads
+# increase reads it with, so this wait returns at once; it documents
+# the invariant rather than working around an open race.
+let $wait_condition = SELECT VARIABLE_VALUE = 1
+  FROM INFORMATION_SCHEMA.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'wsrep_applier_thread_count';
+--source include/wait_condition.inc
 SET GLOBAL wsrep_slave_threads=2;
 
 CREATE TABLE t1 (
@@ -190,6 +198,14 @@ DROP TABLE t5, t4, t3, t2, t1;
 # Setup
 #
 --connection node_2
+# MDEV-42396 decrements wsrep_applier_thread_count the moment an
+# applier commits to exit, under the same lock a wsrep_slave_threads
+# increase reads it with, so this wait returns at once; it documents
+# the invariant rather than working around an open race.
+let $wait_condition = SELECT VARIABLE_VALUE = 1
+  FROM INFORMATION_SCHEMA.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'wsrep_applier_thread_count';
+--source include/wait_condition.inc
 SET GLOBAL wsrep_slave_threads=2;
 
 CREATE TABLE t1 (
@@ -293,6 +309,14 @@ DROP TABLE t3, t2, t1;
 # Setup
 #
 --connection node_2
+# MDEV-42396 decrements wsrep_applier_thread_count the moment an
+# applier commits to exit, under the same lock a wsrep_slave_threads
+# increase reads it with, so this wait returns at once; it documents
+# the invariant rather than working around an open race.
+let $wait_condition = SELECT VARIABLE_VALUE = 1
+  FROM INFORMATION_SCHEMA.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'wsrep_applier_thread_count';
+--source include/wait_condition.inc
 SET GLOBAL wsrep_slave_threads=2;
 
 CREATE TABLE t1 (
@@ -382,6 +406,14 @@ DROP TABLE t3, t2, t1;
 # Setup
 #
 --connection node_2
+# MDEV-42396 decrements wsrep_applier_thread_count the moment an
+# applier commits to exit, under the same lock a wsrep_slave_threads
+# increase reads it with, so this wait returns at once; it documents
+# the invariant rather than working around an open race.
+let $wait_condition = SELECT VARIABLE_VALUE = 1
+  FROM INFORMATION_SCHEMA.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'wsrep_applier_thread_count';
+--source include/wait_condition.inc
 SET GLOBAL wsrep_slave_threads=2;
 
 CREATE TABLE t1 (

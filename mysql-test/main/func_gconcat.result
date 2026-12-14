@@ -478,13 +478,13 @@ ERROR HY000: Illegal mix of collations (cp1250_general_ci,IMPLICIT) and (koi8r_g
 drop table t1;
 drop table t2;
 CREATE TABLE t1 (a CHAR(10) CHARACTER SET cp850);
-INSERT INTO t1 VALUES ('À');
+INSERT INTO t1 VALUES ('ï¿½');
 SELECT a FROM t1;
 a
-À
+ï¿½
 SELECT GROUP_CONCAT(a) FROM t1;
 GROUP_CONCAT(a)
-À
+ï¿½
 DROP TABLE t1;
 CREATE TABLE t1 (id int);
 SELECT GROUP_CONCAT(id) AS gc FROM t1 HAVING gc IS NULL;
@@ -825,12 +825,12 @@ SET group_concat_max_len= DEFAULT;
 DROP TABLE t1, t2, t3;
 set names latin1;
 create table t1 (id int, name varchar(20)) DEFAULT CHARSET=utf8;
-insert into t1 (id, name) values (1, "óra");
-insert into t1 (id, name) values (2, "óra");
+insert into t1 (id, name) values (1, "ï¿½ra");
+insert into t1 (id, name) values (2, "ï¿½ra");
 select b.id, group_concat(b.name) from t1 a, t1 b group by b.id;
 id	group_concat(b.name)
-1	óra,óra
-2	óra,óra
+1	ï¿½ra,ï¿½ra
+2	ï¿½ra,ï¿½ra
 drop table t1;
 create table t1(a bit not null);
 insert ignore into t1 values (), (), ();
@@ -863,7 +863,7 @@ group_concat(distinct a, c)
 00,01,10,11,31
 select group_concat(distinct a, c order by a) from t1;
 group_concat(distinct a, c order by a)
-00,01,11,10,31
+01,00,11,10,31
 select group_concat(distinct a, c) from t1;
 group_concat(distinct a, c)
 00,01,10,11,31
@@ -1543,11 +1543,9 @@ SET NAMES latin1;
 #
 connect u,localhost,root;
 set group_concat_max_len=2*1024*1024*1024;
-Warnings:
-Warning	1292	Truncated incorrect group_concat_max_len value: '2147483648'
 select @@group_concat_max_len;
 @@group_concat_max_len
-1073741824
+2147483648
 select length(group_concat(repeat('a', @@max_allowed_packet-1), repeat('a', @@max_allowed_packet-1))) from dual;
 length(group_concat(repeat('a', @@max_allowed_packet-1), repeat('a', @@max_allowed_packet-1)))
 16777216
@@ -1556,3 +1554,14 @@ Warning	1260	Row 1 was cut by group_concat()
 disconnect u;
 connection default;
 # End of 10.6 tests
+#
+# Beginning of 10.11 tests
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, a VARCHAR(1024) NOT NULL);
+INSERT INTO t1 VALUES (1,'foo'),(2,'bar');
+SET SQL_MODE= '';
+SELECT GROUP_CONCAT( IF( id, '', a ), MID( a, 10, 0 ) ) AS f FROM t1;
+f
+,
+DROP TABLE t1;
+# End of 10.11 test

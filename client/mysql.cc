@@ -39,7 +39,6 @@
 #endif
 #include "my_readline.h"
 #include <signal.h>
-#include <violite.h>
 #include <my_sys.h>
 #include <source_revision.h>
 #if defined(HAVE_LOCALE_H)
@@ -59,6 +58,10 @@ static char *server_version= NULL;
 
 #include "sql_string.h"
 #include "client_metadata.h"
+
+#ifdef GWINSZ_IN_SYS_IOCTL
+#include <sys/ioctl.h>
+#endif
 
 extern "C" {
 #if defined(HAVE_CURSES_H) && defined(HAVE_TERM_H)
@@ -919,6 +922,7 @@ static COMMANDS commands[] = {
   { "ADDTIME", 0, 0, 0, ""},
   { "AES_ENCRYPT", 0, 0, 0, ""},
   { "AES_DECRYPT", 0, 0, 0, ""},
+  { "ANY_VALUE", 0, 0, 0, ""},
   { "AREA", 0, 0, 0, ""},
   { "ASIN", 0, 0, 0, ""},
   { "ASBINARY", 0, 0, 0, ""},
@@ -1672,10 +1676,6 @@ bool kill_query(const char *reason)
 
   /* First time try to kill the query, second time the connection */
   interrupted_query++;
-
-  /* mysqld < 5 does not understand KILL QUERY, skip to KILL CONNECTION */
-  if ((interrupted_query == 1) && (mysql_get_server_version(&mysql) < 50000))
-    interrupted_query= 2;
 
   /* kill_buffer is always big enough because max length of %lu is 15 */
   snprintf(kill_buffer, sizeof(kill_buffer), "KILL %s%lu",
@@ -3563,7 +3563,7 @@ static int com_help(String *buffer, char *line)
       tee_fprintf(stdout, "%s(\\%c) %s\n", buff,
 		  commands[i].cmd_char, commands[i].doc);
   }
-  if (connected && mysql_get_server_version(&mysql) >= 40100)
+  if (connected)
     put_info("\nFor server side help, type 'help contents'\n", INFO_INFO);
   return 0;
 }
@@ -4560,6 +4560,8 @@ print_tab_data(MYSQL_RES *result)
   }
   while ((cur = fetch_row(result)))
   {
+    if (interrupted_query)
+      break;
     lengths=mysql_fetch_lengths(result);
     field= mysql_fetch_fields(result);
     if (opt_binhex && is_binary_field(&field[0]))

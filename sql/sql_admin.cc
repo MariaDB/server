@@ -1131,7 +1131,8 @@ static bool mysql_admin_table(THD* thd, TABLE_LIST* tables,
         repair was not implemented and we need to upgrade the table
         to a new version so we recreate the table with ALTER TABLE
       */
-      result_code= admin_recreate_table(thd, table, &recreate_info, 1);
+      result_code= (admin_recreate_table(thd, table, &recreate_info, 1) ?
+                    HA_ADMIN_FAILED : HA_ADMIN_OK);
       recreate_used= 1;
     }
 
@@ -1526,7 +1527,7 @@ send_result_message:
   if (is_table_modified && is_cmd_replicated && !thd->lex->no_write_to_binlog)
   {
     thd->get_stmt_da()->set_overwrite_status(true);
-    auto res= write_bin_log(thd, true, thd->query(), thd->query_length());
+    bool res= write_bin_log(thd, true, thd->query(), thd->query_length());
     thd->get_stmt_da()->set_overwrite_status(false);
     if (res)
       goto err;

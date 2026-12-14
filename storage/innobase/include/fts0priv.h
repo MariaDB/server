@@ -178,13 +178,16 @@ fts_word_free(
 @param user_arg     user argument
 @param processor    custom processor to filter the word from record
 @param compare_mode comparison mode for record matching
+@param collation    if not NULL, records of words that are equal under
+                    this collation are added to the same fts_word_t
 @return error code or DB_SUCCESS */
 dberr_t fts_index_fetch_nodes(FTSQueryExecutor *executor, dict_index_t *index,
                               const fts_string_t *word,
                               void *user_arg,
 			      FTSRecordProcessor processor,
-                              AuxCompareMode compare_mode) noexcept
-                              MY_ATTRIBUTE((nonnull));
+                              AuxCompareMode compare_mode,
+                              CHARSET_INFO *collation= nullptr) noexcept
+                              MY_ATTRIBUTE((nonnull(1,2,3,4)));
 
 #define fts_sql_commit(trx) trx_commit_for_mysql(trx)
 #define fts_sql_rollback(trx) (trx)->rollback()
@@ -284,7 +287,7 @@ fts_find_index_cache(
 			index)		/*!< in: index to search for */
 	MY_ATTRIBUTE((nonnull, warn_unused_result));
 /******************************************************************//**
-Write the table id to the given buffer (including override final NUL). Buffer must be
+Write the table id to the given buffer (including final NUL). Buffer must be
 at least FTS_AUX_MIN_TABLE_ID_LENGTH bytes long.
 @return number of bytes written */
 UNIV_INLINE

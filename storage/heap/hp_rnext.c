@@ -24,7 +24,9 @@ int heap_rnext(HP_INFO *info, uchar *record)
   HP_SHARE *share=info->s;
   HP_KEYDEF *keyinfo;
   DBUG_ENTER("heap_rnext");
-  
+
+  if (heap_is_crashed(share))
+    DBUG_RETURN(my_errno= HA_ERR_CRASHED);
   if (info->lastinx < 0)
     DBUG_RETURN(my_errno=HA_ERR_WRONG_INDEX);
 
@@ -77,8 +79,9 @@ int heap_rnext(HP_INFO *info, uchar *record)
     else
     {
       /*
-        We enter this branch only for DELETE queries after heap_rkey(). E.g.
-        DELETE FROM t1 WHERE a=10. As last key position is not available
+        We enter this branch only for DELETE queries after a key was found by
+        heap_rkey() or heap_rnext(). E.g. DELETE FROM t1 WHERE a=10.
+        As last key position is not available
         (last key is removed by heap_delete()), we must restart search as it
         is done in heap_rkey().
       */
@@ -92,9 +95,8 @@ int heap_rnext(HP_INFO *info, uchar *record)
     }
     if (pos)
     {
-      info->lastkey_len= keyinfo->get_key_length(keyinfo, pos);
-      if ((keyinfo->flag & (HA_NOSAME | HA_NULL_PART_KEY)) != HA_NOSAME)
-        memcpy(info->lastkey, pos, info->lastkey_len + sizeof(uchar*));
+      info->lastkey_len= (*keyinfo->get_key_length)(keyinfo, pos);
+      memcpy(info->lastkey, pos, info->lastkey_len + sizeof(uchar*));
       memcpy(&pos, pos + info->lastkey_len, sizeof(uchar*));
       info->current_ptr= pos;
     }
@@ -129,6 +131,8 @@ int heap_rnext(HP_INFO *info, uchar *record)
     DBUG_RETURN(my_errno);
   }
   memcpy(record,pos,(size_t) share->reclength);
+  if (share->blob_count && hp_read_blobs(info, record, pos))
+    DBUG_RETURN(my_errno);
   info->update=HA_STATE_AKTIV | HA_STATE_NEXT_FOUND;
   DBUG_RETURN(0);
 }

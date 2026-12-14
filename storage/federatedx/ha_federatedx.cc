@@ -176,7 +176,6 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
     ha_federatedx::index_init
     ha_federatedx::index_read
-    ha_federatedx::index_read_idx
     ha_federatedx::rnd_next
     ha_federatedx::convert_row_to_internal_format
     ha_federatedx::update_row
@@ -318,6 +317,25 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "sql_show.h"                           // append_identifier()
 #include "tztime.h"                             // my_tz_find()
 #include "sql_select.h"
+#include <errmsg.h>                           // CR_MIN_ERROR, CR_MAX_ERROR
+
+/*
+  Only a server error code can be sent to the client as is. The errors of the
+  client library (e.g. CR_SERVER_GONE_ERROR) are in the range reserved for
+  the client side, and a libmariadb based client reports such a code in an
+  error packet as CR_MALFORMED_PACKET. They are to be reported as a failure
+  of the foreign data source instead.
+
+  @retval true   err was an error of the client library and has been reported
+  @retval false  err is a server error code, the caller reports it
+*/
+static bool report_client_library_error(int err, const char *errmsg)
+{
+  if (err < CR_MIN_ERROR || err > CR_MAX_ERROR)
+    return false;
+  my_error(ER_QUERY_ON_FOREIGN_DATA_SOURCE, MYF(0), errmsg);
+  return true;
+}
 
 #ifdef I_AM_PARANOID
 #define MIN_PORT 1023
@@ -421,6 +439,9 @@ create_federatedx_select_handler(THD *thd, SELECT_LEX *sel_lex,
 static select_handler *
 create_federatedx_unit_handler(THD *thd, SELECT_LEX_UNIT *sel_unit);
 
+static multi_upddel_handler *
+create_federatedx_multi_upddel_handler(THD *thd, LEX *lex);
+
 /*
   Federated doesn't need costs.disk_read_ratio as everything is one a remote
   server and nothing is cached locally
@@ -470,6 +491,8 @@ int federatedx_db_init(void *p)
   federatedx_hton->create_select= create_federatedx_select_handler;
   federatedx_hton->update_optimizer_costs= federatedx_update_optimizer_costs;
   federatedx_hton->create_unit= create_federatedx_unit_handler;
+  federatedx_hton->create_multi_upddel=
+    create_federatedx_multi_upddel_handler;
 
   if (mysql_mutex_init(fe_key_mutex_federatedx,
                        &federatedx_mutex, MY_MUTEX_INIT_FAST))
@@ -1098,7 +1121,7 @@ read_range_first: start_key 3 end_key 3
 numeric keys:
 
 id = 4
-index_read_idx: start_key 0 end_key NULL 
+index_read_idx_map: start_key 0 end_key NULL
 
 id > 4
 records_in_range: start_key 3 end_key NULL
@@ -2570,50 +2593,51 @@ int ha_federatedx::delete_row(const uchar *buf)
 /*
   Positions an index cursor to the index specified in the handle. Fetches the
   row if available. If the key value is null, begin at the first key of the
-  index. This method, which is called in the case of an SQL statement having
-  a WHERE clause on a non-primary key index, simply calls index_read_idx.
+  index.
 */
 
 int ha_federatedx::index_read(uchar *buf, const uchar *key,
                              uint key_len, ha_rkey_function find_flag)
 {
   DBUG_ENTER("ha_federatedx::index_read");
-
-  if (stored_result)
-    (void) free_result();
-  DBUG_RETURN(index_read_idx_with_result_set(buf, active_index, key,
-                                             key_len, find_flag,
-                                             &stored_result));
+  DBUG_RETURN(index_read_keep_result(buf, active_index, key, key_len,
+                                     find_flag));
 }
 
 
 /*
-  Positions an index cursor to the index specified in key. Fetches the
-  row if any.  This is only used to read whole keys.
-
-  This method is called via index_read in the case of a WHERE clause using
-  a primary key index OR is called DIRECTLY when the WHERE clause
-  uses a PRIMARY KEY index.
-
-  NOTES
-    This uses an internal result set that is deleted before function
-    returns.  We need to be able to be callable from ha_rnd_pos()
+  The default implementation ends the index scan after the read, which
+  frees the result set.  A const table is read this way during
+  optimization, but position() is called for its row during execution, so
+  the result set must stay in stored_result.
 */
 
-int ha_federatedx::index_read_idx(uchar *buf, uint index, const uchar *key,
-                                 uint key_len, enum ha_rkey_function find_flag)
+int ha_federatedx::index_read_idx_map(uchar *buf, uint index,
+                                      const uchar *key,
+                                      key_part_map keypart_map,
+                                      enum ha_rkey_function find_flag)
 {
-  int retval;
-  FEDERATEDX_IO_RESULT *io_result= 0;
-  DBUG_ENTER("ha_federatedx::index_read_idx");
+  uint key_len= calculate_key_len(table, index, key, keypart_map);
+  DBUG_ENTER("ha_federatedx::index_read_idx_map");
+  DBUG_RETURN(index_read_keep_result(buf, index, key, key_len, find_flag));
+}
 
-  if ((retval= index_read_idx_with_result_set(buf, index, key,
-                                              key_len, find_flag,
-                                              &io_result)))
-    DBUG_RETURN(retval);
-  /* io is correct, as index_read_idx_with_result_set was ok */
-  io->free_result(io_result);
-  DBUG_RETURN(retval);
+
+/*
+  Reads the first row matching key and keeps its result set in
+  stored_result, so that position() can record the row.
+*/
+
+int ha_federatedx::index_read_keep_result(uchar *buf, uint index,
+                                          const uchar *key, uint key_len,
+                                          ha_rkey_function find_flag)
+{
+  DBUG_ENTER("ha_federatedx::index_read_keep_result");
+
+  if (stored_result)
+    (void) free_result();
+  DBUG_RETURN(index_read_idx_with_result_set(buf, index, key, key_len,
+                                             find_flag, &stored_result));
 }
 
 
@@ -2802,7 +2826,7 @@ int ha_federatedx::rnd_init(bool scan)
     using indexed columns.
 
     When the initial query contains a WHERE clause of the query using an
-    indexed column, it's index_read_idx that selects the exact record from
+    indexed column, it's index_read that selects the exact record from
     the foreign database.
 
     When there is NO index in the query, either due to not having a WHERE
@@ -2811,14 +2835,14 @@ int ha_federatedx::rnd_init(bool scan)
     a 'select * from ...' on the foreign table.
 
     In other words, this 'scan' flag gives us the means to ensure that if
-    there is an index involved in the query, we want index_read_idx to
+    there is an index involved in the query, we want index_read to
     retrieve the exact record (scan flag is 0), and do not  want rnd_init
     to do a 'full table scan' and wipe out that result set.
 
     Prior to using this flag, the problem was most apparent with updates.
 
     An initial query like 'UPDATE tablename SET anything = whatever WHERE
-    indexedcol = someval', index_read_idx would get called, using a query
+    indexedcol = someval', the index lookup would run, using a query
     constructed with a WHERE clause built from the values of index ('indexcol'
     in this case, having a value of 'someval').  mysql_store_result would
     then get called (this would be the result set we want to use).
@@ -2826,7 +2850,7 @@ int ha_federatedx::rnd_init(bool scan)
     After this rnd_init (from sql_update.cc) would be called, it would then
     unecessarily call "select * from table" on the foreign table, then call
     mysql_store_result, which would wipe out the correct previous result set
-    from the previous call of index_read_idx's that had the result set
+    from the previous index lookup that had the result set
     containing the correct record, hence update the wrong row!
 
   */
@@ -3139,15 +3163,12 @@ int ha_federatedx::info(uint flag)
   DBUG_RETURN(0);
 
 error:
-  if (iop && *iop)
+  /* iop is set: the only way here is a failed table_metadata() on it */
   {
-    my_printf_error((*iop)->error_code(), "Received error: %d : %s", MYF(0),
-                    (*iop)->error_code(), (*iop)->error_str());
-  }
-  else if (remote_error_number != -1 /* error already reported */)
-  {
-    error_code= remote_error_number;
-    my_error(error_code, MYF(0), ER_THD(thd, error_code));
+    const int remote_errno= (*iop)->error_code();
+    if (!report_client_library_error(remote_errno, (*iop)->error_str()))
+      my_printf_error(remote_errno, "Received error: %d : %s", MYF(0),
+                      remote_errno, (*iop)->error_str());
   }
 fail:
   tmp_txn->release(&tmp_io);
@@ -3212,6 +3233,8 @@ int ha_federatedx::reset(void)
 {
   THD *thd= ha_thd();
   int error = 0;
+
+  table_will_be_deleted= false;
 
   insert_dup_update= FALSE;
   ignore_duplicates= FALSE;

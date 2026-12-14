@@ -1,4 +1,4 @@
-# Community Contributions Process #
+# Community Contributions Process
 
 MariaDB Server is an Open Source project that thrives thanks to its community.
 MariaDB Foundation handles all community contributions in a timely manner.
@@ -18,6 +18,39 @@ good place to familiarize yourself with the process.
 All community contribution pull requests will eventually get the
 "External Contribution" label at some point.
 
+## Expectations for contributors
+
+We expect you to:
+ * Follow the [MariaDB Code of Conduct](https://mariadb.org/about/code-of-conduct/)
+ * Participate in e-mail discussions via our public channels (whichever is most appropriate):
+   * [maria-developers](http://launchpad.net/%7Emaria-developers)
+   * [maria-discuss](http://launchpad.net/%7Emaria-discuss)
+   * [maria-docs](http://launchpad.net/%7Emaria-docs)
+   * [Zulip](https://mariadb.zulipchat.com)
+ * Maintain a positive, productive, light-hearted attitude.
+ * When stepping away, do so gracefully. Developers temporarily stepping away gracefully to ensure real productivity is always understood in our community.
+  
+
+### Specific Expectations For Code Contributors
+
+Not just any bit of code can be accepted into MariaDB. In general, we expect any code you contribute to:
+ * Be nice, modular, performant, easy to read, and believed to be bug-free.
+ * Follow the MariaDB coding standards.
+ * Not contain duplicated code / features that we already have.
+ * Provide a new valuable addition to MariaDB that benefits a large number of users.
+ * Not break anything for old MySQL / MariaDB users.
+ * Not prevent anyone from implementing another important feature.
+
+We expect you to:   
+ * Take ownership of the code that you submit, and interact as a cohesive whole with other code-owners. This means you should:
+   * Fix bugs in your code
+   * Review, approve or apply your own version of code that people submit to you that touches your code.
+   * Be available for people that want to discuss your code.
+   * Help upgrade your code from one MariaDB version to the next.
+
+If you feel comfortable with all of the above and believe that your code complies with it, chances of your contribution being accepted into the product and welcomed by our users increase significantly.
+Note also that delivering your feature as a plugin (especially when distributed separately) does put you in the driver's seat for it. This does increase your freedoms. But also your responsibilities.  
+
 ## The two sides of a contribution
 
 A contribution should have **BOTH** a design document
@@ -33,7 +66,7 @@ But it's important to always have both prior to review.
 There are constant efforts (including background processes) to make sure
  the states of the Jira and the corresponding pull request(s) are kept in sync.
 
-### What should go into the jira ###
+### What should go into the jira
 
 The [Jira](https://jira.mariadb.org) is used to describe the design of the
 feature: why is it a good idea, what should work, what might not work etc.
@@ -53,9 +86,9 @@ See [here](https://mariadb.org/contribute/#contribute-to-testing)
 
 > [!CAUTION]
 > If the jira already exists and is assigned to somebody please reach out
-> to them **before** starting to working on it to avoid effort duplication. 
+> to them **before** starting to working on it to avoid effort duplication.
 
-### What should go into the pull request ###
+### What should go into the pull request
 
 The pull request is used to describe the implementation.
 E.g. how the bug is fixed. Or how the feature is implemented in detail.
@@ -72,7 +105,7 @@ And that commit should have a commit message that's compliant with
 > If there's no Jira or no reference to it in your pull request
 > there might be delays in processing it
 
-## States of a Community Contribution ##
+## States of a Community Contribution
 
 ```mermaid
 stateDiagram-v2
@@ -95,7 +128,7 @@ stateDiagram-v2
     Closed --> [*]
 ```
 
-### Draft ###
+### Draft
 
 * Pull request
   * State: Draft
@@ -122,7 +155,7 @@ the GitHub pull request viewer UI.
 > and "External Contribution" pull request labels and there's
 > been no activity for 3 months.
 
-### Open ##
+### Open
 
 * Pull request
   * State: Open
@@ -177,7 +210,7 @@ Questions and Answers
 > label to pull requests in this state, if absent.
 > This marks the contribution entering the preliminary review queue.
 
-### Preliminary Review ###
+### Preliminary Review
 
 * Pull request
   * State: Open
@@ -207,7 +240,7 @@ The preliminary reviewer does the following:
     Or that an internal developer has taken over the contribution to
     re-do it and push it directly.
 
-### Final review ###
+### Final review
 
 * Pull request
   * State: Open
@@ -253,7 +286,7 @@ detailed information:
 > There's a requirement that certain contributions need to undergo
 > a separate test step. This is usually done for the new features or
 > for more complex and risky bug fixes. If that's the desired state,
-> a test engineer will be assigned as a final reviewer. See 
+> a test engineer will be assigned as a final reviewer. See
 > https://mariadb.com/docs/server/reference/product-development/mariadb-quality-development-rules
 > for more details.
 
@@ -264,7 +297,7 @@ detailed information:
 > in the middle of the new feature development cycle or vice versa
 > it might take up to a couple of months for a developer to do a review.
 
-### Approved ###
+### Approved
 
 * Pull request
   * State: Open
@@ -288,7 +321,7 @@ The person that does the merge might need some assistance by the contributor.
 When the pull request is successfully merged the Jira should be moved to
 "Closed" state and its target version should be specified.
 
-### Merged ###
+### Merged
 
 * Pull request
   * State: Merged
@@ -303,7 +336,7 @@ This is the "success" final state for a contribution.
 Ideally all contributions will end up in this state.
 No further actions are necessary.
 
-### Closed ###
+### Closed
 
 * Pull request
   * State: Closed

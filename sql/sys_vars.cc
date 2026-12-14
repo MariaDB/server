@@ -1250,8 +1250,9 @@ static bool event_scheduler_update(sys_var *self, THD *thd, enum_var_type type)
 
 static Sys_var_enum Sys_event_scheduler(
        "event_scheduler", "Enable the event scheduler. Possible values are "
-       "ON, OFF, and DISABLED (keep the event scheduler completely "
-       "deactivated, it cannot be activated run-time)",
+       "ON, OFF, DISABLED (keep the event scheduler completely "
+       "deactivated, it cannot be activated run-time), and ORIGINAL "
+       "(reset to the value the server was started with)",
        GLOBAL_VAR(Events::opt_event_scheduler), CMD_LINE(OPT_ARG),
        event_scheduler_names, DEFAULT(Events::EVENTS_OFF),
        NO_MUTEX_GUARD, NOT_IN_BINLOG,
@@ -1369,13 +1370,23 @@ Sys_slave_connections_needed_for_purge(
       "slave_connections_needed_for_purge",
       "Minimum number of connected slaves required for automatic binary "
       "log purge with max_binlog_total_size, binlog_expire_logs_seconds "
-      "or binlog_expire_logs_days. Default is 0 when Galera is enabled and 1 "
-      "otherwise",
+      "or binlog_expire_logs_days",
        GLOBAL_VAR(internal_slave_connections_needed_for_purge),
-       CMD_LINE(REQUIRED_ARG),
-       VALID_RANGE(0, UINT_MAX), DEFAULT(1), BLOCK_SIZE(1),
-       NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(0),
-       ON_UPDATE(update_binlog_space_limit));
+       CMD_LINE(REQUIRED_ARG, OPT_SLAVE_CONNECTIONS_NEEDED_FOR_PURGE),
+       VALID_RANGE(0, UINT_MAX), DEFAULT(0), BLOCK_SIZE(1),
+       NO_MUTEX_GUARD, NOT_IN_BINLOG,
+#ifdef HAVE_REPLICATION
+        ON_CHECK([](sys_var *, THD *, set_var *)
+        {
+          warn_slaves_not_needed_for_purge.store(false,
+            // no need to sync with the variable itself
+            std::memory_order_relaxed);
+          return false;
+        })
+#else
+        ON_CHECK(0)
+#endif
+       , ON_UPDATE(update_binlog_space_limit));
 
 
 static Sys_var_mybool Sys_flush(
@@ -1800,9 +1811,10 @@ static Sys_var_mybool Sys_lower_case_file_system(
 
 static Sys_var_uint Sys_lower_case_table_names(
        "lower_case_table_names",
-       "If set to 1 table names are stored in lowercase on disk and table "
-       "names will be case-insensitive.  Should be set to 2 if you are using "
-       "a case insensitive file system",
+       "How table and database names are stored and compared. If set to 0, "
+       "names are stored as given and compared case-sensitively. If set to 1, "
+       "names are stored in lowercase and compared case-insensitively. If set "
+       "to 2, names are stored as given and compared in lowercase",
        READ_ONLY GLOBAL_VAR(lower_case_table_names),
        CMD_LINE(OPT_ARG, OPT_LOWER_CASE_TABLE_NAMES),
        VALID_RANGE(0, 2),
@@ -2552,7 +2564,7 @@ Sys_var_slave_parallel_mode::global_update(THD *thd, set_var *var)
   Master_info *mi;
   bool res= false;
 
-  if (!base_name->length)
+  if (!base_name->str)
     base_name= &thd->variables.default_master_connection;
 
   mysql_mutex_unlock(&LOCK_global_system_variables);
@@ -2598,7 +2610,7 @@ Sys_var_slave_parallel_mode::global_value_ptr(THD *thd,
   enum_slave_parallel_mode val=
     (enum_slave_parallel_mode)opt_slave_parallel_mode;
 
-  if (!base_name->length)
+  if (!base_name->str)
     base_name= &thd->variables.default_master_connection;
 
   mysql_mutex_unlock(&LOCK_global_system_variables);
@@ -3690,6 +3702,22 @@ static bool check_server_id(sys_var *self, THD *thd, set_var *var)
     return true;
   }
 #endif /* WITH_WSREP */
+
+  if (var->type != OPT_GLOBAL)
+  {
+    if (unlikely(thd->in_sub_stmt))
+    {
+      my_error(ER_CANT_SET_IN_SUBSTATEMENT, MYF(0), "@@session.server_id");
+      return true;
+    }
+
+    if (unlikely(thd->in_active_multi_stmt_transaction()))
+    {
+      my_error(ER_CANT_SET_IN_TRANSACTION, MYF(0), "@@session.server_id");
+      return true;
+    }
+  }
+
   return false;
 }
 
@@ -3859,39 +3887,27 @@ Replicate_events_marked_for_skip
 
 /* new options for semisync */
 
-static bool
-check_rpl_semi_sync_master_enabled(sys_var *self, THD *thd, set_var *var)
-{
-  if (opt_binlog_engine_hton && var->save_result.ulonglong_value)
-  {
-    my_error(ER_NOT_YET_SUPPORTED_ENGINE_BINLOG, MYF(0),
-             "Semi-synchronous replication");
-    return true;
-  }
-  return false;
-}
-
 static bool fix_rpl_semi_sync_master_enabled(sys_var *self, THD *thd,
                                              enum_var_type type)
 {
   mysql_mutex_unlock(&LOCK_global_system_variables);
-  mysql_mutex_lock(&repl_semisync_master.LOCK_rpl_semi_sync_master_enabled);
+  mysql_mutex_lock(&repl_semisync_master->LOCK_rpl_semi_sync_master_enabled);
   if (rpl_semi_sync_master_enabled)
   {
-    if (repl_semisync_master.enable_master() != 0)
+    if (repl_semisync_master->enable_master() != 0)
       rpl_semi_sync_master_enabled= false;
     else if (ack_receiver.start())
     {
-      repl_semisync_master.disable_master();
+      repl_semisync_master->disable_master();
       rpl_semi_sync_master_enabled= false;
     }
   }
   else
   {
-    repl_semisync_master.disable_master();
+    repl_semisync_master->disable_master();
     ack_receiver.stop();
   }
-  mysql_mutex_unlock(&repl_semisync_master.LOCK_rpl_semi_sync_master_enabled);
+  mysql_mutex_unlock(&repl_semisync_master->LOCK_rpl_semi_sync_master_enabled);
   mysql_mutex_lock(&LOCK_global_system_variables);
   return false;
 }
@@ -3899,14 +3915,14 @@ static bool fix_rpl_semi_sync_master_enabled(sys_var *self, THD *thd,
 static bool fix_rpl_semi_sync_master_timeout(sys_var *self, THD *thd,
                                              enum_var_type type)
 {
-  repl_semisync_master.set_wait_timeout(rpl_semi_sync_master_timeout);
+  repl_semisync_master->set_wait_timeout(rpl_semi_sync_master_timeout);
   return false;
 }
 
 static bool fix_rpl_semi_sync_master_trace_level(sys_var *self, THD *thd,
                                                  enum_var_type type)
 {
-  repl_semisync_master.set_trace_level(rpl_semi_sync_master_trace_level);
+  repl_semisync_master->set_trace_level(rpl_semi_sync_master_trace_level);
   ack_receiver.set_trace_level(rpl_semi_sync_master_trace_level);
   return false;
 }
@@ -3914,7 +3930,21 @@ static bool fix_rpl_semi_sync_master_trace_level(sys_var *self, THD *thd,
 static bool fix_rpl_semi_sync_master_wait_point(sys_var *self, THD *thd,
                                                 enum_var_type type)
 {
-  repl_semisync_master.set_wait_point(rpl_semi_sync_master_wait_point);
+  repl_semisync_master->set_wait_point(rpl_semi_sync_master_wait_point);
+  return false;
+}
+
+static bool check_rpl_semi_sync_master_wait_point(sys_var *self, THD *thd,
+                                                  set_var *var)
+{
+  if (opt_binlog_engine_hton &&
+      var->save_result.ulonglong_value ==
+      SEMI_SYNC_MASTER_WAIT_POINT_AFTER_BINLOG_SYNC)
+  {
+    my_error(ER_NOT_AVAILABLE_WITH_ENGINE_BINLOG, MYF(0),
+             "rpl_semi_sync_master_wait_point=AFTER_SYNC");
+    return true;
+  }
   return false;
 }
 
@@ -3925,8 +3955,7 @@ Sys_semisync_master_enabled(
        "Enable semi-synchronous replication master (disabled by default)",
        GLOBAL_VAR(rpl_semi_sync_master_enabled),
        CMD_LINE(OPT_ARG), DEFAULT(FALSE),
-       NO_MUTEX_GUARD, NOT_IN_BINLOG,
-       ON_CHECK(check_rpl_semi_sync_master_enabled),
+       NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(0),
        ON_UPDATE(fix_rpl_semi_sync_master_enabled));
 
 static Sys_var_on_access_global<Sys_var_ulong,
@@ -3960,7 +3989,8 @@ Sys_semisync_master_trace_level(
        CMD_LINE(REQUIRED_ARG),
        VALID_RANGE(0,~0L),DEFAULT(32),BLOCK_SIZE(1),
        NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(0),
-       ON_UPDATE(fix_rpl_semi_sync_master_trace_level));
+       ON_UPDATE(fix_rpl_semi_sync_master_trace_level),
+       DEPRECATED_NO_REPLACEMENT(1303));
 
 static const char *repl_semisync_wait_point[]=
 {"AFTER_SYNC", "AFTER_COMMIT", NullS};
@@ -3973,7 +4003,8 @@ Sys_semisync_master_wait_point(
        "or after having committed in storage engine",
        GLOBAL_VAR(rpl_semi_sync_master_wait_point), CMD_LINE(REQUIRED_ARG),
        repl_semisync_wait_point, DEFAULT(1),
-       NO_MUTEX_GUARD, NOT_IN_BINLOG,ON_CHECK(0),
+       NO_MUTEX_GUARD, NOT_IN_BINLOG,
+       ON_CHECK(check_rpl_semi_sync_master_wait_point),
        ON_UPDATE(fix_rpl_semi_sync_master_wait_point));
 
 static bool fix_rpl_semi_sync_slave_trace_level(sys_var *self, THD *thd,
@@ -4016,7 +4047,8 @@ Sys_semisync_slave_trace_level(
        CMD_LINE(REQUIRED_ARG),
        VALID_RANGE(0,~0L),DEFAULT(32),BLOCK_SIZE(1),
        NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(0),
-       ON_UPDATE(fix_rpl_semi_sync_slave_trace_level));
+       ON_UPDATE(fix_rpl_semi_sync_slave_trace_level),
+       DEPRECATED_NO_REPLACEMENT(1303));
 
 static Sys_var_on_access_global<Sys_var_mybool,
                     PRIV_SET_SYSTEM_GLOBAL_VAR_RPL_SEMI_SYNC_SLAVE_DELAY_MASTER>
@@ -4195,7 +4227,8 @@ static const char *old_mode_names[]=
   "OLD_FLUSH_STATUS",                   // 7: deprecated since 11.5
   "SESSION_USER_IS_USER",               // 8: deprecated since 11.7
   "2_DIGIT_YEAR",                       // 9: deprecated since 13.0
-  "UTF8_IS_UTF8MB3",                    // 10: deprecated since 13.1
+  "X509_LENIENT_COMPARE",               // 10: deprecated since 13.1
+  "UTF8_IS_UTF8MB3",                    // 11: deprecated since 13.1
   0
 };
 
@@ -4224,7 +4257,7 @@ static bool old_mode_deprecated(sys_var *self, THD *thd, set_var *var)
   for (; i <= 9; i++)
     if ((1ULL<<i) & v)
       warn_deprecated<1300>(thd, old_mode_names[i]);
-  for (; i <= 10; i++)
+  for (; i <= 11; i++)
     if ((1ULL<<i) & v)
       warn_deprecated<1301>(thd, old_mode_names[i]);
   return false;
@@ -4244,6 +4277,7 @@ static Sys_var_set Sys_old_behavior(
 */
 static const char *new_mode_all_names[]=
 {
+  "REORDER_EXPENSIVE_CONDS",
   "FIX_DISK_TMPTABLE_COSTS",        // Default from here, See NEW_MODE_MAX
   "FIX_INDEX_STATS_FOR_ALL_NULLS",
   "FIX_INDEX_LOOKUP_COST",
@@ -4254,11 +4288,11 @@ static const char *new_mode_all_names[]=
 
 static int new_mode_hidden_names[] =
 {
-  0,  // FIX_DISK_TMPTABLE_COSTS
-  1,  // FIX_INDEX_STATS_FOR_ALL_NULLS
-  2,  // FIX_INDEX_LOOKUP_COST
-  3,  // TEST_WARNING1
-  4,  // TEST_WARNING2
+  1,  // FIX_DISK_TMPTABLE_COSTS
+  2,  // FIX_INDEX_STATS_FOR_ALL_NULLS
+  3,  // FIX_INDEX_LOOKUP_COST
+  4,  // TEST_WARNING1
+  5,  // TEST_WARNING2
   -1
 };
 
@@ -4307,6 +4341,16 @@ static Sys_var_set Sys_new_behavior(
        new_mode_all_names, DEFAULT(0),
        NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(check_new_mode_var_value), 0, 0,
        new_mode_hidden_names);
+
+static Sys_var_mybool Sys_drop_before_create_replace(
+       "drop_before_create_or_replace",
+
+       "CREATE OR REPLACE should drop old tables before creating new ones. "
+       "If not set then old table will be temporarly renamed until create "
+       "table succeeeds. If create does not succeed the old table will be "
+       "renamed back",
+       SESSION_VAR(drop_before_create_or_replace), CMD_LINE(OPT_ARG),
+       DEFAULT(FALSE));
 
 #if defined(HAVE_OPENSSL) && !defined(EMBEDDED_LIBRARY)
 #define SSL_OPT(X) CMD_LINE(REQUIRED_ARG,X)
@@ -5439,9 +5483,11 @@ static Sys_var_ulong Sys_default_week_format(
 
 static Sys_var_uint Sys_group_concat_max_len(
        "group_concat_max_len",
-       "The maximum length of the result of function GROUP_CONCAT()",
+       "The maximum memory used for calculating the result for "
+       "GROUP_CONCAT(). The max length in bytes for a single GROUP_CONCAT() "
+       "result is limited by min(group_concat_max_len, max_allowed_packet)",
        SESSION_VAR(group_concat_max_len), CMD_LINE(REQUIRED_ARG),
-       VALID_RANGE(4, MAX_MAX_ALLOWED_PACKET), DEFAULT(1024*1024),
+       VALID_RANGE(4, UINT_MAX32), DEFAULT(1024*1024),
        BLOCK_SIZE(1));
 
 READ_ONLY_SYSVAR static char *glob_hostname_ptr;
@@ -5838,6 +5884,15 @@ static Sys_var_set Sys_log_output(
        log_output_names, DEFAULT(LOG_FILE), NO_MUTEX_GUARD, NOT_IN_BINLOG,
        ON_CHECK(check_not_empty_set), ON_UPDATE(fix_log_output));
 
+
+/*
+  Default values for the CHANGE MASTER options. Storage is defined
+  unconditionally because rpl_master_info_file.cc (always built, including
+  the embedded server) references these globals. The Sys_var_* registrations
+  below are wrapped in #ifdef HAVE_REPLICATION.
+*/
+my_bool master_heartbeat_period_is_auto;
+
 #ifdef HAVE_REPLICATION
 static Sys_var_mybool Sys_log_slave_updates(
        "log_slave_updates", "Tells the slave to log the updates from "
@@ -5919,7 +5974,7 @@ bool Sys_var_rpl_filter::global_update(THD *thd, set_var *var)
   bool result= true;                            // Assume error
   LEX_CSTRING *base_name= &var->base;
 
-  if (!base_name->length)
+  if (!base_name->str)
     base_name= &thd->variables.default_master_connection;
 
   mysql_mutex_unlock(&LOCK_global_system_variables);
@@ -5989,6 +6044,9 @@ Sys_var_rpl_filter::global_value_ptr(THD *thd,
   uchar *ret;
   Master_info *mi;
   Rpl_filter *rpl_filter;
+
+  if (!base_name->str)
+    base_name= &thd->variables.default_master_connection;
 
   mysql_mutex_unlock(&LOCK_global_system_variables);
   mi= get_master_info(base_name, !base_name->length ?
@@ -6154,13 +6212,157 @@ static Sys_var_uint Sys_opt_binlog_partial_rows_event_max_size(
       CMD_LINE(REQUIRED_ARG), VALID_RANGE(1024, MAX_MAX_ALLOWED_PACKET),
       DEFAULT(MAX_MAX_ALLOWED_PACKET), BLOCK_SIZE(1024));
 
+static bool check_slave_net_timeout(sys_var *self, THD *thd, set_var *var)
+{
+  uint timeout= (uint) var->save_result.ulonglong_value;
+  mysql_mutex_lock(&LOCK_active_mi);
+  if (master_info_index)
+  {
+    for (uint i= 0; i < master_info_index->master_info_hash.records; i++)
+    {
+      Master_info *mi= (Master_info *)
+        my_hash_element(&master_info_index->master_info_hash, i);
+      /*
+        Skip connections that were never configured (e.g. the implicit
+        default connection), as START SLAVE does.
+        A DEFAULTed heartbeat period without --master-heartbeat-period
+        follows slave_net_timeout/2 and so can never exceed the new timeout.
+        get_value() would still report half of the old timeout, so skip it.
+      */
+      if (!*mi->host ||
+          (mi->master_heartbeat_period.is_default() &&
+           master_heartbeat_period_is_auto))
+        continue;
+      uint32 period= mi->master_heartbeat_period.get_value();
+      if (period <= timeout * 1000ULL)
+        continue;
+
+      const char *name= mi->connection_name.str ? mi->connection_name.str : "";
+      char detail[256];
+      my_snprintf(detail, sizeof(detail),
+                  "the heartbeat period (%.3f seconds) exceeds the requested "
+                  "slave_net_timeout (%u seconds); a sensible value for the "
+                  "period should be less than the timeout",
+                  period / 1000.0,
+                  timeout);
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                          ER_OPERATION_INVALIDATES_CONFIGURED_SLAVE,
+                          ER_THD(thd, ER_OPERATION_INVALIDATES_CONFIGURED_SLAVE),
+                          name, detail);
+    }
+  }
+  mysql_mutex_unlock(&LOCK_active_mi);
+  return false;
+}
+
 static Sys_var_on_access_global<Sys_var_uint,
                                 PRIV_SET_SYSTEM_GLOBAL_VAR_SLAVE_NET_TIMEOUT>
 Sys_slave_net_timeout(
        "slave_net_timeout", "Number of seconds to wait for more data "
        "from any master/slave connection before aborting the read",
        GLOBAL_VAR(slave_net_timeout), CMD_LINE(REQUIRED_ARG),
-       VALID_RANGE(1, LONG_TIMEOUT), DEFAULT(SLAVE_NET_TIMEOUT), BLOCK_SIZE(1));
+       VALID_RANGE(1, LONG_TIMEOUT), DEFAULT(SLAVE_NET_TIMEOUT), BLOCK_SIZE(1),
+       NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(check_slave_net_timeout));
+
+
+static Sys_var_uint Sys_master_connect_retry(
+       "master_connect_retry",
+       "The DEFAULT value for the CHANGE MASTER option MASTER_CONNECT_RETRY, "
+       "the interval in integer seconds between each try to connect to the "
+       "master",
+       READ_ONLY GLOBAL_VAR(master_connect_retry),
+       CMD_LINE(REQUIRED_ARG), VALID_RANGE(0, UINT_MAX),
+       DEFAULT(60), BLOCK_SIZE(1));
+
+static Sys_var_double Sys_master_heartbeat_period(
+       "master_heartbeat_period",
+       "The DEFAULT value for the CHANGE MASTER option "
+       "MASTER_HEARTBEAT_PERIOD, the interval in seconds between replication "
+       "heartbeats; the auto value is slave_net_timeout/2",
+       AUTO_SET READ_ONLY GLOBAL_VAR(master_heartbeat_period),
+       CMD_LINE(REQUIRED_ARG), VALID_RANGE(0, 4294967.295), DEFAULT(0));
+
+static Sys_var_enum Sys_master_use_gtid(
+       "master_use_gtid",
+       "The DEFAULT value for the CHANGE MASTER option MASTER_USE_GTID, "
+       "which specifies if GTID should be used or not",
+       AUTO_SET READ_ONLY GLOBAL_VAR(master_use_gtid),
+       CMD_LINE(REQUIRED_ARG), master_use_gtid_names,
+       DEFAULT((int) enum_master_use_gtid::SLAVE_POS));
+
+static Sys_var_ulonglong Sys_master_retry_count(
+       "master_retry_count",
+       "The DEFAULT value for the CHANGE MASTER option MASTER_RETRY_COUNT, "
+       "the number of tries to connect to the master before giving up",
+       READ_ONLY GLOBAL_VAR(master_retry_count),
+       CMD_LINE(REQUIRED_ARG), VALID_RANGE(0, ULONGLONG_MAX),
+       DEFAULT(100000), BLOCK_SIZE(1));
+
+static Sys_var_mybool Sys_master_ssl(
+       "master_ssl",
+       "The DEFAULT value for the CHANGE MASTER option MASTER_SSL, "
+       "which is whether to use TLS to connect to the master",
+       READ_ONLY GLOBAL_VAR(master_ssl), CMD_LINE(OPT_ARG), DEFAULT(TRUE));
+
+static Sys_var_charptr_fscs Sys_master_ssl_ca(
+       "master_ssl_ca",
+       "The DEFAULT value for the CHANGE MASTER option MASTER_SSL_CA, an "
+       "optional path to a Certificate Authorities' certificates file for "
+       "TLS replication",
+       READ_ONLY GLOBAL_VAR(master_ssl_ca), CMD_LINE(REQUIRED_ARG),
+       DEFAULT(""));
+
+static Sys_var_charptr_fscs Sys_master_ssl_capath(
+       "master_ssl_capath",
+       "The DEFAULT value for the CHANGE MASTER option MASTER_SSL_CAPATH, "
+       "an optional path to a directory of Certificate Authority's "
+       "certificate files for TLS replication",
+       READ_ONLY GLOBAL_VAR(master_ssl_capath), CMD_LINE(REQUIRED_ARG),
+       DEFAULT(""));
+
+static Sys_var_charptr_fscs Sys_master_ssl_cert(
+       "master_ssl_cert",
+       "The DEFAULT value for the CHANGE MASTER option MASTER_SSL_CERT, "
+       "an optional path to the master's certificate for TLS replication",
+       READ_ONLY GLOBAL_VAR(master_ssl_cert), CMD_LINE(REQUIRED_ARG),
+       DEFAULT(""));
+
+static Sys_var_charptr Sys_master_ssl_cipher(
+       "master_ssl_cipher",
+       "The DEFAULT value for the CHANGE MASTER option MASTER_SSL_CIPHER, "
+       "a list of permitted ciphers for TLS replication",
+       READ_ONLY GLOBAL_VAR(master_ssl_cipher), CMD_LINE(REQUIRED_ARG),
+       DEFAULT(""));
+
+static Sys_var_charptr_fscs Sys_master_ssl_crl(
+       "master_ssl_crl",
+       "The DEFAULT value for the CHANGE MASTER option MASTER_SSL_CRL, "
+       "an optional path to a revoked certificates file for TLS replication",
+       READ_ONLY GLOBAL_VAR(master_ssl_crl), CMD_LINE(REQUIRED_ARG),
+       DEFAULT(""));
+
+static Sys_var_charptr_fscs Sys_master_ssl_crlpath(
+       "master_ssl_crlpath",
+       "The DEFAULT value for the CHANGE MASTER option MASTER_SSL_CRLPATH, "
+       "an optional path to a directory of revoked certificate files for "
+       "TLS replication",
+       READ_ONLY GLOBAL_VAR(master_ssl_crlpath), CMD_LINE(REQUIRED_ARG),
+       DEFAULT(""));
+
+static Sys_var_charptr_fscs Sys_master_ssl_key(
+       "master_ssl_key",
+       "The DEFAULT value for the CHANGE MASTER option MASTER_SSL_KEY, "
+       "an optional path to the master's private key for TLS replication",
+       READ_ONLY GLOBAL_VAR(master_ssl_key), CMD_LINE(REQUIRED_ARG),
+       DEFAULT(""));
+
+static Sys_var_mybool Sys_master_ssl_verify_server_cert(
+       "master_ssl_verify_server_cert",
+       "The DEFAULT value for the CHANGE MASTER option "
+       "MASTER_SSL_VERIFY_SERVER_CERT, which is whether to validate the "
+       "master's certificate in TLS replication",
+       READ_ONLY GLOBAL_VAR(master_ssl_verify_server_cert),
+       CMD_LINE(OPT_ARG), DEFAULT(TRUE));
 
 
 /*
@@ -6219,7 +6421,7 @@ static bool update_slave_skip_counter(sys_var *self, THD *thd, Master_info *mi)
              mi->connection_name.str);
     return true;
   }
-  if (mi->using_gtid != Master_info::USE_GTID_NO && mi->using_parallel())
+  if (mi->is_gtid_supported() && mi->using_parallel())
   {
     ulong domain_count;
     mysql_mutex_lock(&rpl_global_gtid_slave_state->LOCK_slave_state);

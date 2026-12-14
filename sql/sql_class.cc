@@ -793,6 +793,7 @@ THD::THD(my_thread_id id, bool is_wsrep_applier)
    wsrep_apply_format(0),
    wsrep_rbr_buf(NULL),
    wsrep_sync_wait_gtid(WSREP_GTID_UNDEFINED),
+   wsrep_trx_locking_read_done(false),
    wsrep_last_written_gtid_seqno(0),
    wsrep_current_gtid_seqno(0),
    wsrep_affected_rows(0),
@@ -899,10 +900,6 @@ THD::THD(my_thread_id id, bool is_wsrep_applier)
   query_name_consts= 0;
   semisync_info= 0;
 
-#ifndef DBUG_OFF
-  expected_semi_sync_offs= 0;
-#endif
-
   db_charset= global_system_variables.collation_database;
   bzero((void*) ha_data, sizeof(ha_data));
   mysys_var=0;
@@ -923,6 +920,8 @@ THD::THD(my_thread_id id, bool is_wsrep_applier)
   system_thread= NON_SYSTEM_THREAD;
   killed_for_exceeding_limit_rows_warning_given= 0;
   shared_thd= 0;
+  tmp_table_binlog_handled= 0;
+  in_binlog_commit= 0;
   cleanup_done= free_connection_done= abort_on_warning= got_warning= 0;
   peer_port= 0;					// For SHOW PROCESSLIST
   transaction= &default_transaction;
@@ -1730,7 +1729,6 @@ void THD::cleanup(void)
 #ifdef WITH_WSREP
   if (wsrep_cs().state() != wsrep::client_state::s_none)
     wsrep_cs().cleanup();
-  wsrep_client_thread= false;
 #endif /* WITH_WSREP */
 
   DEBUG_SYNC(this, "THD_cleanup_after_set_killed");
@@ -2493,9 +2491,7 @@ void THD::store_globals()
 #endif
   real_id= pthread_self();                      // For debugging
 
-  /* Set stack start and stack end */
-  my_get_stack_bounds(&thread_stack, &mysys_var->stack_ends_here,
-                      thread_stack, my_thread_stack_size);
+  set_thread_stack(&mysys_var->stack_ends_here);
 
   if (net.vio)
   {
@@ -2506,6 +2502,22 @@ void THD::store_globals()
     created in another thread
   */
   thr_lock_info_init(&lock_info, mysys_var);
+}
+
+
+/**
+  Set thread_stack (and optionally stack_end) from the stack of the
+  current OS thread.
+
+  Never assign the address of a local variable to thread_stack: with ASAN
+  use-after-return detection it may be on a fake (heap) stack.
+*/
+
+void THD::set_thread_stack(void **stack_end)
+{
+  void *end;
+  my_get_stack_bounds(&thread_stack, stack_end ? stack_end : &end, NULL,
+                      my_thread_stack_size);
 }
 
 
@@ -2626,14 +2638,12 @@ void THD::cleanup_after_query()
     making this reset necessary.
   */
   reset_binlog_local_stmt_filter();
-  if (first_successful_insert_id_in_cur_stmt > 0)
-  {
-    /* set what LAST_INSERT_ID() will return */
-    first_successful_insert_id_in_prev_stmt= 
-      first_successful_insert_id_in_cur_stmt;
-    first_successful_insert_id_in_cur_stmt= 0;
-    substitute_null_with_insert_id= TRUE;
-  }
+  /*
+    Bulk operation sets LAST_INSERT_ID() once, to the first id generated
+    by all its executions, see Prepared_statement::execute_bulk_loop()
+  */
+  if (!is_bulk_op() || in_sub_stmt)
+    set_last_insert_id_from_cur_stmt();
   arg_of_last_insert_id_function= 0;
   /* Free Items that were created during this execution */
   free_items();
@@ -2901,7 +2911,7 @@ THD::make_string_literal(const char *str, size_t length,
   if (!length && (variables.sql_mode & MODE_EMPTY_STRING_IS_NULL))
     return new (mem_root) Item_null(this, 0, variables.collation_connection);
   if (!charset_is_collation_connection &&
-      (repertoire != MY_REPERTOIRE_ASCII ||
+      (!my_repertoire_is_subset_of(repertoire, MY_REPERTOIRE_ASCII) ||
        !my_charset_is_ascii_based(variables.collation_connection)))
   {
     LEX_STRING to;
@@ -3246,6 +3256,9 @@ bool THD::sql_parser(LEX *old_lex, LEX *lex,
   parser_state.m_lip.stmt_prepare_mode= stmt_prepare_mode;
   parser_state.m_lip.multi_statements= false;
   parser_state.m_lip.m_digest= NULL;
+  /* The text is parsed again inside the outer parse */
+  if (old_parser_state)
+    parser_state.m_lip.ignore_kill= old_parser_state->m_lip.ignore_kill;
 
   lex->param_list= old_lex->param_list;
   lex->sphead= old_lex->sphead;
@@ -3256,6 +3269,13 @@ bool THD::sql_parser(LEX *old_lex, LEX *lex,
 
   parse_status= (variables.sql_mode & MODE_ORACLE) ?
                  ORAparse(this) : MYSQLparse(this) != 0;
+  if (parser_state.m_lip.fail_if_stopped_on_kill())
+  {
+    parse_status= true;
+    /* The outer parse fails on this kill too */
+    if (old_parser_state)
+      old_parser_state->m_lip.stopped_on_kill= true;
+  }
 
   m_parser_state= old_parser_state;
 
@@ -4352,6 +4372,11 @@ void Query_arena::free_items()
 {
   Item *next;
   DBUG_ENTER("Query_arena::free_items");
+#ifndef DBUG_OFF
+  if (THD *thd= current_thd)
+    for (Item *item= free_list; item; item= item->next)
+      item->dbug_check_shallow_copy_type(thd);
+#endif
   /* This works because items are allocated on THD::mem_root */
   for (; free_list; free_list= next)
   {
@@ -4945,7 +4970,6 @@ void TMP_TABLE_PARAM::init()
   table_charset= 0;
   precomputed_group_by= 0;
   bit_fields_as_long= 0;
-  materialized_subquery= 0;
   force_not_null_cols= 0;
   skip_create_table= 0;
   tmp_name= "temptable";                        // Name of temp table on disk
@@ -5479,8 +5503,11 @@ TABLE *open_purge_table(THD *thd, const char *db, size_t dblen,
   DBUG_ENTER("open_purge_table");
   DBUG_ASSERT(thd->locked_tables_mode < LTM_PRELOCKED);
 
-  /* Purge already hold the MDL for the table */
-  Open_table_context ot_ctx(thd, MYSQL_OPEN_HAS_MDL_LOCK);
+  /* Purge already hold the MDL for the table. A kill flag on a purge THD
+  (for example from a Galera BF abort) is never reset, and purge has no
+  statement to abort; it must not make every subsequent open_table() fail. */
+  Open_table_context ot_ctx(thd, MYSQL_OPEN_HAS_MDL_LOCK |
+                                 MYSQL_OPEN_IGNORE_KILLED);
   TABLE_LIST *tl= thd->alloc<TABLE_LIST>(1);
   LEX_CSTRING db_name= {db, dblen };
   LEX_CSTRING table_name= { tb, tblen };
@@ -7264,12 +7291,22 @@ int THD::decide_logging_format(TABLE_LIST *tables)
 
         trans= table->file->has_transactions();
 
-        if (share->tmp_table)
-          lex->set_stmt_accessed_table(trans ? LEX::STMT_WRITES_TEMP_TRANS_TABLE :
-                                               LEX::STMT_WRITES_TEMP_NON_TRANS_TABLE);
-        else
-          lex->set_stmt_accessed_table(trans ? LEX::STMT_WRITES_TRANS_TABLE :
-                                               LEX::STMT_WRITES_NON_TRANS_TABLE);
+        /*
+          For SELECT ... FOR UPDATE, tbl->updating is false because the
+          table is only locked for reading, not actually being modified.
+          MyISAM has no row-level locking so FOR UPDATE escalates to
+          TL_WRITE, but this does not mean the table is being written to.
+          Only set the write flag when the table is actually being written.
+        */
+        if (tbl->updating)
+        {
+          if (share->tmp_table)
+            lex->set_stmt_accessed_table(trans ? LEX::STMT_WRITES_TEMP_TRANS_TABLE :
+                                                 LEX::STMT_WRITES_TEMP_NON_TRANS_TABLE);
+          else
+            lex->set_stmt_accessed_table(trans ? LEX::STMT_WRITES_TRANS_TABLE :
+                                                 LEX::STMT_WRITES_NON_TRANS_TABLE);
+        }
 
         flags_write_all_set &= flags;
         flags_write_some_set |= flags;
@@ -8012,13 +8049,17 @@ void binlog_prepare_row_images(TABLE *table, enum_binlog_row_image row_image)
 
   /*
     Do not put virtual column values into the write_set, as they will be
-    re-computed anyway by the slave applier.
+    re-computed anyway by the slave applier. Except for binlog_row_image=FULL
+    to help 3rd-party readers of the binlog where re-computing the virtual
+    column values may not be simple.
   */
   if (unlikely(table->vfield))
   {
+    if (row_image < BINLOG_ROW_IMAGE_FULL
 #ifdef HAVE_REPLICATION
-    if (!table->s->online_alter_binlog)
+        && !table->s->online_alter_binlog
 #endif
+        )
     {
       if (table->read_set != &table->tmp_set)
       {
@@ -8472,7 +8513,7 @@ int THD::binlog_query(THD::enum_binlog_query_type qtype, char const *query_arg,
       reset_binlog_for_next_statement();
 
       /* Temp tables changes are logged as a statement */
-      tmp_table_binlog_handled= 1;
+      tmp_table_binlog_handled= !error;
 
       DBUG_RETURN(error >= 0 ? error : 1);
     }

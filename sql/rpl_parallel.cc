@@ -67,10 +67,25 @@ rpt_handle_event(rpl_parallel_thread::queued_event *qev,
 
   rli->executed_entries++;
 #ifdef WITH_WSREP
-  if (wsrep_after_statement(thd))
+  /* The hook itself rolls back a cert-failed transaction as a side effect,
+     bypassing the unmark_start_commit() that retry_event_group() does first;
+     skip the call entirely when the apply already failed and reported it,
+     and let the retry path call the hook instead. Only an otherwise
+     successful apply is turned into an error here. */
+  if (!err && wsrep_after_statement(thd))
   {
     WSREP_WARN("Parallel slave failed at wsrep_after_statement() hook");
     err= 1;
+  }
+  else if (err && !thd->is_error() &&
+          wsrep_current_error(thd) == wsrep::e_deadlock_error)
+  {
+    /* The apply/commit already failed, but purely on the wsrep side: no
+       MariaDB error was raised, so has_temporary_error() cannot recognise
+       this as retryable. Raise it here without calling wsrep_after_statement(),
+       which would roll back the transaction itself and so run ahead of
+       retry_event_group()'s unmark_start_commit(). */
+    my_error(ER_LOCK_DEADLOCK, MYF(0));
   }
 #endif /* WITH_WSREP */
   /* ToDo: error handling. */
@@ -1031,13 +1046,10 @@ do_retry:
   if (WSREP(thd))
   {
     /* Exec after statement hook to make sure that the failed transaction
-     * gets cleared and reset error state. */
-    if (wsrep_after_statement(thd))
-    {
-      WSREP_WARN("Parallel slave worker failed at wsrep_after_statement() hook");
-      err= 1;
-      goto err;
-    }
+     * gets cleared and reset error state. The hook returns an error when the
+     * transaction was aborted by a deadlock, which is the reason for this
+     * retry, so the return value is ignored and the error is reset below. */
+    (void) wsrep_after_statement(thd);
     thd->wsrep_cs().reset_error();
     wsrep_start_trx_if_not_started(thd);
     WSREP_DEBUG("parallel slave retry, after trx start");
@@ -1457,8 +1469,7 @@ handle_rpl_parallel_thread(void *arg)
 
         thd->wait_for_commit_ptr= &rgi->commit_orderer;
 
-        if (opt_gtid_ignore_duplicates &&
-            rgi->rli->mi->using_gtid != Master_info::USE_GTID_NO)
+        if (opt_gtid_ignore_duplicates && rgi->rli->mi->is_gtid_supported())
         {
           int res=
             rpl_global_gtid_slave_state->check_duplicate_gtid(&rgi->current_gtid,
@@ -3399,7 +3410,7 @@ rpl_parallel::do_event(rpl_group_info *serial_rgi, Log_event *ev,
   {
     rpl_gtid gtid;
     gtid_ev= static_cast<Gtid_log_event *>(ev);
-    uint32 domain_id= (rli->mi->using_gtid == Master_info::USE_GTID_NO ||
+    uint32 domain_id= (!rli->mi->is_gtid_supported() ||
                        rli->mi->parallel_mode <= SLAVE_PARALLEL_MINIMAL ?
                        0 : gtid_ev->domain_id);
     if (!(e= find(domain_id, rli)))

@@ -932,7 +932,7 @@ static MYSQL *db_connect(char *host, char *database,
     if (mysql_query(mysql, "set unique_checks=0;"))
       db_error(mysql);
   }
-  if (mysql_query(mysql, "/*!40101 set @@character_set_database=binary */;"))
+  if (mysql_query(mysql, "set @@character_set_database=binary;"))
     db_error(mysql);
   if (mysql_query(mysql, "set @save_tz=@@session.time_zone"))
     db_error(mysql);
@@ -973,6 +973,7 @@ static void safe_exit(int error, MYSQL *mysql)
         so it does not keep busy with load.
       */
       kill_tp_connections(mysql);
+      mysql_close(mysql);
     }
 
     _exit(error);
@@ -1122,7 +1123,8 @@ static void close_tp_connections()
 static void kill_tp_connections(MYSQL *mysql)
 {
   for (auto &conn : all_tp_connections)
-    mysql_kill(mysql, mysql_thread_id(conn));
+    if (conn != mysql)
+      mysql_kill(mysql, mysql_thread_id(conn));
 }
 
 static void tpool_thread_init(void)

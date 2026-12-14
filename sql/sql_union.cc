@@ -32,9 +32,6 @@
 #include "sql_cte.h"
 #include "item_windowfunc.h"
 
-select_handler *find_partial_select_handler(THD *thd, SELECT_LEX *select_lex,
-                                            SELECT_LEX_UNIT *lex_unit);
-
 bool mysql_union(THD *thd, LEX *lex, select_result *result,
                  SELECT_LEX_UNIT *unit, ulonglong setup_tables_done_option)
 {
@@ -290,7 +287,7 @@ int select_union_recursive::send_data(List<Item> &values)
       rc= create_internal_tmp_table_from_heap(thd, incr_table,
                                               tmp_table_param.start_recinfo, 
                                               &tmp_table_param.recinfo,
-					      err, 1, &is_duplicate);
+					      err, 1, &is_duplicate, NULL);
     }
   }
   
@@ -429,9 +426,10 @@ int select_unit::write_record()
     if (table->file->is_fatal_error(write_err, HA_CHECK_DUP))
     {
       if (!create_internal_tmp_table_from_heap(thd, table,
-                                              tmp_table_param.start_recinfo,
-                                              &tmp_table_param.recinfo,
-                                              write_err, 1, &is_duplicate))
+                                               tmp_table_param.start_recinfo,
+                                               &tmp_table_param.recinfo,
+                                               write_err, 1, &is_duplicate,
+                                               NULL))
         return -2;
       return 1;
     }
@@ -3023,6 +3021,8 @@ bool st_select_lex::cleanup()
     delete join;
     join= 0;
   }
+  /* No-op if join->destroy() already freed them; else error before JOIN */
+  free_derived_pushdown_handlers(top_join_list);
   leaf_tables.empty();
   for (SELECT_LEX_UNIT *lex_unit= first_inner_unit(); lex_unit ;
        lex_unit= lex_unit->next_unit())

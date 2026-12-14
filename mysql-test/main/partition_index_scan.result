@@ -1199,3 +1199,36 @@ select json_extract(@js,'$**.partitions_index_scan_method');
 json_extract(@js,'$**.partitions_index_scan_method')
 NULL
 drop table t1;
+#
+# MDEV-40479: Reverse prefix scan across partitions
+#
+CREATE TABLE t1 (a int, b int, c int, PRIMARY KEY (a, c), KEY (b, c ))
+PARTITION BY RANGE (c)
+(PARTITION p1 VALUES LESS THAN (10),
+PARTITION p2 VALUES LESS THAN (20));
+INSERT INTO t1 VALUES (1, 1, 15), (2, 1, 11), (3, 1, 6);
+explain
+SELECT c FROM t1 WHERE b = 1 ORDER BY c desc;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	ref	b	b	5	const	3	Using where; Using index
+SELECT c FROM t1 WHERE b = 1 ORDER BY c desc;
+c
+15
+11
+6
+DROP TABLE t1;
+#
+# MDEV-41805 Join with a RANGE partitioned table never finishes when the join keys skip a partition, and KILL does not stop it
+#
+CREATE TABLE t1 (x INT, y INT);
+INSERT INTO t1 VALUES (5,25);
+CREATE TABLE t2 (a INT, b INT, KEY(a )) PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (10),
+PARTITION p1 VALUES LESS THAN (20),
+PARTITION p2 VALUES LESS THAN MAXVALUE);
+INSERT INTO t2 SELECT seq, seq FROM seq_1_to_3000;
+SELECT t2.a FROM t1, t2 WHERE t2.a = t1.x OR t2.a = t1.y;
+a
+5
+25
+DROP TABLE t1, t2;

@@ -132,9 +132,11 @@ SELECT * FROM mysql.innodb_index_stats WHERE table_name IN ('t1');
 database_name	table_name	index_name	last_update	stat_name	stat_value	sample_size	stat_description
 test	t1	PRIMARY	LAST_UPDATE	n_diff_pfx01	5	1	c1
 test	t1	PRIMARY	LAST_UPDATE	n_leaf_pages	1	NULL	Number of leaf pages in the index
+test	t1	PRIMARY	LAST_UPDATE	n_nonnull_fld01	5	1	c1
 test	t1	PRIMARY	LAST_UPDATE	size	1	NULL	Number of pages in the index
 test	t1	c2	LAST_UPDATE	n_diff_pfx01	5	1	c2
 test	t1	c2	LAST_UPDATE	n_leaf_pages	1	NULL	Number of leaf pages in the index
+test	t1	c2	LAST_UPDATE	n_nonnull_fld01	5	1	c2
 test	t1	c2	LAST_UPDATE	size	1	NULL	Number of pages in the index
 CREATE TABLE t1_c2_stats SELECT * FROM mysql.innodb_index_stats
 WHERE database_name = 'test' AND table_name = 't1' and index_name = 'c2';
@@ -148,9 +150,11 @@ SELECT * FROM mysql.innodb_index_stats WHERE table_name IN ('t1', 't1_c2_stats')
 database_name	table_name	index_name	last_update	stat_name	stat_value	sample_size	stat_description
 test	t1	PRIMARY	LAST_UPDATE	n_diff_pfx01	5	1	c1
 test	t1	PRIMARY	LAST_UPDATE	n_leaf_pages	1	NULL	Number of leaf pages in the index
+test	t1	PRIMARY	LAST_UPDATE	n_nonnull_fld01	5	1	c1
 test	t1	PRIMARY	LAST_UPDATE	size	1	NULL	Number of pages in the index
-test	t1_c2_stats	GEN_CLUST_INDEX	LAST_UPDATE	n_diff_pfx01	3	1	DB_ROW_ID
+test	t1_c2_stats	GEN_CLUST_INDEX	LAST_UPDATE	n_diff_pfx01	4	1	DB_ROW_ID
 test	t1_c2_stats	GEN_CLUST_INDEX	LAST_UPDATE	n_leaf_pages	1	NULL	Number of leaf pages in the index
+test	t1_c2_stats	GEN_CLUST_INDEX	LAST_UPDATE	n_nonnull_fld01	4	1	DB_ROW_ID
 test	t1_c2_stats	GEN_CLUST_INDEX	LAST_UPDATE	size	1	NULL	Number of pages in the index
 connection con1;
 KILL QUERY @id;
@@ -564,6 +568,29 @@ f5	f2	f4
 SELECT f3, f5 FROM t1 USE INDEX(v2);
 f3	f5
 4	1
+DROP TABLE t1;
+#
+# MDEV-37685 BtrBulk compression level changes during bulk load cause index inconsistency
+#
+SET @save_level = @@GLOBAL.innodb_compression_level;
+SET GLOBAL innodb_compression_level = 9;
+CREATE TABLE t1 (a INT PRIMARY KEY, b VARCHAR(100))
+ENGINE=InnoDB CHARSET=latin1 ROW_FORMAT=COMPRESSED KEY_BLOCK_SIZE=1;
+INSERT INTO t1 SELECT seq, REPEAT('x', 100) FROM seq_1_to_20;
+connect  con1,localhost,root,,;
+SET DEBUG_SYNC = 'btr_bulk_finish_before_root SIGNAL top_done WAIT_FOR go';
+ALTER TABLE t1 ADD INDEX (b), ALGORITHM=INPLACE;
+connection default;
+SET DEBUG_SYNC = 'now WAIT_FOR top_done';
+SET GLOBAL innodb_compression_level = 0;
+SET DEBUG_SYNC = 'now SIGNAL go';
+connection con1;
+disconnect con1;
+connection default;
+SET GLOBAL innodb_compression_level = @save_level;
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
 DROP TABLE t1;
 SET DEBUG_SYNC = 'RESET';
 SET GLOBAL innodb_monitor_enable  = default;

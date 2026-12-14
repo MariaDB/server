@@ -20,10 +20,12 @@
 #include "set_var.h"
 #include "sql_class.h"
 #include "opt_context_store_replay.h"
+#include "sql_base.h"
 #include "sql_show.h"
 #include "my_json_writer.h"
 #include "hash.h"
 #include "opt_trace.h"
+#include "sql_parse.h"
 
 #include "sql_select.h"
 #include "sql_explain.h"
@@ -204,6 +206,9 @@ static void append_base_table_name(const TABLE *table, String *buf);
 static bool parse_range_cost_estimate(MEM_ROOT*, json_engine_t *je,
                                       String *err_buf, Cost_estimate *cost);
 
+static bool store_db_ddl(THD *thd, HASH *db_name_hash, String &script,
+                         const char *db_name, bool req_use_db_stmt);
+
 static char *strdup_root(MEM_ROOT *root, const String *str)
 {
   return strmake_root(root, str->ptr(), str->length());
@@ -242,6 +247,7 @@ static bool is_base_table(const TABLE_LIST *tbl)
           tbl->table->s->tmp_table != INTERNAL_TMP_TABLE &&
           tbl->table->s->tmp_table != SYSTEM_TMP_TABLE);
 }
+
 
 static
 void dump_mrr_info_calls(List<Multi_range_read_const_call_record> *mrr_list,
@@ -451,6 +457,111 @@ static bool get_create_table_stmt(THD *thd, TABLE_LIST *tbl, String *ddl)
   }
   return res;
 }
+
+
+/*
+  @brief
+    Append "SELECT SETVAL(seq_name, <current value>);" for the sequence
+    table @arg tbl into @arg qry_ctx_script, so that replaying the
+    dumped script continues handing out NEXTVAL()s from where the
+    original sequence had reached.
+
+  @return
+    false when no error occurred during the computation
+*/
+static void dump_sequence_current_value(THD *thd, TABLE_LIST *tbl,
+                                         const String *full_tbl_name,
+                                         String &qry_ctx_script)
+{
+  const char *key;
+  uint length= get_table_def_key(tbl, &key); // table def key = hash key
+  SEQUENCE_LAST_VALUE *entry= (SEQUENCE_LAST_VALUE *) my_hash_search(
+      &thd->sequences, (uchar *) key, length);
+  SEQUENCE *seq= tbl->table->s->sequence;
+  DBUG_ASSERT(seq);
+  longlong value;
+  if (entry && !entry->check_version(tbl->table))
+  {
+    /*
+      Set the sequence so that the next NEXTVAL returns the value that
+      was last handed out (entry->value): SETVAL(x) makes the next
+      NEXTVAL return x + increment, so use entry->value - increment.
+      Keep the argument within the sequence bounds - for an ascending
+      sequence it may fall below min_value, for a descending one it may
+      rise above max_value, and SETVAL rejects out-of-range values.
+    */
+    longlong candidate= entry->value - seq->increment;
+    value= seq->increment > 0 ? MY_MAX(candidate, seq->min_value)
+                              : MY_MIN(candidate, seq->max_value);
+  }
+  else
+    value= seq->reserved_until;
+
+  qry_ctx_script.append(STRING_WITH_LEN("SELECT SETVAL("));
+  qry_ctx_script.append(*full_tbl_name);
+  qry_ctx_script.append(STRING_WITH_LEN(", "));
+  qry_ctx_script.append_longlong(value);
+  qry_ctx_script.append(STRING_WITH_LEN(");\n\n"));
+}
+
+
+/*
+  @brief
+    Dump a placeholder "CREATE SEQUENCE IF NOT EXISTS" for the sequence
+    @arg tbl into @arg qry_ctx_script, unless it has already been dumped.
+    The sequence is also recorded in @arg dep_seq_hash.
+
+  @detail
+    A table's DEFAULT expression can depend on a sequence
+    (e.g. "a INT DEFAULT NEXTVAL(s1)") that the current statement never
+    opens itself (e.g. a plain SELECT never evaluates DEFAULT NEXTVAL()).
+    Such sequences are not in thd->lex->query_tables and are reached via
+    TABLE::internal_tables instead.
+
+  @return
+    false when no error occurred during the computation
+*/
+static bool dump_sequence_placeholder(THD *thd, TABLE_LIST *tbl,
+                                  HASH *table_name_hash, HASH *db_name_hash,
+                                  HASH *dep_seq_hash, String &qry_ctx_script)
+{
+  StringBuffer<256> full_tbl_name;
+  LEX_CSTRING *tbl_name_key;
+
+  append_table_or_view_name(tbl, &full_tbl_name);
+
+  if (my_hash_search(table_name_hash, (uchar *) full_tbl_name.c_ptr_safe(),
+                     full_tbl_name.length()))
+    return false; // Already dumped
+
+  if (!(tbl_name_key= (LEX_CSTRING *) thd->alloc(sizeof(LEX_CSTRING))) ||
+      !(tbl_name_key->str= strdup_root(thd->mem_root, &full_tbl_name)))
+    return true; // OOM
+  tbl_name_key->length= strlen(tbl_name_key->str);
+
+  /*
+    Remember that this sequence was dumped only as a placeholder, so that
+    dump_sql_script() can replace it with the real definition if the query
+    uses the sequence directly as well.
+  */
+  if (my_hash_insert(table_name_hash, (uchar *) tbl_name_key) ||
+      my_hash_insert(dep_seq_hash, (uchar *) tbl_name_key))
+    return true; // OOM
+
+  if (store_db_ddl(thd, db_name_hash, qry_ctx_script,
+                   tbl->db.str, false))
+    return true;
+
+  qry_ctx_script.append(STRING_WITH_LEN("CREATE SEQUENCE IF NOT EXISTS "));
+  append_identifier(thd, &qry_ctx_script, tbl->db.str, tbl->db.length);
+  qry_ctx_script.append(STRING_WITH_LEN("."));
+  append_identifier(thd, &qry_ctx_script, tbl->table_name.str,
+                    tbl->table_name.length);
+  qry_ctx_script.append(STRING_WITH_LEN(";\n\n"));
+
+  return false;
+}
+
 
 /*
   System variables that are required for the optimizer context,
@@ -675,7 +786,7 @@ bool store_optimizer_context(THD *thd)
   {
     return false;
   }
-  String sql_script;
+  StringBuffer<1024> sql_script;
   res= thd->opt_ctx_recorder->dump_sql_script(thd, sql_script);
   clean_captured_ctx(thd);
 
@@ -712,14 +823,23 @@ bool store_optimizer_context(THD *thd)
 
 bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
 {
-  String qry_ctx_script;
-  String sys_vars_script;
+  StringBuffer<1024> qry_ctx_script;
+  StringBuffer<1024> sys_vars_script;
   Json_writer ctx_writer;
   Json_writer_object context(&ctx_writer);
+
+  if (missing_priv)
+  {
+    sql_script.set_charset(system_charset_info);
+    sql_script.append(STRING_WITH_LEN("select 'Insufficient privileges';"));
+    return false;
+  }
+
   Json_writer_array context_list(&ctx_writer, "tables");
   HASH table_name_hash;
   HASH used_storage_engines;
   HASH db_name_hash;
+  HASH dep_seq_hash; // sequences dumped only as a DEFAULT dependency
   List<TABLE_LIST> tables_list;
   bool res= false;
 
@@ -745,6 +865,9 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
       my_hash_init(key_memory_trace_ddl_info, &db_name_hash,
                    system_charset_info, 16, 0, 0, get_hash_key, NULL,
                    HASH_UNIQUE) ||
+      my_hash_init(key_memory_trace_ddl_info, &dep_seq_hash,
+                   system_charset_info, 16, 0, 0, get_hash_key, NULL,
+                   HASH_UNIQUE) ||
       store_db_ddl(thd, &db_name_hash, qry_ctx_script, thd->get_db(), true))
   {
     res= true; // OOM
@@ -754,9 +877,9 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
   List_iterator li(tables_list);
   for (TABLE_LIST *tbl= li++; !res && tbl; tbl= li++)
   {
-    String ddl;
+    StringBuffer<1024> ddl;
     StringBuffer<256> full_tbl_name;
-    LEX_CSTRING *tbl_name_key;
+    LEX_CSTRING *tbl_name_key= nullptr;
     append_table_or_view_name(tbl, &full_tbl_name);
 
     /*
@@ -765,20 +888,37 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
     */
     if (my_hash_search(&table_name_hash, (uchar *) full_tbl_name.c_ptr_safe(),
                        full_tbl_name.length()))
-      continue;
-
-    if (!(tbl_name_key= (LEX_CSTRING *) thd->alloc(sizeof(LEX_CSTRING))) ||
-        !(tbl_name_key->str= strdup_root(thd->mem_root, &full_tbl_name)))
     {
-      res= true;
-      break;
+      /*
+        If this sequence has been dumped as a placeholder,
+        add a DROP SEQUENCE statement and then dump the real definition,
+        if we haven't done that already.
+      */
+      uchar *dep_seq= my_hash_search(&dep_seq_hash,
+                                     (uchar *) full_tbl_name.c_ptr_safe(),
+                                     full_tbl_name.length());
+      if (!dep_seq)
+        continue;
+      my_hash_delete(&dep_seq_hash, dep_seq);
+      qry_ctx_script.append(STRING_WITH_LEN("DROP SEQUENCE IF EXISTS "));
+      qry_ctx_script.append(full_tbl_name);
+      qry_ctx_script.append(STRING_WITH_LEN(";\n\n"));
     }
-    tbl_name_key->length= strlen(tbl_name_key->str);
-
-    if (my_hash_insert(&table_name_hash, (uchar *) tbl_name_key))
+    else
     {
-      res= true; // OOM
-      break;
+      if (!(tbl_name_key= (LEX_CSTRING *) thd->alloc(sizeof(LEX_CSTRING))) ||
+          !(tbl_name_key->str= strdup_root(thd->mem_root, &full_tbl_name)))
+      {
+        res= true;
+        break;
+      }
+      tbl_name_key->length= strlen(tbl_name_key->str);
+
+      if (my_hash_insert(&table_name_hash, (uchar *) tbl_name_key))
+      {
+        res= true; // OOM
+        break;
+      }
     }
     uniq_tables_list.push_front(tbl);
 
@@ -789,6 +929,25 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
       res= true;
       break;
     }
+
+    /*
+      Dump the sequences that this table's DEFAULT expressions depend on
+      first, as they must exist before its CREATE TABLE.
+    */
+    for (TABLE_LIST *seq_tbl= tbl->is_view() ? NULL
+                                             : tbl->table->internal_tables;
+        seq_tbl; seq_tbl= seq_tbl->next_global)
+    {
+      if (dump_sequence_placeholder(thd, seq_tbl, &table_name_hash,
+                                    &db_name_hash, &dep_seq_hash,
+                                    qry_ctx_script))
+      {
+        res= true;
+        break;
+      }
+    }
+    if (res)
+      break;
 
     /* Add CREATE TABLE|VIEW statement */
     if (tbl->is_view())
@@ -819,35 +978,8 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
     */
     if (tbl->table->s->sequence)
     {
-      const char *key;
-      uint length= get_table_def_key(tbl, &key); // table def key = hash key
-      SEQUENCE_LAST_VALUE *entry= (SEQUENCE_LAST_VALUE *) my_hash_search(
-          &thd->sequences, (uchar *) key, length);
-      SEQUENCE *seq= tbl->table->s->sequence;
-      longlong value;
-      if (entry && !entry->check_version(tbl->table))
-      {
-        /*
-          Set the sequence so that the next NEXTVAL returns the value that
-          was last handed out (entry->value): SETVAL(x) makes the next
-          NEXTVAL return x + increment, so use entry->value - increment.
-          Keep the argument within the sequence bounds - for an ascending
-          sequence it may fall below min_value, for a descending one it may
-          rise above max_value, and SETVAL rejects out-of-range values.
-        */
-        longlong candidate= entry->value - seq->increment;
-        value= seq->increment > 0 ? MY_MAX(candidate, seq->min_value)
-                                  : MY_MIN(candidate, seq->max_value);
-      }
-      else
-        value= seq->reserved_until;
-
-      qry_ctx_script.append(STRING_WITH_LEN("SELECT SETVAL("));
-      qry_ctx_script.append(full_tbl_name);
-      qry_ctx_script.append(STRING_WITH_LEN(", "));
-      qry_ctx_script.append_longlong(value);
-      qry_ctx_script.append(STRING_WITH_LEN(");\n\n"));
-
+      dump_sequence_current_value(thd, tbl, &full_tbl_name,
+                                  qry_ctx_script);
       continue;
     }
     else if (tbl->table->s->db_type() &&
@@ -947,7 +1079,10 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
   sql_script.append(STRING_WITH_LEN(";\n"));
 
   sql_script.append(STRING_WITH_LEN("SET character_set_results="));
-  sql_script.append(thd->variables.character_set_results->cs_name);
+  if (thd->variables.character_set_results)
+    sql_script.append(thd->variables.character_set_results->cs_name);
+  else
+    sql_script.append(STRING_WITH_LEN("NULL"));
   sql_script.append(STRING_WITH_LEN(";\n"));
 
   sql_script.append(STRING_WITH_LEN("SET collation_connection="));
@@ -962,6 +1097,7 @@ end:
   my_hash_free(&table_name_hash);
   my_hash_free(&used_storage_engines);
   my_hash_free(&db_name_hash);
+  my_hash_free(&dep_seq_hash);
   return res;
 }
 
@@ -975,7 +1111,7 @@ end:
 table_context_for_store *
 Optimizer_context_recorder::get_table_context(const TABLE *table)
 {
-  String tbl_name;
+  StringBuffer<128> tbl_name;
   append_base_table_name(table, &tbl_name);
   table_context_for_store *table_ctx=
       search((uchar *) tbl_name.c_ptr_safe(), tbl_name.length());
@@ -1032,7 +1168,7 @@ void Optimizer_context_recorder::record_multi_range_read_info_const(
     Do not record calls that are made at execution phase by "Range checked
     for each record"
   */
-  if (current_thd->lex->explain->is_query_plan_ready())
+  if (missing_priv || current_thd->lex->explain->is_query_plan_ready())
     return;
 
   mrr_counter++;
@@ -1086,6 +1222,9 @@ void Optimizer_context_recorder::record_cost_for_index_read(
     const TABLE *table, uint key, ha_rows records,
     bool eq_ref, const ALL_READ_COST *cost)
 {
+  if (missing_priv)
+    return;
+
   cost_index_read_call_record *idx_read_rec=
       new (mem_root) cost_index_read_call_record;
 
@@ -1122,11 +1261,34 @@ const uchar *Optimizer_context_recorder::get_tbl_ctx_key(const void *entry_,
   return reinterpret_cast<const uchar *>(entry->name);
 }
 
+/*
+  @brief
+    Print the min/max keys of a records_in_range() call the way they are
+    recorded in / replayed from the optimizer context.
+*/
+static void print_records_in_range_keys(const TABLE *tbl,
+                                        const KEY_PART_INFO *key_part,
+                                        uint keynr, const key_range *min_range,
+                                        const key_range *max_range,
+                                        String *min_key, String *max_key)
+{
+  DBUG_ASSERT(min_range && max_range);
+  Field::imagetype image_type=
+      Field::image_type(tbl->key_info[keynr].algorithm);
+  print_key_value(min_key, key_part, min_range->key, min_range->length,
+                  image_type);
+  print_key_value(max_key, key_part, max_range->key, max_range->length,
+                  image_type);
+}
+
 void Optimizer_context_recorder::record_records_in_range(
     const TABLE *tbl, const KEY_PART_INFO *key_part,
     uint keynr, const key_range *min_range, const key_range *max_range,
     ha_rows records)
 {
+  if (missing_priv)
+    return;
+
   records_in_range_call_record *rec_in_range_ctx=
       new (mem_root) records_in_range_call_record;
 
@@ -1134,10 +1296,10 @@ void Optimizer_context_recorder::record_records_in_range(
     return; // OOM
 
   rec_in_range_ctx->keynr= keynr;
-  String min_key;
-  String max_key;
-  print_key_value(&min_key, key_part, min_range->key, min_range->length);
-  print_key_value(&max_key, key_part, max_range->key, max_range->length);
+  StringBuffer<256> min_key;
+  StringBuffer<256> max_key;
+  print_records_in_range_keys(tbl, key_part, keynr, min_range, max_range,
+                              &min_key, &max_key);
 
   if (!(rec_in_range_ctx->min_key= strdup_root(mem_root, &min_key)))
     return; // OOM
@@ -1157,7 +1319,10 @@ void Optimizer_context_recorder::record_records_in_range(
 
 void Optimizer_context_recorder::record_table_row(TABLE *tbl, int row_index)
 {
-  StringBuffer<512> output(&my_charset_utf8mb4_bin);
+  if (missing_priv)
+  {
+    return;
+  }
 
   /*
     Due to use of prepare_captured_row_read(), we have values for all
@@ -1168,6 +1333,7 @@ void Optimizer_context_recorder::record_table_row(TABLE *tbl, int row_index)
     So, use relaxed @@sql_mode setting here also to make the REPLACE statement
     is processed (i.e. not fails with an error).
   */
+  StringBuffer<512> output(&my_charset_utf8mb4_bin);
   output.append(
     STRING_WITH_LEN("SET STATEMENT sql_mode="
                     "REPLACE(REPLACE(@@sql_mode,'STRICT_ALL_TABLES',''),"
@@ -1191,6 +1357,9 @@ void Optimizer_context_recorder::record_table_row(TABLE *tbl, int row_index)
 
 void Optimizer_context_recorder::record_subquery_exec(Item_subselect *subq)
 {
+  if (missing_priv)
+    return;
+
   /* Do not record subquery executions done after the optimization phase */
   if (current_thd->lex->explain->is_query_plan_ready())
     return;
@@ -1236,7 +1405,7 @@ static void append_table_or_view_name(const TABLE_LIST *tbl, String *buf)
 class index_context_for_replay : public Sql_alloc
 {
 public:
-  index_context_for_replay() : rec_per_key(current_thd->mem_root) {}
+  index_context_for_replay(MEM_ROOT *mem_root) : rec_per_key(mem_root) {}
   char *idx_name= NULL;
   Mem_root_dynamic_array<double> rec_per_key;
   static index_context_for_replay *parse(MEM_ROOT *mem_root,
@@ -1349,6 +1518,14 @@ public:
       if (read_double(je , name, err_buf, val))
         return 1;
 
+      /* Index_statistics stores it multiplied by 100000 in a ulonglong */
+      if (val < 0 || val > 1e14)
+      {
+        err_buf->append(name, strlen(name));
+        err_buf->append(STRING_WITH_LEN(" value is out of range"));
+        return 1;
+      }
+
       if (list_values->append(val) || json_scan_next(je))
         return 1;
     }
@@ -1436,7 +1613,7 @@ index_context_for_replay*
 index_context_for_replay::parse(MEM_ROOT *mem_root, json_engine_t *je,
                                 String *err_buf)
 {
-  auto index_ctx= new (mem_root) index_context_for_replay;
+  auto index_ctx= new (mem_root) index_context_for_replay(mem_root);
   if (!index_ctx)
     return NULL;
 
@@ -1469,7 +1646,7 @@ Multi_range_read_const_call_record *
 Multi_range_read_const_call_record::parse(MEM_ROOT *mem_root, json_engine_t *je,
                                           String *err_buf)
 {
-  auto out= new Multi_range_read_const_call_record;
+  auto out= new (mem_root) Multi_range_read_const_call_record;
   if (!out)
     return NULL;
 
@@ -1620,7 +1797,8 @@ records_in_range_call_record::parse(MEM_ROOT *mem_root,
   return out;
 }
 
-Optimizer_context_replay::Optimizer_context_replay(THD *thd_arg) : thd(thd_arg)
+Optimizer_context_replay::Optimizer_context_replay(THD *thd_arg)
+    : thd(thd_arg), mem_root(thd_arg->mem_root)
 {
   parse(); // TODO: error handling?
 }
@@ -1637,6 +1815,17 @@ static bool sql_command_uses_opt_context(enum_sql_command sql_command)
 
 void init_optimizer_context_replay_if_needed(THD *thd)
 {
+  /*
+    Sub-statements use the replay object of the top-level statement, which
+    restores the infused statistics of all their tables and frees it.
+    Statements of a stored procedure are not replayed.
+  */
+  if (thd->spcont || thd->in_sub_stmt)
+    return;
+
+  // Replay is cleaned up after query in THD::cleanup_after_query()
+  DBUG_ASSERT(!thd->opt_ctx_replay);
+
   /* If @@optimizer_replay_context is not empty, start the replay  */
   if (thd->variables.optimizer_replay_context &&
       strlen(thd->variables.optimizer_replay_context) > 0 &&
@@ -1711,7 +1900,7 @@ bool Optimizer_context_replay::infuse_ha_scan_time(const TABLE *tbl,
   if (!has_records() || !is_base_table(tbl->pos_in_table_list))
     return true;
 
-  String tbl_name;
+  StringBuffer<128> tbl_name;
   append_base_table_name(tbl, &tbl_name);
 
   if (table_context_for_replay *tbl_ctx=
@@ -1724,9 +1913,9 @@ bool Optimizer_context_replay::infuse_ha_scan_time(const TABLE *tbl,
 
   push_warning_printf(
       thd, Sql_condition::WARN_LEVEL_WARN,
-      ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED,
-      ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED),
-      tbl_name.c_ptr_safe(), "list of table contexts");
+      ER_JSON_OPTIMIZER_REPLAY_TABLE_CONTEXT_MATCH_FAILED,
+      ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_TABLE_CONTEXT_MATCH_FAILED),
+      tbl_name.c_ptr_safe());
   return true;
 }
 
@@ -1754,11 +1943,12 @@ bool Optimizer_context_replay::infuse_multi_range_read_info_const(
   const char *idx_name= keyinfo->name.str;
   const KEY_PART_INFO *key_part= keyinfo->key_part;
   uint n_key_parts= table->actual_n_key_parts(keyinfo);
+  Field::imagetype image_type= Field::image_type(keyinfo->algorithm);
   KEY_MULTI_RANGE multi_range;
   range_seq_t seq_it;
   List<Multi_range_read_const_call_record> mrr_const_calls;
   store_range_contexts(table, idx_name, &mrr_const_calls);
-  String act_ranges;
+  StringBuffer<256> act_ranges;
   seq_it= seq_if->init((void *) seq, 0, 0);
   act_ranges.append(STRING_WITH_LEN("["));
   List<char> text_ranges;
@@ -1766,7 +1956,7 @@ bool Optimizer_context_replay::infuse_multi_range_read_info_const(
   while (!seq_if->next(seq_it, &multi_range))
   {
     StringBuffer<128> range_info(system_charset_info);
-    print_range(&range_info, key_part, &multi_range, n_key_parts);
+    print_range(&range_info, key_part, &multi_range, n_key_parts, image_type);
     char *r1= range_info.c_ptr_safe();
     text_ranges.push_back(strdup_root(thd->mem_root, &range_info));
     act_ranges.append(r1, strlen(r1));
@@ -1814,21 +2004,13 @@ bool Optimizer_context_replay::infuse_multi_range_read_info_const(
       }
     }
 
-    String arg1;
-    String arg2;
-    String tbl_name;
+    StringBuffer<128> tbl_name;
     append_base_table_name(table, &tbl_name);
-    arg1.append(STRING_WITH_LEN("the given list of ranges i.e. "));
-    arg1.append(act_ranges);
-    arg2.append(STRING_WITH_LEN("the list of ranges for table_name "));
-    arg2.append(tbl_name);
-    arg2.append(STRING_WITH_LEN(" and index_name "));
-    arg2.append(idx_name, strlen(idx_name));
     push_warning_printf(
         thd, Sql_condition::WARN_LEVEL_WARN,
-        ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED,
-        ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED),
-        arg1.c_ptr_safe(), arg2.c_ptr_safe());
+        ER_JSON_OPTIMIZER_REPLAY_RANGES_MATCH_FAILED,
+        ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_RANGES_MATCH_FAILED),
+        act_ranges.c_ptr_safe(), tbl_name.c_ptr_safe(), idx_name);
   }
   return true;
 }
@@ -1851,7 +2033,7 @@ bool Optimizer_context_replay::infuse_cost_for_index_read(const TABLE *tbl,
   if (!has_records() || !is_base_table(tbl->pos_in_table_list))
     return true;
 
-  String tbl_name;
+  StringBuffer<128> tbl_name;
   append_base_table_name(tbl, &tbl_name);
   KEY *keyinfo= tbl->key_info + keynr;
   const char *idx_name= keyinfo->name.str;
@@ -1873,19 +2055,11 @@ bool Optimizer_context_replay::infuse_cost_for_index_read(const TABLE *tbl,
     }
   }
 
-  String warn_msg(256);
-  warn_msg.append(tbl_name);
-  warn_msg.append(STRING_WITH_LEN(" with key_number:"));
-  warn_msg.q_append(keynr);
-  warn_msg.append(STRING_WITH_LEN(", records:"));
-  warn_msg.q_append_int64(records);
-  warn_msg.append(STRING_WITH_LEN(", eq_ref:"));
-  warn_msg.append(eq_ref);
   push_warning_printf(
       thd, Sql_condition::WARN_LEVEL_WARN,
-      ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED,
-      ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED),
-      warn_msg.c_ptr_safe(), "cost_for_index_read_calls");
+      ER_JSON_OPTIMIZER_REPLAY_COST_INDEX_READ_CALLS_MATCH_FAILED,
+      ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_COST_INDEX_READ_CALLS_MATCH_FAILED),
+      tbl_name.c_ptr_safe(), keynr, (ulonglong) records, (int) eq_ref);
   return true;
 }
 
@@ -1901,14 +2075,14 @@ void Optimizer_context_replay::infuse_table_stats(TABLE *table)
   if (!has_records() || !is_base_table(table->pos_in_table_list))
     return;
 
-  Saved_table_stats *saved_ts= new Saved_table_stats();
+  Saved_table_stats *saved_ts= new (mem_root) Saved_table_stats();
 
   if (unlikely(!saved_ts))
     return; // OOM
 
   saved_ts->table= table;
 
-  if (saved_table_stats.push_back(saved_ts))
+  if (saved_table_stats.push_front(saved_ts, mem_root))
     return;
 
   KEY *key_info, *key_info_end;
@@ -1921,7 +2095,7 @@ void Optimizer_context_replay::infuse_table_stats(TABLE *table)
     if (!index_freq_list || !index_freq_list->size())
       continue;
 
-    Saved_index_stats *saved_is= new Saved_index_stats();
+    Saved_index_stats *saved_is= new (mem_root) Saved_index_stats();
 
     if (unlikely(!saved_is))
       return; // OOM
@@ -1930,16 +2104,18 @@ void Optimizer_context_replay::infuse_table_stats(TABLE *table)
     Index_statistics *original_read_stats= key_info->read_stats;
     bool original_is_statistics_from_stat_tables=
         key_info->is_statistics_from_stat_tables;
-    Index_statistics *new_read_stats= new Index_statistics();
+    Index_statistics *new_read_stats= new (mem_root) Index_statistics();
 
     if (unlikely(!new_read_stats))
       return; // OOM
 
+    size_t frequencies_size= sizeof(ulonglong) * num_key_parts;
     ulonglong *frequencies=
-        (ulonglong *) thd->alloc(sizeof(ulonglong) * num_key_parts);
+        (ulonglong *) alloc_root(mem_root, frequencies_size);
 
     if (unlikely(!frequencies))
       return; // OOM
+    bzero(frequencies, frequencies_size);
 
     new_read_stats->init_avg_frequency(frequencies);
     key_info->read_stats= new_read_stats;
@@ -1957,7 +2133,7 @@ void Optimizer_context_replay::infuse_table_stats(TABLE *table)
     saved_is->original_is_statistics_from_stat_tables=
         original_is_statistics_from_stat_tables;
     saved_is->original_read_stats= original_read_stats;
-    saved_ts->saved_index_stats.push_back(saved_is);
+    saved_ts->saved_index_stats.push_back(saved_is, mem_root);
   }
 }
 
@@ -1968,11 +2144,11 @@ bool Optimizer_context_replay::infuse_records_in_range(
   if (!has_records() || !is_base_table(tbl->pos_in_table_list))
     return true;
 
-  String min_key;
-  String max_key;
-  String tbl_name;
-  print_key_value(&min_key, key_part, min_range->key, min_range->length);
-  print_key_value(&max_key, key_part, max_range->key, max_range->length);
+  StringBuffer<256> min_key;
+  StringBuffer<256> max_key;
+  StringBuffer<128> tbl_name;
+  print_records_in_range_keys(tbl, key_part, keynr, min_range, max_range,
+                              &min_key, &max_key);
   append_base_table_name(tbl, &tbl_name);
 
   if (table_context_for_replay *tbl_ctx=
@@ -1991,19 +2167,11 @@ bool Optimizer_context_replay::infuse_records_in_range(
     }
   }
 
-  String warn_msg(256);
-  warn_msg.append(tbl_name);
-  warn_msg.append(STRING_WITH_LEN(" with key_number:"));
-  warn_msg.q_append(keynr);
-  warn_msg.append(STRING_WITH_LEN(" with min_key:"));
-  warn_msg.append(min_key);
-  warn_msg.append(STRING_WITH_LEN(" with max_key:"));
-  warn_msg.append(max_key);
   push_warning_printf(
       thd, Sql_condition::WARN_LEVEL_WARN,
-      ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED,
-      ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED),
-      warn_msg.c_ptr_safe(), "records_in_range_calls");
+      ER_JSON_OPTIMIZER_REPLAY_REC_RANGE_CALLS_MATCH_FAILED,
+      ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_REC_RANGE_CALLS_MATCH_FAILED),
+      tbl_name.c_ptr_safe(), keynr, min_key.c_ptr_safe(), max_key.c_ptr_safe());
   return true;
 }
 
@@ -2011,6 +2179,11 @@ bool Optimizer_context_replay::infuse_records_in_range(
   @brief
     restore the saved stats for the tables, and indexes that were
     earlier recorded using infuse_table_stats()
+
+  @detail
+    A table can be infused more than once per statement, then only its
+    first save holds the original stats. saved_table_stats is in the
+    reverse order of saving, so that one is restored last.
 */
 void Optimizer_context_replay::restore_modified_table_stats()
 {
@@ -2026,13 +2199,18 @@ void Optimizer_context_replay::restore_modified_table_stats()
       key->read_stats= saved_is->original_read_stats;
     }
   }
+  saved_table_stats.empty();
 }
 
 /*
-  Returns if the in memory representation of the
-  parsed replay json context contain any records
+  Returns true if the replay can be used: the user has privilege to read
+  the context, and the in memory representation of the parsed replay json
+  context contains any records
 */
-bool Optimizer_context_replay::has_records() { return !ctx_list.is_empty(); }
+bool Optimizer_context_replay::has_records()
+{
+  return !missing_priv && !ctx_list.is_empty();
+}
 
 /*
   parse the replay json context that abides to the structure defined in
@@ -2046,9 +2224,9 @@ bool Optimizer_context_replay::parse()
 {
   json_engine_t je;
   char *context= NULL;
-  String str;
+  StringBuffer<256> str;
   String *value;
-  String err_buf;
+  StringBuffer<256> err_buf;
   user_var_entry *var;
   char *var_name= thd->variables.optimizer_replay_context;
   LEX_CSTRING varname= {var_name, strlen(var_name)};
@@ -2056,7 +2234,7 @@ bool Optimizer_context_replay::parse()
   Read_named_member members[]=
   {
     {"tables",
-      Read_object_array<table_context_for_replay>(thd->mem_root, &ctx_list,
+      Read_object_array<table_context_for_replay>(mem_root, &ctx_list,
                                                  table_context_for_replay::parse),
       false
     },
@@ -2115,7 +2293,7 @@ err:
       thd, Sql_condition::WARN_LEVEL_WARN,
       ER_JSON_OPTIMIZER_REPLAY_CONTEXT_PARSE_FAILED,
       ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_CONTEXT_PARSE_FAILED),
-      err_buf.c_ptr_safe(), err_offset);
+      err_buf.c_ptr_safe(), (longlong) err_offset);
   DBUG_RETURN(true);
 }
 
@@ -2234,7 +2412,7 @@ bool Optimizer_context_replay::infuse_table_rows(TABLE *tbl)
   if (!has_records() || !is_base_table(tbl->pos_in_table_list))
     return true;
 
-  String tbl_name;
+  StringBuffer<128> tbl_name;
   append_base_table_name(tbl, &tbl_name);
 
   if (table_context_for_replay *tbl_ctx=
@@ -2250,9 +2428,9 @@ bool Optimizer_context_replay::infuse_table_rows(TABLE *tbl)
 
   push_warning_printf(
       thd, Sql_condition::WARN_LEVEL_WARN,
-      ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED,
-      ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED),
-      tbl_name.c_ptr_safe(), "list of table contexts");
+      ER_JSON_OPTIMIZER_REPLAY_TABLE_CONTEXT_MATCH_FAILED,
+      ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_TABLE_CONTEXT_MATCH_FAILED),
+      tbl_name.c_ptr_safe());
   return true;
 }
 
@@ -2268,8 +2446,8 @@ Optimizer_context_replay::get_index_rec_per_key_list(const TABLE *tbl,
   if (!has_records() || !is_base_table(tbl->pos_in_table_list))
     return NULL;
 
-  String tbl_name;
-    append_base_table_name(tbl, &tbl_name);
+  StringBuffer<128> tbl_name;
+  append_base_table_name(tbl, &tbl_name);
 
   if (table_context_for_replay *tbl_ctx=
           find_table_context(tbl_name.c_ptr_safe()))
@@ -2284,16 +2462,16 @@ Optimizer_context_replay::get_index_rec_per_key_list(const TABLE *tbl,
     }
   }
 
-  String name;
+  StringBuffer<256> name;
   name.append(tbl_name);
   name.append(STRING_WITH_LEN("."));
   name.append(idx_name, strlen(idx_name));
 
   push_warning_printf(
       thd, Sql_condition::WARN_LEVEL_WARN,
-      ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED,
-      ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED),
-      name.c_ptr_safe(), "list of index contexts");
+      ER_JSON_OPTIMIZER_REPLAY_INDEX_CONTEXT_MATCH_FAILED,
+      ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_INDEX_CONTEXT_MATCH_FAILED),
+      name.c_ptr_safe());
   return NULL;
 }
 
@@ -2309,7 +2487,7 @@ void Optimizer_context_replay::store_range_contexts(
   if (!has_records() || !out)
     return;
 
-  String tbl_name;
+  StringBuffer<128> tbl_name;
   append_base_table_name(tbl, &tbl_name);
 
   if (table_context_for_replay *tbl_ctx=
@@ -2326,15 +2504,15 @@ void Optimizer_context_replay::store_range_contexts(
 
   if (out->is_empty())
   {
-    String name;
+    StringBuffer<256> name;
     name.append(tbl_name);
     name.append(STRING_WITH_LEN("."));
     name.append(idx_name, strlen(idx_name));
     push_warning_printf(
         thd, Sql_condition::WARN_LEVEL_WARN,
-        ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED,
-        ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_CONTEXT_MATCH_FAILED),
-        name.c_ptr_safe(), "list of range contexts");
+        ER_JSON_OPTIMIZER_REPLAY_RANGE_CONTEXT_MATCH_FAILED,
+        ER_THD(thd, ER_JSON_OPTIMIZER_REPLAY_RANGE_CONTEXT_MATCH_FAILED),
+        name.c_ptr_safe());
   }
 }
 

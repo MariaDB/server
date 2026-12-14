@@ -1,5 +1,5 @@
 /* Copyright (c) 2002, 2015, Oracle and/or its affiliates.
-   Copyright (c) 2008, 2022, MariaDB
+   Copyright (c) 2008, 2026, MariaDB plc
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -201,6 +201,8 @@ public:
   my_bool iterations;
   my_bool start_param;
   my_bool read_types;
+  /* the command reads bulk parameters itself in its internal loop */
+  bool bulk_optimized;
 
 #ifndef EMBEDDED_LIBRARY
   bool (*set_params)(Prepared_statement *st, uchar *data, uchar *data_end,
@@ -238,6 +240,12 @@ public:
   bool execute_server_runnable(Server_runnable *server_runnable);
   my_bool set_bulk_parameters(bool reset);
   bool bulk_iterations() { return iterations; };
+  bool is_bulk_optimized() const { return bulk_optimized; }
+  void set_params_changing_value(bool changing)
+  {
+    for (uint i= 0; i < param_count; i++)
+      param_array[i]->set_changing_value(changing);
+  }
   /* Destroy this statement */
   void deallocate();
   bool execute_immediate(const char *query, uint query_length,
@@ -333,6 +341,8 @@ private:
     }
     return false;
   }
+  /* DEFAULT is used in the statement text, not only in its parameters */
+  bool m_prepare_time_default_used;
 private:
   bool set_db(const LEX_CSTRING *db);
   bool set_parameters(String *expanded_query,
@@ -689,7 +699,7 @@ void Item_param::set_param_time(uchar **pos, ulong len)
     tm.hour=   (uint) to[5] + day * 24;
     tm.minute= (uint) to[6];
     tm.second= (uint) to[7];
-    tm.second_part= (length > 8) ? (ulong) sint4korr(to+8) : 0;
+    tm.second_part= (length >= 12) ? (ulong) sint4korr(to+8) : 0;
     if (tm.hour > 838)
     {
       /* TODO: add warning 'Data truncated' here */
@@ -718,7 +728,7 @@ void Item_param::set_param_datetime(uchar **pos, ulong len)
     tm.year=   (uint) sint2korr(to);
     tm.month=  (uint) to[2];
     tm.day=    (uint) to[3];
-    if (length > 4)
+    if (length >= 7)
     {
       tm.hour=   (uint) to[4];
       tm.minute= (uint) to[5];
@@ -727,7 +737,7 @@ void Item_param::set_param_datetime(uchar **pos, ulong len)
     else
       tm.hour= tm.minute= tm.second= 0;
 
-    tm.second_part= (length > 7) ? (ulong) sint4korr(to+7) : 0;
+    tm.second_part= (length >= 11) ? (ulong) sint4korr(to+7) : 0;
   }
   else
     set_zero_time(&tm, MYSQL_TIMESTAMP_DATETIME);
@@ -2343,6 +2353,7 @@ static bool check_prepared_statement(Prepared_statement *stmt)
   Opt_trace_start ots(thd);
   ots.init(thd, tables, lex->sql_command, &lex->var_list, thd->query(),
            thd->query_length(), thd->variables.character_set_client);
+  opt_trace_disable_if_no_tables_access(thd, tables);
 
   Json_writer_object trace_command(thd);
   Json_writer_array trace_command_steps(thd, "steps");
@@ -4277,9 +4288,11 @@ Prepared_statement::Prepared_statement(THD *thd_arg)
   iterations(0),
   start_param(0),
   read_types(0),
+  bulk_optimized(0),
   m_sql_mode(thd->variables.sql_mode),
   m_prepare_time_thd_used_flags(0),
-  m_prepare_time_charset_collation_map_version(0)
+  m_prepare_time_charset_collation_map_version(0),
+  m_prepare_time_default_used(false)
 {
   init_sql_alloc(key_memory_prepared_statement_main_mem_root,
                  &main_mem_root, thd_arg->variables.query_alloc_block_size,
@@ -4536,6 +4549,8 @@ bool Prepared_statement::prepare(const char *packet, uint packet_len)
   error= (parse_sql(thd, & parser_state, NULL) ||
           thd->is_error() ||
           init_param_array(this));
+  if (likely(!error) && param_count)
+    lex->subquery_with_placeholder= lex->subquery_has_placeholder();
 
   if (lex->m_sql_cmd)
     lex->m_sql_cmd->set_owner(this);
@@ -4683,6 +4698,7 @@ bool Prepared_statement::prepare(const char *packet, uint packet_len)
   m_prepare_time_thd_used_flags= thd->used;
   m_prepare_time_charset_collation_map_version=
     thd->variables.character_set_collations.version();
+  m_prepare_time_default_used= lex->default_used;
   DBUG_RETURN(error);
 }
 
@@ -4774,7 +4790,7 @@ Prepared_statement::set_parameters(String *expanded_query,
     res= set_params_data(this, expanded_query);
 #endif
   }
-  lex->default_used= thd->lex->default_used;
+  lex->default_used= m_prepare_time_default_used || thd->lex->default_used;
   thd->lex->default_used= false;
   if (res)
   {
@@ -4841,13 +4857,12 @@ Prepared_statement::execute_loop(String *expanded_query,
   */
   DBUG_ASSERT(thd->free_list == NULL);
 
-  if (lex->needs_reprepare)
+  if (lex->needs_reprepare && state != Query_arena::STMT_ERROR)
   {
     /*
       Something has happened on previous execution that requires us to
       re-prepare before we try to execute.
     */
-    lex->needs_reprepare= false;
     goto start_with_reprepare;
   }
 
@@ -4904,10 +4919,20 @@ reexecute:
     thd->clear_error();
 
 start_with_reprepare:
+    /*
+      reprepare() swaps in a freshly re-parsed lex (see
+      swap_prepared_statement()), which loses this execution's
+      default_used: set_parameters() above already folded "EXECUTE ...
+      USING DEFAULT" into it, but re-parsing the (unchanged) statement
+      text only reproduces the prepare-time contribution. Save it and
+      OR it back in once the new lex is in place.
+    */
+    bool execute_time_default_used= lex->default_used;
     error= reprepare();
 
     if (likely(!error))                         /* Success */
     {
+      lex->default_used|= execute_time_default_used;
 #ifdef PROTECT_STATEMENT_MEMROOT
       // There was reprepare so the counter of runs should be reset
       executed_counter= 0;
@@ -4920,7 +4945,10 @@ start_with_reprepare:
 #ifdef PROTECT_STATEMENT_MEMROOT
   if (!error)
   {
-    mem_root->flags |= ROOT_FLAG_READ_ONLY;
+    if (!lex->dont_freeze_mem_root)
+      mem_root->flags |= ROOT_FLAG_READ_ONLY;
+    else
+      DBUG_PRINT("info", ("mem_root is not frozen: statement was pushed down"));
     ++executed_counter;
 
     DBUG_PRINT("info", ("execute counter: %lu", executed_counter));
@@ -4931,6 +4959,7 @@ start_with_reprepare:
     executed_counter= 0;
     mem_root->flags &= ~ROOT_FLAG_READ_ONLY;
   }
+  lex->dont_freeze_mem_root= false;
 #endif
 
   return error;
@@ -4941,15 +4970,26 @@ my_bool bulk_parameters_set(THD *thd)
   DBUG_ENTER("bulk_parameters_set");
   Prepared_statement *stmt= (Prepared_statement *) thd->bulk_param;
 
-  if (stmt && unlikely(stmt->set_bulk_parameters(FALSE)))
+  if (stmt && stmt->is_bulk_optimized() &&
+      unlikely(stmt->set_bulk_parameters(FALSE)))
     DBUG_RETURN(TRUE);
   DBUG_RETURN(FALSE);
+}
+
+/*
+  Bulk execution where Prepared_statement::execute_bulk_loop() reads
+  parameters and executes the statement for every set of them
+*/
+my_bool bulk_execution_per_row(THD *thd)
+{
+  Prepared_statement *stmt= (Prepared_statement *) thd->bulk_param;
+  return stmt && !stmt->is_bulk_optimized();
 }
 
 my_bool bulk_parameters_iterations(THD *thd)
 {
   Prepared_statement *stmt= (Prepared_statement *) thd->bulk_param;
-  if (!stmt)
+  if (!stmt || !stmt->is_bulk_optimized())
     return FALSE;
   return stmt->bulk_iterations();
 }
@@ -5025,7 +5065,6 @@ Prepared_statement::execute_bulk_loop(String *expanded_query,
       Something has happened on previous execution that requires us to
       re-prepare before we try to execute.
     */
-    lex->needs_reprepare= false;
     error= reprepare();
     if (error)
       goto err;
@@ -5038,11 +5077,19 @@ Prepared_statement::execute_bulk_loop(String *expanded_query,
   }
 
   /*
+    Subqueries are executed once per statement execution and ESCAPE
+    of LIKE or JSON_SEARCH must be a constant, so if they depend on
+    parameters, they need a separate execution for every set of
+    parameters.
+  */
+  bulk_optimized=
+    (sql_command_flags() & CF_PS_ARRAY_BINDING_OPTIMIZED) &&
+    !lex->subquery_with_placeholder && !lex->escape_with_placeholder;
+  /*
      Here second buffer for not optimized commands,
      optimized commands do it inside their internal loop.
   */
-  if (!(sql_command_flags() & CF_PS_ARRAY_BINDING_OPTIMIZED) &&
-      this->lex->has_returning())
+  if (!bulk_optimized && this->lex->has_returning())
   {
     // Above check can be true for SELECT in future
     DBUG_ASSERT(lex->sql_command != SQLCOM_SELECT);
@@ -5070,16 +5117,21 @@ Prepared_statement::execute_bulk_loop(String *expanded_query,
   // iterations changed by set_bulk_parameters
   while ((iterations || start_param) && !error && !thd->is_error())
   {
+    uint warn_count= 0;
+
     /*
       Here we set parameters for not optimized commands,
       optimized commands do it inside their internal loop.
     */
-    if (!(sql_command_flags() & CF_PS_ARRAY_BINDING_OPTIMIZED))
+    if (!bulk_optimized)
     {
       if (set_bulk_parameters(TRUE))
       {
         goto err;
       }
+      thd->get_stmt_da()->reset_for_next_command();
+      if (thd->get_stmt_da()->is_set())
+        warn_count= thd->get_stmt_da()->unsafe_statement_warn_count();
     }
 
 reexecute:
@@ -5104,13 +5156,18 @@ reexecute:
       thd->m_reprepare_observer= &reprepare_observer;
     }
 
+    /* items must not cache values of the parameters of the first row */
+    if (bulk_optimized)
+      set_params_changing_value(true);
     error= execute(expanded_query, open_cursor, &result, &cursor) ||
                    thd->is_error();
+    if (!bulk_optimized)
+      thd->get_stmt_da()->set_bulk_warn_count(warn_count);
 
     thd->m_reprepare_observer= NULL;
 
 #ifdef WITH_WSREP
-    if (!(sql_command_flags() & CF_PS_ARRAY_BINDING_OPTIMIZED) && WSREP(thd))
+    if (!bulk_optimized && WSREP(thd))
     {
       if (wsrep_after_statement(thd))
       {
@@ -5140,18 +5197,18 @@ reexecute:
         goto reexecute;
     }
   }
+  goto end;
+
+err:
+  error= true;
+end:
   reset_stmt_params(this);
   thd->set_bulk_execution(0);
+  thd->set_last_insert_id_from_cur_stmt();
+  set_params_changing_value(false);
   if (readbuff)
     my_free(readbuff);
   return error;
-
-err:
-  reset_stmt_params(this);
-  thd->set_bulk_execution(0);
-  if (readbuff)
-    my_free(readbuff);
-  return true;
 }
 
 
@@ -5357,6 +5414,10 @@ Prepared_statement::swap_prepared_statement(Prepared_statement *copy)
                  copy->m_prepare_time_thd_used_flags);
 
   swap_variables(LEX_CSTRING, m_sql_path, copy->m_sql_path);
+
+  swap_variables(bool,
+                 m_prepare_time_default_used,
+                 copy->m_prepare_time_default_used);
 
   DBUG_ASSERT(param_count == copy->param_count);
   DBUG_ASSERT(thd == copy->thd);
@@ -5679,7 +5740,13 @@ bool Prepared_statement::execute(String *expanded_query, bool open_cursor,
   placeholders_expr_event_handler(expr_event_t::DESTRUCT_DYNAMIC_PARAM);
 
 error:
-  error|= thd->lex->restore_set_statement_var();
+  /*
+    The reprepare and the next attempt run under the caller's SET STATEMENT.
+    With no further attempt, the end of the command restores it.
+  */
+  if (!thd->m_reprepare_observer ||
+      !thd->m_reprepare_observer->is_invalidated())
+    error|= thd->lex->restore_set_statement_var();
   flags&= ~ (uint) IS_IN_USE;
   return error;
 }
@@ -6519,7 +6586,7 @@ static void embedded_get_error(MYSQL *mysql, MYSQL_DATA *data)
   strmake_buf(net->last_error, ei->info);
   memcpy(net->sqlstate, ei->sqlstate, sizeof(net->sqlstate));
   mysql->server_status= ei->server_status;
-  my_free(data);
+  free_rows(data);
 }
 
 
@@ -6616,7 +6683,7 @@ loc_advanced_command(MYSQL *mysql, enum enum_server_command command,
   {
     THD *thd_orig= current_thd;
     set_current_thd(p->thd);
-    p->thd->thread_stack= (void*) &result;      // Big stack
+    p->thd->set_thread_stack();
     p->thd->set_time();
     result= execute_server_code(p->thd, (const char *)arg, arg_length);
     p->thd->cleanup_after_query();

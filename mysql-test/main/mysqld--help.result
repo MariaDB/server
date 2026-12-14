@@ -317,6 +317,11 @@ The following specify which files/extra groups are read (specified before remain
  --div-precision-increment=# 
  Precision of the result of '/' operator will be increased
  on that value
+ --drop-before-create-or-replace 
+ CREATE OR REPLACE should drop old tables before creating
+ new ones. If not set then old table will be temporarly
+ renamed until create table succeeeds. If create does not
+ succeed the old table will be renamed back
  --encrypt-binlog    Encrypt binary logs (including relay logs)
  --encrypt-tmp-disk-tables 
  Encrypt temporary on-disk tables (created as part of
@@ -332,8 +337,9 @@ The following specify which files/extra groups are read (specified before remain
  this number. If set to 0, index dives are always used
  --event-scheduler[=name] 
  Enable the event scheduler. Possible values are ON, OFF,
- and DISABLED (keep the event scheduler completely
- deactivated, it cannot be activated run-time)
+ DISABLED (keep the event scheduler completely
+ deactivated, it cannot be activated run-time), and
+ ORIGINAL (reset to the value the server was started with)
  --expensive-subquery-limit=# 
  The maximum number of rows a subquery may examine in
  order to be executed during optimization and used for
@@ -390,8 +396,10 @@ The following specify which files/extra groups are read (specified before remain
  prefixes
  (Defaults to on; use --skip-getopt-prefix-matching to disable.)
  --group-concat-max-len=# 
- The maximum length of the result of function
- GROUP_CONCAT()
+ The maximum memory used for calculating the result for
+ GROUP_CONCAT(). The max length in bytes for a single
+ GROUP_CONCAT() result is limited by
+ min(group_concat_max_len, max_allowed_packet)
  --gtid-cleanup-batch-size=# 
  Normally does not need tuning. How many old rows must
  accumulate in the mysql.gtid_slave_pos table before a
@@ -644,19 +652,21 @@ The following specify which files/extra groups are read (specified before remain
  --low-priority-updates 
  INSERT/DELETE/UPDATE has lower priority than selects
  --lower-case-table-names[=#] 
- If set to 1 table names are stored in lowercase on disk
- and table names will be case-insensitive.  Should be set
- to 2 if you are using a case insensitive file system
+ How table and database names are stored and compared. If
+ set to 0, names are stored as given and compared
+ case-sensitively. If set to 1, names are stored in
+ lowercase and compared case-insensitively. If set to 2,
+ names are stored as given and compared in lowercase
  --master-connect-retry=# 
  The DEFAULT value for the CHANGE MASTER option
  MASTER_CONNECT_RETRY, the interval in integer seconds
  between each try to connect to the master
- --master-heartbeat-period=name 
+ --master-heartbeat-period=# 
  The DEFAULT value for the CHANGE MASTER option
- MASTER_HEARTBEAT_PERIOD, the interval in DECIMAL(10, 3)
- seconds between replication heartbeats; the autoset value
- is @@slave_net_timeout/2 calculated on use (Automatically
- configured unless set explicitly)
+ MASTER_HEARTBEAT_PERIOD, the interval in seconds between
+ replication heartbeats; the auto value is
+ slave_net_timeout/2 (Automatically configured unless set
+ explicitly)
  --master-info-file=name 
  The location and name of the file that remembers the
  master and where the I/O replication thread is in the
@@ -677,7 +687,7 @@ The following specify which files/extra groups are read (specified before remain
  The DEFAULT value for the CHANGE MASTER option
  MASTER_SSL_CAPATH, an optional path to a directory of
  Certificate Authority's certificate files for TLS
- replication, 
+ replication
  --master-ssl-cert=name 
  The DEFAULT value for the CHANGE MASTER option
  MASTER_SSL_CERT, an optional path to the master's
@@ -705,10 +715,9 @@ The following specify which files/extra groups are read (specified before remain
  (Defaults to on; use --skip-master-ssl-verify-server-cert to disable.)
  --master-use-gtid=name 
  The DEFAULT value for the CHANGE MASTER option
- MASTER_USE_GTID, which specifies which GTID record (or
- neither) to start replicating from; the autoset value is
- Slave_Pos, or No if that master does not support GTIDs
- (Automatically configured unless set explicitly)
+ MASTER_USE_GTID, which specifies if GTID should be used
+ or not (Automatically configured unless set explicitly).
+ One of: No, Current_Pos, Slave_Pos
  --master-verify-checksum 
  Force checksum verification of logged events in the
  binary log before sending them to slaves or printing them
@@ -863,7 +872,8 @@ The following specify which files/extra groups are read (specified before remain
  Number of seconds to wait for a block to be written to a
  connection before aborting the write
  --new-mode=name     Used to introduce new behavior to existing MariaDB
- versions. No currently supported values.
+ versions. Any combination of: REORDER_EXPENSIVE_CONDS, or
+ ALL to set all combinations
  --note-verbosity=name 
  Verbosity level for note-warnings given to the user. See
  also @@sql_notes. Any combination of: basic, unusable_keys,
@@ -872,8 +882,8 @@ The following specify which files/extra groups are read (specified before remain
  MySQL versions. Any combination of: NO_DUP_KEY_WARNINGS_WITH_IGNORE,
  NO_PROGRESS_INFO, ZERO_DATE_TIME_CAST, IGNORE_INDEX_ONLY_FOR_JOIN,
  COMPAT_5_1_CHECKSUM, NO_NULL_COLLATION_IDS, LOCK_ALTER_TABLE_COPY,
- OLD_FLUSH_STATUS, SESSION_USER_IS_USER, 2_DIGIT_YEAR, UTF8_IS_UTF8MB3,
- or ALL to set all combinations
+ OLD_FLUSH_STATUS, SESSION_USER_IS_USER, 2_DIGIT_YEAR, X509_LENIENT_COMPARE,
+ UTF8_IS_UTF8MB3, or ALL to set all combinations
  --old-passwords     Unused. Deprecated, will be removed in a future release.
  --old-style-user-limits 
  Enable old-style user limits (before 5.0.3, user
@@ -1382,7 +1392,8 @@ The following specify which files/extra groups are read (specified before remain
  The timeout value (in ms) for semi-synchronous
  replication in the master
  --rpl-semi-sync-master-trace-level=# 
- The tracing level for semi-sync replication
+ The tracing level for semi-sync replication. Deprecated,
+ will be removed in a future release.
  --rpl-semi-sync-master-wait-no-slave 
  Wait until timeout when no semi-synchronous replication
  slave is available
@@ -1401,7 +1412,8 @@ The following specify which files/extra groups are read (specified before remain
  io_thread's connection on master. This timeout comes into
  play when stop slave is executed
  --rpl-semi-sync-slave-trace-level=# 
- The tracing level for semi-sync replication
+ The tracing level for semi-sync replication. Deprecated,
+ will be removed in a future release.
  --safe-mode         Skip some optimize stages (for testing). Deprecated, will
  be removed in a future release.
  --safe-user-create  Don't allow new user creation by the user who has no
@@ -1459,8 +1471,7 @@ The following specify which files/extra groups are read (specified before remain
  --slave-connections-needed-for-purge=# 
  Minimum number of connected slaves required for automatic
  binary log purge with max_binlog_total_size,
- binlog_expire_logs_seconds or binlog_expire_logs_days.
- Default is 0 when Galera is enabled and 1 otherwise
+ binlog_expire_logs_seconds or binlog_expire_logs_days
  --slave-ddl-exec-mode=name 
  How replication events should be executed. Legal values
  are STRICT and IDEMPOTENT (default). In IDEMPOTENT mode,
@@ -1745,6 +1756,9 @@ The following specify which files/extra groups are read (specified before remain
  --userstat          Enables statistics gathering for USER_STATISTICS,
  CLIENT_STATISTICS, INDEX_STATISTICS and TABLE_STATISTICS
  tables in the INFORMATION_SCHEMA
+ --validate-config   Validate the server configuration specified by the user
+ and exit with an exit code of 0 for success or non-zero
+ for failure, without starting the server
  -v, --verbose       Used with --help option for detailed help
  -V, --version[=name] 
  Output version information and exit
@@ -1818,6 +1832,7 @@ delayed-insert-timeout 300
 delayed-queue-size 1000
 disconnect-on-expired-password FALSE
 div-precision-increment 4
+drop-before-create-or-replace FALSE
 encrypt-binlog FALSE
 encrypt-tmp-disk-tables FALSE
 encrypt-tmp-files FALSE
@@ -1909,7 +1924,7 @@ long-query-time 10
 low-priority-updates FALSE
 lower-case-table-names 1
 master-connect-retry 60
-master-heartbeat-period auto
+master-heartbeat-period 0
 master-info-file master.info
 master-retry-count 100000
 master-ssl TRUE
@@ -1921,7 +1936,7 @@ master-ssl-crl
 master-ssl-crlpath 
 master-ssl-key 
 master-ssl-verify-server-cert TRUE
-master-use-gtid ?
+master-use-gtid Slave_Pos
 master-verify-checksum FALSE
 max-allowed-packet 16777216
 max-binlog-cache-size 18446744073709547520
@@ -2054,7 +2069,7 @@ performance-schema-max-socket-classes 10
 performance-schema-max-socket-instances -1
 performance-schema-max-sql-text-length 1024
 performance-schema-max-stage-classes 170
-performance-schema-max-statement-classes 227
+performance-schema-max-statement-classes 228
 performance-schema-max-statement-stack 10
 performance-schema-max-table-handles -1
 performance-schema-max-table-instances -1
@@ -2128,7 +2143,7 @@ skip-show-database FALSE
 skip-slave-start FALSE
 slave-abort-blocking-timeout 31536000
 slave-compressed-protocol FALSE
-slave-connections-needed-for-purge 1
+slave-connections-needed-for-purge 0
 slave-ddl-exec-mode IDEMPOTENT
 slave-domain-parallel-threads 0
 slave-exec-mode STRICT
@@ -2188,6 +2203,7 @@ transaction-read-only FALSE
 updatable-views-with-limit YES
 use-stat-tables PREFERABLY_FOR_QUERIES
 userstat FALSE
+validate-config FALSE
 verbose TRUE
 wait-timeout 28800
 

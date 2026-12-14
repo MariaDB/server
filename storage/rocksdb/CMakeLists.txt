@@ -11,6 +11,7 @@ at maximising storage efficiency while maintaining InnoDB-like performance." PAR
 
 MY_CHECK_AND_SET_COMPILER_FLAG(-Wno-range-loop-construct)
 MY_CHECK_AND_SET_COMPILER_FLAG(-Wno-invalid-offsetof)
+MY_CHECK_AND_SET_COMPILER_FLAG(-Wno-redundant-move)
 MY_CHECK_AND_SET_COMPILER_FLAG(-Wno-effc++ DEBUG RELWITHDEBINFO)
 
 MACRO(SKIP_ROCKSDB_PLUGIN msg)
@@ -95,6 +96,8 @@ SET(ROCKSDB_SE_SOURCES
   rdb_sst_info.h
   rdb_converter.cc
   rdb_converter.h
+  rdb_backup_server.cc
+  rdb_backup_server.h
 )
 
 # MariaDB: the following is added in build_rocksdb.cmake, when appropriate:
@@ -163,7 +166,7 @@ ADD_CONVENIENCE_LIBRARY(rocksdb_aux_lib
 ADD_DEPENDENCIES(rocksdb_aux_lib GenError)
 
 # MARIAROCKS-TODO: how to properly depend on -lrt ?
-TARGET_LINK_LIBRARIES(rocksdb_aux_lib rocksdblib ${ZLIB_LIBRARIES})
+TARGET_LINK_LIBRARIES(rocksdb_aux_lib rocksdblib MariaDB::zlib)
 if (UNIX AND NOT APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "OpenBSD")
   TARGET_LINK_LIBRARIES(rocksdb_aux_lib -lrt)
 endif()
@@ -225,6 +228,7 @@ ADD_LIBRARY(rocksdb_tools STATIC
    rocksdb/tools/ldb_cmd.cc
    rocksdb/tools/sst_dump_tool.cc
 )
+TARGET_LINK_LIBRARIES(rocksdb_tools MariaDB::zlib)
 
 MYSQL_ADD_EXECUTABLE(sst_dump rocksdb/tools/sst_dump.cc COMPONENT rocksdb-engine)
 TARGET_LINK_LIBRARIES(sst_dump rocksdblib)

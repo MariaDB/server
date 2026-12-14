@@ -1,7 +1,7 @@
 #ifndef ITEM_FUNC_INCLUDED
 #define ITEM_FUNC_INCLUDED
 /* Copyright (c) 2000, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2021, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -255,7 +255,10 @@ protected:
 public:
   friend class udf_handler;
   Field *create_field_for_create_select(MEM_ROOT *root, TABLE *table) override
-  { return tmp_table_field_from_field_type(root, table); }
+  {
+    const Tmp_field_param param(false, false, false, false, false, false);
+    return tmp_table_field_from_field_type(root, table, &param);
+  }
   Item *get_tmp_table_item(THD *thd) override;
 
   void fix_char_length_ulonglong(ulonglong max_char_length_arg)
@@ -638,7 +641,9 @@ public:
     const Type_handler *
       type_handler_for_create_select(const Item_handled_func *item) const override
     {
-      return return_type_handler(item)->type_handler_for_tmp_table(item);
+      const Tmp_field_param param(false, false, false, false, false, false);
+      return return_type_handler(item)->type_handler_for_tmp_table(item,
+                                                                   &param);
     }
     double val_real(Item_handled_func *item) const override
     {
@@ -3663,6 +3668,7 @@ public:
   {
     return type_handler()->Item_get_date_with_warn(thd, this, ltime, fuzzydate);
   }
+  Item *safe_charset_converter(THD *thd, CHARSET_INFO *tocs) override;
 };
 
 
@@ -3962,6 +3968,7 @@ public:
     ft_handler= 0;
     concat_ws= 0;
     table= 0;           // required by Item_func_match::eq()
+    master= 0;
     DBUG_VOID_RETURN;
   }
   bool is_expensive_processor(void *arg) override { return TRUE; }

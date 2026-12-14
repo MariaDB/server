@@ -97,6 +97,12 @@ private:
   /* The path the parser is currently pointing to */
   json_path_t m_cur_path;
 
+  /*
+    Sizes of the arrays on m_cur_path, indexed by depth. They are only
+    counted if m_path has a negative index or 'last'.
+  */
+  MEM_ROOT_DYNAMIC_ARRAY m_array_sizes;
+
   /* The child NESTED PATH we're currently scanning */
   Json_table_nested_path *m_cur_nested;
 

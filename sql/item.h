@@ -171,8 +171,6 @@ bool mark_unsupported_function(const char *w1, const char *w2,
   Note that for Item_fields, the marker contains
   'select->cur_pos_in_select_list
 */
-/* Used to check GROUP BY list in the MODE_ONLY_FULL_GROUP_BY mode */
-#define MARKER_UNDEF_POS      -1
 #define MARKER_UNUSED         0
 #define MARKER_CHANGE_COND    1
 #define MARKER_PROCESSED      2
@@ -670,21 +668,29 @@ class Tmp_field_param
   bool m_modify_item;
   bool m_table_cant_handle_bit_fields;
   bool m_make_copy_field;
+  bool m_part_of_unique_key;
+  bool m_group_concat;
 public:
   Tmp_field_param(bool group,
                   bool modify_item,
                   bool table_cant_handle_bit_fields,
-                  bool make_copy_field)
+                  bool make_copy_field,
+                  bool part_of_unique_key,
+                  bool group_concat)
    :m_group(group),
     m_modify_item(modify_item),
     m_table_cant_handle_bit_fields(table_cant_handle_bit_fields),
-    m_make_copy_field(make_copy_field)
+    m_make_copy_field(make_copy_field),
+    m_part_of_unique_key(part_of_unique_key),
+    m_group_concat(group_concat)
   { }
   bool group() const { return m_group; }
   bool modify_item() const { return m_modify_item; }
   bool table_cant_handle_bit_fields() const
   { return m_table_cant_handle_bit_fields; }
   bool make_copy_field() const { return m_make_copy_field; }
+  bool part_of_unique_key() const { return m_part_of_unique_key; }
+  bool group_concat() const { return m_group_concat; }
   void set_modify_item(bool to) { m_modify_item= to; }
 };
 
@@ -884,10 +890,13 @@ protected:
     @retval  NULL  error
     @retval  !NULL on success
   */
-  Field *tmp_table_field_from_field_type(MEM_ROOT *root, TABLE *table)
+  Field *tmp_table_field_from_field_type(MEM_ROOT *root, TABLE *table,
+                                         const Tmp_field_param *param)
   {
     DBUG_ASSERT(fixed());
-    const Type_handler *h= type_handler()->type_handler_for_tmp_table(this);
+
+    const Type_handler *h= type_handler()->type_handler_for_tmp_table(this,
+                                                                      param);
     return h->make_and_init_table_field(root, &name,
                                         Record_addr(maybe_null()),
                                         *this, table);
@@ -909,7 +918,7 @@ protected:
     DBUG_ASSERT(!param->make_copy_field());
     DBUG_ASSERT(!is_result_field());
     DBUG_ASSERT(type() != NULL_ITEM);
-    return tmp_table_field_from_field_type(root, table);
+    return tmp_table_field_from_field_type(root, table, param);
   }
   Field *create_tmp_field_int(MEM_ROOT *root, TABLE *table,
                               uint convert_int_length);
@@ -1244,8 +1253,11 @@ public:
   {
     bool binary_cmp;        /**< Make binary comparison */
     bool omit_table_names;  /**< Skip table and db names comparison */
-    Eq_config(bool binary_cmp, bool omit_table_names= false)
-      : binary_cmp(binary_cmp), omit_table_names(omit_table_names) {}
+    bool unordered_conditions; /**< Ignore AND/OR operand order and duplicates */
+    Eq_config(bool binary_cmp, bool omit_table_names= false,
+              bool unordered_conditions= false)
+      : binary_cmp(binary_cmp), omit_table_names(omit_table_names),
+        unordered_conditions(unordered_conditions) {}
   };
   virtual bool eq(const Item *, const Eq_config &config) const;
   enum_field_types field_type() const
@@ -1961,6 +1973,15 @@ public:
     }
     return clone;
   }
+
+#ifndef DBUG_OFF
+  /*
+    Check, once per dynamic type, that shallow_copy() creates an object of
+    the same class as this item, i.e. that the class did not inherit
+    shallow_copy() from a concrete parent.
+  */
+  void dbug_check_shallow_copy_type(THD *thd) const;
+#endif
 
   /*
     Clones the constant item (not necessary returning the same item type)
@@ -2680,7 +2701,7 @@ public:
       not only numeric/datetime origin.
     */
     if (collation.derivation == DERIVATION_NUMERIC &&
-        collation.repertoire == MY_REPERTOIRE_ASCII &&
+        collation.repertoire_is_subset_of(MY_REPERTOIRE_ASCII) &&
         !(collation.collation->state & MY_CS_NONASCII) &&
         !(tocs->state & MY_CS_NONASCII))
       return false;
@@ -2902,6 +2923,15 @@ inline T* get_item_copy (THD *thd, const T* item)
     copy->register_in(thd);
   return copy;
 }
+
+/*
+  Every instantiable Item class must declare its own shallow_copy(): one
+  inherited from a concrete parent creates an object of the parent class.
+  Item::dbug_check_shallow_copy_type() asserts that in debug builds.
+*/
+#define ITEM_SHALLOW_COPY(CLASS)                                  \
+  Item *shallow_copy(THD *thd) const override                     \
+  { return get_item_copy<CLASS>(thd, this); }
 
 
 #ifndef DBUG_OFF
@@ -3406,6 +3436,19 @@ private:
 public:
   Item_splocal *get_item_splocal() override { return this; }
 
+  /*
+    Return true if the item is a part of its SP variable (e.g. a ROW field,
+    an assoc array element), rather than the whole variable.
+    Passing such an item as an OUT parameter must not destruct the variable.
+
+    The default is false (the item is the whole variable). A class derived
+    from Item_splocal, which stands for a part of a variable, must override
+    this method. If it does not, the whole variable is destructed when
+    the item is passed as an OUT argument (e.g. all other elements of
+    an assoc array are lost).
+  */
+  virtual bool is_part_of_variable() const { return false; }
+
   Rewritable_query_parameter *get_rewritable_query_parameter() override
   { return this; }
 
@@ -3463,6 +3506,7 @@ public:
    :Item_splocal(thd, rh, sp_var_name, sp_var_idx, &type_handler_null,
                  pos_in_q, len_in_q)
   { }
+  bool is_part_of_variable() const override { return false; } // A variable
 
 protected:
   Item *shallow_copy(THD *) const override { return nullptr; }
@@ -3493,6 +3537,7 @@ public:
     m_field_name(*sp_field_name),
     m_field_idx(sp_field_idx)
   { }
+  bool is_part_of_variable() const override { return true; }
   bool fix_fields(THD *thd, Item **) override;
   Item *this_item() override;
   const Item *this_item() const override;
@@ -3719,7 +3764,8 @@ public:
                              const Tmp_field_param *param) override
   {
     DBUG_ASSERT(fixed());
-    const Type_handler *h= type_handler()->type_handler_for_tmp_table(this);
+    const Type_handler *h= type_handler()->type_handler_for_tmp_table(this,
+                                                                      param);
     return create_tmp_field_ex_from_handler(root, table, src, param, h);
   }
   void get_tmp_field_src(Tmp_field_src *src, const Tmp_field_param *param);
@@ -3811,12 +3857,6 @@ public:
 
   bool ora_join_add_table_ref(ora_join_processor_param *arg,
                               TABLE_LIST *table);
-
-  friend bool insert_fields(THD *thd, Name_resolution_context *context,
-                            const LEX_CSTRING &db_name,
-                            const LEX_CSTRING &table_name,
-                            List_iterator<Item> *it,
-                            bool any_privileges, bool returning_field);
 };
 
 
@@ -4204,6 +4244,8 @@ public:
 
 private:
   uchar *saved_row_ref;
+protected:
+  ITEM_SHALLOW_COPY(Item_old_field)
 };
 
 /**
@@ -4262,7 +4304,7 @@ public:
     max_length= 0;
     name.str= name_par ? name_par : "NULL";
     name.length= strlen(name.str);
-    collation.set(cs, DERIVATION_IGNORABLE, MY_REPERTOIRE_ASCII);
+    collation.set(cs, DERIVATION_IGNORABLE, MY_REPERTOIRE_NONE);
   }
   Type type() const override { return NULL_ITEM; }
   bool vcol_assignment_allowed_value() const override { return true; }
@@ -4320,6 +4362,8 @@ public:
     str->append("(+)"_LEX_CSTRING);
   }
   static List<Item> *make_as_item_list(THD *thd);
+protected:
+  ITEM_SHALLOW_COPY(Item_join_operator_plus)
 };
 
 
@@ -4350,6 +4394,8 @@ public:
   {
     return mark_unsupported_function(full_name(), arg, VCOL_IMPOSSIBLE);
   }
+protected:
+  ITEM_SHALLOW_COPY(Item_null_result)
 };
 
 /*
@@ -4475,6 +4521,11 @@ class Item_param final :public Item_basic_value,
   };
 
   bool m_empty_string_is_null;
+  /*
+    The value is changed during the execution (optimized array binding),
+    so the parameter is not a constant
+  */
+  bool m_changing_value;
 
   class PValue_simple
   {
@@ -4560,6 +4611,7 @@ public:
 
   Item_param(THD *thd, const LEX_CSTRING *name_arg,
              uint pos_in_query_arg, uint len_in_query_arg);
+  Item_param(THD *thd, const Item_param &item);
 
   void cleanup() override
   {
@@ -4775,15 +4827,18 @@ public:
     If value for parameter was not set we treat it as non-const
     so no one will use parameters value in fix_fields still
     parameter is constant during execution.
+    During optimized array binding execution the value changes for every
+    set of parameters, so it is not constant either.
   */
   bool const_item() const override
   {
-    return state != NO_VALUE;
+    return state != NO_VALUE && !m_changing_value;
   }
   table_map used_tables() const override
   {
-    return state != NO_VALUE ? (table_map)0 : PARAM_TABLE_BIT;
+    return const_item() ? (table_map)0 : PARAM_TABLE_BIT;
   }
+  void set_changing_value(bool changing);
   void print(String *str, enum_query_type query_type) override;
   bool is_null() override
   { DBUG_ASSERT(state != NO_VALUE); return state == NULL_VALUE; }
@@ -4867,8 +4922,9 @@ private:
   Field *m_default_field;
 
 protected:
-  Item *shallow_copy(THD *thd) const override { return nullptr; }
-  Item *deep_copy(THD *thd) const override { return nullptr; }
+  Item *shallow_copy(THD *thd) const override;
+  Item *deep_copy(THD *thd) const override
+  { return shallow_copy_with_checks(thd); }
 };
 
 
@@ -4909,7 +4965,10 @@ public:
   const Type_handler *type_handler() const override
   { return type_handler_long_or_longlong(); }
   Field *create_field_for_create_select(MEM_ROOT *root, TABLE *table) override
-  { return tmp_table_field_from_field_type(root, table); }
+  {
+    const Tmp_field_param param(false, false, false, false, false, false);
+    return tmp_table_field_from_field_type(root, table, &param);
+  }
   const longlong *const_ptr_longlong() const override { return &value; }
   bool val_bool() override { return value != 0; }
   longlong val_int() override
@@ -5035,6 +5094,8 @@ public:
     return false;
   }
   void print(String *str, enum_query_type query_type) override;
+protected:
+  ITEM_SHALLOW_COPY(Item_datetime)
 };
 
 
@@ -5446,6 +5507,8 @@ public:
                                     length * cs->mbmaxlen, cs)
   { }
   void make_send_field(THD *thd, Send_field *field) override;
+protected:
+  ITEM_SHALLOW_COPY(Item_empty_string)
 };
 
 
@@ -5465,6 +5528,8 @@ public:
       Type_handler::get_handler_by_field_type(int_field_type);
     return unsigned_flag ? h->type_handler_unsigned() : h;
   }
+protected:
+  ITEM_SHALLOW_COPY(Item_return_int)
 };
 
 
@@ -6263,6 +6328,7 @@ public:
   }
   LEX_CSTRING func_name_cstring(THD *thd, bool is_package_function) const;
   void cleanup();
+  void free_call_ctx();
   bool sp_check_access(THD *thd);
   bool execute(THD *thd, bool *null_value, Item **args, uint arg_count);
   bool execute_impl(THD *thd, Item **args, uint arg_count);
@@ -6750,7 +6816,7 @@ public:
   }
 protected:
   Item *shallow_copy(THD *thd) const override
-  { return get_item_copy<Item_cache_wrapper>(thd, this); }
+  { return NULL; /* Not supported */ }
   Item *deep_copy(THD *) const override { return nullptr; }
   bool add_maybe_null_after_ora_join_processor(void *arg) override
   {
@@ -7970,6 +8036,8 @@ public:
 private:
   THD *m_thd;
   active_dml_stmt m_trigger_stmt_type;
+protected:
+  ITEM_SHALLOW_COPY(Item_trigger_type_of_statement)
 };
 
 
@@ -8228,6 +8296,9 @@ public:
   }
   Item *deep_copy(THD *thd) const override
   { return shallow_copy_with_checks(thd); }
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_cache_year>(thd, this); }
 };
 
 
@@ -8702,12 +8773,7 @@ public:
   String *val_str(String*) override;
   bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override;
   Field *create_tmp_field_ex(MEM_ROOT *root, TABLE *table, Tmp_field_src *src,
-                             const Tmp_field_param *param) override
-  {
-    return Item_type_holder::real_type_handler()->
-      make_and_init_table_field(root, &name, Record_addr(maybe_null()),
-                                *this, table);
-  }
+                             const Tmp_field_param *param) override;
 protected:
   Item *shallow_copy(THD *) const override { return nullptr; }
   Item *deep_copy(THD *) const override { return nullptr; }
@@ -8727,6 +8793,9 @@ extern Cached_item *new_Cached_item(THD *thd, Item *item,
 extern Item_result item_cmp_type(Item_result a,Item_result b);
 extern void resolve_const_item(THD *thd, Item **ref, Item *cmp_item);
 extern int stored_field_cmp_to_item(THD *thd, Field *field, Item *item);
+extern int stored_field_cmp_to_item_no_warnings(THD *thd,
+                                                Field *field,
+                                                Item *item);
 
 extern const String my_null_string;
 
@@ -8838,11 +8907,13 @@ bool fix_escape_item(THD *thd, Item *escape_item, String *tmp_str,
                      int *escape);
 
 inline bool Virtual_column_info::is_equal(const Virtual_column_info* vcol,
-                                          bool omit_table_names) const
+                                          bool omit_table_names,
+                                          bool unordered_conditions) const
 {
   return type_handler()  == vcol->type_handler()
       && is_stored() == vcol->is_stored()
-      && expr->eq(vcol->expr, {true, omit_table_names});
+      && expr->eq(vcol->expr,
+                  {true, omit_table_names, unordered_conditions});
 }
 
 inline void Virtual_column_info::print(String* str)

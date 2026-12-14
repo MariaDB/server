@@ -96,8 +96,9 @@ C_MODE_START
 #define MY_ROOT_USE_VMEM 0x20000U /* init_alloc_root: use my_virtual_mem_commit */
 /* Tree that should delete things automatically */
 #define MY_TREE_WITH_DELETE 0x40000U
-#define MY_TRACK 0x80000U             /* Track tmp usage */
-#define MY_TRACK_WITH_LIMIT 0x100000U /* Give error if over tmp_file_usage */
+#define MY_TRY_LARGE_PAGES 0x80000U /* try to allocate large pages */
+#define MY_TRACK 0x100000U            /* Track tmp usage */
+#define MY_TRACK_WITH_LIMIT 0x200000U /* Give error if over tmp_file_usage */
 
 #define MY_CHECK_ERROR	1U	/* Params to my_end; Check open-close */
 #define MY_GIVE_INFO	2U	/* Give time info about process*/
@@ -180,14 +181,19 @@ extern void my_free(void *ptr);
 extern void *my_memdup(PSI_memory_key key, const void *from,size_t length,myf MyFlags);
 extern char *my_strdup(PSI_memory_key key, const char *from,myf MyFlags);
 extern char *my_strndup(PSI_memory_key key, const char *from, size_t length, myf MyFlags);
-extern my_bool my_use_large_pages;
+/**
+  0, or MY_TRY_LARGE_PAGES to request large pages from my_large_malloc(),
+  my_large_virtual_alloc(), or the my_virtual_mem_*() functions. Set once
+  by my_init_large_pages(), does not change thereafter.
+*/
+extern myf my_large_pages_flag;
 
 int my_init_large_pages(void);
 uchar *my_large_malloc(size_t *size, myf my_flags);
 #ifdef _WIN32
 /* On Windows, use my_virtual_mem_reserve() and my_virtual_mem_commit(). */
 #else
-char *my_large_virtual_alloc(size_t *size);
+char *my_large_virtual_alloc(size_t *size, myf my_flags);
 #endif
 void my_large_free(void *ptr, size_t size);
 void my_large_page_truncate(size_t *size);
@@ -500,6 +506,20 @@ typedef struct st_io_cache		/* Used when caching files */
   char prefix[3];
   File file; /* file descriptor */
 
+  /*
+    Circular, singly-linked list of IO_CACHEs that share the same
+    underlying file (the same 'file' descriptor and file position).
+    It links a master READ_CACHE to the slave caches created from it by
+    init_slave_io_cache(): each slave gets a private copy of the buffer
+    but reads from the master's file. NULL, the default, when
+    init_slave_io_cache() is not used.
+
+    Because all members of the list share one file position, a seek done
+    through one cache affects the others: whenever a cache in the list
+    performs a real seek it walks the list and sets seek_not_done on
+    every other member so that they re-seek before their next I/O.
+    end_slave_io_cache() unlinks a cache from the list.
+  */
   struct st_io_cache *next_file_user;
   /*
     seek_not_done is set by my_b_seek() to inform the upcoming read/write
@@ -546,7 +566,7 @@ static inline int my_b_inited(IO_CACHE *info) { return MY_TEST(info->buffer); }
 
 static inline int my_b_read(IO_CACHE *info, uchar *Buffer, size_t Count)
 {
-  if (info->read_pos + Count <= info->read_end)
+  if (likely(info->read_pos + Count <= info->read_end))
   {
     memcpy(Buffer, info->read_pos, Count);
     info->read_pos+= Count;
@@ -558,7 +578,7 @@ static inline int my_b_read(IO_CACHE *info, uchar *Buffer, size_t Count)
 static inline int my_b_write(IO_CACHE *info, const uchar *Buffer, size_t Count)
 {
   MEM_CHECK_DEFINED(Buffer, Count);
-  if (info->write_pos + Count <= info->write_end)
+  if (likely(info->write_pos + Count <= info->write_end))
   {
     if (Count)
     {
@@ -572,7 +592,7 @@ static inline int my_b_write(IO_CACHE *info, const uchar *Buffer, size_t Count)
 
 static inline int my_b_get(IO_CACHE *info)
 {
-  if (info->read_pos != info->read_end)
+  if (likely(info->read_pos != info->read_end))
   {
     info->read_pos++;
     return info->read_pos[-1];
@@ -583,7 +603,7 @@ static inline int my_b_get(IO_CACHE *info)
 static inline my_bool my_b_write_byte(IO_CACHE *info, uchar chr)
 {
   MEM_CHECK_DEFINED(&chr, 1);
-  if (info->write_pos >= info->write_end)
+  if (unlikely(info->write_pos >= info->write_end))
     if (my_b_flush_io_cache(info, 1))
       return 1;
   *info->write_pos++= chr;
@@ -654,12 +674,41 @@ int my_b_pread(IO_CACHE *info, uchar *Buffer, size_t Count, my_off_t pos);
 
 typedef uint32 ha_checksum;
 
+/*
+  The native file handle of the operating system, for the few places
+  that have to give a file opened by my_open() or my_create() to a
+  function that is not part of mysys.
+*/
+
+typedef IF_WIN(HANDLE, File) my_native_file;
+
 extern int (*mysys_test_invalid_symlink)(const char *filename);
 #include <my_alloc.h>
+#ifdef __APPLE__
+# include <copyfile.h>
+#endif
 
 	/* Prototypes for mysys and my_func functions */
 
 extern int my_copy(const char *from,const char *to,myf MyFlags);
+#ifdef _WIN32
+/* you should use my_copy() instead of my_copy_file() */
+#elif defined __APPLE__
+# define my_copy_file(from, to) \
+  fcopyfile(from, to, NULL, COPYFILE_ALL | COPYFILE_CLONE)
+#else
+extern int my_copy_file(my_native_file from, my_native_file to);
+#endif
+#ifndef __linux__
+# define my_clone_file_range(from, to, start, length) 1
+# define my_allocate_file(fd, start, size) 1
+#else
+extern int my_clone_file_range(my_native_file from, my_native_file to,
+                               uint64_t start, uint64_t length);
+extern int my_allocate_file(my_native_file fd, uint64_t start, uint64_t size);
+#endif
+extern int my_copy_file_range(my_native_file from, my_native_file to,
+                              my_off_t start, my_off_t end);
 extern int my_delete(const char *name,myf MyFlags);
 extern int my_rmtree(const char *name, myf Myflags);
 extern int my_getwd(char * buf,size_t size,myf MyFlags);
@@ -736,6 +785,12 @@ extern my_bool is_filename_allowed(const char *name, size_t length,
 extern HANDLE   my_get_osfhandle(File fd);
 extern File     my_win_handle2File(HANDLE hFile);
 extern void     my_osmaperr(unsigned long last_error);
+#endif
+
+#ifdef _WIN32
+#define my_native_file_handle(fd) my_get_osfhandle(fd)
+#else
+#define my_native_file_handle(fd) (fd)
 #endif
 
 extern void init_glob_errs(void);
@@ -945,6 +1000,7 @@ extern void init_alloc_root(PSI_memory_key key, MEM_ROOT *mem_root,
 extern void *alloc_root(MEM_ROOT *mem_root, size_t Size);
 extern void *multi_alloc_root(MEM_ROOT *mem_root, ...);
 extern void free_root(MEM_ROOT *root, myf MyFLAGS);
+/* There is also dbug_get_mem_root_alloc_size() in sql/sql_test.cc */
 extern void move_root(MEM_ROOT *to, MEM_ROOT *from);
 extern void set_prealloc_root(MEM_ROOT *root, char *ptr);
 extern void reset_root_defaults(MEM_ROOT *mem_root, size_t block_size,
@@ -1219,11 +1275,12 @@ static inline int mem_root_dynamic_array_set_val(MEM_ROOT_DYNAMIC_ARRAY *array,
 static inline int mem_root_dynamic_array_resize_and_set_val(MEM_ROOT_DYNAMIC_ARRAY *array,
                                    const void *element, size_t idx)
 {
-  if (array->malloc_flags & MY_BUFFER_NO_RESIZE)
-    return TRUE;
-
   if (idx >= array->max_element)
   {
+    /* Fixed-size arrays can be written within bounds, but never grown. */
+    if (array->malloc_flags & MY_BUFFER_NO_RESIZE)
+      return TRUE;
+
     if (mem_root_allocate_dynamic(array->mem_root, array, idx))
       return 1;
   }
@@ -1242,11 +1299,12 @@ static inline int mem_root_dynamic_array_resize_and_set_val(MEM_ROOT_DYNAMIC_ARR
 
 static inline void* mem_root_dynamic_array_resize_and_get_val(MEM_ROOT_DYNAMIC_ARRAY *array, size_t idx)
 {
-  if (array->malloc_flags & MY_BUFFER_NO_RESIZE)
-    return NULL;
-
   if (idx >= array->max_element)
   {
+    /* Fixed-size arrays can be read within bounds, but never grown. */
+    if (array->malloc_flags & MY_BUFFER_NO_RESIZE)
+      return NULL;
+
     if (mem_root_allocate_dynamic(array->mem_root, array, idx))
       return NULL;
   }

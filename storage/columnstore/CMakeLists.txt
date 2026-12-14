@@ -9,6 +9,7 @@ add_definitions(-DBOOST_BIND_GLOBAL_PLACEHOLDERS)
 IF(NOT PLUGIN_PERFSCHEMA STREQUAL NO)
   add_definitions(-DHAVE_PSI_INTERFACE=)
 ENDIF()
+add_definitions(-DPLUGIN_COLUMNSTORE_VERSION=PLUGIN_VERSION)
 
 # let's temporarily disable the warning, until ColumnStore is fixed
 MY_CHECK_AND_SET_COMPILER_FLAG("-Wno-error=suggest-override")
@@ -50,6 +51,13 @@ endmacro()
 GET_PROPERTY(dirs DIRECTORY PROPERTY INCLUDE_DIRECTORIES)
 LIST(REMOVE_ITEM dirs ${CMAKE_SOURCE_DIR}/include/providers)
 SET_PROPERTY(DIRECTORY PROPERTY INCLUDE_DIRECTORIES "${dirs}")
+
+include(CheckCXXSymbolExists)
+check_cxx_symbol_exists(gettid unistd.h HAVE_GETTID)
+check_cxx_symbol_exists(SYS_gettid sys/syscall.h HAVE_GETTID_SYSCALL)
+if(NOT HAVE_GETTID AND NOT HAVE_GETTID_SYSCALL)
+  return()
+endif()
 
 IF(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64" OR
 CMAKE_SYSTEM_PROCESSOR STREQUAL "amd64" OR

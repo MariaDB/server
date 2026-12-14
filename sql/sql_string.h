@@ -45,7 +45,7 @@ typedef struct st_mem_root MEM_ROOT;
 class Binary_string;
 int sortcmp(const Binary_string *s, const Binary_string *t, CHARSET_INFO *cs);
 int stringcmp(const Binary_string *s, const Binary_string *t);
-String *copy_if_not_alloced(String *a,String *b,uint32 arg_length);
+String *copy_if_not_alloced(String *a, String *b, size_t arg_length);
 inline uint32 copy_and_convert(char *to, size_t to_length, CHARSET_INFO *to_cs,
                                const char *from, size_t from_length,
                                CHARSET_INFO *from_cs, uint *errors)
@@ -471,6 +471,21 @@ public:
   inline bool uses_buffer_owned_by(const Binary_string *s) const
   {
     return (s->alloced && Ptr >= s->Ptr && Ptr < s->Ptr + s->Alloced_length);
+  }
+
+  /*
+    Move "from_length" bytes starting at "from_pos" to the beginning of our
+    buffer and adjust str_length accordingly. Unlike copy(), this never
+    allocates: the caller must ensure that "from_length" bytes fit into this
+    buffer. "from_pos" itself can point anywhere, including our own buffer at
+    some offset; the regions may overlap.
+  */
+  void bmove_from(const char *from_pos, size_t from_length)
+  {
+    DBUG_ASSERT(from_length < Alloced_length);
+    if ((str_length= (uint32) from_length))
+      bmove(Ptr, from_pos, from_length);          // May be overlapping
+    Ptr[str_length]= 0;
   }
 
   /* Swap two string objects. Efficient way to exchange data without memcpy. */
@@ -950,6 +965,7 @@ public:
   bool copy_aligned(const char *s, size_t arg_length, size_t offset,
 		    CHARSET_INFO *cs);
   bool set_or_copy_aligned(const char *s, size_t arg_length, CHARSET_INFO *cs);
+  bool copy_maybe_substring(const String &s);
   bool can_be_safely_converted_to(CHARSET_INFO *tocs) const
   {
     if (charset() == &my_charset_bin)
@@ -1128,7 +1144,7 @@ public:
   }
 
   void strip_sp();
-  friend String *copy_if_not_alloced(String *a,String *b,uint32 arg_length);
+  friend String *copy_if_not_alloced(String *a, String *b, size_t arg_length);
   friend class Field;
   uint32 numchars() const
   {

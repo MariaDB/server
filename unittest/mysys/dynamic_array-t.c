@@ -220,6 +220,59 @@ int dyn_array_delete_with_callback(void)
 }
 static const int plan_delete_with_callback= 3 + (2 * NUM_DELETE_WITH_CALLBACK);
 
+/* MY_BUFFER_NO_RESIZE arrays must accept in-bounds writes (and refuse growth) */
+int mem_root_dyn_array_fixed_size(void)
+{
+  MEM_ROOT mem_root;
+  MEM_ROOT_DYNAMIC_ARRAY array;
+  int buf[2], val= 42, *p;
+
+  init_alloc_root(PSI_NOT_INSTRUMENTED, &mem_root, 4096, 0, MYF(0));
+  mem_root_dynamic_array_init(&mem_root, PSI_NOT_INSTRUMENTED, &array,
+                              sizeof(int), buf, 2, 0,
+                              MYF(MY_BUFFER_NO_RESIZE));
+  ok(!mem_root_dynamic_array_resize_and_set_val(&array, &val, 1),
+     "set within bounds");
+  p= (int *) mem_root_dynamic_array_resize_and_get_val(&array, 1);
+  ok(p && *p == 42, "get within bounds");
+  ok(mem_root_dynamic_array_resize_and_set_val(&array, &val, 2),
+     "set beyond bounds fails");
+  ok(!mem_root_dynamic_array_resize_and_get_val(&array, 2),
+     "get beyond bounds fails");
+  ok(array.buffer == (uchar *) buf && array.max_element == 2 &&
+     buf[0] == 0 && buf[1] == 42,
+     "refused growth keeps the caller's buffer");
+  ok(mem_root_allocate_dynamic(&mem_root, &array, 2) &&
+     array.buffer == (uchar *) buf,
+     "direct mem_root_allocate_dynamic() refuses a fixed array");
+  free_root(&mem_root, MYF(0));
+  return EXIT_SUCCESS;
+}
+static const int plan_mem_root_fixed= 6;
+
+/* Every slot added by a growth is zeroed, also when idx jumps ahead */
+int mem_root_dyn_array_grow_zeroed(void)
+{
+  MEM_ROOT mem_root;
+  MEM_ROOT_DYNAMIC_ARRAY array;
+  int *p;
+  size_t i;
+  my_bool all_zero= TRUE;
+
+  init_alloc_root(PSI_NOT_INSTRUMENTED, &mem_root, 4096, 0, MYF(0));
+  mem_root_dynamic_array_init(&mem_root, PSI_NOT_INSTRUMENTED, &array,
+                              sizeof(int), NULL, 2, 2, MYF(0));
+  p= (int *) mem_root_dynamic_array_resize_and_get_val(&array, 10);
+  ok(p != NULL, "growable array grows");
+  for (i= 2; p && i < array.max_element; i++)
+    if (((int *) array.buffer)[i] != 0)
+      all_zero= FALSE;
+  ok(all_zero, "slots added by a large jump are zeroed");
+  free_root(&mem_root, MYF(0));
+  return EXIT_SUCCESS;
+}
+static const int plan_mem_root_grow_zeroed= 2;
+
 int main(void)
 {
   int err= 0;
@@ -228,6 +281,8 @@ int main(void)
      + plan_round_trip_grow + 1
      + plan_push_pop + 1
      + plan_delete_with_callback + 1
+     + plan_mem_root_fixed + 1
+     + plan_mem_root_grow_zeroed + 1
   );
 
   err= dyn_array_round_trip(ROUND_TRIP_NO_GROW_SIZE);
@@ -241,6 +296,12 @@ int main(void)
 
   err= dyn_array_delete_with_callback();
   ok(!err, "dyn_array_delete_with_callback");
+
+  err= mem_root_dyn_array_fixed_size();
+  ok(!err, "mem_root_dyn_array_fixed_size");
+
+  err= mem_root_dyn_array_grow_zeroed();
+  ok(!err, "mem_root_dyn_array_grow_zeroed");
 
   return exit_status();
 }

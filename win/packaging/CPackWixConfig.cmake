@@ -83,10 +83,3 @@ set(CPACK_COMPONENTS_ALL ${COMPONENTS_INSTALL})
 # DBInstance (running mysql_install_db.exe)
 set(WIX_FEATURE_MySQLServer_EXTRA_FEATURES "DBInstance;SharedClientServerComponents")
 
-# Firewall exception for mysqld.exe
-set(bin.mysqld.exe.FILE_EXTRA "
-  <FirewallException Id='firewallexception.mysqld.exe' Name='[ProductName]' Scope='any'
-       IgnoreFailure='yes' xmlns='http://schemas.microsoft.com/wix/FirewallExtension' 
-  />
-")
-

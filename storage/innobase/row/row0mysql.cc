@@ -1194,8 +1194,7 @@ row_lock_table(row_prebuilt_t* prebuilt)
 
 		trx_start_if_not_started_xa(trx, false);
 
-		err = lock_table(prebuilt->table, NULL, static_cast<lock_mode>(
-					 prebuilt->select_lock_type), thr);
+		err = lock_table(prebuilt->table, NULL, prebuilt->real_lock_mode(), thr);
 		trx->error_state = err;
 	} while (err != DB_SUCCESS
 		 && row_mysql_handle_errors(&err, trx, thr, nullptr));
@@ -1225,6 +1224,29 @@ static dberr_t row_mysql_get_table_error(trx_t *trx, dict_table_t *table)
   sql_print_error("InnoDB .ibd file is missing for table %.*sQ.%sQ",
                   dblen, table->name.m_name, table->name.m_name + dblen + 1);
   return DB_TABLESPACE_NOT_FOUND;
+}
+
+/** Determine the savepoint for rolling back a failed row insert
+in bulk insert mode or in ALTER IGNORE...ALGORITHM=COPY.
+@param trx    transaction
+@param table  table being inserted into
+@return undo log number to roll back to */
+ATTRIBUTE_NOINLINE ATTRIBUTE_COLD
+static undo_no_t row_insert_bulk_error(const trx_t *trx,
+                                       const dict_table_t *table) noexcept
+{
+  if (!(trx->bulk_insert & 2) &&
+      table->skip_alter_undo == dict_table_t::IGNORE_UNDO &&
+      trx->error_info && trx->error_info->is_clust())
+    /* In ALTER IGNORE, a duplicate in the clustered index is detected
+    before any undo log record is written for the failed row. The
+    surviving record belongs to the previous row and must be kept. */
+    return trx->undo_no;
+  /* A duplicate in a secondary index is reported after the clustered
+  index record and its undo log record were written for this row.
+  In bulk insert mode we must roll back to the start of the
+  transaction. */
+  return 0;
 }
 
 /** Does an insert for MySQL.
@@ -1333,8 +1355,9 @@ error_exit:
 		static_assert(TRX_DML_BULK & 2, "");
 		static_assert(TRX_DDL_BULK & 2, "");
 		static_assert(dict_table_t::IGNORE_UNDO == 2, "");
-		if ((trx->bulk_insert | table->skip_alter_undo) & 2) {
-			savept = 0;
+		if (UNIV_UNLIKELY((trx->bulk_insert | table->skip_alter_undo)
+				  & 2)) {
+			savept = row_insert_bulk_error(trx, table);
 		}
 
 		was_lock_wait = row_mysql_handle_errors(
@@ -1403,7 +1426,7 @@ error_exit:
 		} else {
 			/* Pass NULL for the columns affected, since an INSERT affects
 			all FTS indexes. */
-			fts_trx_add_op(trx, table, doc_id, FTS_INSERT, NULL);
+			fts_trx_add_op(trx, table, doc_id, FTS_INSERT);
 		}
 	}
 
@@ -1535,9 +1558,11 @@ row_fts_do_update(
 	doc_id_t	new_doc_id)	/* in: new document id */
 {
 	if(trx->fts_next_doc_id) {
-		fts_trx_add_op(trx, table, old_doc_id, FTS_DELETE, NULL);
-		if(new_doc_id != FTS_NULL_DOC_ID)
-		fts_trx_add_op(trx, table, new_doc_id, FTS_INSERT, NULL);
+		fts_trx_add_op(trx, table, old_doc_id, FTS_DELETE);
+		if (new_doc_id != FTS_NULL_DOC_ID) {
+			fts_trx_add_op(trx, table, new_doc_id,
+				       FTS_INSERT);
+		}
 	}
 }
 
@@ -1562,8 +1587,7 @@ row_fts_update_or_delete(
 
 	/* Deletes are simple; get them out of the way first. */
 	if (node->is_delete) {
-		/* A delete affects all FTS indexes, so we pass NULL */
-		fts_trx_add_op(trx, table, old_doc_id, FTS_DELETE, NULL);
+		fts_trx_add_op(trx, table, old_doc_id, FTS_DELETE);
 	} else {
 		doc_id_t	new_doc_id;
 		new_doc_id = fts_read_doc_id((byte*) &trx->fts_next_doc_id);
@@ -1833,8 +1857,7 @@ row_unlock_for_mysql(
 				trx,
 				*btr_pcur_get_block(pcur),
 				rec,
-				static_cast<enum lock_mode>(
-					prebuilt->select_lock_type));
+				prebuilt->real_lock_mode());
 		}
 no_unlock:
 		mtr_commit(&mtr);
@@ -2098,6 +2121,8 @@ row_create_table_for_mysql(
 			static_cast<que_fork_t*>(que_node_get_parent(thr))));
 
 	que_run_threads(thr);
+
+	DEBUG_SYNC_C("create_table_inserted");
 
 	dberr_t err = trx->error_state;
 
@@ -2499,6 +2524,15 @@ rollback:
   if (fts_exist)
     purge_sys.resume_FTS();
 
+  DBUG_EXECUTE_IF("ib_flush_discarded_space_wait",
+    buf_flush_discarded_space_id= space_id;);
+  DEBUG_SYNC_C("ib_discard_before_remove_pages");
+  DBUG_EXECUTE_IF("ib_flush_discarded_space_wait",
+    /* Wait for the page cleaner to latch a page of the discarded
+    tablespace, so that buf_flush_remove_pages() runs in its window. */
+    for (unsigned i= 6000; i-- && !buf_flush_discarded_space_held; )
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    buf_flush_discarded_space_id= 0;);
   buf_flush_remove_pages(space_id);
   trx->op_info= "";
   return err;
@@ -2676,7 +2710,8 @@ row_rename_table_for_mysql(
 	if (err != DB_SUCCESS) {
 		// Assume the caller guarantees destination name doesn't exist.
 		ut_ad(err != DB_DUPLICATE_KEY);
-	} else if (/* fk == RENAME_IGNORE_FK || */ !new_is_tmp) {
+	} else if (/* fk == RENAME_IGNORE_FK || */ !new_is_tmp
+		   || table_name_t::is_create_or_replace(new_name)) {
 		/* Rename all constraints. */
 		info = pars_info_create();
 
@@ -2815,6 +2850,7 @@ funct_exit:
 	}
 
 	trx->op_info = "";
+	fil_crypt_threads_signal();
 
 	return(err);
 }

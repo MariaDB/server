@@ -221,7 +221,8 @@ enum enum_binlog_row_image {
 #define OLD_MODE_OLD_FLUSH_STATUS                       (1 <<  7)
 #define OLD_MODE_SESSION_USER_IS_USER                   (1 <<  8)
 #define OLD_MODE_2_DIGIT_YEAR                           (1 <<  9)
-#define OLD_MODE_UTF8_IS_UTF8MB3                        (1 << 10)
+#define OLD_MODE_X509_LENIENT_COMPARE                   (1 << 10)
+#define OLD_MODE_UTF8_IS_UTF8MB3                        (1 << 11)
 
 #define OLD_MODE_DEFAULT_VALUE 0
 
@@ -233,7 +234,8 @@ void old_mode_deprecated_warnings(ulonglong v);
   See sys_vars.cc /new_mode_all_names
 */
 
-#define NEW_MODE_MAX                                                0
+#define NEW_MODE_REORDER_EXPENSIVE_CONDS                            (1ULL << 0)
+#define NEW_MODE_MAX                                                1
 
 /* Definitions above that have transitioned from new behaviour to default */
 
@@ -910,7 +912,7 @@ typedef struct system_variables
   my_bool low_priority_updates;
   my_bool query_cache_wlock_invalidate;
   my_bool keep_files_on_create;
-
+  my_bool drop_before_create_or_replace;
   my_bool old_passwords;
   my_bool only_standard_compliant_cte;
   my_bool query_cache_strip_comments;
@@ -1049,6 +1051,7 @@ typedef struct system_status_var
   ulong update_scan_count;
   ulong delete_scan_count;
   ulong executed_triggers;
+  ulong executed_functions;
   ulong long_query_count;
   ulong filesort_merge_passes_;
   ulong filesort_range_count_;
@@ -2755,6 +2758,20 @@ struct Suppress_warnings_error_handler : public Internal_error_handler
 };
 
 
+class Suppress_warnings_and_notes_error_handler: public Internal_error_handler
+{
+public:
+  bool handle_condition(THD *,
+                        uint,
+                        const char *,
+                        Sql_condition::enum_warning_level *level,
+                        const char *,
+                        Sql_condition **) override
+  {
+    return *level != Sql_condition::WARN_LEVEL_ERROR;
+  }
+};
+
 
 /**
   Tables that were locked with LOCK TABLES statement.
@@ -2826,7 +2843,7 @@ public:
                                 size_t reopen_count);
   bool reopen_tables(THD *thd, bool need_reopen);
   bool restore_lock(THD *thd, TABLE_LIST *dst_table_list, TABLE *table,
-                    MYSQL_LOCK *lock);
+                    MYSQL_LOCK *lock, bool restore_lock);
   void add_back_last_deleted_lock(TABLE_LIST *dst_table_list);
   void mark_table_for_reopen(TABLE *table);
 };
@@ -3214,7 +3231,10 @@ struct thd_async_state
 
   ~thd_async_state()
   {
-    wait_for_pending_ops();
+    mysql_mutex_lock(&m_mtx);
+    while (m_pending_ops)
+      mysql_cond_wait(&m_cond, &m_mtx);
+    mysql_mutex_unlock(&m_mtx);
     mysql_mutex_destroy(&m_mtx);
     mysql_cond_destroy(&m_cond);
   }
@@ -3544,16 +3564,6 @@ public:
   /* Needed by MariaDB semi sync replication */
   Trans_binlog_info *semisync_info;
 
-#ifndef DBUG_OFF
-  /*
-    If Active_tranx is missing an entry for a transaction which is planning to
-    await an ACK, this ensures that the reason is because semi-sync was turned
-    off then on in-between the binlogging of the transaction, and before it had
-    started waiting for the ACK.
-  */
-  ulong expected_semi_sync_offs;
-#endif
-
   /* If this is a semisync slave connection. */
   bool semi_sync_slave;
   /* Several threads may share this thd. Used with parallel repair */
@@ -3564,6 +3574,7 @@ public:
     properly logged.
   */
   bool tmp_table_binlog_handled;
+  bool in_binlog_commit;        /* Disable tmp file size check during commit */
   ulonglong client_capabilities;  /* What the client supports */
   ulong max_client_packet_length;
 
@@ -3763,6 +3774,7 @@ public:
   bool binlog_write_annotated_row(bool use_trans_cache);
   void binlog_prepare_for_row_logging();
   bool binlog_write_table_maps();
+  uint count_tables_without_rollback();
 
   void set_server_id(uint32 sid) { variables.server_id = sid; }
 
@@ -3776,6 +3788,7 @@ public:
             binlog_flush_pending_rows_event(stmt_end, TRUE));
   }
   int binlog_flush_pending_rows_event(bool stmt_end, bool is_transactional);
+  void binlog_remove_rows_events();
   uint has_pending_row_events();
   bool binlog_need_stmt_format(bool is_transactional) const
   {
@@ -4155,6 +4168,17 @@ public:
   {
     if (first_successful_insert_id_in_cur_stmt == 0)
       first_successful_insert_id_in_cur_stmt= id_arg;
+  }
+  void set_last_insert_id_from_cur_stmt()
+  {
+    if (first_successful_insert_id_in_cur_stmt > 0)
+    {
+      /* set what LAST_INSERT_ID() will return */
+      first_successful_insert_id_in_prev_stmt=
+        first_successful_insert_id_in_cur_stmt;
+      first_successful_insert_id_in_cur_stmt= 0;
+      substitute_null_with_insert_id= TRUE;
+    }
   }
   inline ulonglong read_first_successful_insert_id_in_prev_stmt(void)
   {
@@ -4713,6 +4737,7 @@ public:
   void free_connection();
   void reset_for_reuse();
   void store_globals();
+  void set_thread_stack(void **stack_end= NULL);
   void reset_stack()
   {
     thread_stack= 0;
@@ -4867,6 +4892,16 @@ public:
   {
     return variables.sql_mode & MODE_TIME_ROUND_FRACTIONAL ?
            TIME_FRAC_ROUND : TIME_FRAC_TRUNCATE;
+  }
+  /*
+    Default allowed max ram usage for creating internal buffers, for
+    TREE, Unique, distinct handling etc.
+  */
+  inline size_t ram_limitation()
+  {
+    return MY_MAX(8192-MALLOC_OVERHEAD,
+                  (size_t)MY_MIN(variables.tmp_memory_table_size,
+                                 variables.max_heap_table_size));
   }
 
 private:
@@ -5296,6 +5331,14 @@ public:
   const Diagnostics_area *get_stmt_da() const
   { return m_stmt_da; }
 
+  /*
+    Bulk operation sums affected rows and warnings of all executions in
+    the diagnostics area, so statements of triggers and stored functions
+    called by it must not set the status
+  */
+  bool in_bulk_sub_stmt() const
+  { return in_sub_stmt && m_stmt_da->is_bulk_op(); }
+
   /// Sets Diagnostics-area for the current statement.
   void set_stmt_da(Diagnostics_area *da)
   { m_stmt_da= da; }
@@ -5451,13 +5494,15 @@ public:
       mysys_var->abort= 0;
     }
   }
-  inline void send_kill_message()
+  /* Return true if the kill has an error and it was raised */
+  inline bool send_kill_message()
   {
     mysql_mutex_lock(&LOCK_thd_kill);
     int err= killed_errno();
     if (err)
       my_message(err, killed_err ? killed_err->msg : ER_THD(this, err), MYF(0));
     mysql_mutex_unlock(&LOCK_thd_kill);
+    return err != 0;
   }
   /* return TRUE if we will abort query if we make a warning now */
   inline bool really_abort_on_warning()
@@ -5746,6 +5791,9 @@ public:
   void parse_error(const char *err_text, const char *yytext)
   {
     Lex_input_stream *lip= &m_parser_state->m_lip;
+    /* The lexer reported the kill. */
+    if (lip->stopped_on_kill)
+      return;
     if (!yytext && !(yytext= lip->get_tok_start()))
         yytext= "";
     /* Push an error into the error stack */
@@ -6323,6 +6371,13 @@ public:
   void                      *wsrep_apply_format;
   uchar*                    wsrep_rbr_buf;
   wsrep_gtid_t              wsrep_sync_wait_gtid;
+  /*
+    True once a locking read (SELECT ... FOR UPDATE / LOCK IN SHARE MODE)
+    has executed in the current transaction. wsrep_has_changes(thd) only
+    reflects writes - a locking read takes row locks without appending any
+    certification key - so this covers the gap. See wsrep_must_sync_wait().
+  */
+  bool                      wsrep_trx_locking_read_done;
   uint64                    wsrep_last_written_gtid_seqno;
   uint64                    wsrep_current_gtid_seqno;
   ulong                     wsrep_affected_rows;
@@ -6404,6 +6459,11 @@ public:
      be able to delete applier service object in case of background
      rollback. */
   Wsrep_applier_service* wsrep_applier_service;
+  /* Set by Wsrep_applier_service::check_exit_status() once it has
+     decremented wsrep_running_applier_threads for this applier thread,
+     so that the thread's own exit (wsrep_mysqld.cc) does not decrement
+     it again. */
+  bool wsrep_applier_is_exiting= false;
   /* wait_for_commit struct for binlog group commit */
   wait_for_commit wsrep_wfc;
   bool wsrep_applier_is_in_rollback() const
@@ -6700,6 +6760,8 @@ my_ok(THD *thd, ulonglong affected_rows_arg= 0, ulonglong id= 0,
 {
   thd->set_row_count_func(affected_rows_arg);
   thd->set_affected_rows(affected_rows_arg);
+  if (thd->in_bulk_sub_stmt())
+    return;
   thd->get_stmt_da()->set_ok_status(affected_rows_arg, id, message);
 }
 
@@ -6927,6 +6989,7 @@ class select_insert :public select_result_interceptor {
   Write_record *write;
   ulonglong autoinc_value_of_last_inserted_row; // autogenerated or not
   COPY_INFO info;
+  Table_specification_st *create_info;
   bool insert_into_view;
   select_insert(THD *thd_arg, TABLE_LIST *table_list_par, TABLE *table_par,
                 List<Item> *fields_par, List<Item> *update_fields,
@@ -6938,7 +7001,7 @@ class select_insert :public select_result_interceptor {
   int send_data(List<Item> &items) override;
   virtual bool store_values(List<Item> &values, bool *trg_skip_row);
   virtual bool can_rollback_data() { return 0; }
-  bool prepare_eof(bool using_create);
+  bool prepare_eof();
   bool send_ok_packet();
   bool send_eof() override;
   void abort_result_set() override;
@@ -6948,7 +7011,6 @@ class select_insert :public select_result_interceptor {
 
 
 class select_create: public select_insert {
-  Table_specification_st *create_info;
   TABLE_LIST *select_tables;
   Alter_info *alter_info;
   Field **field;
@@ -6965,19 +7027,7 @@ public:
                 Table_specification_st *create_info_par,
                 Alter_info *alter_info_arg,
                 List<Item> &select_fields,enum_duplicates duplic, bool ignore,
-                TABLE_LIST *select_tables_arg, Write_record *write):
-    select_insert(thd_arg, table_arg, NULL, &select_fields, 0, 0, duplic,
-                  ignore, NULL, write),
-    create_info(create_info_par),
-    select_tables(select_tables_arg),
-    alter_info(alter_info_arg),
-    m_plock(NULL), exit_done(0),
-    saved_tmp_table_share(0)
-    {
-      DBUG_ASSERT(create_info->default_table_charset);
-      bzero(&ddl_log_state_create, sizeof(ddl_log_state_create));
-      bzero(&ddl_log_state_rm, sizeof(ddl_log_state_rm));
-    }
+                TABLE_LIST *select_tables_arg, Write_record *write);
   int prepare(List<Item> &list, SELECT_LEX_UNIT *u) override;
 
   bool store_values(List<Item> &values, bool *trg_skip_row) override;
@@ -7018,6 +7068,13 @@ inline uint tmp_table_max_key_parts() { return maria_max_key_segments(); }
 inline uint tmp_table_max_key_length() { return MI_MAX_KEY_LENGTH; }
 inline uint tmp_table_max_key_parts() { return MI_MAX_KEY_SEG; }
 #endif
+
+/*
+  The longest row position (handler::ref) of the engines that can hold an
+  internal temporary table: a pointer into memory (HEAP) or an offset in a
+  data file (Aria and MyISAM row pointers take at most 7 bytes).
+*/
+#define TMP_TABLE_MAX_REF_LENGTH 8
 
 /*
   Param to create temporary tables when doing SELECT:s
@@ -7082,8 +7139,6 @@ public:
   bool  using_outer_summary_function;
   CHARSET_INFO *table_charset;
   bool schema_table;
-  /* TRUE if the temp table is created for subquery materialization. */
-  bool materialized_subquery;
   /* TRUE if all columns of the table are guaranteed to be non-nullable */
   bool force_not_null_cols;
   /*
@@ -7111,7 +7166,7 @@ public:
     :copy_field(0), group_parts(0),
      group_length(0), group_null_parts(0),
      using_outer_summary_function(0),
-     schema_table(0), materialized_subquery(0), force_not_null_cols(0),
+     schema_table(0), force_not_null_cols(0),
      precomputed_group_by(0), group_concat(0),
      force_copy_fields(0), bit_fields_as_long(0), skip_create_table(0)
   {
@@ -7912,11 +7967,14 @@ class multi_delete :public select_result_interceptor
   /* True if at least one table we delete from is not transactional */
   bool normal_tables;
   bool delete_while_scanning;
+  bool tables_initialized;
   /*
      error handling (rollback and binlogging) can happen in send_eof()
      so that afterward abort_result_set() needs to find out that.
   */
   bool error_handled;
+  /* True if the engine has performed the whole DELETE, see select_handler */
+  bool direct_dml_done;
 
 public:
   // Methods used by ColumnStore
@@ -7934,6 +7992,8 @@ public:
   int do_table_deletes(TABLE *table, SORT_INFO *sort_info, bool ignore);
   bool send_eof() override;
   inline ha_rows num_deleted() const { return deleted; }
+  void direct_update_delete_done(ha_rows found_rows,
+                                 ha_rows affected_rows) override;
   void abort_result_set() override;
   void prepare_to_read_rows() override;
 };
@@ -7968,7 +8028,9 @@ class multi_update :public select_result_interceptor
      so that afterward  abort_result_set() needs to find out that.
   */
   bool error_handled;
-  
+  /* True if the engine has performed the whole UPDATE, see select_handler */
+  bool direct_dml_done;
+
   /* Need this to protect against multiple prepare() calls */
   bool prepared;
 
@@ -7995,6 +8057,8 @@ public:
   inline ha_rows num_updated() const { return updated; }
   inline void set_found (ha_rows n) { found= n; }
   inline void set_updated (ha_rows n) { updated= n; }
+  void direct_update_delete_done(ha_rows found_rows,
+                                 ha_rows affected_rows) override;
   virtual void abort_result_set() override;
   void update_used_tables() override;
   void prepare_to_read_rows() override;
@@ -8362,6 +8426,27 @@ class Sql_mode_save
  protected:
   THD *thd;
   sql_mode_t old_mode; // SQL mode saved at construction time.
+};
+
+
+/*
+  Suspend wakeup of subsequent commits for the lifetime of the
+  object and resume them when it goes out of scope.
+*/
+
+class Suspend_subsequent_commits
+{
+  THD *thd;
+  wait_for_commit *suspended_wfc;
+public:
+  Suspend_subsequent_commits(THD *thd_arg)
+    :thd(thd_arg), suspended_wfc(thd_arg->suspend_subsequent_commits())
+  {}
+  ~Suspend_subsequent_commits()
+  {
+    if (suspended_wfc)
+      thd->resume_subsequent_commits(suspended_wfc);
+  }
 };
 
 

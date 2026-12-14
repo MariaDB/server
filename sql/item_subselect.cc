@@ -3830,7 +3830,7 @@ void Item_allany_subselect::print(String *str, enum_query_type query_type)
     str->append(STRING_WITH_LEN("<exists>"));
   else
   {
-    left_expr->print(str, query_type);
+    left_expr->print_parenthesised(str, query_type, precedence());
     str->append(' ');
     const char *name= func->symbol(all);
     str->append(name, strlen(name));
@@ -5332,8 +5332,6 @@ bool subselect_hash_sj_engine::init(List<Item> *tmp_columns, uint subquery_id)
   name.length= my_snprintf(buf, sizeof(buf), "<subquery%u>", subquery_id);
   if (!(name.str= (char*) thd->memdup(buf, name.length + 1)))
     DBUG_RETURN(TRUE);
-
-  result_sink->get_tmp_table_param()->materialized_subquery= true;
 
   if (item->substype() == Item_subselect::IN_SUBS &&
       (item->get_IN_subquery()->is_jtbm_merged))

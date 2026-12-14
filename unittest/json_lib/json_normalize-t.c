@@ -225,6 +225,98 @@ test_json_normalize_non_utf8(json_engine_t *je, MEM_ROOT_DYNAMIC_ARRAY *stack)
 }
 
 
+/*
+  MDEV-42069: callers such as ColumnStore pass fixed-size stacks
+  (MY_BUFFER_NO_RESIZE); nested values must still be normalized, and
+  nesting beyond JSON_DEPTH_LIMIT must fail rather than overrun them.
+*/
+static void
+test_json_normalize_fixed_stack()
+{
+  MEM_ROOT root;
+  MEM_ROOT_DYNAMIC_ARRAY stack;
+  json_engine_t je;
+  int je_buf[JSON_DEPTH_LIMIT], small_je_buf[4];
+  struct json_norm_value *norm_buf[JSON_DEPTH_LIMIT], *small_norm_buf[2];
+  char deep[2 * (JSON_DEPTH_LIMIT + 8) + 2], expected[sizeof(deep) + 8];
+  const char *doc;
+  DYNAMIC_STRING result;
+  int depth, i, err;
+
+  je.killed_ptr= NULL;
+  init_alloc_root(PSI_NOT_INSTRUMENTED, &root, BLOCK_SIZE_JSON_DYN_ARRAY, 0,
+                  MYF(0));
+  mem_root_dynamic_array_init(&root, PSI_NOT_INSTRUMENTED, &je.stack,
+                              sizeof(int), je_buf, JSON_DEPTH_LIMIT, 0,
+                              MYF(MY_BUFFER_NO_RESIZE));
+  mem_root_dynamic_array_init(&root, PSI_NOT_INSTRUMENTED, &stack,
+                              sizeof(struct json_norm_value *), norm_buf,
+                              JSON_DEPTH_LIMIT, 0, MYF(MY_BUFFER_NO_RESIZE));
+
+  check_json_normalize("{\"a\":[{\"b\":1}]}", "{\"a\":[{\"b\":1.0E0}]}",
+                       &je, &stack);
+  check_json_normalize("[{\"b\":[1,{\"a\":2}]},3]",
+                       "[{\"b\":[1.0E0,{\"a\":2.0E0}]},3.0E0]", &je, &stack);
+
+  /* Deepest nesting the fixed scanner stack accepts, then one level more */
+  for (depth= JSON_DEPTH_LIMIT - 1; depth <= JSON_DEPTH_LIMIT; depth++)
+  {
+    for (i= 0; i < depth; i++)
+      deep[i]= '[';
+    deep[depth]= '1';
+    for (i= 0; i < depth; i++)
+      deep[depth + 1 + i]= ']';
+    deep[2 * depth + 1]= '\0';
+    memcpy(expected, deep, depth);
+    strcpy(expected + depth, "1.0E0");
+    strcpy(expected + depth + 5, deep + depth + 1);
+
+    init_dynamic_string(&result, NULL, 0, 0);
+    err= json_normalize(&result, deep, strlen(deep),
+                        &my_charset_utf8mb4_general_ci, &root, &je, &stack);
+    if (depth < JSON_DEPTH_LIMIT)
+      ok(err == 0 && strcmp(result.str, expected) == 0,
+         "fixed stacks, depth %d: err %d", depth, err);
+    else
+      ok(err != 0 && je.s.error == JE_DEPTH,
+         "fixed stacks, depth %d is refused: err %d, error %d", depth, err,
+         je.s.error);
+    dynstr_free(&result);
+  }
+
+  /* Normalize stack shallower than the document */
+  mem_root_dynamic_array_init(&root, PSI_NOT_INSTRUMENTED, &stack,
+                              sizeof(struct json_norm_value *), small_norm_buf,
+                              2, 0, MYF(MY_BUFFER_NO_RESIZE));
+  doc= "[[[[[[{\"a\":1}]]]]]]";
+  init_dynamic_string(&result, NULL, 0, 0);
+  err= json_normalize(&result, doc, strlen(doc),
+                      &my_charset_utf8mb4_general_ci, &root, &je, &stack);
+  ok(err != 0 && je.s.error == JE_DEPTH,
+     "2-slot normalize stack refuses depth 7: err %d, error %d", err,
+     je.s.error);
+  dynstr_free(&result);
+
+  /* Scanner stack shallower than the document */
+  mem_root_dynamic_array_init(&root, PSI_NOT_INSTRUMENTED, &je.stack,
+                              sizeof(int), small_je_buf, 4, 0,
+                              MYF(MY_BUFFER_NO_RESIZE));
+  mem_root_dynamic_array_init(&root, PSI_NOT_INSTRUMENTED, &stack,
+                              sizeof(struct json_norm_value *), norm_buf,
+                              JSON_DEPTH_LIMIT, 0, MYF(MY_BUFFER_NO_RESIZE));
+  doc= "[[[[[[[[[[1]]]]]]]]]]";
+  init_dynamic_string(&result, NULL, 0, 0);
+  err= json_normalize(&result, doc, strlen(doc),
+                      &my_charset_utf8mb4_general_ci, &root, &je, &stack);
+  ok(err != 0 && je.s.error == JE_DEPTH,
+     "4-slot scanner stack refuses depth 10: err %d, error %d", err,
+     je.s.error);
+  dynstr_free(&result);
+
+  free_root(&root, MYF(0));
+}
+
+
 void
 check_number_normalize(const char *in, const char *expected)
 {
@@ -267,7 +359,7 @@ main(int argc, char** argv)
                               &stack,
                               sizeof(struct json_norm_value*), NULL,
                               JSON_DEPTH_DEFAULT, JSON_DEPTH_INC, MYF(0));
-  plan(88);
+  plan(96);
   diag("Testing json_normalization.");
 
   check_number_normalize("0", "0.0E0");
@@ -299,6 +391,7 @@ main(int argc, char** argv)
   test_json_normalize_nested_arrays(&je, &stack);
   test_json_normalize_nested_deep(&je, &stack);
   test_json_normalize_non_utf8(&je, &stack);
+  test_json_normalize_fixed_stack();
 
     free_root(&current_mem_root, MYF(0));
 

@@ -781,6 +781,7 @@ void init_update_queries(void)
   sql_command_flags[SQLCOM_DROP_SERVER]|=       CF_AUTO_COMMIT_TRANS;
   sql_command_flags[SQLCOM_BACKUP]=             CF_AUTO_COMMIT_TRANS;
   sql_command_flags[SQLCOM_BACKUP_LOCK]=        CF_AUTO_COMMIT_TRANS;
+  sql_command_flags[SQLCOM_BACKUP_SERVER]=      CF_AUTO_COMMIT_TRANS;
 
   /*
     The following statements can deal with temporary tables,
@@ -1379,7 +1380,7 @@ dispatch_command_return do_command(THD *thd, bool blocking)
         command != COM_QUIT)
     {
       my_error(ER_LOCK_DEADLOCK, MYF(0));
-      WSREP_DEBUG("Deadlock error for: %s", thd->query());
+      WSREP_DEBUG("Deadlock error for: %s", wsrep_thd_query(thd));
       thd->reset_killed();
       thd->mysys_var->abort     = 0;
       thd->wsrep_retry_counter  = 0;
@@ -1462,7 +1463,7 @@ out:
   if (thd->wsrep_delayed_BF_abort)
   {
       my_error(ER_LOCK_DEADLOCK, MYF(0));
-      WSREP_DEBUG("Deadlock error for PS query: %s", thd->query());
+      WSREP_DEBUG("Deadlock error for PS query: %s", wsrep_thd_query(thd));
       thd->reset_killed();
       thd->mysys_var->abort     = 0;
       thd->wsrep_retry_counter  = 0;
@@ -1890,7 +1891,7 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
       if (wsrep_mysql_parse(thd, thd->query(), thd->query_length(),
                             &parser_state))
       {
-        WSREP_DEBUG("Deadlock error for: %s", thd->query());
+        WSREP_DEBUG("Deadlock error for: %s", wsrep_thd_query(thd));
         mysql_mutex_lock(&thd->LOCK_thd_data);
         thd->reset_kill_query();
         thd->wsrep_retry_counter  = 0;
@@ -1988,7 +1989,7 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
         if (wsrep_mysql_parse(thd, beginning_of_next_stmt,
                               length, &parser_state))
         {
-          WSREP_DEBUG("Deadlock error for: %s", thd->query());
+          WSREP_DEBUG("Deadlock error for: %s", wsrep_thd_query(thd));
           mysql_mutex_lock(&thd->LOCK_thd_data);
           thd->reset_kill_query();
           thd->wsrep_retry_counter  = 0;
@@ -2030,13 +2031,15 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
       break;
     /*
       We have name + wildcard in packet, separated by endzero
-      (The packet is guaranteed to end with an end zero)
+      (The packet is guaranteed to end with an end zero, but it is not
+      part of packet_length, a packet without a separator is malformed)
     */
     arg_end= strend(packet);
     uint arg_length= (uint)(arg_end - packet);
 
     /* Check given table name length. */
-    if (packet_length - arg_length > NAME_LEN + 1 || arg_length > SAFE_NAME_LEN)
+    if (arg_length >= packet_length ||
+        packet_length - arg_length > NAME_LEN + 1 || arg_length > SAFE_NAME_LEN)
     {
       my_message(ER_UNKNOWN_COM_ERROR, ER_THD(thd, ER_UNKNOWN_COM_ERROR),
                  MYF(0));
@@ -2189,6 +2192,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
       during execution of COM_REFRESH.
     */
     lex_start(thd);
+    /* REFRESH_MASTER has no TO clause here, like FLUSH MASTER */
+    thd->lex->next_binlog_file_number= 0;
     
     status_var_increment(thd->status_var.com_stat[SQLCOM_FLUSH]);
     ulonglong options= (ulonglong) (uchar) packet[0];
@@ -2866,7 +2871,8 @@ bool sp_process_definer(THD *thd)
       SUPER privilege).
     */
     bool curuser= thd->security_ctx->is_priv_user(d->user, d->host);
-    bool currole= !curuser && !strcmp(d->user.str, thd->security_ctx->priv_role);
+    bool currole= !curuser && !d->host.length &&
+                  !strcmp(d->user.str, thd->security_ctx->priv_role);
     if (!curuser && !currole &&
         check_global_access(thd, PRIV_DEFINER_CLAUSE, false))
       DBUG_RETURN(TRUE);
@@ -3268,6 +3274,11 @@ static bool prepare_db_action(THD *thd, privilege_t want_access,
 bool Sql_cmd_show_routine_code::execute(THD *thd)
 {
   sp_head *sp;
+#ifdef WITH_WSREP
+  if (WSREP_CLIENT(thd) &&
+      wsrep_sync_wait(thd, WSREP_SYNC_WAIT_BEFORE_SHOW))
+    return true;
+#endif /* WITH_WSREP */
   if (m_handler->sp_cache_routine(thd, m_name, &sp))
     return true;
   if (!sp || sp->show_routine_code(thd))
@@ -3807,6 +3818,8 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
   init_optimizer_context_replay_if_needed(thd);
   init_optimizer_context_recorder_if_needed(thd, all_tables);
 
+  opt_trace_disable_if_no_tables_access(thd, all_tables);
+
   if (thd->lex->mi.connection_name.str == NULL)
       thd->lex->mi.connection_name= thd->variables.default_master_connection;
 
@@ -4335,7 +4348,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
           GTID position from the mysql.gtid_slave_pos table. But we
           can allow non-GTID replication (useful eg. during upgrade).
         */
-        if (mi->using_gtid != Master_info::USE_GTID_NO)
+        if (mi->is_gtid_supported())
         {
           mi->release();
           break;
@@ -4591,6 +4604,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
   case SQLCOM_INSERT_SELECT:
   {
     WSREP_SYNC_WAIT(thd, WSREP_SYNC_WAIT_BEFORE_INSERT_REPLACE);
+    Running_stmt_guard guard(thd, active_dml_stmt::INSERTING_STMT);
     select_insert *sel_result;
     select_result *result= NULL;
     bool explain= MY_TEST(lex->describe);
@@ -5066,8 +5080,6 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
     }
     break;
   case SQLCOM_BACKUP:
-    if (check_global_access(thd, RELOAD_ACL))
-      goto error;
     if (!(res= run_backup_stage(thd, lex->backup_stage)))
       my_ok(thd);
     break;
@@ -5353,8 +5365,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
   case SQLCOM_REVOKE_ROLE:
   case SQLCOM_GRANT_ROLE:
   {
-    WSREP_TO_ISOLATION_BEGIN(WSREP_MYSQL_DB, NULL, NULL);
-
+    /* TOI replication check is inside mysql_grant_role() */
     if (!(res= mysql_grant_role(thd, lex->users_list,
                                 lex->sql_command != SQLCOM_GRANT_ROLE)))
       my_ok(thd);
@@ -5566,6 +5577,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
       There is no need to check for table permissions here, because
       if a user has no permissions to read a table, he won't be
       able to open it (with SQLCOM_HA_OPEN) in the first place.
+      On implicit reopen mysql_ha_open() checks privileges again.
     */
     unit->set_limit(select_lex);
 
@@ -5941,6 +5953,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
   case SQLCOM_CALL:
   case SQLCOM_REVOKE:
   case SQLCOM_GRANT:
+  case SQLCOM_BACKUP_SERVER:
     if (thd->variables.option_bits & OPTION_IF_EXISTS)
       lex->create_info.set(DDL_options_st::OPT_IF_EXISTS);
     DBUG_ASSERT(lex->m_sql_cmd != NULL);
@@ -5971,7 +5984,7 @@ finish:
   if (!thd->is_error() && !res)
     res= store_optimizer_context(thd);
 
-  if (thd->opt_ctx_replay)
+  if (thd->opt_ctx_replay && !thd->spcont && !thd->in_sub_stmt)
     thd->opt_ctx_replay->restore_modified_table_stats();
 
   if (res || thd->is_error())
@@ -6230,8 +6243,9 @@ static bool execute_sqlcom_select(THD *thd, TABLE_LIST *all_tables)
               mysqld_show_warnings().
             */
             lex->unit.print(&str, QT_EXPLAIN_EXTENDED);
-            push_warning(thd, Sql_condition::WARN_LEVEL_NOTE,
-                         ER_YES, str.c_ptr_safe());
+            if (!thd->is_error())
+              push_warning(thd, Sql_condition::WARN_LEVEL_NOTE,
+                           ER_YES, str.c_ptr_safe());
           }
         }
       }
@@ -6949,6 +6963,14 @@ bool check_one_table_access(THD *thd, privilege_t privilege,
   TABLE_LIST *subselects_tables, *view= all_tables->view ? all_tables : 0;
   if ((subselects_tables= all_tables->next_global))
   {
+    /*
+      Only the target table is ours. Own tables come first in the list,
+      so the first not-own table means there are no more to check.
+      The rest were added for prelocking. Their routines check them.
+    */
+    if (subselects_tables == thd->lex->first_not_own_table())
+      return 0;
+
     /*
       Access rights asked for the first table of a view should be the same
       as for the view
@@ -10291,7 +10313,7 @@ int test_if_data_home_dir(const char *dir)
   if (!dir)
     DBUG_RETURN(0);
 
-  (void) fn_format(path, dir, "", "", MY_RETURN_REAL_PATH);
+  (void) fn_format(path, dir, "", "", MY_RETURN_REAL_PATH|MY_RESOLVE_SYMLINKS);
   DBUG_RETURN(path_starts_from_data_home_dir(path));
 }
 
@@ -10408,6 +10430,9 @@ bool parse_sql(THD *thd, Parser_state *parser_state,
   bool mysql_parse_status= thd->variables.sql_mode & MODE_ORACLE
                            ? ORAparse(thd) : MYSQLparse(thd);
 
+  if (parser_state->m_lip.fail_if_stopped_on_kill())
+    mysql_parse_status= true;
+
   if (mysql_parse_status)
     /*
       Restore the original LEX if it was replaced when parsing
@@ -10438,6 +10463,14 @@ bool parse_sql(THD *thd, Parser_state *parser_state,
   /* Reset parser state. */
 
   thd->m_parser_state= NULL;
+
+  /*
+    The parser-only part of LEX is not meant to be used after parsing.
+    Mark it as freed so that stale accesses are caught early. It is
+    brought back by LEX::start() -> LEX_Parser_state::reset_parser_state().
+  */
+  TRASH_FREE((void*) &static_cast<LEX_Parser_state&>(*thd->lex),
+             sizeof(LEX_Parser_state));
 
   /* Restore creation context. */
 

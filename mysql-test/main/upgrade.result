@@ -8,12 +8,12 @@ create table `mysqltest1`.`t1` (a int);
 create table `#mysql50#mysqltest-1`.`t1` (a int);
 show create database `mysqltest1`;
 Database	Create Database
-mysqltest1	CREATE DATABASE `mysqltest1` /*!40100 DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci */
+mysqltest1	CREATE DATABASE `mysqltest1` DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci
 show create database `mysqltest-1`;
 ERROR 42000: Unknown database 'mysqltest-1'
 show create database `#mysql50#mysqltest-1`;
 Database	Create Database
-#mysql50#mysqltest-1	CREATE DATABASE `#mysql50#mysqltest-1` /*!40100 DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci */
+#mysql50#mysqltest-1	CREATE DATABASE `#mysql50#mysqltest-1` DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci
 Warnings:
 Note	1105	Database '#mysql50#mysqltest-1' does not have a db.opt file. You can create one with ALTER DATABASE if needed
 show tables in `mysqltest1`;
@@ -29,10 +29,10 @@ t1
 #mysql50#t-1                                       OK
 show create database `mysqltest1`;
 Database	Create Database
-mysqltest1	CREATE DATABASE `mysqltest1` /*!40100 DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci */
+mysqltest1	CREATE DATABASE `mysqltest1` DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci
 show create database `mysqltest-1`;
 Database	Create Database
-mysqltest-1	CREATE DATABASE `mysqltest-1` /*!40100 DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci */
+mysqltest-1	CREATE DATABASE `mysqltest-1` DEFAULT CHARACTER SET latin1 COLLATE latin1_swedish_ci
 show create database `#mysql50#mysqltest-1`;
 ERROR 42000: Unknown database '#mysql50#mysqltest-1'
 show tables in `mysqltest1`;
@@ -99,7 +99,7 @@ Database (%a-b-c%)
 a-b-c
 show create database `a-b-c`;
 Database	Create Database
-a-b-c	CREATE DATABASE `a-b-c` /*!40100 DEFAULT CHARACTER SET latin2 COLLATE latin2_general_ci */
+a-b-c	CREATE DATABASE `a-b-c` DEFAULT CHARACTER SET latin2 COLLATE latin2_general_ci
 show tables in `a-b-c`;
 Tables_in_a-b-c
 t1
@@ -210,6 +210,36 @@ partition p1 values in (0) (subpartition sp1, subpartition `#mysql50#sp-2`),
 partition p2 values in (1) (subpartition sp3, subpartition `sp-4`)
 );
 ERROR HY000: Incorrect partition name
+create table t1 (a int) partition by list (a) (
+partition p0 values in (3),
+partition p1 values in (5)
+);
+insert t1 values (3),(5);
+alter table t1 add partition (partition `#mysql50#p-2` values in (7));
+ERROR HY000: Incorrect partition name
+select * from t1;
+a
+3
+5
+t1#P#p0.MYD
+t1#P#p0.MYI
+t1#P#p1.MYD
+t1#P#p1.MYI
+t1.frm
+t1.par
+drop table t1;
+create table t1 (a int) partition by list (a) subpartition by key(a) (
+partition p0 values in (3) (subpartition sp0, subpartition sp1),
+partition p1 values in (5) (subpartition sp2, subpartition sp3)
+);
+insert t1 values (3),(5);
+alter table t1 add partition (partition p2 values in (7) (subpartition sp4, subpartition `#mysql50#sp-5`));
+ERROR HY000: Incorrect partition name
+select * from t1;
+a
+3
+5
+drop table t1;
 select * from t1;
 a
 show create table t1;

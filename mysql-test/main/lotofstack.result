@@ -117,6 +117,43 @@ SELECT ExtractValue('<a/>', REPEAT('/n', 100000));
 ERROR HY000: Thread stack overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed. Consider increasing the thread_stack system variable.
 # End of 10.6 tests
 #
+# MDEV-41622 INSERT crashes on deeply nested GeometryCollection
+#
+set @g=concat(0x00000000, 0x0107000000, repeat(0x010000000107000000, 400000), 0x00000000);
+create table t1 (g geometry);
+create table t2 (g polygon);
+insert t1 values (@g);
+insert t2 values (@g);
+select st_astext(@g);
+select st_asgeojson(@g);
+select st_envelope(@g);
+select st_area(@g);
+select st_length(@g);
+select st_dimension(@g);
+select st_boundary(@g);
+drop table t1, t2;
+#
+# MDEV-41804 deeply nested ROWs crash
+#
+select $(repeat("row(1,", $n)) 1 $(repeat(")", $n));
+select 1;
+1
+1
+#
+# MDEV-40847 Server crash on EXPLAIN EXTENDED or CREATE VIEW of a deeply nested JSON_TABLE
+#
+explain extended select * from json_table('[{}]', '\$[*]' columns ($(repeat("nested path '\$' columns (", $n)) a int path '\$.a' $(repeat(")", $n)))) jt;
+show warnings;
+Level	Code	Message
+Error	1436	Thread stack overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed. Consider increasing the thread_stack system variable.
+create view v1 as select 1;
+create or replace view v1 as select * from json_table('[{}]', '\$[*]' columns ($(repeat("nested path '\$' columns (", $n)) a int path '\$.a' $(repeat(")", $n)))) jt;
+select * from v1;
+1
+1
+drop view v1;
+# End of 10.11 tests
+#
 # MDEV-39813 ST_GeomFromGeoJSON does not control recursion depth
 #
 set @len = 3000;
@@ -126,4 +163,32 @@ repeat('{"type":"GeometryCollection", "geometries":[', @len),
 '{"type":"Point","coordinates":[0,0]}',
 repeat(']}', @len)
 )) as exp;
+#
+# MDEV-41630 ST_IsValid crashes on polygons with many rings
+#
+SET SESSION group_concat_max_len = 200000000;
+SET @rings = (SELECT GROUP_CONCAT(
+CONCAT('(', seq, ' 0,', seq+1, ' 0,', seq+1, ' 1,', seq, ' 1,', seq, ' 0)')
+SEPARATOR ','
+) FROM seq_1_to_100000);
+SET @g = ST_GeomFromText(CONCAT('POLYGON(', @rings, ')'));
+SELECT ST_IsValid(@g);
+ST_IsValid(@g)
+0
+#
+# MDEV-40826 Server Crash in JSON_SCHEMA_VALID on a Deeply Nested Schema
+#
+SELECT JSON_SCHEMA_VALID('$(repeat('{"items":', $depth)){}$(repeat('}', $depth))', '$(repeat('[', $depth))$(repeat(']', $depth))');
+ERROR HY000: Thread stack overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed. Consider increasing the thread_stack system variable.
+#
+# MDEV-42048 stack overrun on normalizing deeply nested json
+#
+set @inner = concat(repeat('{"a":', 7500), '1', repeat('}', 7500));
+set @json = concat('{"a":', @inner, ',"a":', @inner, '}');
+select json_normalize(@json);
+ERROR HY000: Thread stack overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed. Consider increasing the thread_stack system variable.
+set @inner = concat(repeat('[1,', 7500), '2', repeat(']', 7500));
+set @json = concat('{"a":', @inner, ',"a":', @inner, '}');
+select json_normalize(@json);
+ERROR HY000: Thread stack overrun:  'used bytes' used of a 'available' byte stack, and 'X' bytes needed. Consider increasing the thread_stack system variable.
 # End of 12.3 tests

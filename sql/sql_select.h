@@ -623,11 +623,6 @@ typedef struct st_join_table {
     It is only used to prune searches in best_extension_by_limited_search()
   */
   table_map     key_dependent;
-   /*
-    Tables that have expression in their attached condition clause that depends
-    on this table.
-  */
-  table_map     related_tables;
 
   /*
     Bitmap of TAB_INFO_* bits that encodes special line for EXPLAIN 'Extra'
@@ -782,8 +777,6 @@ typedef struct st_join_table {
     @see JOIN::make_aggr_tables_info()
   */
   List<Item> *fields;
-  /** List of all expressions in the select list */
-  List<Item> *all_fields;
   /*
     Pointer to the ref array slice which to switch to before sending
     records. Valid only for tmp tables.
@@ -1614,7 +1607,6 @@ public:
      group_list)
   */
   bool	   group;
-  bool     need_distinct;
 
   /**
     Indicates that grouping will be performed on the result set during
@@ -1633,7 +1625,7 @@ public:
          setup_end_select_func
   */
   bool     sort_and_group; 
-  bool     first_record,full_join, no_field_update;
+  bool     first_record,full_join;
   bool     hash_join;
   bool	   do_send_rows;
   table_map const_table_map;
@@ -1667,8 +1659,6 @@ public:
      make_join_statistics)
   */
   table_map outer_join;
-  /* Bitmap of tables used in the select list items */
-  table_map select_list_used_tables;
   /* Tables that has HA_NON_COMPARABLE_ROWID (does not support rowid) set */
   table_map not_usable_rowid_map;
   /* Tables that have a possiblity to use EQ_ref */
@@ -1711,8 +1701,6 @@ public:
   POSITION *next_sort_position; /* Next free space in sort_positions */
 
   Pushdown_query *pushdown_query;
-  JOIN_TAB *original_join_tab;
-  uint	   original_table_count;
   uint	   sort_space;
 
 /******* Join optimization state members start *******/
@@ -1785,8 +1773,6 @@ public:
   List<Cached_item> group_fields, group_fields_cache;
   THD	   *thd;
   Item_sum  **sum_funcs, ***sum_funcs_end;
-  /** second copy of sumfuncs (for queries with 2 temporary tables */
-  Item_sum  **sum_funcs2, ***sum_funcs_end2;
   Procedure *procedure;
   Item	    *having;
   Item      *tmp_having; ///< To store having when processed temporary table
@@ -1824,12 +1810,6 @@ public:
     restore_no_rows_in_result() in ::reinit()
   */
   bool no_rows_in_result_called;
-
-  /**
-    This is set if SQL_CALC_ROWS was calculated by filesort()
-    and should be taken from the appropriate JOIN_TAB
-  */
-  bool filesort_found_rows;
 
   bool subq_exit_fl;
   
@@ -1918,8 +1898,15 @@ public:
   ORDER *order, *group_list, *proc_param; //hold parameters of mysql_select
   COND *conds;                            // ---"---
   Item *conds_history;                    // store WHERE for explain
-  COND *outer_ref_cond;       ///<part of conds containing only outer references
-  COND *pseudo_bits_cond;     // part of conds containing special bits
+  /*
+    Condition to be checked once for every join execution, before reading any
+    non-const tables. (Do not confuse this with exec_const_cond which is
+    constant across all executions).  Normally, this is condition that refers
+    to outer tables only.
+    For degenerate joins that only have constant tables and semi-join nests,
+    this includes conditions with RAND_TABLE_BIT.
+  */
+  Item *outer_ref_cond;
   TABLE_LIST *tables_list;           ///<hold 'tables' parameter of mysql_select
   List<TABLE_LIST> *join_list;       ///< list of joined tables in reverse order
   COND_EQUAL *cond_equal;
@@ -1954,7 +1941,6 @@ public:
 
   const char *zero_result_cause; ///< not 0 if exec must return zero result
   
-  bool union_part; ///< this subselect is part of union 
 
   enum join_optimization_state { NOT_OPTIMIZED=0,
                                  OPTIMIZATION_IN_PROGRESS=1,
@@ -2114,12 +2100,27 @@ public:
   void cleanup(bool full);
   void clear(table_map *cleared_tables);
   void inline clear_sum_funcs();
+  bool need_empty_set_row(bool end_of_records,
+                          bool *empty_set_send_rollup_total) const
+  {
+    *empty_set_send_rollup_total=
+        end_of_records && !first_record && rollup.state != ROLLUP::STATE_NONE;
+    return (end_of_records && !first_record && !group &&
+            !group_optimized_away) ||
+           *empty_set_send_rollup_total;
+  }
   bool send_row_on_empty_set()
   {
-    return (do_send_rows && implicit_grouping && !group_optimized_away &&
+    return (do_send_rows &&
+            (select_lex->olap == ROLLUP_TYPE ||
+             (implicit_grouping && !group_optimized_away)) &&
             having_value != Item::COND_FALSE);
   }
-  bool empty_result() { return (zero_result_cause && !implicit_grouping); }
+  bool empty_result()
+  {
+    return (zero_result_cause && !implicit_grouping &&
+            select_lex->olap != ROLLUP_TYPE);
+  }
   bool change_result(select_result *new_result, select_result *old_result);
   bool is_top_level_join() const
   {
@@ -2134,7 +2135,6 @@ public:
   void drop_unused_derived_keys();
   bool get_best_combination();
   bool add_sorting_to_table(JOIN_TAB *tab, ORDER *order);
-  inline void eval_select_list_used_tables();
   /* 
     Return the table for which an index scan can be used to satisfy 
     the sort order needed by the ORDER BY/(implicit) GROUP BY clause 
@@ -2247,7 +2247,6 @@ private:
   bool add_having_as_table_cond(JOIN_TAB *tab);
   bool make_aggr_tables_info();
   bool add_fields_for_current_rowid(JOIN_TAB *cur, List<Item> *fields);
-  void free_pushdown_handlers(List<TABLE_LIST>& join_list);
   void init_join_cache_and_keyread();
   bool prepare_sum_aggregators(THD *thd,Item_sum **func_ptr,
                                bool need_distinct);
@@ -2271,10 +2270,6 @@ JOIN_TAB *next_linear_tab(JOIN* join, JOIN_TAB* tab,
 
 JOIN_TAB *first_top_level_tab(JOIN *join, enum enum_with_const_tables with_const);
 JOIN_TAB *next_top_level_tab(JOIN *join, JOIN_TAB *tab);
-
-typedef struct st_select_check {
-  uint const_ref,reg_ref;
-} SELECT_CHECK;
 
 extern const char *join_type_str[];
 
@@ -2953,11 +2948,135 @@ TABLE *create_tmp_table_for_schema(THD *thd, TMP_TABLE_PARAM *param,
                                    bool do_not_open, bool keep_row_order);
 
 void free_tmp_table(THD *thd, TABLE *entry);
+void free_derived_pushdown_handlers(List<TABLE_LIST>& join_list);
+
+/*
+  The row copying step of create_internal_tmp_table_from_heap(): copies
+  the data from a HEAP table to the Aria or MyISAM table that replaces it.
+
+  Callers that hold row positions of the in-memory table pass their own
+  copier that translates them into positions in the converted table, which
+  is only possible while both tables are open.
+*/
+class Tmp_table_row_copier
+{
+public:
+  virtual ~Tmp_table_row_copier() = default;
+  /*
+    Copy the rows stored in 'from' into 'to'. Runs inside the bulk insert
+    of 'to', which the on-disk tmp engine may serve with its indexes
+    disabled (@see ha_maria::start_bulk_insert()): the rows of 'from'
+    already satisfy every unique constraint of the table, so they need no
+    checking against each other.
+
+    @retval 0   all rows copied
+    @retval -1  failed, the error has been reported
+    @retval >0  failed with this handler error, which the caller reports
+  */
+  virtual int copy_rows(TABLE *from, TABLE *to)= 0;
+  /*
+    Write the pending record[0], which overflowed 'from' and is therefore
+    stored nowhere yet, into 'to'. Called after the bulk insert has ended,
+    so that the write is checked against the indexes of 'to' and a
+    duplicate of an already copied row is detected. Does nothing for a
+    copier that has to write the pending row within copy_rows().
+
+    @retval 0   written, or an ignored duplicate
+    @retval >0  failed with this handler error, which the caller reports
+  */
+  virtual int write_pending_row(TABLE *from, TABLE *to) { return 0; }
+  /* Set when the pending record[0] was an ignored duplicate */
+  bool duplicate_row_error= false;
+};
+
+
+/*
+  Copy the rows of a window function tmp table that is converted from HEAP to
+  the disk-based tmp engine, translating the row positions that the running
+  computation is built on.
+
+  The filesort result of a window sort is a sequence of row positions that
+  covers every row of the table exactly once (the sort is set up without a
+  limit, @see Window_funcs_sort::setup()) and it is the only place where the
+  positions are kept: the row scan and all frame cursors read rows through it.
+
+  When the sort was set up with a deferred filter (a HAVING clause deferred
+  to the final ORDER BY sort, @see Window_funcs_computation::setup()), the
+  sequence omits the rows the filter rejected and the conversion drops them:
+  every later reader of the table applies the same filter, either directly
+  or by reading the table through a sort that does, so such rows can never
+  reach the result anyway.
+
+  The rows are copied in the order in which they appear in the sequence. The
+  new position of a row is then known as soon as the row has been written,
+  and is stored back into the slot the old position was read from: a window
+  sort stores the positions in slots that fit the position of any engine an
+  internal tmp table can use (@see Filesort::min_ref_length), so an
+  in-memory sequence is rewritten in place, keeping its layout. A sequence
+  kept in a temporary file is written and read through an IO_CACHE, which
+  encrypts the file when tmp file encryption is enabled, so it can not be
+  rewritten in place: the translated sequence is streamed into a new cached
+  temporary file that then replaces the old one under the cache.
+
+  The row whose update did not fit into the HEAP table is written from
+  record[0], which holds its new image, instead of being read from the
+  table. Blob values of record[0] that were read from the HEAP table can
+  point into the handler's shared blob reassembly buffer
+  (@see hp_read_blobs()), which reading the other rows overwrites, so they
+  are first given memory of their own.
+
+  That row is written in its own place in the sequence, and not from
+  write_pending_row() after the bulk insert as the default copier writes
+  its pending row, because its new position is only known once the rows
+  before it have been written. Nothing is lost by writing it with the
+  indexes of the new table still disabled: it replaces a row that is
+  already in the table rather than adding one, and an update of a window
+  function value can not collide with another row, as the columns a
+  deduplicating key of the table is built on are not the ones it changes.
+*/
+
+class Window_rowid_remapper : public Tmp_table_row_copier
+{
+public:
+  Window_rowid_remapper(SORT_INFO *sort_arg, const uchar *pending_ref_arg,
+                        uint ref_length_arg)
+    : sort(sort_arg), pending_ref(pending_ref_arg),
+      ref_length(ref_length_arg), new_ref_length(0), rows(0),
+      pending_blob_buf(NULL)
+  {
+    bzero(new_pending_ref_buf, sizeof(new_pending_ref_buf));
+  }
+
+  ~Window_rowid_remapper()
+  {
+    my_free(pending_blob_buf);
+  }
+
+  int copy_rows(TABLE *from, TABLE *to) override;
+
+  /* Position of the row that did not fit, in the converted table */
+  const uchar *new_pending_ref() const { return new_pending_ref_buf; }
+
+private:
+  int materialize_pending_blobs(TABLE *from);
+
+  SORT_INFO *sort;
+  const uchar *pending_ref;
+  uint ref_length;                              // Ref_length from heap table
+  uint new_ref_length;                          // Ref_length for Aria table
+  ha_rows rows;
+  /* Owned copies of the pending row's blob values */
+  uchar *pending_blob_buf;
+  uchar new_pending_ref_buf[TMP_TABLE_MAX_REF_LENGTH];
+};
+
 bool create_internal_tmp_table_from_heap(THD *thd, TABLE *table,
                                          TMP_ENGINE_COLUMNDEF *start_recinfo,
-                                         TMP_ENGINE_COLUMNDEF **recinfo, 
-                                         int error, bool ignore_last_dupp_key_error,
-                                         bool *is_duplicate);
+                                         TMP_ENGINE_COLUMNDEF **end_recinfo,
+                                         int error,
+                                         bool ignore_last_dupp_key_error,
+                                         bool *is_duplicate,
+                                         Tmp_table_row_copier *copier);
 bool create_internal_tmp_table(TABLE *table, KEY *keyinfo, 
                                TMP_ENGINE_COLUMNDEF *start_recinfo,
                                TMP_ENGINE_COLUMNDEF **recinfo, 

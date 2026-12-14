@@ -137,7 +137,6 @@ struct binlog_send_info {
   */
   uint64_t prev_reported_file_no;
   int mariadb_slave_capability;
-  enum_gtid_skip_type gtid_skip_group;
   enum_gtid_until_state gtid_until_group;
   ushort flags;
   enum_binlog_checksum_alg current_checksum_alg;
@@ -145,10 +144,14 @@ struct binlog_send_info {
   bool send_fake_gtid_list;
   bool slave_gtid_ignore_duplicates;
   bool using_gtid_state;
+  bool in_event_group;
+  bool standalone;
+  bool gtid_skip_group;
 
   int error;
   const char *errmsg;
   char error_text[MAX_SLAVE_ERRMSG];
+  rpl_gtid cur_gtid;
   rpl_gtid error_gtid;
 
   ulonglong heartbeat_period;
@@ -176,12 +179,13 @@ struct binlog_send_info {
     : thd(thd_arg), net(&thd_arg->net), packet(packet_arg),
       log_file_name(lfn), until_gtid_state(NULL), fdev(NULL),
       engine_binlog_reader(NULL), prev_reported_file_no(~(uint64_t)0),
-      gtid_skip_group(GTID_SKIP_NOT), gtid_until_group(GTID_UNTIL_NOT_DONE),
+      gtid_until_group(GTID_UNTIL_NOT_DONE),
       flags(flags_arg), current_checksum_alg(BINLOG_CHECKSUM_ALG_UNDEF),
       slave_gtid_strict_mode(false), send_fake_gtid_list(false),
-      slave_gtid_ignore_duplicates(false),
-      error(0),
+      slave_gtid_ignore_duplicates(false), in_event_group(false),
+      standalone(false), gtid_skip_group(false), error(0),
       errmsg("Unknown error"),
+      cur_gtid{0, 0, 0},
       heartbeat_period(0),
 #ifndef DBUG_OFF
       left_events(max_binlog_dump_events),
@@ -225,7 +229,7 @@ static int fake_rotate_event(binlog_send_info *info, ulonglong position,
 {
   DBUG_ENTER("fake_rotate_event");
   ulong ev_offset;
-  char buf[ROTATE_HEADER_LEN+100];
+  char buf[ROTATE_HEADER_LEN];
   my_bool do_checksum;
   int err;
   char* p = info->log_file_name+dirname_length(info->log_file_name);
@@ -391,7 +395,7 @@ static int reset_transmit_packet(binlog_send_info *info, ushort flags,
 
   if (info->thd->semi_sync_slave)
   {
-    if (repl_semisync_master.reserve_sync_header(packet))
+    if (repl_semisync_master->reserve_sync_header(packet))
     {
       info->error= ER_UNKNOWN_ERROR;
       *errmsg= "Failed to run hook 'reserve_header'";
@@ -836,22 +840,9 @@ bool purge_master_logs(THD* thd, const char* to_log)
     handler_binlog_purge_info purge_info;
     auto p= engine_binlog_in_use();
     purge_info.limit_file_no= p.first;
-    uint num_dump_threads= p.second;
-    if (num_dump_threads < slave_connections_needed_for_purge)
-    {
-      /*
-        Prevent purging any file.
-        We need to do it this way, since we have to call into the engine to let
-        it check if there are any files to potentially purge. If there are, we
-        want to give an error that purge was not possible. But if there were no
-        files to purge in any case, we do not want to give any error.
-      */
-      purge_info.limit_file_no= 0;
-      purge_info.nonpurge_reason= "less than "
-        "'slave_connections_needed_for_purge' slaves have processed it";
-    }
-    else
-      purge_info.nonpurge_reason= nullptr;
+    uint num_dump_threads __attribute__((unused))= p.second;
+    /* Interactive purge ignores slave_connections_needed_for_purge */
+    purge_info.nonpurge_reason= nullptr;
     purge_info.nonpurge_filename[0]= '\0';
     purge_info.purge_by_date= false;
     purge_info.limit_date= (time_t)0;
@@ -897,15 +888,9 @@ bool purge_master_logs_before_date(THD* thd, time_t purge_time)
     handler_binlog_purge_info purge_info;
     auto p= engine_binlog_in_use();
     purge_info.limit_file_no= p.first;
-    uint num_dump_threads= p.second;
-    if (num_dump_threads < slave_connections_needed_for_purge)
-    {
-      purge_info.limit_file_no= 0;
-      purge_info.nonpurge_reason= "less than "
-        "'slave_connections_needed_for_purge' slaves have processed it";
-    }
-    else
-      purge_info.nonpurge_reason= nullptr;
+    uint num_dump_threads __attribute__((unused))= p.second;
+    /* Interactive purge ignores slave_connections_needed_for_purge */
+    purge_info.nonpurge_reason= nullptr;
     purge_info.nonpurge_filename[0]= '\0';
     purge_info.purge_by_date= true;
     purge_info.limit_date= purge_time;
@@ -1992,8 +1977,7 @@ gtid_state_from_pos(const char *name, uint32 offset,
       if (unlikely(get_checksum_alg((uchar*) packet.ptr(), packet.length(),
                                     &current_checksum_alg) ||
                    !(tmp= new Format_description_log_event((uchar*)packet.ptr(),
-                                                           packet.length(),
-                                                           fdev))))
+                                                           packet.length()))))
       {
         errormsg= "Corrupt Format_description event found or out-of-memory "
           "while searching for old-style position in binlog";
@@ -2009,7 +1993,7 @@ gtid_state_from_pos(const char *name, uint32 offset,
       {
         sele_len -= BINLOG_CHECKSUM_LEN;
       }
-      Start_encryption_log_event sele((uchar*) packet.ptr(), sele_len, fdev);
+      Start_encryption_log_event sele((uchar*) packet.ptr(), sele_len);
       if (fdev->start_decryption(&sele))
       {
         errormsg= "Could not start decryption of binlog.";
@@ -2059,7 +2043,7 @@ gtid_state_from_pos(const char *name, uint32 offset,
       }
       status= Gtid_list_log_event::peek(packet.ptr(), packet.length(),
                                         current_checksum_alg,
-                                        &gtid_list, &list_len, fdev);
+                                        &gtid_list, &list_len);
       if (unlikely(status))
       {
         errormsg= "Error reading Gtid_list_log_event while searching "
@@ -2087,8 +2071,7 @@ gtid_state_from_pos(const char *name, uint32 offset,
       uchar flags2;
       if (unlikely(Gtid_log_event::peek((uchar*) packet.ptr(), packet.length(),
                                         current_checksum_alg, &gtid.domain_id,
-                                        &gtid.server_id, &gtid.seq_no, &flags2,
-                                        fdev)))
+                                        &gtid.server_id, &gtid.seq_no, &flags2)))
       {
         errormsg= "Corrupt gtid_log_event found while scanning binlog to find "
           "initial slave position";
@@ -2155,28 +2138,37 @@ gtid_state_from_binlog_pos(const char *in_name, uint32 pos, String *out_str)
 
 
 static bool
+is_end_of_group_event(bool standalone, Log_event_type event_type,
+                      String *packet, my_off_t ev_offset, size_t len,
+                      enum_binlog_checksum_alg current_checksum_alg)
+{
+  if (standalone)
+    return !Log_event::is_part_of_group(event_type);
+  return
+    (event_type == XID_EVENT || event_type == XA_PREPARE_LOG_EVENT ||
+     ( /* QUERY_COMPRESSED_EVENT would never be commmit or rollback */
+       event_type == QUERY_EVENT &&
+       Query_log_event::peek_is_commit_rollback((uchar*) packet->ptr()
+                                                  + ev_offset,
+                                                len - ev_offset,
+                                                current_checksum_alg)));
+}
+
+
+static bool
 is_until_reached(binlog_send_info *info, ulong *ev_offset,
                  Log_event_type event_type, const char **errmsg,
                  uint32 current_pos)
 {
-  switch (info->gtid_until_group)
-  {
-  case GTID_UNTIL_NOT_DONE:
+  DBUG_ASSERT(info->gtid_until_group == GTID_UNTIL_NOT_DONE ||
+              info->gtid_until_group == GTID_UNTIL_STOP_AFTER_STANDALONE ||
+              info->gtid_until_group == GTID_UNTIL_STOP_AFTER_TRANSACTION);
+  bool standalone= info->gtid_until_group == GTID_UNTIL_STOP_AFTER_STANDALONE;
+  if (info->gtid_until_group == GTID_UNTIL_NOT_DONE ||
+      !is_end_of_group_event(standalone, event_type, info->packet,
+                             *ev_offset, info->packet->length(),
+                             info->current_checksum_alg))
     return false;
-  case GTID_UNTIL_STOP_AFTER_STANDALONE:
-    if (Log_event::is_part_of_group(event_type))
-      return false;
-    break;
-  case GTID_UNTIL_STOP_AFTER_TRANSACTION:
-    if (event_type != XID_EVENT && event_type != XA_PREPARE_LOG_EVENT &&
-        (event_type != QUERY_EVENT ||    /* QUERY_COMPRESSED_EVENT would never be commmit or rollback */
-         !Query_log_event::peek_is_commit_rollback
-         ((uchar*) info->packet->ptr() + *ev_offset,
-          info->packet->length() - *ev_offset,
-          info->current_checksum_alg)))
-      return false;
-    break;
-  }
 
   /*
     The last event group has been sent, now the START SLAVE UNTIL condition
@@ -2214,6 +2206,7 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
   slave_connection_state *gtid_state= &info->gtid_state;
   slave_connection_state *until_gtid_state= info->until_gtid_state;
   bool need_sync= false;
+  bool end_of_group_event= false;
 
   if (event_type == GTID_LIST_EVENT &&
       info->using_gtid_state && until_gtid_state)
@@ -2225,7 +2218,7 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
     if (ev_offset > len ||
         Gtid_list_log_event::peek(packet->ptr()+ev_offset, len - ev_offset,
                                   current_checksum_alg,
-                                  &gtid_list, &list_len, info->fdev))
+                                  &gtid_list, &list_len))
     {
       info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
       return "Failed to read Gtid_list_log_event: corrupt binlog";
@@ -2239,26 +2232,33 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
     }
   }
 
+  /* Keep track of event group GTID and type (transaction / standalone). */
+  if (event_type == GTID_EVENT)
+  {
+    uchar flags2= 0;
+    if (ev_offset > len ||
+        Gtid_log_event::peek((uchar*) packet->ptr()+ev_offset, len - ev_offset,
+                             current_checksum_alg,
+                             &info->cur_gtid.domain_id, &info->cur_gtid.server_id,
+                             &info->cur_gtid.seq_no, &flags2))
+    {
+      info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+      return "Failed to read Gtid_log_event: corrupt binlog";
+    }
+    info->in_event_group= true;
+    info->standalone= (flags2 & Gtid_log_event::FL_STANDALONE) != 0;
+  }
+
   /* Skip GTID event groups until we reach slave position within a domain_id. */
   if (event_type == GTID_EVENT && info->using_gtid_state)
   {
-    uchar flags2;
     slave_connection_state::entry *gtid_entry;
     rpl_gtid *gtid;
+    DBUG_ASSERT(info->in_event_group);
 
     if (gtid_state->count() > 0 || until_gtid_state)
     {
-      rpl_gtid event_gtid;
-
-      if (ev_offset > len ||
-          Gtid_log_event::peek((uchar*) packet->ptr()+ev_offset, len - ev_offset,
-                               current_checksum_alg,
-                               &event_gtid.domain_id, &event_gtid.server_id,
-                               &event_gtid.seq_no, &flags2, info->fdev))
-      {
-        info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
-        return "Failed to read Gtid_log_event: corrupt binlog";
-      }
+      const rpl_gtid *event_gtid= &info->cur_gtid;
 
       DBUG_EXECUTE_IF("gtid_force_reconnect_at_10_1_100",
         {
@@ -2273,7 +2273,7 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
           }
         });
 
-      if (info->until_binlog_state.update_nolock(&event_gtid))
+      if (info->until_binlog_state.update_nolock(event_gtid))
       {
         info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
         return "Failed in internal GTID book-keeping: Out of memory";
@@ -2281,7 +2281,7 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
 
       if (gtid_state->count() > 0)
       {
-        gtid_entry= gtid_state->find_entry(event_gtid.domain_id);
+        gtid_entry= gtid_state->find_entry(event_gtid->domain_id);
         if (gtid_entry != NULL)
         {
           gtid= &gtid_entry->gtid;
@@ -2304,15 +2304,14 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
           }
 
           /* Skip this event group if we have not yet reached slave start pos. */
-          if (event_gtid.server_id != gtid->server_id ||
-              event_gtid.seq_no <= gtid->seq_no)
-            info->gtid_skip_group= (flags2 & Gtid_log_event::FL_STANDALONE ?
-                                GTID_SKIP_STANDALONE : GTID_SKIP_TRANSACTION);
-          if (event_gtid.server_id == gtid->server_id &&
-              event_gtid.seq_no >= gtid->seq_no)
+          if (event_gtid->server_id != gtid->server_id ||
+              event_gtid->seq_no <= gtid->seq_no)
+            info->gtid_skip_group= true;
+          if (event_gtid->server_id == gtid->server_id &&
+              event_gtid->seq_no >= gtid->seq_no)
           {
             if (info->slave_gtid_strict_mode &&
-                event_gtid.seq_no > gtid->seq_no &&
+                event_gtid->seq_no > gtid->seq_no &&
                 !(gtid_entry->flags & slave_connection_state::START_OWN_SLAVE_POS))
             {
               /*
@@ -2348,19 +2347,17 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
 
       if (until_gtid_state)
       {
-        gtid= until_gtid_state->find(event_gtid.domain_id);
+        gtid= until_gtid_state->find(event_gtid->domain_id);
         if (gtid == NULL)
         {
           /*
             This domain already reached the START SLAVE UNTIL stop condition,
             so skip this event group.
           */
-          info->gtid_skip_group= (flags2 & Gtid_log_event::FL_STANDALONE
-                                      ? GTID_SKIP_STANDALONE
-                                      : GTID_SKIP_TRANSACTION);
+          info->gtid_skip_group= true;
         }
-        else if (event_gtid.server_id == gtid->server_id &&
-                 event_gtid.seq_no >= gtid->seq_no)
+        else if (event_gtid->server_id == gtid->server_id &&
+                 event_gtid->seq_no >= gtid->seq_no)
         {
           /*
             We have reached the stop condition.
@@ -2371,10 +2368,10 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
           uint64 until_seq_no= gtid->seq_no;
           until_gtid_state->remove(gtid);
           if (until_gtid_state->count() == 0)
-            info->gtid_until_group= (flags2 & Gtid_log_event::FL_STANDALONE ?
+            info->gtid_until_group= (info->standalone ?
                                      GTID_UNTIL_STOP_AFTER_STANDALONE :
                                      GTID_UNTIL_STOP_AFTER_TRANSACTION);
-          if (event_gtid.seq_no > until_seq_no ||
+          if (event_gtid->seq_no > until_seq_no ||
               info->is_until_before_gtids)
           {
             /*
@@ -2388,37 +2385,33 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
 
               Or the until condition is specified as SQL_BEFORE_GTIDS
             */
-            info->gtid_skip_group = (flags2 & Gtid_log_event::FL_STANDALONE ?
-                                GTID_SKIP_STANDALONE : GTID_SKIP_TRANSACTION);
+            info->gtid_skip_group = true;
           }
         }
       }
     }
   }
 
-  /*
-    Skip event group if we have not yet reached the correct slave GTID position.
-
-    Note that slave that understands GTID can also tolerate holes, so there is
-    no need to supply dummy event.
-  */
-  switch (info->gtid_skip_group)
+  if (info->in_event_group)
   {
-  case GTID_SKIP_STANDALONE:
-    if (!Log_event::is_part_of_group(event_type))
-      info->gtid_skip_group= GTID_SKIP_NOT;
-    return NULL;
-  case GTID_SKIP_TRANSACTION:
-    if (event_type == XID_EVENT || event_type == XA_PREPARE_LOG_EVENT ||
-        (event_type == QUERY_EVENT && /* QUERY_COMPRESSED_EVENT would never be commmit or rollback */
-         Query_log_event::peek_is_commit_rollback((uchar*) packet->ptr() +
-                                                  ev_offset,
-                                                  len - ev_offset,
-                                                  current_checksum_alg)))
-      info->gtid_skip_group= GTID_SKIP_NOT;
-    return NULL;
-  case GTID_SKIP_NOT:
-    break;
+    if (is_end_of_group_event(info->standalone, event_type, packet,
+                              ev_offset, len, current_checksum_alg))
+    {
+      info->in_event_group= false;
+      end_of_group_event= true;
+    }
+
+    /*
+      Skip event group if we have not yet reached the correct slave GTID position.
+
+      Note that slave that understands GTID can also tolerate holes, so there is
+      no need to supply dummy event.
+    */
+    if (info->gtid_skip_group)
+    {
+      info->gtid_skip_group= info->in_event_group;
+      return NULL;
+    }
   }
 
   /* Do not send annotate_rows events unless slave requested it. */
@@ -2528,13 +2521,18 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
   THD_STAGE_INFO(info->thd, stage_sending_binlog_event_to_slave);
 
   if (opt_binlog_engine_hton)
-    pos= 4;  // ToDo: Support for semi-sync in binlog-in-engine
+    /*
+      In --binlog-storage-engine mode semisync identity is GTID-based, so
+      file/offset is not used for matching acknowledgements.
+    */
+    pos= 4;
   else
     pos= my_b_tell(log);
-  if (repl_semisync_master.update_sync_header(info->thd,
-                                              (uchar*) packet->c_ptr_safe(),
-                                              info->log_file_name + info->dirlen,
-                                              pos, &need_sync))
+  if (end_of_group_event &&
+      repl_semisync_master->update_sync_header(info->thd,
+                                               (uchar*) packet->c_ptr_safe(),
+                                               info->log_file_name + info->dirlen,
+                                               pos, &info->cur_gtid, &need_sync))
   {
     info->error= ER_UNKNOWN_ERROR;
     return "run 'before_send_event' hook failed";
@@ -2713,8 +2711,8 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
     }
   }
 
-  if (need_sync && repl_semisync_master.flush_net(info->thd,
-                                                  packet->c_ptr()))
+  if (need_sync && repl_semisync_master->flush_net(info->thd,
+                                                   packet->c_ptr()))
   {
     info->error= ER_UNKNOWN_ERROR;
     return "Failed to run hook 'after_send_event'";
@@ -2799,6 +2797,16 @@ static int init_binlog_sender(binlog_send_info *info,
   DBUG_EXECUTE_IF("simulate_non_gtid_aware_master",
                   info->using_gtid_state= false;);
 
+  if (opt_binlog_engine_hton &&
+      thd->semi_sync_slave &&
+      info->mariadb_slave_capability < MARIA_SLAVE_CAPABILITY_SEMISYNC_GTID)
+  {
+    info->errmsg= "MariaDB >= 13.2.1 is required on semi-sync slave when "
+      "master uses --binlog-storage-engine";
+    info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
+    return 1;
+  }
+
   if (info->using_gtid_state)
   {
     info->slave_gtid_strict_mode= get_slave_gtid_strict_mode(thd);
@@ -2811,10 +2819,9 @@ static int init_binlog_sender(binlog_send_info *info,
   }
   else if (opt_binlog_engine_hton)
   {
-    my_error(ER_ENGINE_BINLOG_REQUIRES_GTID, MYF(0));
     info->errmsg=
       "Slave must enable GTID mode when master uses --binlog-storage-engine";
-    info->error= ER_ENGINE_BINLOG_REQUIRES_GTID;
+    info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
     return 1;
   }
 
@@ -3062,7 +3069,7 @@ static int send_format_descriptor_event(binlog_send_info *info, IO_CACHE *log,
 
   Format_description_log_event *tmp;
   if (!(tmp= new Format_description_log_event((uchar*) packet->ptr() + ev_offset,
-                                              ev_len, info->fdev)))
+                                              ev_len)))
   {
     info->error= ER_MASTER_FATAL_ERROR_READING_BINLOG;
     info->errmsg= CORRUPT_FDE;
@@ -3389,8 +3396,7 @@ static bool
 send_event_gtid_list_and_until(binlog_send_info *info, ulong *ev_offset,
                                Log_event_type event_type, my_off_t log_pos)
 {
-  if (unlikely(info->send_fake_gtid_list) &&
-      info->gtid_skip_group == GTID_SKIP_NOT)
+  if (unlikely(info->send_fake_gtid_list) && !info->gtid_skip_group)
   {
     Gtid_list_log_event glev(&info->until_binlog_state, 0);
 
@@ -3588,7 +3594,8 @@ static int send_engine_events(binlog_send_info *info, LOG_INFO* linfo)
         return 1;
       }
 
-      while (!should_stop(info, true) && !reader->data_available())
+      bool stop;
+      while (!(stop= should_stop(info, true)) && !reader->data_available())
       {
         struct timespec ts;
         struct timespec *ts_ptr= nullptr;
@@ -3609,6 +3616,14 @@ static int send_engine_events(binlog_send_info *info, LOG_INFO* linfo)
           info->heartbeat_period= get_heartbeat_period(info->thd);
         }
       }
+      /*
+        Stop the dump thread during SHUTDOWN WAIT FOR ALL SLAVES (as indicated
+        by stop= should_stop(info, true)) only when we're at EOF and have no
+        more data available in the binlog.
+      */
+      if (unlikely(stop) && !reader->data_available())
+        return 1;
+
       continue;
     }
 
@@ -3763,17 +3778,18 @@ void mysql_binlog_send(THD* thd, char* log_ident, my_off_t pos,
   }
   start_use_binlog= true;
 
+  /* Check if the dump thread is created by a slave with semisync enabled. */
+  thd->semi_sync_slave = is_semi_sync_slave();
+
   if (init_binlog_sender(info, &linfo, log_ident, &pos))
     goto err;
 
   has_transmit_started= true;
 
-  /* Check if the dump thread is created by a slave with semisync enabled. */
-  thd->semi_sync_slave = is_semi_sync_slave();
-
   DBUG_ASSERT(pos == linfo.pos);
 
-  if (repl_semisync_master.dump_start(thd, linfo.log_file_name, linfo.pos))
+  if (repl_semisync_master->dump_start(thd, linfo.log_file_name, linfo.pos,
+                                       &info->gtid_state))
   {
     info->errmsg= "Failed to run hook 'transmit_start'";
     info->error= ER_UNKNOWN_ERROR;
@@ -3958,7 +3974,7 @@ err:
   THD_STAGE_INFO(thd, stage_waiting_to_finalize_termination);
   if (has_transmit_started)
   {
-    repl_semisync_master.dump_end(thd);
+    repl_semisync_master->dump_end(thd);
   }
 
   if (info->thd->killed == KILL_SLAVE_SAME_ID)
@@ -4124,7 +4140,7 @@ int start_slave(THD* thd , Master_info* mi,  bool net_report)
       slave_errno= ER_BAD_SLAVE_UNTIL_COND;
       goto err;
     }
-    if (mi->using_gtid == Master_info::USE_GTID_NO)
+    if (!mi->is_gtid_supported())
     {
       slave_errno= ER_UNTIL_REQUIRES_USING_GTID;
       goto err;
@@ -4387,16 +4403,6 @@ int reset_slave(THD *thd, Master_info* mi)
     goto err;
   }
 
-  if (mi->using_gtid != Master_info::USE_GTID_SLAVE_POS &&
-      mi->master_supports_gtid)
-  {
-    push_warning_printf(
-        thd, Sql_condition::WARN_LEVEL_NOTE, WARN_OPTION_CHANGING,
-        ER_THD(thd, WARN_OPTION_CHANGING), "RESET SLAVE", "Using_Gtid",
-        mi->using_gtid_astext(mi->using_gtid),
-        mi->using_gtid_astext(Master_info::USE_GTID_SLAVE_POS));
-  }
-
   /* Clear master's log coordinates and associated information */
   mi->clear_in_memory_info(thd->lex->reset_slave_info.all);
 
@@ -4412,6 +4418,7 @@ int reset_slave(THD *thd, Master_info* mi)
   mi->connects_tried= 0;
   mi->rli.newest_master_timestamp= 0;
   mi->rli.slave_timestamp= 0;
+  mi->master_use_gtid.reset_to_user_value();
 
   // close master_info_file, relay_log_info_file, set mi->inited=rli->inited=0
   end_master_info(mi);
@@ -4716,7 +4723,7 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
   saved_port= mi->port;
   strmake_buf(saved_log_name, mi->master_log_name);
   saved_log_pos= mi->master_log_pos;
-  saved_using_gtid= mi->using_gtid;
+  saved_using_gtid= mi->using_gtid();
 
   /*
     If the user specified host or port without binlog or position,
@@ -4751,16 +4758,28 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
 
   if (lex_mi->port)
     mi->port = lex_mi->port;
-  if (lex_mi->connect_retry)
-    lex_mi->connect_retry(mi);
-  if (lex_mi->retry_count)
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_CONNECT_RETRY)
+    mi->master_connect_retry= lex_mi->connect_retry;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_CONNECT_RETRY)
+    mi->master_connect_retry.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_RETRY_COUNT)
   {
-    lex_mi->retry_count(mi);
-    // also reset the counter in case `connects_tried > master_retry_count`
+    mi->master_retry_count= lex_mi->retry_count;
+    /* Reset the counter in case `connects_tried > master_retry_count`. */
     mi->connects_tried= 0;
   }
-  if (lex_mi->heartbeat_period)
-    lex_mi->heartbeat_period(mi);
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_RETRY_COUNT)
+  {
+    mi->master_retry_count.set_default();
+    mi->connects_tried= 0;
+  }
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_HEARTBEAT_PERIOD)
+    mi->master_heartbeat_period= lex_mi->heartbeat_period;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_HEARTBEAT_PERIOD)
+    mi->master_heartbeat_period.set_default();
   mi->received_heartbeats= 0; // counter lives until master is CHANGEd
   mi->reset_master_server_id();
 
@@ -4788,33 +4807,57 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
                              &mi->ignore_server_ids);
   }
 
-  if (lex_mi->ssl)
-    lex_mi->ssl(mi);
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL)
+    mi->master_ssl= lex_mi->ssl;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL)
+    mi->master_ssl.set_default();
 
   if (lex_mi->sql_delay != -1)
     mi->rli.set_sql_delay(lex_mi->sql_delay);
 
-  if (lex_mi->ssl_verify_server_cert)
-    lex_mi->ssl_verify_server_cert(mi);
-  if (lex_mi->ssl_ca)
-    lex_mi->ssl_ca(mi);
-  if (lex_mi->ssl_capath)
-    lex_mi->ssl_capath(mi);
-  if (lex_mi->ssl_cert)
-    lex_mi->ssl_cert(mi);
-  if (lex_mi->ssl_cipher)
-    lex_mi->ssl_cipher(mi);
-  if (lex_mi->ssl_key)
-    lex_mi->ssl_key(mi);
-  if (lex_mi->ssl_crl)
-    lex_mi->ssl_crl(mi);
-  if (lex_mi->ssl_crlpath)
-    lex_mi->ssl_crlpath(mi);
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_VERIFY_SERVER_CERT)
+    mi->master_ssl_verify_server_cert= lex_mi->ssl_verify_server_cert;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_VERIFY_SERVER_CERT)
+    mi->master_ssl_verify_server_cert.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CA)
+    mi->master_ssl_ca= lex_mi->ssl_ca;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CA)
+    mi->master_ssl_ca.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CAPATH)
+    mi->master_ssl_capath= lex_mi->ssl_capath;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CAPATH)
+    mi->master_ssl_capath.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CERT)
+    mi->master_ssl_cert= lex_mi->ssl_cert;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CERT)
+    mi->master_ssl_cert.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CIPHER)
+    mi->master_ssl_cipher= lex_mi->ssl_cipher;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CIPHER)
+    mi->master_ssl_cipher.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_KEY)
+    mi->master_ssl_key= lex_mi->ssl_key;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_KEY)
+    mi->master_ssl_key.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CRL)
+    mi->master_ssl_crl= lex_mi->ssl_crl;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CRL)
+    mi->master_ssl_crl.set_default();
+
+  if (lex_mi->mi_used_options & MI_USED_OPTION_SSL_CRLPATH)
+    mi->master_ssl_crlpath= lex_mi->ssl_crlpath;
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_SSL_CRLPATH)
+    mi->master_ssl_crlpath.set_default();
 
 #ifndef HAVE_OPENSSL
-  if (lex_mi->ssl || lex_mi->ssl_ca || lex_mi->ssl_capath ||
-      lex_mi->ssl_cert || lex_mi->ssl_cipher || lex_mi->ssl_key ||
-      lex_mi->ssl_verify_server_cert || lex_mi->ssl_crl || lex_mi->ssl_crlpath)
+  if ((lex_mi->mi_used_options | lex_mi->mi_used_default) &
+      MI_USED_OPTION_ANY_SSL)
     push_warning(thd, Sql_condition::WARN_LEVEL_NOTE,
                  ER_SLAVE_IGNORED_SSL_PARAMS,
                  ER_THD(thd, ER_SLAVE_IGNORED_SSL_PARAMS));
@@ -4835,20 +4878,27 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
     mi->rli.group_relay_log_pos= mi->rli.event_relay_log_pos= lex_mi->relay_log_pos;
   }
 
-  if (lex_mi->use_gtid)
-    lex_mi->use_gtid(mi);
-  else if (
-           lex_mi->log_file_name || lex_mi->pos ||
+  if (lex_mi->mi_used_options & MI_USED_OPTION_USE_GTID)
+    mi->master_use_gtid.set_user_value(lex_mi->use_gtid);
+  else if (lex_mi->mi_used_default & MI_USED_OPTION_USE_GTID)
+    mi->master_use_gtid.set_default();
+  else if (lex_mi->log_file_name || lex_mi->pos ||
            lex_mi->relay_log_name || lex_mi->relay_log_pos)
   {
-    if (mi->using_gtid != Master_info::USE_GTID_NO)
+    if (mi->is_gtid_supported())
     {
       push_warning_printf(
           thd, Sql_condition::WARN_LEVEL_NOTE, WARN_OPTION_CHANGING,
           ER_THD(thd, WARN_OPTION_CHANGING), "CHANGE MASTER TO", "Using_Gtid",
-          mi->using_gtid_astext(mi->using_gtid),
+          mi->using_gtid_astext(mi->using_gtid()),
           mi->using_gtid_astext(Master_info::USE_GTID_NO));
-      mi->using_gtid= Master_info::USE_GTID_NO;
+      /*
+        As the user has not told us to use_gtid, but is using log
+        positions, let us threat this as if the user would have
+        specified USE_GTID_NO.  This is needed to ensure that RESET
+        SLAVE or automatic reconnect will not convert to using GTID.
+      */
+      mi->master_use_gtid.set_user_value(Master_info::USE_GTID_NO);
     }
   }
 
@@ -4856,7 +4906,7 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
     Warn about ignored options if there are GTID/log coordinate option
     conflicts
   */
-  if (mi->using_gtid != Master_info::USE_GTID_NO)
+  if (mi->is_gtid_supported())
   {
     if (lex_mi->log_file_name)
       push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE,
@@ -4883,12 +4933,12 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
   ignore_ids= ((lex_mi->repl_ignore_domain_ids_opt ==
                 LEX_MASTER_INFO::LEX_MI_ENABLE) ?
                &lex_mi->repl_ignore_domain_ids : NULL);
-
   /*
-    Note: mi->using_gtid stores the previous state in case no MASTER_USE_GTID
-    is specified.
+    Note: mi->master_use_gtid stores the previous state in case no
+    MASTER_USE_GTID is specified.
   */
-  if (mi->domain_id_filter.update_ids(do_ids, ignore_ids, mi->using_gtid))
+  if (mi->domain_id_filter.update_ids(do_ids, ignore_ids,
+                                      mi->is_gtid_supported()))
   {
     my_error(ER_MASTER_INFO, MYF(0),
              (int) lex_mi->connection_name.length,
@@ -4934,7 +4984,7 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
   {
     String new_gtid_state;
 
-    if (mi->using_gtid != Master_info::USE_GTID_SLAVE_POS)
+    if (mi->using_gtid() != Master_info::USE_GTID_SLAVE_POS)
     {
       my_error(ER_CM_OPTION_MISSING_REQUIREMENT, MYF(0),
                "MASTER_DEMOTE_TO_SLAVE", "TRUE", "Using_Gtid=Slave_Pos");
@@ -5029,11 +5079,10 @@ bool change_master(THD* thd, Master_info* mi, bool *master_info_added)
     "master_log_pos='%ld'.", saved_host, saved_port, saved_log_name,
     (ulong) saved_log_pos, mi->host, mi->port, mi->master_log_name,
     (ulong) mi->master_log_pos);
-  if (saved_using_gtid != Master_info::USE_GTID_NO ||
-      mi->using_gtid != Master_info::USE_GTID_NO)
+  if (saved_using_gtid != Master_info::USE_GTID_NO || mi->is_gtid_supported())
     sql_print_information("Previous Using_Gtid=%s. New Using_Gtid=%s",
                           mi->using_gtid_astext(saved_using_gtid),
-                          mi->using_gtid_astext(mi->using_gtid));
+                          mi->using_gtid_astext(mi->using_gtid()));
 
   /*
     If we don't write new coordinates to disk now, then old will remain in
@@ -5104,10 +5153,10 @@ int reset_master(THD* thd, rpl_gtid *init_state, uint32 init_state_len,
     return 1;
 
   /* Temporarily disable master semisync before resetting master. */
-  repl_semisync_master.before_reset_master();
+  repl_semisync_master->before_reset_master();
   ret= mysql_bin_log.reset_logs(thd, 1, init_state, init_state_len,
                                 next_log_number);
-  repl_semisync_master.after_reset_master();
+  repl_semisync_master->after_reset_master();
 
   thd->mdl_context.release_lock(ticket);
 

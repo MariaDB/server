@@ -50,6 +50,7 @@
 #include "sql_alter.h"                         // Sql_cmd_alter_table*
 #include "sql_truncate.h"                      // Sql_cmd_truncate_table
 #include "sql_admin.h"                         // Sql_cmd_analyze/Check..._table
+#include "sql_backup.h"
 #include "sql_partition_admin.h"               // Sql_cmd_alter_table_*_part.
 #include "sql_handler.h"                       // Sql_cmd_handler_*
 #include "sql_signal.h"
@@ -129,7 +130,6 @@ int yylex(void *yylval, void *yythd);
 
 static Item* escape(THD *thd)
 {
-  thd->lex->escape_used= false;
   const char *esc= thd->variables.sql_mode & MODE_NO_BACKSLASH_ESCAPES ? "" : "\\";
   return new (thd->mem_root) Item_string_ascii(thd, esc, MY_TEST(esc[0]));
 }
@@ -224,6 +224,7 @@ void _CONCAT_UNDERSCORED(turn_parser_debug_on,yyparse)()
 {
 // Master_info_file, enum_master_use_gtid, std::optional
 #include "rpl_master_info_file.h"
+#include "sql_backup.h"
 }
 
 %union {
@@ -234,17 +235,11 @@ void _CONCAT_UNDERSCORED(turn_parser_debug_on,yyparse)()
   uint sp_instr_addr;
 
   /* structs */
-  /**
-    This is a stand-in for @ref std::optional,
-    which is not trivially `union`-safe.
-  */
+  /* Holds has_value + value for the "_or_default" uint grammar rules. */
   struct
   {
-    bool has_value; uint64_t value;
-#if __cplusplus >= 201703L || _MSVC_LANG >= 201703L
-    template<typename I> operator std::optional<I>()
-    { return has_value ? std::optional(static_cast<I>(value)) : std::nullopt; }
-#endif
+    bool has_value;
+    uint64_t value;
   } optional_uint;
   LEX_CSTRING lex_str;
   Lex_comment_st lex_comment;
@@ -355,6 +350,12 @@ void _CONCAT_UNDERSCORED(turn_parser_debug_on,yyparse)()
   class Window_frame *window_frame;
   class Window_frame_bound *window_frame_bound;
   udf_func *udf;
+  struct
+  {
+    Create_func *builder;
+    udf_func *udf;
+    bool aggregate;
+  } generic_function;
   st_trg_execution_order trg_execution_order;
 
   /* enums */
@@ -398,6 +399,7 @@ void _CONCAT_UNDERSCORED(turn_parser_debug_on,yyparse)()
     Item *expr;
     LEX_CSTRING expr_str;
   } expr_and_query_str;
+  enum Sql_cmd_backup::enum_binlog_option backup_binlog_option;
 }
 
 %{
@@ -514,6 +516,7 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
 %token  <kwd> ALTER                         /* SQL-2003-R */
 %token  <kwd> ANALYZE_SYM
 %token  <kwd> AND_SYM                       /* SQL-2003-R */
+%token  <kwd> ANY_VALUE_SYM
 %token  <kwd> ASC                           /* SQL-2003-N */
 %token  <kwd> ASENSITIVE_SYM                /* FUTURE-USE */
 %token  <kwd> AS                            /* SQL-2003-R */
@@ -718,7 +721,6 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
 %token  <kwd> RETURN_ORACLE_SYM             /* SQL-2003-R, PLSQL-R */
 %token  <kwd> REVOKE                        /* SQL-2003-R */
 %token  <kwd> RIGHT                         /* SQL-2003-R */
-%token  <kwd> ROW_NUMBER_SYM
 %token  <kwd> ROWS_SYM                      /* SQL-2003-R */
 %token  <kwd> ROWTYPE_ORACLE_SYM            /* PLSQL-R    */
 %token  <kwd> SECOND_MICROSECOND_SYM
@@ -1029,6 +1031,7 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
 %token  <kwd>  MESSAGE_TEXT_SYM              /* SQL-2003-N */
 %token  <kwd>  MICROSECOND_SYM               /* MYSQL-FUNC */
 %token  <kwd>  MIGRATE_SYM
+%token  <kwd>  MINIMAL_SYM
 %token  <kwd>  MINUTE_SYM                    /* SQL-2003-R */
 %token  <kwd>  MINVALUE_SYM
 %token  <kwd>  MIN_ROWS
@@ -1133,6 +1136,7 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
 %token  <kwd>  ROW_SYM                       /* SQL-2003-R */
 %token  <kwd>  ROW_COUNT_SYM                 /* SQL-2003-N */
 %token  <kwd>  ROW_FORMAT_SYM
+%token  <kwd>  ROW_NUMBER_SYM
 %token  <kwd>  RTREE_SYM
 %token  <kwd>  SAVEPOINT_SYM                 /* SQL-2003-R */
 %token  <kwd>  SCALAR_SYM
@@ -1570,6 +1574,8 @@ bool my_yyoverflow(short **a, YYSTYPE **b, size_t *yystacksize);
         opt_if_not_exists
         opt_if_exists
 
+%type <backup_binlog_option> backup_binlog_option
+
 /*
   Bit field of MYSQL_START_TRANS_OPT_* flags.
 */
@@ -1799,6 +1805,7 @@ rule:
         derived_table_list table_reference_list_parens
         nested_table_reference_list join_table_parens
         update_table_list table_function
+        delete_single_table
 %type <date_time_type> date_time_type;
 %type <interval> interval
 
@@ -1874,7 +1881,8 @@ rule:
                      fetch_first_clause
 
 %type <order_limit_lock>
-        query_expression_tail
+        query_expression_tail_with_order
+        query_expression_tail_no_order
         opt_query_expression_tail
         order_or_limit
         opt_order_or_limit
@@ -2157,7 +2165,8 @@ rule: <-- starts at col 1
 query:
           END_OF_INPUT
           {
-            if (!thd->bootstrap &&
+            /* On kill the lexer reported the kill error */
+            if (!thd->bootstrap && !YYLIP->stopped_on_kill &&
               (!(thd->lex->lex_options & OPTION_LEX_FOUND_COMMENT)))
               my_yyabort_error((ER_EMPTY_QUERY, MYF(0)));
 
@@ -2398,15 +2407,23 @@ master_def:
           }
         | MASTER_CONNECT_RETRY_SYM '=' uint32_or_default
           {
-            Lex->mi.connect_retry= [optional=
-              static_cast<std::optional<uint32_t>>($3)](Master_info_file *mi)
-            { mi->master_connect_retry= std::move(optional); };
+            if ($3.has_value)
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_CONNECT_RETRY;
+              Lex->mi.connect_retry= (uint) $3.value;
+            }
+            else
+              Lex->mi.mi_used_default|= MI_USED_OPTION_CONNECT_RETRY;
           }
         | MASTER_RETRY_COUNT_SYM '=' uint64_or_default
           {
-            Lex->mi.retry_count= [optional=
-              static_cast<std::optional<uint64_t>>($3)](Master_info_file *mi)
-            { mi->master_retry_count= std::move(optional); };
+            if ($3.has_value)
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_RETRY_COUNT;
+              Lex->mi.retry_count= $3.value;
+            }
+            else
+              Lex->mi.mi_used_default|= MI_USED_OPTION_RETRY_COUNT;
           }
         | MASTER_DELAY_SYM '=' ulong_num
           {
@@ -2420,61 +2437,106 @@ master_def:
           }
         | MASTER_SSL_SYM '=' bool_or_default
           {
-            Lex->mi.ssl= [trilean= $3](Master_info_file *mi)
-            { mi->master_ssl= trilean; };
+            if ($3 == trilean::DEFAULT)
+              Lex->mi.mi_used_default|= MI_USED_OPTION_SSL;
+            else
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_SSL;
+              Lex->mi.ssl= ($3 == trilean::YES);
+            }
           }
         | MASTER_SSL_CA_SYM '=' path_or_default
           {
-            Lex->mi.ssl_ca= [path= $3](Master_info_file *mi)
-            { mi->master_ssl_ca= path; };
+            if ($3)
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_SSL_CA;
+              Lex->mi.ssl_ca= $3;
+            }
+            else
+              Lex->mi.mi_used_default|= MI_USED_OPTION_SSL_CA;
           }
         | MASTER_SSL_CAPATH_SYM '=' path_or_default
           {
-            Lex->mi.ssl_capath= [path= $3](Master_info_file *mi)
-            { mi->master_ssl_capath= path; };
+            if ($3)
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_SSL_CAPATH;
+              Lex->mi.ssl_capath= $3;
+            }
+            else
+              Lex->mi.mi_used_default|= MI_USED_OPTION_SSL_CAPATH;
           }
         | MASTER_SSL_CERT_SYM '=' path_or_default
           {
-            Lex->mi.ssl_cert= [path= $3](Master_info_file *mi)
-            { mi->master_ssl_cert= path; };
+            if ($3)
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_SSL_CERT;
+              Lex->mi.ssl_cert= $3;
+            }
+            else
+              Lex->mi.mi_used_default|= MI_USED_OPTION_SSL_CERT;
           }
         | MASTER_SSL_CIPHER_SYM '=' path_or_default
           {
-            Lex->mi.ssl_cipher= [path= $3](Master_info_file *mi)
-            { mi->master_ssl_cipher= path; };
+            if ($3)
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_SSL_CIPHER;
+              Lex->mi.ssl_cipher= $3;
+            }
+            else
+              Lex->mi.mi_used_default|= MI_USED_OPTION_SSL_CIPHER;
           }
         | MASTER_SSL_KEY_SYM '=' path_or_default
           {
-            Lex->mi.ssl_key= [path= $3](Master_info_file *mi)
-            { mi->master_ssl_key= path; };
+            if ($3)
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_SSL_KEY;
+              Lex->mi.ssl_key= $3;
+            }
+            else
+              Lex->mi.mi_used_default|= MI_USED_OPTION_SSL_KEY;
           }
         | MASTER_SSL_VERIFY_SERVER_CERT_SYM '=' bool_or_default
           {
-            Lex->mi.ssl_verify_server_cert= [trilean= $3](Master_info_file *mi)
-            { mi->master_ssl_verify_server_cert= trilean; };
+            if ($3 == trilean::DEFAULT)
+              Lex->mi.mi_used_default|= MI_USED_OPTION_SSL_VERIFY_SERVER_CERT;
+            else
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_SSL_VERIFY_SERVER_CERT;
+              Lex->mi.ssl_verify_server_cert= ($3 == trilean::YES);
+            }
           }
         | MASTER_SSL_CRL_SYM '=' path_or_default
           {
-            Lex->mi.ssl_crl= [path= $3](Master_info_file *mi)
-            { mi->master_ssl_crl= path; };
+            if ($3)
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_SSL_CRL;
+              Lex->mi.ssl_crl= $3;
+            }
+            else
+              Lex->mi.mi_used_default|= MI_USED_OPTION_SSL_CRL;
           }
         | MASTER_SSL_CRLPATH_SYM '=' path_or_default
           {
-            Lex->mi.ssl_crlpath= [path= $3](Master_info_file *mi)
-            { mi->master_ssl_crlpath= path; };
+            if ($3)
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_SSL_CRLPATH;
+              Lex->mi.ssl_crlpath= $3;
+            }
+            else
+              Lex->mi.mi_used_default|= MI_USED_OPTION_SSL_CRLPATH;
           }
 
         | MASTER_HEARTBEAT_PERIOD_SYM '=' num_or_default
           {
             if ($3)
             {
-              uint32_t milliseconds;
+              uint32 milliseconds;
               bool overprecise;
-              auto decimal_buf= my_decimal(),
-                  *decimal= $3->val_decimal(&decimal_buf);
+              my_decimal decimal_buf;
+              my_decimal *decimal= $3->val_decimal(&decimal_buf);
               DBUG_ASSERT(decimal);
               if (Master_info_file::Heartbeat_period_value::from_decimal(
-                milliseconds, *decimal, overprecise
+                &milliseconds, decimal, &overprecise
               ))
                 my_yyabort_error((ER_SLAVE_HEARTBEAT_VALUE_OUT_OF_RANGE, MYF(0),
                   Master_info_file::Heartbeat_period_value::MAX));
@@ -2486,12 +2548,11 @@ master_def:
                 push_warning(thd, Sql_condition::WARN_LEVEL_WARN,
                   ER_SLAVE_HEARTBEAT_VALUE_OUT_OF_RANGE_MIN,
                   ER_THD(thd, ER_SLAVE_HEARTBEAT_VALUE_OUT_OF_RANGE_MIN));
-              Lex->mi.heartbeat_period= [milliseconds](Master_info_file *mi)
-              { mi->master_heartbeat_period= milliseconds; };
+              Lex->mi.mi_used_options|= MI_USED_OPTION_HEARTBEAT_PERIOD;
+              Lex->mi.heartbeat_period= milliseconds;
             }
             else
-              Lex->mi.heartbeat_period= [](Master_info_file *mi)
-              { mi->master_heartbeat_period.set_default(); };
+              Lex->mi.mi_used_default|= MI_USED_OPTION_HEARTBEAT_PERIOD;
           }
         | IGNORE_SERVER_IDS_SYM '=' '(' ignore_server_id_list ')'
           {
@@ -2606,10 +2667,16 @@ master_file_def:
           }
         | MASTER_USE_GTID_SYM '=' master_use_gtid_enum
           {
-            if (Lex->mi.use_gtid)
+            if ((Lex->mi.mi_used_options | Lex->mi.mi_used_default) &
+                MI_USED_OPTION_USE_GTID)
               my_yyabort_error((ER_DUP_ARGUMENT, MYF(0), "MASTER_use_gtid"));
-            Lex->mi.use_gtid= [use_gtid= $3](Master_info_file *mi)
-            { mi->master_use_gtid= use_gtid; };
+            if ($3 == enum_master_use_gtid::DEFAULT)
+              Lex->mi.mi_used_default|= MI_USED_OPTION_USE_GTID;
+            else
+            {
+              Lex->mi.mi_used_options|= MI_USED_OPTION_USE_GTID;
+              Lex->mi.use_gtid= $3;
+            }
           }
         | MASTER_DEMOTE_TO_SLAVE_SYM '=' bool
           {
@@ -8853,6 +8920,8 @@ table_index_name:
 binlog_base64_event:
           BINLOG_SYM TEXT_STRING_sys
           {
+            if (Lex->sphead)
+              my_yyabort_error((ER_SP_BADSTATEMENT, MYF(0), "BINLOG"));
             Lex->sql_command = SQLCOM_BINLOG_BASE64_EVENT;
             Lex->comment= $2;
             Lex->ident.str=    NULL;
@@ -8861,6 +8930,8 @@ binlog_base64_event:
           |
           BINLOG_SYM '@' ident_or_text ',' '@' ident_or_text
           {
+            if (Lex->sphead)
+              my_yyabort_error((ER_SP_BADSTATEMENT, MYF(0), "BINLOG"));
             Lex->sql_command = SQLCOM_BINLOG_BASE64_EVENT;
             Lex->comment= $3;
             Lex->ident=   $6;
@@ -9419,12 +9490,26 @@ query_expression_body_ext:
           }
         | query_expression_body_ext_parens
           {
-            Lex->push_select(!$1->first_select()->next_select() ?
-                               $1->first_select() : $1->fake_select_lex);
+            if (!($<select_lex>$=
+                  Lex->push_select_for_ext_parens_tail($1, true)))
+              MYSQL_YYABORT;
           }
-          query_expression_tail
+          query_expression_tail_with_order
           {
-            if (!($$= Lex->add_tail_to_query_expression_body_ext_parens($1, $3)))
+            if (!($$= Lex->add_tail_to_query_expression_body_ext_parens(
+                                                  $1, $3, $<select_lex>2)))
+               MYSQL_YYABORT;
+          }
+        | query_expression_body_ext_parens
+          {
+            if (!($<select_lex>$=
+                  Lex->push_select_for_ext_parens_tail($1, false)))
+              MYSQL_YYABORT;
+          }
+          query_expression_tail_no_order
+          {
+            if (!($$= Lex->add_tail_to_query_expression_body_ext_parens(
+                                                  $1, $3, $<select_lex>2)))
                MYSQL_YYABORT;
           }
         ;
@@ -10212,7 +10297,7 @@ predicate:
           }
         | predicate LIKE predicate ESCAPE_SYM predicate %prec LIKE
           {
-            Lex->escape_used= true;
+            Lex->check_escape_placeholder($5);
             $$= new (thd->mem_root) Item_func_like(thd, $1, $3, $5, true);
             if (unlikely(!$$))
               MYSQL_YYABORT;
@@ -10226,7 +10311,7 @@ predicate:
           }
         | predicate not LIKE predicate ESCAPE_SYM predicate %prec LIKE
           {
-            Lex->escape_used= true;
+            Lex->check_escape_placeholder($6);
             Item *item= new (thd->mem_root) Item_func_like(thd, $1, $4, $6, true);
             if (unlikely(!item))
               MYSQL_YYABORT;
@@ -11380,40 +11465,49 @@ function_call_qualified_filterable:
 function_call_generic:
           ident_cli_func '('
           {
+            const Lex_ident_sys sysname(thd, &$1);
+            udf_func *udf= NULL;
+            bool aggregate= false;
+            if (sysname.is_null())
+              MYSQL_YYABORT; // EOM
+            Create_func *native_builder= Schema::find_implied(thd)->
+              find_native_function_builder(thd, sysname);
+            aggregate= native_builder && native_builder->is_aggregate();
 #ifdef HAVE_DLOPEN
-            udf_func *udf= 0;
-            LEX *lex= Lex;
-            if (using_udf_functions)
+            if (!native_builder && using_udf_functions)
             {
               // find_udf expectes a 0-terminated string
-              const Lex_ident_sys sysname(thd, &$1);
-              if (sysname.is_null())
-                MYSQL_YYABORT; // EOM
-              if ((udf= find_udf(sysname.str, sysname.length)) &&
-                  udf->type == UDFTYPE_AGGREGATE)
-              {
-                if (unlikely(lex->current_select->inc_in_sum_expr()))
-                {
-                  thd->parse_error();
-                  MYSQL_YYABORT;
-                }
-              }
+              udf= find_udf(sysname.str, sysname.length);
+              if (udf && udf->type == UDFTYPE_AGGREGATE)
+                aggregate= true;
             }
-            /* Temporary placing the result of find_udf in $3 */
-            $<udf>$= udf;
 #endif
+            if (aggregate &&
+                unlikely(Lex->current_select->inc_in_sum_expr()))
+            {
+              thd->parse_error();
+              MYSQL_YYABORT;
+            }
+            $<generic_function>$.builder= native_builder;
+            $<generic_function>$.udf= udf;
+            $<generic_function>$.aggregate= aggregate;
           }
 
-          opt_udf_expr_list_or_join_operator ')' opt_object_member_access opt_filter_expr
+          opt_distinct opt_udf_expr_list_or_join_operator ')'
+          opt_object_member_access opt_filter_expr
           {
             const Type_handler *h;
-            Create_func *builder;
+            Create_func *builder= $<generic_function>3.builder;
             Item *item= NULL;
             const sp_type_def *tdef= NULL;
             const Lex_ident_sys ident(thd, &$1);
             const Sp_rcontext_handler *rh;
             sp_variable *spv= NULL;
             bool allow_field_accessor= false;
+            bool native_item= false;
+
+            if ($<generic_function>3.aggregate)
+              Select->in_sum_expr--;
 
             if (unlikely(ident.is_null() ||
                          Lex_ident_routine::check_name_with_error(ident)))
@@ -11429,10 +11523,10 @@ function_call_generic:
 
               This will be revised with WL#2128 (SQL PATH)
             */
-            if ($4 && $4->elements == 1 &&
-                dynamic_cast<Item_join_operator_plus*>($4->head()))
+            if ($5 && $5->elements == 1 &&
+                dynamic_cast<Item_join_operator_plus*>($5->head()))
             {
-              if ($6.str)
+              if ($7.str)
               {
                 thd->parse_error();
                 MYSQL_YYABORT;
@@ -11440,29 +11534,29 @@ function_call_generic:
               item= Lex->create_item_ident(thd, &$1);
               if (!item || Lex->mark_item_ident_for_ora_join(thd, item))
                 MYSQL_YYABORT;
-            } else if ((builder= Schema::find_implied(thd)->
-                        find_native_function_builder(thd, ident)))
+            } else if (builder)
             {
-              item= builder->create_func(thd, &ident, $4);
+              item= builder->create_func(thd, &ident, $5);
+              native_item= true;
             }
             else if ((h= Type_handler::handler_by_name(thd, ident)) &&
-                     (item= h->make_constructor_item(thd, $4)))
+                     (item= h->make_constructor_item(thd, $5)))
             {
               // Found a constructor with a proper argument count
             }
             else if (Lex->spcont && (tdef= Lex->find_type_def(ident)))
             {
-              item= tdef->make_constructor_item(thd, $4);
+              item= tdef->make_constructor_item(thd, $5);
             }
             else if (Lex->spcont &&
                     (spv= Lex->find_variable(&ident, &rh)) &&
                     spv->type_handler()->has_functors())
             {
-              const char *end= $6.str ? $6.end() : $5.end();
+              const char *end= $7.str ? $7.end() : $6.end();
               const Lex_ident_cli name_cli($1.pos(), end - $1.pos());
-              auto ident2= $6.str ? Lex_ident_sys(thd, &$6) : Lex_ident_sys();
-              if (($6.str && ident2.is_null()) ||
-                  !(item= Lex->create_item_functor(thd, ident, $4,
+              auto ident2= $7.str ? Lex_ident_sys(thd, &$7) : Lex_ident_sys();
+              if (($7.str && ident2.is_null()) ||
+                  !(item= Lex->create_item_functor(thd, ident, $5,
                                                    ident2, name_cli)))
                 MYSQL_YYABORT;
               item->set_name(thd, $1.pos(), end - $1.pos(), thd->charset());
@@ -11474,32 +11568,38 @@ function_call_generic:
             {
 #ifdef HAVE_DLOPEN
               /* Retrieving the result of find_udf */
-              udf_func *udf= $<udf>3;
+              udf_func *udf= $<generic_function>3.udf;
 
               if (udf)
-              {
-                if (udf->type == UDFTYPE_AGGREGATE)
-                {
-                  Select->in_sum_expr--;
-                }
-
-                item= Create_udf_func::s_singleton.create(thd, udf, $4);
-              }
+                item= Create_udf_func::s_singleton.create(thd, udf, $5);
               else
 #endif
               {
                 builder= find_qualified_function_builder(thd);
                 DBUG_ASSERT(builder);
-                item= builder->create_func(thd, &ident, $4);
+                item= builder->create_func(thd, &ident, $5);
               }
             }
 
-            if (item && attach_func_filter(item, $7))
+            Item_sum *sum_item= (item &&
+                                 item->type() == Item::SUM_FUNC_ITEM) ?
+                                static_cast<Item_sum *>(item) : NULL;
+            if ($4)
+            {
+              if (!native_item || !sum_item)
+              {
+                thd->parse_error();
+                MYSQL_YYABORT;
+              }
+              sum_item->set_distinct(true);
+            }
+
+            if (item && attach_func_filter(item, $8))
               MYSQL_YYABORT;
 
-            if ($6.str && !allow_field_accessor)
+            if ($7.str && !allow_field_accessor)
             {
-              Lex_ident_sys field_sys(thd, &$6);
+              Lex_ident_sys field_sys(thd, &$7);
               my_error(ER_BAD_FIELD_ERROR, MYF(0), field_sys.str, ident.str);
               MYSQL_YYABORT;
             }
@@ -11692,7 +11792,21 @@ sum_expr:
         ;
 
 unfiltered_sum_expr:
-          AVG_SYM '(' in_sum_expr ')'
+          ANY_VALUE_SYM '(' in_sum_expr ')'
+          {
+            $$= new (thd->mem_root) Item_sum_any_value(thd, $3);
+            if (unlikely($$ == NULL))
+              MYSQL_YYABORT;
+            Lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_SYSTEM_FUNCTION);
+          }
+        | ANY_VALUE_SYM '(' DISTINCT in_sum_expr ')'
+          {
+            $$= new (thd->mem_root) Item_sum_any_value(thd, $4);
+            if (unlikely($$ == NULL))
+              MYSQL_YYABORT;
+            Lex->set_stmt_unsafe(LEX::BINLOG_STMT_UNSAFE_SYSTEM_FUNCTION);
+          }
+        | AVG_SYM '(' in_sum_expr ')'
           {
             $$= new (thd->mem_root) Item_sum_avg(thd, $3, FALSE);
             if (unlikely($$ == NULL))
@@ -11915,11 +12029,10 @@ window_func:
         |
           function_call_generic
           {
-            Item* item = (Item*)$1;
-            /* Only UDF aggregate here possible */
-            if ((item == NULL) ||
-                (item->type() != Item::SUM_FUNC_ITEM)
-                || (((Item_sum *)item)->sum_func() != Item_sum::UDF_SUM_FUNC))
+            Item *item= (Item *) $1;
+            if (!item || item->type() != Item::SUM_FUNC_ITEM ||
+                (((Item_sum *) item)->sum_func() != Item_sum::UDF_SUM_FUNC &&
+                 ((Item_sum *) item)->sum_func() != Item_sum::PLUGIN_SUM_FUNC))
             {
               thd->parse_error();
               MYSQL_YYABORT;
@@ -12260,6 +12373,7 @@ cast_type:
           }
         | cast_type_numeric  { $$= $1; }
         | cast_type_temporal { $$= $1; }
+        | JSON_SYM { $$.set(&type_handler_long_blob_json); }
         | udt_name opt_binary
           {
             if (Lex->set_cast_type_udt(&$$, $1, $2))
@@ -13576,8 +13690,43 @@ opt_order_limit_lock:
         | order_limit_lock { $$= $1; }
         ;
 
-query_expression_tail:
-          order_limit_lock
+/*
+  The tail of a parenthesized query expression body is split on whether it
+  starts with ORDER BY, so that the select owning the tail can be chosen
+  before the tail is parsed (see LEX::push_select_for_ext_parens_tail()).
+*/
+
+query_expression_tail_with_order:
+          order_clause opt_limit_clause opt_select_lock_type
+          {
+            $$= new(thd->mem_root) Lex_order_limit_lock;
+            if (!$$)
+              YYABORT;
+            $$->order_list= $1;
+            $$->limit= $2;
+            $$->lock= $3;
+          }
+        ;
+
+query_expression_tail_no_order:
+          limit_clause opt_select_lock_type
+          {
+            $$= new(thd->mem_root) Lex_order_limit_lock;
+            if (!$$)
+              YYABORT;
+            $$->order_list= NULL;
+            $$->limit= $1;
+            $$->lock= $2;
+          }
+        | select_lock_type
+          {
+            $$= new(thd->mem_root) Lex_order_limit_lock;
+            if (!$$)
+              YYABORT;
+            $$->order_list= NULL;
+            $$->limit.clear();
+            $$->lock= $1;
+          }
         ;
 
 opt_query_expression_tail:
@@ -14643,7 +14792,7 @@ delete_part2:
         | HISTORY_SYM delete_single_table opt_delete_system_time
           {
             LEX *lex= Lex;
-            lex->last_table()->vers_conditions= lex->vers_conditions;
+            $2->vers_conditions= lex->vers_conditions;
             lex->sql_command= SQLCOM_DELETE;
             if (!(lex->m_sql_cmd=
                   new (thd->mem_root) Sql_cmd_delete(false)))
@@ -14671,12 +14820,12 @@ delete_single_table:
 
             Lex->query_tables= 0;
             Lex->query_tables_last= &Lex->query_tables;
-            if (unlikely(!Select->
-                         add_table_to_list(thd, $2, $3, TL_OPTION_UPDATING,
-                                           YYPS->m_lock_type,
-                                           YYPS->m_mdl_type,
-                                           Select->pop_index_hints(),
-                                           $5)))
+            if (!($$= Select->
+                    add_table_to_list(thd, $2, $3, TL_OPTION_UPDATING,
+                                      YYPS->m_lock_type,
+                                      YYPS->m_mdl_type,
+                                      Select->pop_index_hints(),
+                                      $5)))
               MYSQL_YYABORT;
             Lex->auxiliary_table_list.first->correspondent_table=
               Lex->query_tables;
@@ -14689,7 +14838,7 @@ delete_single_table_for_period:
           delete_single_table opt_for_portion_of_time_clause
           {
             if ($2)
-              Lex->last_table()->period_conditions= Lex->period_conditions;
+              $1->period_conditions= Lex->period_conditions;
           }
         ;
 
@@ -15660,7 +15809,10 @@ flush_option:
             lex->reset_slave_info.all= false;
           }
         | MASTER_SYM
-          { Lex->type|= REFRESH_MASTER; }
+          {
+            Lex->type|= REFRESH_MASTER;
+            Lex->next_binlog_file_number= 0;
+          }
         | RESOURCES
           { Lex->type|= REFRESH_USER_RESOURCES; }
         | SSL_SYM
@@ -15727,6 +15879,67 @@ backup_statements:
 	    /* Table list is empty for unlock */
             Lex->sql_command= SQLCOM_BACKUP_LOCK;
           }
+        | SERVER_SYM TO_SYM TEXT_STRING_sys
+          {
+            Lex->sql_command= SQLCOM_BACKUP_SERVER;
+            Lex->m_sql_cmd= new (thd->mem_root) Sql_cmd_backup($3, 1);
+          }
+	  opt_backup_options
+	  { }
+        | SERVER_SYM WITH TEXT_STRING_sys
+          {
+            Lex->sql_command= SQLCOM_BACKUP_SERVER;
+            Lex->m_sql_cmd= new (thd->mem_root) Sql_cmd_backup(1, $3);
+          }
+	  opt_backup_options
+	  { }
+        ;
+
+opt_backup_options:
+          /* empty */
+	  { }
+        | OPTIONS_SYM backup_options
+	  { }
+        ;
+
+backup_options:
+          backup_option
+	  { }
+        | backup_options ',' backup_option
+	  { }
+        ;
+
+backup_option:
+          BINLOG_SYM '=' backup_binlog_option
+          {
+	    if ($3 != Sql_cmd_backup::BINLOG_NONE &&
+	        !opt_binlog_engine_hton)
+            {
+              my_error(ER_REQUIRES_BINLOG_ENGINE, MYF(0),
+	               "non-default BINLOG backup option");
+              MYSQL_YYABORT;
+	    }
+	    static_cast<Sql_cmd_backup *>(Lex->m_sql_cmd)->binlog_option($3);
+	  }
+        | CONCURRENT '=' ulonglong_num
+        {
+	  static_cast<Sql_cmd_backup *>(Lex->m_sql_cmd)->concurrent(int($3));
+          if ($3 < 1 || $3 > 256)
+          {
+            my_error(ER_DATA_OUT_OF_RANGE, MYF(0), "CONCURRENT",
+                     "BACKUP SERVER");
+            MYSQL_YYABORT;
+          }
+        }
+        ;
+
+backup_binlog_option:
+          FULL
+          { $$ = Sql_cmd_backup::BINLOG_FULL; }
+        | MINIMAL_SYM
+          { $$ = Sql_cmd_backup::BINLOG_MINIMAL; }
+        | NONE_SYM
+          { $$ = Sql_cmd_backup::BINLOG_NONE; }
         ;
 
 opt_delete_gtid_domain:
@@ -16777,7 +16990,12 @@ user_name:
                 check_host_name(&$$->host))
               MYSQL_YYABORT;
             if ($$->host.str[0])
+            {
               $$->host= thd->make_ident_casedn($$->host);
+              $$->host= normalize_masked_host(thd, $$->host);
+              if (unlikely(!$$->host.str))
+                MYSQL_YYABORT;
+            }
             else
               $$->host= host_not_specified;
           }
@@ -17181,6 +17399,7 @@ keyword_func_sp_var_and_label:
         | MAX_ROWS
         | MASTER_SYM
         | MASTER_HEARTBEAT_PERIOD_SYM
+        | MASTER_DEMOTE_TO_SLAVE_SYM
         | MASTER_GTID_POS_SYM
         | MASTER_HOST_SYM
         | MASTER_PORT_SYM
@@ -17215,6 +17434,7 @@ keyword_func_sp_var_and_label:
 %ifdef MARIADB
         | MINUS_ORACLE_SYM
 %endif
+        | MINIMAL_SYM
         | MINVALUE_SYM
         | MIN_ROWS
         | MODIFY_SYM
@@ -17392,6 +17612,7 @@ keyword_sp_var_and_label:
 %ifdef MARIADB
         | ROWNUM_SYM
 %endif
+        | ROW_NUMBER_SYM
         | SECOND_SYM
         | SETVAL_SYM
         | SOUNDS_SYM
@@ -17589,7 +17810,6 @@ reserved_keyword_udt_not_param_type:
         | RIGHT
         | ROWS_SYM
         | ROWTYPE_ORACLE_SYM
-        | ROW_NUMBER_SYM
         | SECOND_MICROSECOND_SYM
         | SELECT_SYM
         | SENSITIVE_SYM

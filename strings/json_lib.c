@@ -136,6 +136,17 @@ static int syntax_error(json_engine_t *j)
 }
 
 
+/*
+  Return TRUE if idx cannot be stored in a fixed-size (MY_BUFFER_NO_RESIZE)
+  array or exceeds the JSON depth limit. Growable arrays are never refused here.
+*/
+static my_bool json_fixed_array_overflow(MEM_ROOT_DYNAMIC_ARRAY *arr, int idx)
+{
+  return mem_root_dynamic_array_resize_not_allowed(arr) &&
+         (idx >= JSON_DEPTH_LIMIT || (size_t) idx >= arr->max_element);
+}
+
+
 /* Value of object. */
 static int mark_object(json_engine_t *j)
 {
@@ -143,8 +154,7 @@ static int mark_object(json_engine_t *j)
 
   j->state= JST_OBJ_START;
   ++j->stack_p;
-  if(mem_root_dynamic_array_resize_not_allowed(&j->stack) &&
-       j->stack_p >= JSON_DEPTH_LIMIT)
+  if (json_fixed_array_overflow(&j->stack, j->stack_p))
   {
     j->s.error= JE_DEPTH;
     return 1;
@@ -164,8 +174,7 @@ static int read_obj(json_engine_t *j)
   j->value_type= JSON_VALUE_OBJECT;
   j->value= j->value_begin;
   ++j->stack_p;
-  if(mem_root_dynamic_array_resize_not_allowed(&j->stack) &&
-       j->stack_p >= JSON_DEPTH_LIMIT)
+  if (json_fixed_array_overflow(&j->stack, j->stack_p))
   {
     j->s.error= JE_DEPTH;
     return 1;
@@ -184,8 +193,7 @@ static int mark_array(json_engine_t *j)
   j->state= JST_ARRAY_START;
   ++j->stack_p;
 
-  if(mem_root_dynamic_array_resize_not_allowed(&j->stack) &&
-       j->stack_p >= JSON_DEPTH_LIMIT)
+  if (json_fixed_array_overflow(&j->stack, j->stack_p))
   {
     j->s.error= JE_DEPTH;
     return 1;
@@ -205,8 +213,7 @@ static int read_array(json_engine_t *j)
   j->value_type= JSON_VALUE_ARRAY;
   j->value= j->value_begin;
   ++j->stack_p;
-  if(mem_root_dynamic_array_resize_not_allowed(&j->stack) &&
-       j->stack_p >= JSON_DEPTH_LIMIT)
+  if (json_fixed_array_overflow(&j->stack, j->stack_p))
   {
     j->s.error= JE_DEPTH;
     return 1;
@@ -1245,23 +1252,39 @@ int json_path_setup(json_path_t *p,
       p->types_used|= JSON_PATH_WILD;
       continue;
     case PS_INT:
+    {
+      int digit= p->s.c_next - '0';
+      longlong value;
       cur_val= is_to ? &(last_step->n_item_end) :
                        &(last_step->n_item);
       if (is_last)
       {
-        prev_value*= 10;
-        prev_value-= p->s.c_next - '0';
-        *cur_val= -1 + prev_value;
+        value= ((longlong) prev_value) * 10 - digit;
+        if (value <= INT_MIN32)
+          goto index_overflow_error;
+
+        prev_value= (int) value;
+        *cur_val= prev_value - 1;
       }
       else
       {
-        (*cur_val)*= 10;
+        value= ((longlong) *cur_val) * 10;
         if (is_negative_index)
-          *cur_val-= p->s.c_next - '0';
+        {
+          value-= digit;
+          if (value < INT_MIN32)
+            goto index_overflow_error;
+        }
         else
-          *cur_val+= p->s.c_next - '0';
+        {
+          value+= digit;
+          if (value > INT_MAX32)
+            goto index_overflow_error;
+        }
+        *cur_val= (int) value;
       }
       continue;
+    }
     case PS_EKYX:
       last_step->key_end= p->s.c_str - c_len;
       state= PS_PT;
@@ -1272,8 +1295,7 @@ int json_path_setup(json_path_t *p,
       /* fall through */
     case PS_KEY:
       p->last_step_idx++;
-      if (mem_root_dynamic_array_resize_not_allowed(&p->steps) &&
-          p->last_step_idx >= JSON_DEPTH_LIMIT)
+      if (json_fixed_array_overflow(&p->steps, p->last_step_idx))
         return p->s.error= JE_DEPTH;
 
       get_json_step(p, last_step);
@@ -1294,8 +1316,7 @@ int json_path_setup(json_path_t *p,
       /* fall through */
     case PS_AR:
       p->last_step_idx++;
-      if (mem_root_dynamic_array_resize_not_allowed(&p->steps) &&
-          p->last_step_idx >= JSON_DEPTH_LIMIT)
+      if (json_fixed_array_overflow(&p->steps, p->last_step_idx))
         return p->s.error= JE_DEPTH;
 
       get_json_step(p, last_step);
@@ -1355,6 +1376,11 @@ int json_path_setup(json_path_t *p,
   } while (state != PS_OK);
 
   return double_wildcard ? (p->s.error= JE_SYN) : 0;
+
+index_overflow_error:
+  /* An array index doesn't fit in an int. Point to the overflowing digit */
+  p->s.c_str-= c_len;
+  return p->s.error= JE_SYN;
 }
 
 
@@ -1531,6 +1557,13 @@ int json_find_path(json_engine_t *je,
   int res= 0, value= 0, *value_ptr= NULL;
 
   json_string_set_cs(&key_name, p->s.cs);
+
+  /* array_counters is indexed by step number: 0..last_step_idx. */
+  if (json_fixed_array_overflow(array_counters, p->last_step_idx))
+  {
+    je->s.error= JE_DEPTH;
+    return 1;
+  }
 
   do
   {
@@ -2011,6 +2044,11 @@ int json_get_path_next(json_engine_t *je, json_path_t *p)
     else
     {
       p->last_step_idx++;
+      if (json_fixed_array_overflow(&p->steps, p->last_step_idx))
+      {
+        je->s.error= JE_DEPTH;
+        return 1;
+      }
       get_json_step(p, last_step);
       last_step->type= (enum json_path_step_types) je->value_type;
       last_step->n_item= 0;

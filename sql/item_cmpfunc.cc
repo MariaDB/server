@@ -235,9 +235,56 @@ bool Item_func_not_all::empty_underlying_subquery()
           (test_sub_item && !test_sub_item->any_value()));
 }
 
+/* Whether the ALL/ANY subquery item was not replaced by a comparison */
+bool Item_func_not_all::has_original_allany() const
+{
+  Item *item= args[0];
+  if (item->type() == FUNC_ITEM &&
+      static_cast<Item_func*>(item)->functype() == IN_OPTIMIZER_FUNC)
+    item= static_cast<Item_func*>(item)->arguments()[1];
+  if (item->type() != SUBSELECT_ITEM)
+    return false;
+  Item_subselect::subs_type type= static_cast<Item_subselect*>(item)->substype();
+  return type == Item_subselect::ALL_SUBS || type == Item_subselect::ANY_SUBS;
+}
+
+
 void Item_func_not_all::print(String *str, enum_query_type query_type)
 {
-  if (show)
+  /*
+    The "<not>"/"<nop>" wrappers are internal and not valid SQL, so skip
+    them when parsable output is required.
+
+    As long as the ALL/ANY subquery item is intact, args[0] prints the
+    original "x op ALL|ANY (subquery)", as Item_allany_subselect::print()
+    re-inverts the comparator.
+
+    Once it was replaced by a plain comparison (the subquery was reduced to
+    a constant), the comparator was inverted for ALL and the negation is
+    held by "<not>", so print it explicitly. For ANY/SOME the replacement is
+    already the original comparison.
+
+    The MIN/MAX rewrite is not handled properly: with SUBS_MAXMIN_ENGINE
+    Item_maxmin_subselect::print() emits the internal "<min>"/"<max>", and
+    with SUBS_MAXMIN_INJECTED the printed "NOT (x >= (select max(..)))" is
+    NULL instead of TRUE for an empty subquery, which val_bool() special
+    cases. Neither path was seen to be pushed down.
+
+    The result is parenthesised because precedence() reports the wrapper
+    (DEFAULT_PRECEDENCE), so a parent would not add parentheses itself.
+  */
+  if (show && (query_type & QT_PARSABLE))
+  {
+    str->append('(');
+    bool negate= is_all_wrapper() && !has_original_allany();
+    if (negate)
+      str->append(STRING_WITH_LEN("NOT ("));
+    args[0]->print(str, query_type);
+    if (negate)
+      str->append(')');
+    str->append(')');
+  }
+  else if (show)
     Item_func::print(str, query_type);
   else
     args[0]->print(str, query_type);
@@ -1804,6 +1851,7 @@ void Item_in_optimizer::cleanup()
   DBUG_ENTER("Item_in_optimizer::cleanup");
   Item_bool_func::cleanup();
   expr_cache= 0;
+  result_for_null_param= UNKNOWN;
   DBUG_VOID_RETURN;
 }
 
@@ -2014,17 +2062,17 @@ bool Item_func_opt_neg::eq(const Item *item, const Eq_config &config) const
 
 bool Item_func_interval::fix_length_and_dec(THD *thd)
 {
-  uint rows= row->cols();
+  uint rows= row()->cols();
 
   for (uint i= 0 ; i < rows; i++)
   {
-    if (row->element_index(i)->check_cols(1))
+    if (row()->element_index(i)->check_cols(1))
       return true;
   }
 
-  use_decimal_comparison= ((row->element_index(0)->result_type() ==
+  use_decimal_comparison= ((row()->element_index(0)->result_type() ==
                             DECIMAL_RESULT) ||
-                           (row->element_index(0)->result_type() ==
+                           (row()->element_index(0)->result_type() ==
                             INT_RESULT));
   if (rows > 8)
   {
@@ -2032,7 +2080,7 @@ bool Item_func_interval::fix_length_and_dec(THD *thd)
 
     for (uint i= 1; not_null_consts && i < rows; i++)
     {
-      Item *el= row->element_index(i);
+      Item *el= row()->element_index(i);
       not_null_consts&= el->const_item() && !el->is_null();
     }
 
@@ -2046,7 +2094,7 @@ bool Item_func_interval::fix_length_and_dec(THD *thd)
       {
         for (uint i= 1; i < rows; i++)
         {
-          Item *el= row->element_index(i);
+          Item *el= row()->element_index(i);
           interval_range *range= intervals + (i-1);
           if ((el->result_type() == DECIMAL_RESULT) ||
               (el->result_type() == INT_RESULT))
@@ -2070,16 +2118,16 @@ bool Item_func_interval::fix_length_and_dec(THD *thd)
       {
         for (uint i= 1; i < rows; i++)
         {
-          intervals[i-1].dbl= row->element_index(i)->val_real();
+          intervals[i-1].dbl= row()->element_index(i)->val_real();
         }
       }
     }
   }
   base_flags&= ~item_base_t::MAYBE_NULL;
   max_length= 2;
-  used_tables_and_const_cache_join(row);
-  not_null_tables_cache= row->not_null_tables();
-  with_flags|= row->with_flags;
+  used_tables_and_const_cache_join(row());
+  not_null_tables_cache= row()->not_null_tables();
+  with_flags|= row()->with_flags;
   return false;
 }
 
@@ -2107,15 +2155,15 @@ longlong Item_func_interval::val_int()
 
   if (use_decimal_comparison)
   {
-    dec= row->element_index(0)->val_decimal(&dec_buf);
-    if (row->element_index(0)->null_value)
+    dec= row()->element_index(0)->val_decimal(&dec_buf);
+    if (row()->element_index(0)->null_value)
       return -1;
     my_decimal2double(E_DEC_FATAL_ERROR, dec, &value);
   }
   else
   {
-    value= row->element_index(0)->val_real();
-    if (row->element_index(0)->null_value)
+    value= row()->element_index(0)->val_real();
+    if (row()->element_index(0)->null_value)
       return -1;
   }
 
@@ -2123,7 +2171,7 @@ longlong Item_func_interval::val_int()
   {					// Use binary search to find interval
     uint start,end;
     start= 0;
-    end=   row->cols()-2;
+    end=   row()->cols()-2;
     while (start != end)
     {
       uint mid= (start + end + 1) / 2;
@@ -2149,9 +2197,9 @@ longlong Item_func_interval::val_int()
             value < range->dbl) ? 0 : start + 1;
   }
 
-  for (i=1 ; i < row->cols() ; i++)
+  for (i=1 ; i < row()->cols() ; i++)
   {
-    Item *el= row->element_index(i);
+    Item *el= row()->element_index(i);
     if (use_decimal_comparison &&
         ((el->result_type() == DECIMAL_RESULT) ||
          (el->result_type() == INT_RESULT)))
@@ -5739,6 +5787,80 @@ bool Item_cond::excl_dep_on_grouping_fields(st_select_lex *sel)
 }
 
 
+/**
+  Compare two Item_cond expressions for equality.
+
+  Distinct AND/OR items are normally not considered equal, preserving their
+  execution order. Some metadata comparisons can explicitly request a set
+  comparison because table definitions may be serialized with their
+  arguments reordered.
+
+  @param item   The other Item to compare with
+  @param config Comparison configuration
+
+  @return true if expressions are equivalent, false otherwise
+*/
+bool Item_cond::eq(const Item *item, const Eq_config &config) const
+{
+  if (this == item)
+    return true;
+
+  if (!config.unordered_conditions)
+    return false;
+
+  if (item->type() != COND_ITEM || (used_tables() & RAND_TABLE_BIT))
+    return false;
+
+  const Item_cond *item_cond= (const Item_cond *) item;
+  if (functype() != item_cond->functype())
+    return false;
+
+  /*
+    Treat the argument lists as sets. Checking both directions deliberately
+    ignores duplicate terms: A OR B and A OR B OR A are equivalent here.
+  */
+  List_iterator_fast<Item> li1(const_cast<List<Item>&>(list));
+  Item *arg1;
+  while ((arg1= li1++))
+  {
+    bool found_match= false;
+    List_iterator_fast<Item> li2(const_cast<List<Item>&>(item_cond->list));
+    Item *arg2;
+    while ((arg2= li2++))
+    {
+      if (arg1->eq(arg2, config))
+      {
+        found_match= true;
+        break;
+      }
+    }
+    if (!found_match)
+      return false;
+  }
+
+  List_iterator_fast<Item> li2(const_cast<List<Item>&>(item_cond->list));
+  Item *arg2;
+  while ((arg2= li2++))
+  {
+    bool found_match= false;
+    List_iterator_fast<Item> li1(const_cast<List<Item>&>(list));
+    Item *arg1;
+    while ((arg1= li1++))
+    {
+      if (arg2->eq(arg1, config))
+      {
+        found_match= true;
+        break;
+      }
+    }
+    if (!found_match)
+      return false;
+  }
+
+  return true;
+}
+
+
 void Item_cond_and::mark_as_condition_AND_part(TABLE_LIST *embedding)
 {
   List_iterator<Item> li(list);
@@ -7312,7 +7434,17 @@ void Item_equal::merge_into_list(THD *thd, List<Item_equal> *list,
     if (!merge_into)
     {
       if (item->merge_with_check(thd, this, save_merged))
+      {
         merge_into= item;
+        /*
+          If the caller doesn't set save_merged, then remove the items from the
+          source, which is 'this' object.  That prevents an ASAN problem where
+          an item appearing in both lists has its memory deleted via one list
+          and then is later read via the other.
+        */
+        if (!save_merged)
+          equal_items.empty();
+      }
     }
     else
     {

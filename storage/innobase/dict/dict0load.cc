@@ -687,6 +687,9 @@ dict_sys_tables_rec_read(
 	if (rec_get_deleted_flag(rec, 0)) {
 		ut_ad(id);
 		if (trx_id) {
+			if (heap) {
+				mem_heap_free(heap);
+			}
 			return READ_NOT_FOUND;
 		}
 	}
@@ -889,6 +892,10 @@ void dict_load_tablespaces(const std::set<uint32_t> *spaces, bool upgrade)
 
 	dict_sys.lock(SRW_LOCK_CALL);
 
+	if (fil_system.have_all_spaces) {
+		goto done;
+	}
+
 	if (!spaces && !upgrade
 	    && !encryption_key_id_exists(FIL_DEFAULT_ENCRYPTION_KEY)) {
 		max_space_id = dict_find_max_space_id(&pcur, &mtr);
@@ -934,7 +941,15 @@ void dict_load_tablespaces(const std::set<uint32_t> *spaces, bool upgrade)
 		newly created or rebuilt tables or partitions, but
 		will otherwise ignore the flag. */
 
-		if (fil_space_for_table_exists_in_mem(space_id, flags)) {
+		fil_space_t* space
+			= fil_space_for_table_exists_in_mem(space_id, flags);
+
+		if (space) {
+			if (upgrade) {
+				space->get_size();
+			}
+		next:
+			max_space_id = ut_max(max_space_id, space_id);
 			continue;
 		}
 
@@ -959,11 +974,13 @@ void dict_load_tablespaces(const std::set<uint32_t> *spaces, bool upgrade)
 		const bool not_dropped{!rec_get_deleted_flag(rec, 0)};
 
 		/* Check that the .ibd file exists. */
-		if (fil_ibd_open(space_id, dict_tf_to_fsp_flags(flags),
-				 not_dropped
-				 ? fil_space_t::VALIDATE_NOTHING
-				 : fil_space_t::MAYBE_MISSING,
-				 name, filepath)) {
+		space = fil_ibd_open(
+			space_id, dict_tf_to_fsp_flags(flags),
+			not_dropped
+			? fil_space_t::VALIDATE_NOTHING
+			: fil_space_t::MAYBE_MISSING,
+			name, filepath);
+		if (space && (!upgrade || space->get_size())) {
 		} else if (!not_dropped) {
 		} else if (srv_operation == SRV_OPERATION_NORMAL
 			   && srv_start_after_restore
@@ -980,11 +997,11 @@ void dict_load_tablespaces(const std::set<uint32_t> *spaces, bool upgrade)
 					  static_cast<int>(len), field);
 		}
 
-		max_space_id = ut_max(max_space_id, space_id);
-
 		ut_free(filepath);
+		goto next;
 	}
 
+	fil_system.have_all_spaces = upgrade;
 done:
 	mtr.commit();
 
@@ -1433,6 +1450,18 @@ dict_load_virtual_col(mtr_t &mtr, dict_table_t *table, bool uncommitted,
 
 	if (v_col->num_base == 0) {
 		return DB_SUCCESS;
+	}
+
+	if (!dict_sys.sys_virtual) {
+		/* SYS_VIRTUAL is always loaded by
+		dict_sys_t::load_sys_tables() if it exists and its definition
+		is valid. We can only get here if it was missing or invalid
+		and could not be (re)created, because innodb_force_recovery>2
+		was specified. */
+		ut_ad(srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO);
+		my_error(ER_UNKNOWN_TABLE, MYF(ME_ERROR_LOG),
+			 table->name.m_name, "SYS_VIRTUAL");
+		return DB_CORRUPTION;
 	}
 
 	dict_index_t*	sys_virtual_index;
@@ -2021,6 +2050,17 @@ dberr_t dict_load_indexes(mtr_t *mtr, dict_table_t *table, bool uncommitted,
 			goto next_rec;
 		} else {
 			const trx_id_t id = trx_read_trx_id(rec + 8 + 8);
+			/* dict_index_t::trx_id is not persisted. Restore
+			it from SYS_INDEXES, so that an older read view
+			cannot use an index whose data was replaced.
+			RENAME INDEX also updates the record, so after a
+			reload an older read view cannot use a renamed
+			index either. A discarded tablespace cannot be
+			read anyway, and IMPORT TABLESPACE will assign
+			the field. */
+			if (!(table->flags2 & DICT_TF2_DISCARDED)) {
+				index->trx_id = id;
+			}
 			if (id > table->def_trx_id) {
 				table->def_trx_id = id;
 			}
@@ -2176,7 +2216,8 @@ Do not load any columns or indexes.
 @param[in]	rec		SYS_TABLES record
 @param[out,own]	table		table, or nullptr
 @return	error message
-@retval	nullptr on success */
+@retval	nullptr on success, or if the record is not visible, in
+which case *table will be nullptr */
 const char *dict_load_table_low(mtr_t *mtr, bool uncommitted,
                                 const rec_t *rec, dict_table_t **table)
 {
@@ -2284,6 +2325,14 @@ dict_load_tablespace(
 		table->space_id, dict_tf_to_fsp_flags(table->flags),
 		fil_space_t::VALIDATE_SPACE_ID,
 		{table->name.m_name, strlen(table->name.m_name)}, filepath);
+
+	/* fil_space_t::create() may have added the tablespace to
+	fil_system.default_encrypt_tables. Signalling here covers
+	every caller of dict_sys_t::load_table() and
+	dict_load_table_on_id(), including dict_table_open_on_name()
+	for a table that some other thread had already loaded into
+	the cache. */
+	fil_crypt_threads_signal();
 
 	if (!table->space) {
 		/* We failed to find a sensible tablespace file */

@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2002, 2013, Oracle and/or its affiliates.
-   Copyright (c) 2011, 2021, MariaDB Corporation.
+   Copyright (c) 2011, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -363,7 +363,10 @@ Geometry *Geometry::construct(Geometry_buffer *buffer,
   return result;
 }
 
-
+/*
+  @note
+    This must be in sync with Field_geom::print_key_part_value().
+*/
 uint Geometry::get_key_image_itMBR(LEX_CSTRING &src, uchar *buff, uint length)
 {
   const char *dummy;
@@ -1187,6 +1190,8 @@ static int read_point_from_json(json_engine_t *je, bool er_on_3D,
 
   if (je->s.error != 0)
     return 1;
+  if (n_coord < 2)     // a position needs x and y
+    goto bad_coordinates;
   if (n_coord <= 2 || !er_on_3D)
     return 0;
   je->s.error= Geometry::GEOJ_DIMENSION_NOT_SUPPORTED;
@@ -2273,10 +2278,10 @@ int Gis_polygon::is_valid(int *valid) const
   collector.prepare_operation();
   scan_it.init(&collector);
 
-  border_count= (char *) my_alloca(num_rings);
+  border_count= (char *) my_safe_alloca(num_rings);
   bzero(border_count, num_rings);
-  touches_count= (char *) my_alloca(num_rings);
-  internals= (char *) my_alloca(num_rings);
+  touches_count= (char *) my_safe_alloca(num_rings);
+  internals= (char *) my_safe_alloca(num_rings);
 
   while (scan_it.more_points())
   {
@@ -2373,9 +2378,9 @@ int Gis_polygon::is_valid(int *valid) const
 exit:
   collector.reset();
   scan_it.reset();
-  my_afree(border_count);
-  my_afree(touches_count);
-  my_afree(internals);
+  my_safe_afree(border_count, num_rings);
+  my_safe_afree(touches_count, num_rings);
+  my_safe_afree(internals, num_rings);
 
   return result;
 
@@ -3993,7 +3998,7 @@ int Gis_multi_polygon::is_valid(int *valid) const
   
   collector.prepare_operation();
   scan_it.init(&collector);
-  internals= (char *) my_alloca(num_geometries);
+  internals= (char *) my_safe_alloca(num_geometries);
 
   while (scan_it.more_points())
   {
@@ -4064,7 +4069,7 @@ int Gis_multi_polygon::is_valid(int *valid) const
 exit:
   collector.reset();
   scan_it.reset();
-  my_afree(internals);
+  my_safe_afree(internals, num_geometries);
   return result;
 }
 
@@ -4377,6 +4382,9 @@ uint32 Gis_geometry_collection::get_data_size() const
   n_objects= uint4korr(data);
   data+= 4;
 
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+    return GET_SIZE_ERROR;
+
   while (n_objects--)
   {
     uint32 wkb_type,object_size;
@@ -4509,7 +4517,7 @@ uint Gis_geometry_collection::init_from_wkb(const char *wkb, uint len,
   n_geom= wkb_get_uint(wkb, bo);
 
   if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&wkb_orig))
-    return 1;
+    return 0;
 
   if (res->reserve(4, 512))
     return 0;
@@ -4596,6 +4604,9 @@ bool Gis_geometry_collection::get_data_as_wkt(String *txt,
   n_objects= uint4korr(data);
   data+= 4;
 
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+    return 1;
+
   if (n_objects == 0)
   {
     txt->append(STRING_WITH_LEN(" EMPTY"), 512);
@@ -4639,6 +4650,9 @@ bool Gis_geometry_collection::get_data_as_json(String *txt, uint max_dec_digits,
     return 1;
   n_objects= uint4korr(data);
   data+= 4;
+
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+    return 1;
 
   bool any_objects= false;
   txt->qs_append('[');
@@ -4719,6 +4733,9 @@ bool Gis_geometry_collection::get_mbr(MBR *mbr, const char **end) const
   if (n_objects == 0)
     goto exit;
 
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+    return 1;
+
   while (n_objects--)
   {
     uint32 wkb_type;
@@ -4756,6 +4773,9 @@ int Gis_geometry_collection::area(double *ar,  const char **end) const
   result= 0.0;
   if (n_objects == 0)
     goto exit;
+
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+    return 1;
 
   while (n_objects--)
   {
@@ -4850,6 +4870,9 @@ int Gis_geometry_collection::geom_length(double *len, const char **end) const
 
   if (n_objects == 0)
     goto exit;
+
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+    return 1;
 
   while (n_objects--)
   {
@@ -4948,6 +4971,9 @@ bool Gis_geometry_collection::dimension(uint32 *res_dim, const char **end) const
   n_objects= uint4korr(data);
   data+= 4;
 
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+    return 1;
+
   *res_dim= 0;
   while (n_objects--)
   {
@@ -4993,6 +5019,9 @@ int Gis_geometry_collection::store_shapes(Gcalc_shape_transporter *trn) const
     trn->empty_shape();
     return 0;
   }
+
+  if (check_stack_overrun(current_thd, STACK_MIN_SIZE, (uchar*)&buffer))
+   return 1;
 
   if (trn->start_collection(n_objects))
     return 1;

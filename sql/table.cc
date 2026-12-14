@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2017, Oracle and/or its affiliates.
-   Copyright (c) 2008, 2022, MariaDB
+   Copyright (c) 2008, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -668,21 +668,30 @@ enum open_frm_error open_table_def(THD *thd, TABLE_SHARE *share, uint flags)
 
   share->error= OPEN_FRM_OPEN_ERROR;
 
-  length=(uint) (strxnmov(path, sizeof(path) - 1,
-                          share->normalized_path.str, reg_ext, NullS) - path);
-  if (flags & GTS_FORCE_DISCOVERY)
+  if (share->normalized_path.length + reg_ext_length > FN_REFLEN)
   {
-    const char *path2= share->normalized_path.str;
-    DBUG_ASSERT(flags & GTS_TABLE);
-    DBUG_ASSERT(flags & GTS_USE_DISCOVERY);
-    /* Delete .frm and .par files */
-    mysql_file_delete_with_symlink(key_file_frm, path2, reg_ext, MYF(0));
-    mysql_file_delete_with_symlink(key_file_partition_ddl_log, path2, PAR_EXT,
-                                   MYF(0));
+    /* CREATE TABLE refuses such paths, the frm cannot exist */
+    my_errno= ENOENT;
     file= -1;
   }
   else
-    file= mysql_file_open(key_file_frm, path, O_RDONLY | O_SHARE, MYF(0));
+  {
+    length=(uint) (strxnmov(path, sizeof(path) - 1,
+                            share->normalized_path.str, reg_ext, NullS) - path);
+    if (flags & GTS_FORCE_DISCOVERY)
+    {
+      const char *path2= share->normalized_path.str;
+      DBUG_ASSERT(flags & GTS_TABLE);
+      DBUG_ASSERT(flags & GTS_USE_DISCOVERY);
+      /* Delete .frm and .par files */
+      mysql_file_delete_with_symlink(key_file_frm, path2, reg_ext, MYF(0));
+      mysql_file_delete_with_symlink(key_file_partition_ddl_log, path2,
+                                     PAR_EXT, MYF(0));
+      file= -1;
+    }
+    else
+      file= mysql_file_open(key_file_frm, path, O_RDONLY | O_SHARE, MYF(0));
+  }
 
   if (file < 0)
   {
@@ -704,6 +713,8 @@ enum open_frm_error open_table_def(THD *thd, TABLE_SHARE *share, uint flags)
   if (memcmp(head, STRING_WITH_LEN("TYPE=VIEW\n")) == 0)
   {
     share->is_view= 1;
+    share->table_type= TABLE_TYPE_VIEW;
+
     if (flags & GTS_VIEW)
     {
       LEX_CSTRING pathstr= { path, length };
@@ -738,6 +749,11 @@ enum open_frm_error open_table_def(THD *thd, TABLE_SHARE *share, uint flags)
   }
 
   frmlen= uint4korr(head+10);
+  if (frmlen < sizeof(head))
+  {
+    share->error = OPEN_FRM_CORRUPTED;
+    goto err;
+  }
   set_if_smaller(frmlen, FRM_MAX_SIZE); // safety
 
   if (!(buf= (uchar*)my_malloc(PSI_INSTRUMENT_ME, frmlen,
@@ -3893,9 +3909,13 @@ ret:
   thd->variables.character_set_client= old_cs;
   if (unlikely(thd->is_error() || error))
   {
-    thd->clear_error();
-    my_error(ER_SQL_DISCOVER_ERROR, MYF(0), hton_name(hton)->str,
-             db.str, table_name.str, sql_copy);
+    /* Keep the kill error, the table definition is not broken. */
+    if (!parser_state.m_lip.stopped_on_kill)
+    {
+      thd->clear_error();
+      my_error(ER_SQL_DISCOVER_ERROR, MYF(0), hton_name(hton)->str,
+               db.str, table_name.str, sql_copy);
+    }
     DBUG_RETURN(HA_ERR_GENERIC);
   }
   /* Treat the table as normal table from binary logging point of view */
@@ -4261,7 +4281,12 @@ unpack_vcol_info_from_frm(THD *thd, TABLE *table,
 
   error= parse_sql(thd, &parser_state, NULL);
   if (unlikely(error))
+  {
+    /* The kill error is reported, the .frm is not corrupted. */
+    if (parser_state.m_lip.stopped_on_kill)
+      *error_reported= true;
     goto end;
+  }
 
   if ((sequence= lex.current_select->table_list.first[0].next_global))
   {
@@ -4270,6 +4295,7 @@ unpack_vcol_info_from_frm(THD *thd, TABLE *table,
       ;
     last->next_global= table->internal_tables;
     table->internal_tables= sequence;
+    DBUG_ASSERT(sequence->sequence);            // Set by parser
   }
 
   vcol_storage.vcol_info->set_vcol_type(vcol->get_vcol_type());
@@ -4442,7 +4468,7 @@ bool copy_keys_from_share(TABLE *outparam, MEM_ROOT *root)
             We are using only a prefix of the column as a key:
             Create a new field for the key part that matches the index
           */
-          field= key_part->field=field->make_new_field(root, outparam, 0);
+          field= key_part->field=field->make_new_field(root, outparam, 0, 0);
           field->field_length= key_part->length;
         }
       }
@@ -4767,6 +4793,16 @@ partititon_err:
           file as part of a normal query.
         */
         error_reported= TRUE;
+      }
+      else if (thd->is_error() &&
+               thd->get_stmt_da()->sql_errno() == uint(thd->killed_errno()))
+      {
+        /*
+          The kill error is reported, the .frm is not corrupted.
+          mysql_unpack_partition() does not return stopped_on_kill, so the
+          reported error is checked.
+        */
+        error_reported= true;
       }
       goto err;
     }
@@ -5097,7 +5133,7 @@ void free_field_buffers_larger_than(TABLE *table, uint32 size)
 void open_table_error(TABLE_SHARE *share, enum open_frm_error error,
                       int db_errno)
 {
-  char buff[FN_REFLEN];
+  char buff[FN_REFLEN + 1];
   const myf errortype= ME_ERROR_LOG;  // Write fatals error to log
   DBUG_ENTER("open_table_error");
   DBUG_PRINT("info", ("error: %d  db_errno: %d", error, db_errno));
@@ -5109,10 +5145,16 @@ void open_table_error(TABLE_SHARE *share, enum open_frm_error error,
       may happen on windows when opening a file with a not legal file name
     */
     if (db_errno == ENOENT || db_errno == EINVAL)
-      my_error(ER_NO_SUCH_TABLE, MYF(0), share->db.str, share->table_name.str);
+    {
+      if (share->table_type == TABLE_TYPE_SEQUENCE)
+        my_error(ER_UNKNOWN_SEQUENCES, MYF(0), share->table_name.str);
+      else
+        my_error(ER_NO_SUCH_TABLE, MYF(0), share->db.str, share->table_name.str);
+    }
     else
     {
-      strxmov(buff, share->normalized_path.str, reg_ext, NullS);
+      strxnmov(buff, sizeof(buff)-1, share->normalized_path.str, reg_ext,
+               NullS);
       my_error((db_errno == EMFILE) ? ER_CANT_OPEN_FILE : ER_FILE_NOT_FOUND,
                errortype, buff, db_errno);
     }
@@ -5134,11 +5176,13 @@ void open_table_error(TABLE_SHARE *share, enum open_frm_error error,
     DBUG_ASSERT(0); // open_table_error() is never called for this one
     break;
   case OPEN_FRM_CORRUPTED:
-    strxmov(buff, share->normalized_path.str, reg_ext, NullS);
+    strxnmov(buff, sizeof(buff)-1, share->normalized_path.str, reg_ext,
+             NullS);
     my_error(ER_NOT_FORM_FILE, errortype, buff);
     break;
   case OPEN_FRM_READ_ERROR:
-    strxmov(buff, share->normalized_path.str, reg_ext, NullS);
+    strxnmov(buff, sizeof(buff)-1, share->normalized_path.str, reg_ext,
+             NullS);
     my_error(ER_ERROR_ON_READ, errortype, buff, db_errno);
     break;
   case OPEN_FRM_NEEDS_REBUILD:
@@ -8011,7 +8055,7 @@ inline void TABLE::mark_index_columns_no_reset(uint index, MY_BITMAP *bitmap)
 }
 
 
-inline void TABLE::mark_index_columns_for_read(uint index)
+void TABLE::mark_index_columns_for_read(uint index)
 {
   do_mark_index_columns(this, index, read_set, true);
 }
@@ -8665,18 +8709,37 @@ void TABLE::move_fields(Field **ptr, const uchar *to, const uchar *from)
 
 
 /*
-  Store all allocated virtual fields blob values
-  Used by InnoDB when calculating virtual fields for it's own internal
-  records
+  Generated blob fields handled by remember_blob_values(),
+  restore_blob_values() and free_blob_values()
 */
 
-void TABLE::remember_blob_values(String *blob_storage)
+static inline bool is_remembered_blob(const Field *field, bool with_stored)
+{
+  return field->flags & BLOB_FLAG &&
+         (with_stored || !field->vcol_info->is_stored());
+}
+
+
+/*
+  Move Field_blob::value of generated blob fields into blob_storage,
+  leaving value empty. Computing another row into record[0] then does not
+  overwrite the buffers that a saved record points to.
+
+  Used by InnoDB when it computes virtual fields for its internal records,
+  by handler::check_duplicate_long_entry_key(), TABLE::delete_row() and
+  vers_insert_history_row().
+
+  @param with_stored  Also move the values of stored generated blob fields.
+                      blob_storage must hold s->virtual_fields values, else
+                      s->virtual_not_stored_blob_fields values.
+*/
+
+void TABLE::remember_blob_values(String *blob_storage, bool with_stored)
 {
   Field **vfield_ptr;
   for (vfield_ptr= vfield; *vfield_ptr; vfield_ptr++)
   {
-    if ((*vfield_ptr)->type() == MYSQL_TYPE_BLOB &&
-        !(*vfield_ptr)->vcol_info->is_stored())
+    if (is_remembered_blob(*vfield_ptr, with_stored))
     {
       Field_blob *blob= ((Field_blob*) *vfield_ptr);
       memcpy((void*) blob_storage, (void*) &blob->value, sizeof(blob->value));
@@ -8688,24 +8751,82 @@ void TABLE::remember_blob_values(String *blob_storage)
 
 
 /*
-  Restore all allocated virtual fields blob values
-  Used by InnoDB when calculating virtual fields for it's own internal
-  records
+  Free what was computed into Field_blob::value since
+  remember_blob_values() and move the stored values back
+
+  @param with_stored  Must match remember_blob_values()
 */
 
-void TABLE::restore_blob_values(String *blob_storage)
+void TABLE::restore_blob_values(String *blob_storage, bool with_stored)
 {
   Field **vfield_ptr;
   for (vfield_ptr= vfield; *vfield_ptr; vfield_ptr++)
   {
-    if ((*vfield_ptr)->type() == MYSQL_TYPE_BLOB &&
-        !(*vfield_ptr)->vcol_info->is_stored())
+    if (is_remembered_blob(*vfield_ptr, with_stored))
     {
       Field_blob *blob= ((Field_blob*) *vfield_ptr);
       blob->value.free();
       memcpy((void*) &blob->value, (void*) blob_storage, sizeof(blob->value));
       blob_storage++;
     }
+  }
+}
+
+
+/*
+  Move Field_blob::value of all blob fields, normal and generated (virtual
+  and stored), into blob_storage, leaving value empty. Unlike
+  remember_blob_values(), this also covers normal blob fields.
+
+  Used by TABLE::period_make_insert(): a row saved with store_record()
+  points to the blob buffers of Field_blob::value, and a BEFORE INSERT
+  trigger that assigns a blob frees the buffer that the saved row uses.
+
+  @param blob_storage  must hold s->blob_fields values
+*/
+
+void TABLE::remember_all_blob_values(String *blob_storage)
+{
+  for (uint i= 0; i < s->blob_fields; i++)
+  {
+    Field_blob *blob= (Field_blob*) field[s->blob_field[i]];
+    memcpy((void*) &blob_storage[i], (void*) &blob->value,
+           sizeof(blob->value));
+    blob->value.release();
+  }
+}
+
+
+/*
+  Free what was put into Field_blob::value since remember_all_blob_values()
+  and move the stored values back
+*/
+
+void TABLE::restore_all_blob_values(String *blob_storage)
+{
+  for (uint i= 0; i < s->blob_fields; i++)
+  {
+    Field_blob *blob= (Field_blob*) field[s->blob_field[i]];
+    blob->value.free();
+    memcpy((void*) &blob->value, (void*) &blob_storage[i],
+           sizeof(blob->value));
+  }
+}
+
+
+/*
+  Free the values stored by remember_blob_values() without moving them
+  back: Field_blob::value keeps what was computed since then
+
+  @param with_stored  Must match remember_blob_values()
+*/
+
+void TABLE::free_blob_values(String *blob_storage, bool with_stored)
+{
+  for (Field **vfield_ptr= vfield; *vfield_ptr; vfield_ptr++)
+  {
+    if (is_remembered_blob(*vfield_ptr, with_stored))
+      (blob_storage++)->free();
   }
 }
 
@@ -8728,7 +8849,8 @@ bool TABLE::alloc_keys(uint key_count)
 {
   KEY *new_key_info;
   key_part_map *new_const_key_parts;
-  DBUG_ASSERT(s->tmp_table == INTERNAL_TMP_TABLE);
+  DBUG_ASSERT(s->tmp_table == INTERNAL_TMP_TABLE ||
+              s->tmp_table == RESULT_TMP_TABLE);
 
   if (!multi_alloc_root(&mem_root,
                         &new_key_info, sizeof(*key_info)*(s->total_keys+key_count),
@@ -8740,7 +8862,7 @@ bool TABLE::alloc_keys(uint key_count)
   {
     memmove(new_key_info, s->key_info, sizeof(*key_info) * s->total_keys);
     memmove(new_const_key_parts, const_key_parts,
-            s->total_keys * sizeof(const_key_parts));
+            s->total_keys * sizeof *const_key_parts);
   }
   s->key_info= key_info= new_key_info;
   const_key_parts= new_const_key_parts;
@@ -8867,6 +8989,12 @@ bool TABLE::check_tmp_key(uint key, uint key_parts,
     key_len+= fld_store_len;
   }
 
+  /*
+    Reject zero-length keys (e.g. all parts are CHAR(0) NOT NULL):
+    such a key cannot distinguish rows and would be useless for lookup.
+  */
+  if (!key_len)
+    return FALSE;
   //  We use the on-disk storage engine's limit
   return key_len <= tmp_table_max_key_length() &&
          key_parts <= tmp_table_max_key_parts();
@@ -9100,6 +9228,28 @@ void TABLE_LIST::reinit_before_use(THD *thd)
     were closed in the end of previous prepare or execute call.
   */
   table= 0;
+  /*
+    linked_table points into the owner's internal_tables list, built the
+    last time the owner was opened.
+
+    That list lives on the owner's TABLE object. Once the owner is
+    closed, that TABLE object is freed, and so is the list. linked_table
+    then points to freed memory.
+
+    relink_internal_tables() (sql_base.cc) fixes linked_table up again,
+    but only while processing the owner itself, earlier in this same
+    execution. If the owner's open is skipped this round, it never runs,
+    and linked_table stays stale.
+
+    open_table() writes through linked_table whenever it is not NULL.
+    A stale linked_table there is a write to freed memory.
+
+    So: clear it here, before the owner is processed again. Either
+    relink_internal_tables() sets it to the new list this round, or it
+    stays NULL and open_table() skips the write.
+  */
+  if (linked_table_owner)
+    linked_table= nullptr;
   /* Reset is_schema_table_processed value(needed for I_S tables */
   schema_table_state= NOT_PROCESSED;
   /*
@@ -9606,6 +9756,16 @@ int TABLE::update_virtual_field(Field *vf, bool ignore_warnings)
   Query_arena backup_arena;
   Counting_error_handler count_errors;
   Suppress_warnings_error_handler warning_handler;
+  /*
+    Do not use tmp_set here: it may be the active read_set (filesort,
+    keyread), and the engine may call this in the middle of a scan.
+  */
+  MY_BITMAP done_vcols;
+  const uint bitmap_size= bitmap_buffer_size(s->fields);
+  my_bitmap_map *done_buf= (my_bitmap_map *) my_safe_alloca(bitmap_size);
+  if (!done_buf)
+    DBUG_RETURN(1);
+  my_bitmap_init(&done_vcols, done_buf, s->fields);
   in_use->push_internal_handler(&count_errors);
   bool abort_on_warning= ignore_warnings;
   if (ignore_warnings)
@@ -9620,8 +9780,8 @@ int TABLE::update_virtual_field(Field *vf, bool ignore_warnings)
           TABLE::update_virtual_fields(handler *, enum_vcol_update_mode).
   */
   in_use->set_n_backup_active_arena(expr_arena, &backup_arena);
-  bitmap_clear_all(&tmp_set);
-  vf->vcol_info->expr->walk(&Item::update_vcol_processor, &tmp_set, 0);
+  vf->vcol_info->expr->walk(&Item::update_vcol_processor, &done_vcols, 0);
+  my_safe_afree(done_buf, bitmap_size);
   DBUG_FIX_WRITE_SET(vf, write_set);
   vf->vcol_info->expr->save_in_field(vf, 0);
   DBUG_RESTORE_WRITE_SET(vf, write_set);
@@ -9709,10 +9869,13 @@ int TABLE::update_generated_fields()
     next_number_field= NULL;
   }
 
-  if (likely(!res) && vfield)
-    res= update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
-  if (likely(!res) && versioned())
-    vers_update_fields();
+  if (likely(!res))
+  {
+    if (versioned())
+      res= vers_update_fields_vcols();
+    else if (vfield)
+      res= update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
+  }
   if (likely(!res))
     res= verify_constraints(false) == VIEW_CHECK_ERROR;
   return res;
@@ -9735,7 +9898,20 @@ int TABLE::period_make_insert(Item *src, Field *dst)
   THD *thd= in_use;
 
   ulonglong prev_insert_id= file->next_insert_id;
+  String *blob_storage= NULL;
   store_record(this, record[1]);
+  /*
+    update_generated_fields() computes generated blobs into
+    Field_blob::value, and a BEFORE INSERT trigger may assign any blob. Both
+    can overwrite the buffers that the row saved by the caller (the new row
+    of UPDATE FOR PORTION OF in record[2]) points to. Keep the values of all
+    blobs while the inserted row is in record[0].
+  */
+  if (s->blob_fields)
+  {
+    blob_storage= (String *) alloca(sizeof(String) * s->blob_fields);
+    remember_all_blob_values(blob_storage);
+  }
   int res= src->save_in_field(dst, true);
 
   if (likely(!res))
@@ -9751,9 +9927,19 @@ int TABLE::period_make_insert(Item *src, Field *dst)
 
   if (trg_skip_row)
   {
+    if (blob_storage)
+      restore_all_blob_values(blob_storage);
     restore_record(this, record[1]);
     return false;
   }
+
+  /*
+    Re-calculate virtual fields to cater for cases when base columns are
+    updated by the trigger, like fill_record_n_invoke_before_triggers()
+    does for a plain INSERT.
+  */
+  if (likely(!res) && triggers && vfield)
+    res= update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
 
   if (likely(!res))
     res = file->ha_write_row(record[0]);
@@ -9762,6 +9948,8 @@ int TABLE::period_make_insert(Item *src, Field *dst)
     res= triggers->process_triggers(thd, TRG_EVENT_INSERT,
                                     TRG_ACTION_AFTER, true, nullptr);
 
+  if (blob_storage)
+    restore_all_blob_values(blob_storage);
   restore_record(this, record[1]);
   if (res)
     file->restore_auto_increment(prev_insert_id);
@@ -9845,7 +10033,18 @@ bool TABLE::check_period_overlaps(const KEY &key,
   return true;
 }
 
-/* returns true if vers_end_field was updated */
+/**
+  Set row_start and row_end of the row in record[0] unless they have
+  explicit values. For VERS_TRX_ID only row_end is set, regardless of its
+  explicit value.
+
+  Virtual fields are not computed: the caller must call
+  update_virtual_fields(VCOL_UPDATE_FOR_WRITE) afterwards, or use
+  vers_update_fields_vcols().
+
+  @retval true   vers_end_field was updated
+  @retval false  vers_end_field has an explicit value and was not updated
+*/
 bool TABLE::vers_update_fields()
 {
   bool res= false;
@@ -9861,9 +10060,24 @@ bool TABLE::vers_update_fields()
     res= true;
   }
 
-  if (vfield)
-    update_virtual_fields(file, VCOL_UPDATE_FOR_READ);
   return res;
+}
+
+
+/**
+  Set the system fields and compute virtual fields, which may depend on them.
+
+  @see vers_update_fields()
+
+  @retval 0      Success
+  @retval other  Error from update_virtual_fields(VCOL_UPDATE_FOR_WRITE)
+*/
+int TABLE::vers_update_fields_vcols()
+{
+  vers_update_fields();
+  if (vfield)
+    return update_virtual_fields(file, VCOL_UPDATE_FOR_WRITE);
+  return 0;
 }
 
 
@@ -10133,7 +10347,8 @@ bool TABLE::insert_all_rows_into_tmp_table(THD *thd,
           create_internal_tmp_table_from_heap(thd, tmp_table,
                                               tmp_table_param->start_recinfo, 
                                               &tmp_table_param->recinfo,
-                                              write_err, 1, &is_duplicate))
+                                              write_err, 1, &is_duplicate,
+                                              NULL))
 	DBUG_RETURN(1);
        
     }  

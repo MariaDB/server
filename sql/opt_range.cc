@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2015, Oracle and/or its affiliates.
-   Copyright (c) 2008, 2021, MariaDB
+   Copyright (c) 2008, 2026, MariaDB plc
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -4077,7 +4077,7 @@ void store_key_image_to_rec(Field *field, uchar *ptr, uint len)
 struct st_part_prune_param;
 struct st_part_opt_info;
 
-typedef void (*mark_full_part_func)(partition_info*, uint32);
+typedef void (*mark_full_part_func)(struct st_part_prune_param*, uint32);
 
 /*
   Partition pruning operation context
@@ -4138,6 +4138,12 @@ typedef struct st_part_prune_param
   /* Iterator to be used to obtain the "current" set of used partitions */
   PARTITION_ITERATOR part_iter;
 
+  /*
+    Initialized bitmap of read_partitions size.
+    find_used_partitions() will save the set of used partitions here.
+  */
+  MY_BITMAP parts_bitmap;
+
   /* Initialized bitmap of num_subparts size */
   MY_BITMAP subparts_bitmap;
 
@@ -4153,7 +4159,6 @@ static int find_used_partitions_imerge(PART_PRUNE_PARAM *ppar,
                                        SEL_IMERGE *imerge);
 static int find_used_partitions_imerge_list(PART_PRUNE_PARAM *ppar,
                                             List<SEL_IMERGE> &merges);
-static void mark_all_partitions_as_used(partition_info *part_info);
 
 #ifndef DBUG_OFF
 static void print_partitioning_index(KEY_PART *parts, KEY_PART *parts_end);
@@ -4170,13 +4175,30 @@ static void dbug_print_singlepoint_range(SEL_ARG **start, uint num);
   @param      table          Table to perform partition pruning for
   @param      pprune_cond    Condition to use for partition pruning
   
+  @param[in]  part_info->read_partitions
+              Candidate partitions to scan; normally all partitions (or the
+              PARTITION() set)
+
+  @param[out] part_info->read_partitions
+              Narrowed to the partitions that may hold records matching the
+              condition. For a versioned table with history partitions
+              accessed without FOR SYSTEM_TIME, PARTITION() and
+              @@system_versioning_asof, also narrowed to the now-partition,
+              with or without a condition. Never widened.
+
   @note This function assumes that lock_partitions are setup when it
   is invoked. The function analyzes the condition, finds partitions that
   need to be used to retrieve the records that match the condition, and 
-  marks them as used by setting appropriate bit in part_info->read_partitions
-  In the worst case all partitions are marked as used. If the table is not
-  yet locked, it will also unset bits in part_info->lock_partitions that is
-  not set in read_partitions.
+  narrows part_info->read_partitions to them.
+  If the table is not yet locked, it will also unset bits in
+  part_info->lock_partitions that is not set in read_partitions.
+
+  The matching set is computed independently of the incoming
+  read_partitions/lock_partitions: the analysis walks the whole partition
+  list (or only the value interval derived from the condition for
+  range-capable partitioning), and the result is then intersected into
+  read_partitions. A restriction already present in read_partitions
+  therefore narrows the outcome but does not reduce the pruning work.
 
   This function returns promptly if called for non-partitioned table.
 
@@ -4194,11 +4216,40 @@ bool prune_partitions(THD *thd, TABLE *table, Item *pprune_cond)
   if (!part_info)
     DBUG_RETURN(FALSE); /* not a partitioned table */
   
-  if (!pprune_cond)
+  /*
+    Read only now_part, as vers_setup_conds() did not add the row_end condition.
+    Done here as prune_partitions() runs on each execution, also for merged
+    derived tables and views, for which vers_setup_conds() is not called
+    again.
+  */
+  if (TABLE_LIST *tl= table->pos_in_table_list)
   {
-    mark_all_partitions_as_used(part_info);
-    DBUG_RETURN(FALSE);
+    if (part_info->vers_info && !tl->partition_names &&
+        !tl->vers_conditions.was_set() && !tl->vers_conditions.from_sysvar)
+    {
+      DBUG_ASSERT(part_info->vers_info->initialized());
+      uint32 end;
+      const uint32 start=
+        part_info->vers_info->now_part->bitmap_range(part_info->num_subparts,
+                                                     end);
+      for (uint32 i= 0; i < part_info->read_partitions.n_bits; i++)
+        if (i < start || i >= end)
+          bitmap_clear_bit(&part_info->read_partitions, i);
+    }
   }
+
+  /*
+    Must be a subset of the locked partitions.
+    lock_partitions contains the partitions marked by explicit partition
+    selection (... t PARTITION (pX) ...) and we must only use partitions
+    within that set. read_partitions may be wider on entry: e.g.
+    check_insert_or_replace_autoincrement() sets all bits for
+    INSERT/REPLACE ... SELECT. Done before the early returns below.
+  */
+  bitmap_intersect(&part_info->read_partitions, &part_info->lock_partitions);
+
+  if (!pprune_cond)
+    DBUG_RETURN(FALSE);
   
   PART_PRUNE_PARAM prune_param;
   MEM_ROOT alloc;
@@ -4214,7 +4265,6 @@ bool prune_partitions(THD *thd, TABLE *table, Item *pprune_cond)
 
   if (create_partition_index_description(&prune_param))
   {
-    mark_all_partitions_as_used(part_info);
     free_root(&alloc,MYF(0));		// Return memory & allocator
     DBUG_RETURN(FALSE);
   }
@@ -4239,7 +4289,7 @@ bool prune_partitions(THD *thd, TABLE *table, Item *pprune_cond)
   thd->no_errors=1;				// Don't warn about NULL
   thd->mem_root=&alloc;
 
-  bitmap_clear_all(&part_info->read_partitions);
+  bitmap_clear_all(&prune_param.parts_bitmap);
 
   prune_param.key= prune_param.range_param.key_parts;
   SEL_TREE *tree;
@@ -4316,20 +4366,15 @@ bool prune_partitions(THD *thd, TABLE *table, Item *pprune_cond)
 
 all_used:
   retval= FALSE; // some partitions are used
-  mark_all_partitions_as_used(prune_param.part_info);
+  goto all_used_end;
 end:
+  bitmap_intersect(&prune_param.part_info->read_partitions,
+                   &prune_param.parts_bitmap);
+all_used_end:
   dbug_tmp_restore_column_maps(&table->read_set, &table->write_set, old_sets);
   thd->no_errors=0;
   thd->mem_root= range_par->old_root;
   free_root(&alloc,MYF(0));			// Return memory & allocator
-  /*
-    Must be a subset of the locked partitions.
-    lock_partitions contains the partitions marked by explicit partition
-    selection (... t PARTITION (pX) ...) and we must only use partitions
-    within that set.
-  */
-  bitmap_intersect(&prune_param.part_info->read_partitions,
-                   &prune_param.part_info->lock_partitions);
   /*
     If not yet locked, also prune partitions to lock if not UPDATEing
     partition key fields. This will also prune lock_partitions if we are under
@@ -4395,20 +4440,21 @@ static void store_selargs_to_rec(PART_PRUNE_PARAM *ppar, SEL_ARG **start,
 
 
 /* Mark a partition as used in the case when there are no subpartitions */
-static void mark_full_partition_used_no_parts(partition_info* part_info,
+static void mark_full_partition_used_no_parts(PART_PRUNE_PARAM *ppar,
                                               uint32 part_id)
 {
   DBUG_ENTER("mark_full_partition_used_no_parts");
   DBUG_PRINT("enter", ("Mark partition %u as used", part_id));
-  bitmap_set_bit(&part_info->read_partitions, part_id);
+  bitmap_set_bit(&ppar->parts_bitmap, part_id);
   DBUG_VOID_RETURN;
 }
 
 
 /* Mark a partition as used in the case when there are subpartitions */
-static void mark_full_partition_used_with_parts(partition_info *part_info,
+static void mark_full_partition_used_with_parts(PART_PRUNE_PARAM *ppar,
                                                 uint32 part_id)
 {
+  partition_info *part_info= ppar->part_info;
   uint32 start= part_id * part_info->num_subparts;
   uint32 end=   start + part_info->num_subparts; 
   DBUG_ENTER("mark_full_partition_used_with_parts");
@@ -4416,7 +4462,7 @@ static void mark_full_partition_used_with_parts(partition_info *part_info,
   for (; start != end; start++)
   {
     DBUG_PRINT("info", ("1:Mark subpartition %u as used", start));
-    bitmap_set_bit(&part_info->read_partitions, start);
+    bitmap_set_bit(&ppar->parts_bitmap, start);
   }
   DBUG_VOID_RETURN;
 }
@@ -4444,7 +4490,7 @@ static int find_used_partitions_imerge_list(PART_PRUNE_PARAM *ppar,
   MY_BITMAP all_merges;
   uint bitmap_bytes;
   my_bitmap_map *bitmap_buf;
-  uint n_bits= ppar->part_info->read_partitions.n_bits;
+  uint n_bits= ppar->parts_bitmap.n_bits;
   bitmap_bytes= bitmap_buffer_size(n_bits);
   if (!(bitmap_buf= (my_bitmap_map*) alloc_root(ppar->range_param.mem_root,
                                                 bitmap_bytes)))
@@ -4470,15 +4516,15 @@ static int find_used_partitions_imerge_list(PART_PRUNE_PARAM *ppar,
     }
 
     if (res != -1)
-      bitmap_intersect(&all_merges, &ppar->part_info->read_partitions);
+      bitmap_intersect(&all_merges, &ppar->parts_bitmap);
 
 
     if (bitmap_is_clear_all(&all_merges))
       return 0;
 
-    bitmap_clear_all(&ppar->part_info->read_partitions);
+    bitmap_clear_all(&ppar->parts_bitmap);
   }
-  memcpy(ppar->part_info->read_partitions.bitmap, all_merges.bitmap,
+  memcpy(ppar->parts_bitmap.bitmap, all_merges.bitmap,
          bitmap_bytes);
   return 1;
 }
@@ -4631,6 +4677,8 @@ int find_used_partitions_imerge(PART_PRUNE_PARAM *ppar, SEL_IMERGE *imerge)
    -1   Couldn't infer any partition pruning "intervals" from the passed 
         SEL_ARG* tree (which means that all partitions should be marked as
         used) Marking partitions as used is the responsibility of the caller.
+
+    The set of used partitions is saved in PART_PRUNE_PARAM::parts_bitmap.
 */
 
 static 
@@ -4849,7 +4897,7 @@ int find_used_partitions(PART_PRUNE_PARAM *ppar, SEL_ARG *key_tree)
       {
         for (uint i= 0; i < ppar->part_info->num_subparts; i++)
           if (bitmap_is_set(&ppar->subparts_bitmap, i))
-            bitmap_set_bit(&ppar->part_info->read_partitions,
+            bitmap_set_bit(&ppar->parts_bitmap,
                            part_id * ppar->part_info->num_subparts + i);
       }
       goto pop_and_go_right;
@@ -4911,7 +4959,7 @@ int find_used_partitions(PART_PRUNE_PARAM *ppar, SEL_ARG *key_tree)
         while ((part_id= ppar->part_iter.get_next(&ppar->part_iter)) !=
                 NOT_A_PARTITION_ID)
         {
-          bitmap_set_bit(&part_info->read_partitions,
+          bitmap_set_bit(&ppar->parts_bitmap,
                          part_id * part_info->num_subparts + subpart_id);
         }
         res= 1; /* Some partitions were marked as used */
@@ -4966,7 +5014,7 @@ process_next_key_part:
       while ((part_id= ppar->part_iter.get_next(&ppar->part_iter)) !=
              NOT_A_PARTITION_ID)
       {
-        ppar->mark_full_partition_used(ppar->part_info, part_id);
+        ppar->mark_full_partition_used(ppar, part_id);
         found= TRUE;
       }
       res= MY_TEST(found);
@@ -4994,13 +5042,6 @@ pop_and_go_right:
   return (left_res || right_res || res);
 }
  
-
-static void mark_all_partitions_as_used(partition_info *part_info)
-{
-  bitmap_copy(&(part_info->read_partitions),
-              &(part_info->lock_partitions));
-}
-
 
 /*
   Check if field types allow to construct partitioning index description
@@ -5106,6 +5147,15 @@ static bool create_partition_index_description(PART_PRUNE_PARAM *ppar)
       !(ppar->is_subpart_keypart= (my_bool*)alloc_root(alloc, sizeof(my_bool)*
                                                            total_parts)))
     return TRUE;
+
+  {
+    my_bitmap_map *buf;
+    uint32 bufsize= bitmap_buffer_size(part_info->read_partitions.n_bits);
+    if (!(buf= (my_bitmap_map*) alloc_root(alloc, bufsize)))
+      return TRUE;
+    my_bitmap_init(&ppar->parts_bitmap, buf,
+                   part_info->read_partitions.n_bits);
+  }
  
   if (ppar->subpart_fields)
   {
@@ -12391,7 +12441,7 @@ public:
     range_info.length(0);
     if (seq_if.next(seq_it, &range))
       return true; // No more ranges
-    print_range(&range_info, cur_key_part, &range, n_key_parts);
+    print_range(&range_info, cur_key_part, &range, n_key_parts, image_type);
     return false;
   }
   const String& get_interval_str() override { return range_info; }
@@ -12403,6 +12453,7 @@ public:
     n_key_parts= param->table->actual_n_key_parts(keyinfo);
     seq.keyno= idx;
     seq.key_parts= param->key[idx];
+    image_type= seq.key_parts->image_type;
     seq.real_keyno= param->real_keynr[idx];
     seq.param= param;
     seq.start= keypart;
@@ -12421,6 +12472,8 @@ private:
   StringBuffer<128> range_info;
   uint n_key_parts;
   const KEY_PART_INFO *cur_key_part;
+  /* Form in which this index stores the column values, see print_range() */
+  Field::imagetype image_type;
 };
 
 
@@ -14945,6 +14998,7 @@ get_best_group_min_max(PARAM *param, SEL_TREE *tree, double read_time)
     KEY_PART_INFO *last_part;
     KEY_PART_INFO *first_non_group_part;
     KEY_PART_INFO *first_non_infix_part;
+    KEY_PART_INFO *cur_min_max_arg_part= NULL;
     uint key_parts;
     uint key_infix_parts;
     uint cur_group_key_parts= 0;
@@ -15124,7 +15178,7 @@ get_best_group_min_max(PARAM *param, SEL_TREE *tree, double read_time)
         cause= "aggregate column not suffix in idx";
         goto next_index;
       }
-      min_max_arg_part= cur_index_info->key_part + key_part_nr - 1;
+      cur_min_max_arg_part= cur_index_info->key_part + key_part_nr - 1;
     }
 
     /*
@@ -15158,19 +15212,21 @@ get_best_group_min_max(PARAM *param, SEL_TREE *tree, double read_time)
     first_non_group_part= (cur_group_key_parts < key_parts) ?
                           cur_index_info->key_part + cur_group_key_parts :
                           NULL;
-    first_non_infix_part= min_max_arg_part ?
-                          (min_max_arg_part < last_part) ?
-                             min_max_arg_part :
+    first_non_infix_part= cur_min_max_arg_part ?
+                          (cur_min_max_arg_part < last_part) ?
+                             cur_min_max_arg_part :
                              NULL :
                            NULL;
     if (first_non_group_part &&
-        (!min_max_arg_part || (min_max_arg_part - first_non_group_part > 0)))
+        (!cur_min_max_arg_part ||
+         (cur_min_max_arg_part - first_non_group_part > 0)))
     {
       if (tree)
       {
         SEL_ARG *index_range_tree= tree->keys[cur_param_idx];
         if (!get_constant_key_infix(cur_index_info, index_range_tree,
-                                    first_non_group_part, min_max_arg_part,
+                                    first_non_group_part,
+                                    cur_min_max_arg_part,
                                     last_part, thd, cur_key_infix, 
                                     &cur_key_infix_len,
                                     &first_non_infix_part))
@@ -15179,8 +15235,8 @@ get_best_group_min_max(PARAM *param, SEL_TREE *tree, double read_time)
           goto next_index;
         }
       }
-      else if (min_max_arg_part &&
-               (min_max_arg_part - first_non_group_part > 0))
+      else if (cur_min_max_arg_part &&
+               (cur_min_max_arg_part - first_non_group_part > 0))
       {
         /*
           There is a gap but no range tree, thus no predicates at all for the
@@ -15224,7 +15280,8 @@ get_best_group_min_max(PARAM *param, SEL_TREE *tree, double read_time)
     if (first_non_infix_part)
     {
       cur_part= first_non_infix_part +
-                (min_max_arg_part && (min_max_arg_part < last_part));
+                (cur_min_max_arg_part &&
+                 (cur_min_max_arg_part < last_part));
       for (; cur_part != last_part; cur_part++)
       {
         if (bitmap_is_set(table->read_set, cur_part->field->field_index))
@@ -15244,7 +15301,7 @@ get_best_group_min_max(PARAM *param, SEL_TREE *tree, double read_time)
     {
       SEL_ARG *index_range_tree= tree->keys[cur_param_idx];
       SEL_ARG *cur_range= NULL;
-      if (get_sel_arg_for_keypart(min_max_arg_part->field,
+      if (get_sel_arg_for_keypart(cur_min_max_arg_part->field,
                                   index_range_tree, &cur_range) ||
           (cur_range && cur_range->type != SEL_ARG::KEY_RANGE))
       {
@@ -15311,6 +15368,7 @@ get_best_group_min_max(PARAM *param, SEL_TREE *tree, double read_time)
       if (key_infix_len)
         memcpy (key_infix, cur_key_infix, sizeof (key_infix));
       used_key_parts= cur_used_key_parts;
+      min_max_arg_part= cur_min_max_arg_part;
     }
 
   next_index:
@@ -16432,10 +16490,21 @@ bool QUICK_GROUP_MIN_MAX_SELECT::add_range(SEL_ARG *sel_range)
                     min_max_arg_len) == 0)
       range_flag|= EQ_RANGE;  /* equality condition */
   }
-  range= new QUICK_RANGE(join->thd, sel_range->min_value, min_max_arg_len,
-                         make_keypart_map(sel_range->part),
-                         sel_range->max_value, min_max_arg_len,
-                         make_keypart_map(sel_range->part),
+  /*
+    Build the key images with store_min()/store_max() rather than copying
+    sel_range->min_value/max_value directly. A NULL bound points at
+    is_null_string, which is sized for memcmp only and is shorter than
+    min_max_arg_len; store_min()/store_max() write a full-width NULL key for it
+    and leave an unstored (NO_MIN_RANGE/NO_MAX_RANGE) side zeroed.
+  */
+  uchar min_key[MAX_KEY_LENGTH + 1], max_key[MAX_KEY_LENGTH + 1];
+  uchar *min_key_p= min_key, *max_key_p= max_key;
+  bool have_min= sel_range->store_min(min_max_arg_len, &min_key_p, 0);
+  bool have_max= sel_range->store_max(min_max_arg_len, &max_key_p, 0);
+  range= new QUICK_RANGE(join->thd, min_key, have_min ? min_max_arg_len : 0,
+                         have_min ? make_keypart_map(sel_range->part) : 0,
+                         max_key, have_max ? min_max_arg_len : 0,
+                         have_max ? make_keypart_map(sel_range->part) : 0,
                          range_flag);
   if (!range)
     return TRUE;
@@ -17344,6 +17413,8 @@ static void print_ror_scans_arr(TABLE *table, const char *msg,
 
 static String dbug_print_sel_arg_buf;
 
+static void print_mbr_range_operator(String *out, const ha_rkey_function flag);
+
 static void
 print_sel_arg_key(Field *field, const uchar *key, String *out)
 {
@@ -17419,6 +17490,30 @@ const char *dbug_print_sel_arg(SEL_ARG *sel_arg)
   {
     out.append(STRING_WITH_LEN("type="));
     out.append(stype, strlen(stype));
+    goto end;
+  }
+
+  if (sel_arg->min_flag & GEOM_FLAG)
+  {
+    /*
+      A range over a SPATIAL index: min_value holds the MBR of the value,
+      and there is no min/max bound. Print it as "col mbr_relation value",
+      the same way print_range() does.
+    */
+    TABLE *table= sel_arg->field->table;
+    MY_BITMAP *old_sets[2];
+    dbug_tmp_use_all_columns(table, old_sets, &table->read_set,
+                             &table->write_set);
+    out.append(sel_arg->field->field_name);
+    print_mbr_range_operator(&out,
+                             (ha_rkey_function) (sel_arg->min_flag &
+                                                 ~GEOM_FLAG));
+    sel_arg->field->print_key_part_value(&out, sel_arg->min_value,
+                                         SIZEOF_STORED_DOUBLE * 4,
+                                         Field::itMBR);
+    dbug_tmp_restore_column_maps(&table->read_set, &table->write_set,
+                                 old_sets);
+    out.append(')');
     goto end;
   }
 
@@ -17686,34 +17781,104 @@ static void print_max_range_operator(String *out, const ha_rkey_function flag)
     out->append(STRING_WITH_LEN(" ? "));
 }
 
+/*
+  @brief Print the spatial relation used by a range over a SPATIAL index
+
+  @detail
+    The relation is printed the way it reads with the indexed column on the
+    left side, that is, the range
+      (g) MBRWITHIN (POLYGON(...))
+    reads rows whose MBR is within the MBR of the printed value.
+    Note that touches(), crosses() and overlaps() (and their MBRxxx
+    aliases, where one exists, e.g. MBRTOUCHES, MBROVERLAPS -- there is
+    no MBRCROSSES) all use the same HA_READ_MBR_INTERSECT relation, so
+    they are all printed as MBRINTERSECTS.
+*/
+
+static void print_mbr_range_operator(String *out, const ha_rkey_function flag)
+{
+  switch (flag) {
+  case HA_READ_MBR_CONTAIN:
+    out->append(STRING_WITH_LEN(" MBRWITHIN "));
+    break;
+  case HA_READ_MBR_WITHIN:
+    out->append(STRING_WITH_LEN(" MBRCONTAINS "));
+    break;
+  case HA_READ_MBR_INTERSECT:
+    out->append(STRING_WITH_LEN(" MBRINTERSECTS "));
+    break;
+  case HA_READ_MBR_DISJOINT:
+    out->append(STRING_WITH_LEN(" MBRDISJOINT "));
+    break;
+  case HA_READ_MBR_EQUAL:
+    out->append(STRING_WITH_LEN(" MBREQUALS "));
+    break;
+  default:
+    /* The five values above are the only ones a GEOM range can carry. */
+    DBUG_ASSERT(0);
+    out->append(STRING_WITH_LEN(" ? "));
+    break;
+  }
+}
+
+/*
+  @brief Print one range of an index
+
+  @param[out] out          String the range is appended to
+  @param[in]  key_part     Index components description
+  @param[in]  range        The range to print
+  @param[in]  n_key_parts  Number of keyparts in the index
+  @param[in]  image_type   Form in which the index stores the column values,
+                           see Field::image_type()
+
+  @detail
+    image_type is a property of the index, not of the range, so it is passed
+    in rather than derived from range->range_flag. Today a GEOM_FLAG range
+    and an itMBR keypart always coincide: Item_bool_func::get_mm_leaf() and
+    get_mm_leaf_for_LIKE() build no range for a non-itRAW keypart, and
+    Item_func_spatial_rel::get_mm_leaf() builds none for a non-itMBR one.
+    Passing image_type covers the direction the GEOM_FLAG assert below does
+    not: a non-GEOM range over an itMBR keypart.
+*/
+
 void print_range(String *out, const KEY_PART_INFO *key_part,
-                 KEY_MULTI_RANGE *range, uint n_key_parts)
+                 KEY_MULTI_RANGE *range, uint n_key_parts,
+                 Field::imagetype image_type)
 {
   Check_level_instant_set check_field(current_thd, CHECK_FIELD_IGNORE);
   uint flag= range->range_flag;
   String key_name;
   key_name.set_charset(system_charset_info);
-  key_part_map keypart_map= range->start_key.keypart_map |
-                            range->end_key.keypart_map;
+
+  /* GEOM ranges are only produced for SPATIAL indexes */
+  DBUG_ASSERT(!(flag & GEOM_FLAG) || image_type == Field::itMBR);
 
   if (flag & GEOM_FLAG)
   {
     /*
-      The flags of GEOM ranges do not work the same way as for other
-      range types, so printing "col < some_geom" doesn't make sense.
-      Just print the column name, not operator.
+      The flags of GEOM ranges do not work the same way as for other range
+      types: there is no min/max bound, the range is the set of rows whose
+      MBR has the given spatial relation with the MBR of the value.
+      Print it as "col mbr_relation value".
+
+      Only start_key is filled in for a GEOM range, see
+      sel_arg_range_seq_next(), so end_key must not be looked at here.
     */
-    print_keyparts_name(out, key_part, n_key_parts, keypart_map);
-    out->append(STRING_WITH_LEN(" "));
+    print_keyparts_name(out, key_part, n_key_parts,
+                        range->start_key.keypart_map);
+    print_mbr_range_operator(out, range->start_key.flag);
     print_key_value(out, key_part, range->start_key.key,
-                    range->start_key.length);
+                    range->start_key.length, image_type);
     return;
   }
+
+  key_part_map keypart_map= range->start_key.keypart_map |
+                            range->end_key.keypart_map;
 
   if (range->start_key.length)
   {
     print_key_value(out, key_part, range->start_key.key,
-                    range->start_key.length);
+                    range->start_key.length, image_type);
     print_min_range_operator(out, range->start_key.flag);
   }
 
@@ -17722,8 +17887,8 @@ void print_range(String *out, const KEY_PART_INFO *key_part,
   if (range->end_key.length)
   {
     print_max_range_operator(out, range->end_key.flag);
-    print_key_value(out, key_part, range->end_key.key,
-                    range->end_key.length);
+    print_key_value(out, key_part, range->end_key.key, range->end_key.length,
+                    image_type);
   }
 }
 
@@ -17747,7 +17912,9 @@ void print_range_for_non_indexed_field(String *out, Field *field,
 
   if (range->start_key.length)
   {
-    field->print_key_part_value(out, range->start_key.key, field->key_length());
+    /* There is no index here, so the value is in its raw form */
+    field->print_key_part_value(out, range->start_key.key, field->key_length(),
+                                Field::itRAW);
     print_min_range_operator(out, range->start_key.flag);
   }
 
@@ -17756,7 +17923,8 @@ void print_range_for_non_indexed_field(String *out, Field *field,
   if (range->end_key.length)
   {
     print_max_range_operator(out, range->end_key.flag);
-    field->print_key_part_value(out, range->end_key.key, field->key_length());
+    field->print_key_part_value(out, range->end_key.key, field->key_length(),
+                                Field::itRAW);
   }
   dbug_tmp_restore_column_maps(&table->read_set, &table->write_set, old_sets);
 }
@@ -17794,10 +17962,13 @@ static void trace_ranges(Json_writer_array *range_trace, PARAM *param,
   @param[in]  key_part     Index components description
   @param[in]  key          Key tuple
   @param[in]  used_length  length of the key tuple
+  @param[in]  image_type   Form in which the key stores the column values,
+                           see Field::image_type()
 */
 
 void print_key_value(String *out, const KEY_PART_INFO *key_part,
-                     const uchar *key, uint used_length)
+                     const uchar *key, uint used_length,
+                     Field::imagetype image_type)
 {
   out->append(STRING_WITH_LEN("("));
   Field *field= key_part->field;
@@ -17813,7 +17984,7 @@ void print_key_value(String *out, const KEY_PART_INFO *key_part,
     field= key_part->field;
     store_length= key_part->store_length;
 
-    field->print_key_part_value(out, key, key_part->length);
+    field->print_key_part_value(out, key, key_part->length, image_type);
 
     if (key + store_length < key_end)
       out->append(STRING_WITH_LEN(","));

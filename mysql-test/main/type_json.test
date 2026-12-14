@@ -62,7 +62,7 @@ drop table t1;
 
 --error ER_PARSE_ERROR
 select cast('{a:1}' as text);
---error ER_PARSE_ERROR
+--error ER_JSON_SYNTAX
 select cast('{a:1}' as json);
 
 --echo #

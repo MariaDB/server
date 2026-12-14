@@ -553,7 +553,8 @@ c	d
 create or replace table t2 (a int, b blob, unique(b)) as select * from t1;
 ERROR 23000: Duplicate entry 'bar' for key 'b'
 select * from t2;
-ERROR 42S02: Table 'test.t2' doesn't exist
+c	d
+3	bar
 create or replace table t2 (a int, b blob, unique(b)) ignore as select * from t1;
 Warnings:
 Warning	1062	Duplicate entry 'bar' for key 'b'
@@ -849,6 +850,20 @@ drop table t;
 create table t(c int primary key, c2 blob unique) engine=innodb;
 insert into t values (0, '');
 replace into t values (0, '123');
+drop table t;
+#
+# MDEV-30441 ASAN heap-use-after-free in Field_blob::pack/pack_row
+#
+create table t1 (a blob, va mediumtext as (a) stored, b varchar(3845),
+unique key (b, va(64)))
+engine=innodb default charset=utf8mb3;
+insert into t1 (a, b) values ('111', '222');
+delete from t1 order by b limit 1;
+drop table t1;
+create table t (a blob, b text as (a) stored, unique (b))
+engine=innodb character set utf8mb3
+as select 'x' as a;
+delete from t;
 drop table t;
 # End of 10.11 tests
 #

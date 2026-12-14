@@ -1,5 +1,5 @@
 /*
-   Copyright (c) 2025, MariaDB
+   Copyright (c) 2025, 2026, MariaDB plc
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -90,6 +90,8 @@ public:
 
   bool has_records();
 
+  void missing_privilege() { missing_priv= true; }
+
   Mem_root_dynamic_array<uint> subquery_runs;
 
 private:
@@ -106,6 +108,12 @@ private:
     counter that tracks record_multi_range_read_info_const() calls
   */
   ulong mrr_counter= 0;
+
+  /*
+    If true, the user doesn't have enough privileges to see the context.
+    (We still collect the context but will not provide it to the user)
+  */
+  bool missing_priv= false;
 
   table_context_for_store *search(uchar *tbl_name, size_t tbl_name_len);
   void dump_recorded_table_calls(table_context_for_store *tbl,
@@ -177,6 +185,11 @@ void init_optimizer_context_replay_if_needed(THD *thd);
        thd->opt_ctx_replay->infuse_XXX()
 
     to get "infuse" the statistics records from the context.
+
+  - The object is created by a top-level statement and is used by its
+    sub-statements (stored functions, triggers) too. Everything it allocates
+    is on the mem_root of the top-level statement, which outlives the object,
+    independently of the arena that is active when a statistic is infused.
 */
 
 class Optimizer_context_replay
@@ -190,6 +203,7 @@ public:
   /* Restore the saved statistics back (to be done at query end) */
   void restore_modified_table_stats();
 
+  void missing_privilege() { missing_priv= true; }
   /*
     "Infusion" functions.
     When the optimizer needs some data, for example to call index_read_cost(),
@@ -215,6 +229,7 @@ public:
 
 private:
   THD *thd;
+  MEM_ROOT *mem_root;
   /*
     counter that tracks infuse_range_stats() calls
   */
@@ -226,6 +241,10 @@ private:
   List<Saved_table_stats> saved_table_stats;
 
   List<table_context_for_replay> ctx_list;
+  /*
+    If true, the user doesn't have enough privileges to see the context.
+  */
+  bool missing_priv= false;
   bool parse();
   bool has_records();
   Mem_root_dynamic_array<double> *

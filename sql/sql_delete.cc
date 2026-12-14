@@ -33,6 +33,7 @@
 #include "filesort.h"             // filesort
 #include "sql_handler.h"          // mysql_ha_rm_tables
 #include "sql_select.h"
+#include "opt_plan_refinement.h"
 #include "sp_head.h"
 #include "sql_trigger.h"
 #include "sql_statistics.h"
@@ -132,7 +133,9 @@ bool Update_plan::save_explain_data_intern(THD *thd,
     explain->table_tracker.set_gap_tracker(&explain->extra_time_tracker);
     table->file->set_time_tracker(&explain->table_tracker);
 
-    if (table->file->handler_stats && table->s->tmp_table != INTERNAL_TMP_TABLE)
+    if (table->file->handler_stats &&
+        table->s->tmp_table != RESULT_TMP_TABLE &&
+        table->s->tmp_table != INTERNAL_TMP_TABLE)
       explain->handler_for_stats= table->file;
   }
 
@@ -310,6 +313,8 @@ int TABLE::delete_row(bool treat_versioned)
   int err= 0;
   bool remembered_pos= false;
   uchar *del_buf= record[replace ? 1 : 0];
+  String *blob_storage= NULL;
+
   bool delete_row= !treat_versioned
                    || in_use->lex->vers_conditions.delete_history
                    || versioned(VERS_TRX_ID)
@@ -331,6 +336,18 @@ int TABLE::delete_row(bool treat_versioned)
     {
       store_record(this, record[1]);
     }
+    /*
+      vers_update_end() computes generated blobs into Field_blob::value,
+      which may hold the generated blobs of the new row in record[2]
+      (REPLACE) or of the old row in record[1] (single-table DELETE computes
+      them with VCOL_UPDATE_FOR_DELETE). Keep them while record[0] is the
+      history row.
+    */
+    if (vfield)
+    {
+      blob_storage= (String *) alloca(sizeof(String) * s->virtual_fields);
+      remember_blob_values(blob_storage, true);
+    }
     vers_update_end();
 
     Field *row_start= vers_start_field();
@@ -340,6 +357,8 @@ int TABLE::delete_row(bool treat_versioned)
 
     if (likely(!delete_row))
       err= file->ha_update_row(record[1], record[0]);
+    if (replace && blob_storage)
+      restore_blob_values(blob_storage, true);
     if (unlikely(err))
     {
       /*
@@ -355,7 +374,7 @@ int TABLE::delete_row(bool treat_versioned)
                   || err == HA_ERR_FOUND_DUPP_UNIQUE
                   || err == HA_ERR_FOREIGN_DUPLICATE_KEY;
       if (!delete_row)
-        return err;
+        goto end;
     }
 
     if (delete_row)
@@ -368,9 +387,18 @@ int TABLE::delete_row(bool treat_versioned)
   if (delete_row)
     err= file->ha_delete_row(del_buf);
 
+end:
   if (remembered_pos)
     (void) file->extra(HA_EXTRA_RESTORE_POS);
 
+  /*
+    DELETE: record[0] is the history row, which AFTER DELETE triggers read as
+    OLD, so its generated blobs stay in Field_blob::value. Free the buffers
+    moved aside by remember_blob_values(), kept for ha_update_row() and
+    ha_delete_row() (the ones of record[1] in single-table DELETE).
+  */
+  if (!replace && blob_storage)
+    free_blob_values(blob_storage, true);
   return err;
 }
 
@@ -710,6 +738,14 @@ bool Sql_cmd_delete::delete_from_single_table(THD *thd)
     }
   }
 
+  /* Done after range analysis, which depends on the order of conjuncts */
+  if (select && select->cond)
+  {
+    move_expensive_args_last(thd, select->cond);
+    if (thd->is_error())
+      goto got_error;
+  }
+
   query_plan.select= select;
   query_plan.possible_keys= select? select->possible_keys: key_map(0);
   
@@ -847,9 +883,9 @@ bool Sql_cmd_delete::delete_from_single_table(THD *thd)
     will_batch= !table->file->start_bulk_delete();
 
   /*
-    thd->get_stmt_da()->is_set() means first iteration of prepared statement
-    with array binding operation execution (non optimized so it is not
-    INSERT)
+    In non-optimized array binding execution
+    thd->get_stmt_da()->is_set() means it is not the first iteration, and
+    metadata was already sent.
   */
   if (returning && !thd->get_stmt_da()->is_set())
   {
@@ -1175,7 +1211,9 @@ multi_delete::multi_delete(THD *thd_arg,
     do_delete(0),
     transactional_tables(0),
     normal_tables(0),
-    error_handled(0)
+    tables_initialized(false),
+    error_handled(0),
+    direct_dml_done(0)
 {
   tmp_tables = thd->calloc<TABLE*>(table_count);
   tmp_table_param = thd->calloc<TMP_TABLE_PARAM>(table_count);
@@ -1328,10 +1366,12 @@ multi_delete::initialize_tables(JOIN *join)
       if (temp_fields.push_back(item, thd->mem_root))
         DBUG_RETURN(1);
       /* Make an unique key over the first field to avoid duplicated updates */
-      ORDER group;
-      bzero((char*) &group, sizeof(group));
-      group.direction= ORDER::ORDER_ASC;
-      group.item= (Item**) temp_fields.head_ref();
+      ORDER *group= (ORDER*) alloc_root(thd->mem_root, sizeof(ORDER));
+      if (!group)
+        DBUG_RETURN(1);
+      bzero((char*) group, sizeof(*group));
+      group->direction= ORDER::ORDER_ASC;
+      group->item= (Item**) temp_fields.head_ref();
       TMP_TABLE_PARAM *tmp_param;
       prior->shared = index;
       tmp_param= &tmp_table_param[prior->shared];
@@ -1339,9 +1379,9 @@ multi_delete::initialize_tables(JOIN *join)
       tmp_param->tmp_name="update";
       tmp_param->field_count= temp_fields.elements;
       tmp_param->func_count= temp_fields.elements;
-      calc_group_buffer(tmp_param, &group);
+      calc_group_buffer(tmp_param, group);
       tmp_tables[index]=create_tmp_table(thd, tmp_param, temp_fields,
-                                       (ORDER*) &group, 0, 0,
+                                       group, 0, 0,
                                        TMP_TABLE_ALL_COLUMNS, HA_POS_ERROR, &empty_clex_str);
       if (!tmp_tables[index])
         DBUG_RETURN(1);
@@ -1365,6 +1405,7 @@ multi_delete::initialize_tables(JOIN *join)
     DBUG_RETURN(true);
 
   join->tmp_table_keep_current_rowid= TRUE;
+  tables_initialized= true;
   DBUG_RETURN(thd->is_fatal_error);
 }
 
@@ -1396,6 +1437,9 @@ multi_delete::~multi_delete()
 
 int multi_delete::send_data(List<Item> &values)
 {
+  if (!tables_initialized)
+    return 0;
+
   int secure_counter= delete_while_scanning ? -1 : 0;
   TABLE_LIST *del_table;
   DBUG_ENTER("multi_delete::send_data");
@@ -1469,21 +1513,22 @@ int multi_delete::send_data(List<Item> &values)
       error= tmp_table->file->ha_write_tmp_row(tmp_table->record[0]);
       if (error)
       {
-          --found;
-          if (error != HA_ERR_FOUND_DUPP_KEY &&
-              error != HA_ERR_FOUND_DUPP_UNIQUE)
+        --found;
+        if (error != HA_ERR_FOUND_DUPP_KEY &&
+            error != HA_ERR_FOUND_DUPP_UNIQUE)
+        {
+          bool is_duplicate;
+          if (create_internal_tmp_table_from_heap(thd, tmp_table,
+                                                  tmp_table_param[offset].start_recinfo,
+                                                  &tmp_table_param[offset].recinfo,
+                                                  error, 1, &is_duplicate, NULL))
           {
-              if (create_internal_tmp_table_from_heap(thd, tmp_table,
-                                                      tmp_table_param[offset].start_recinfo,
-                                                      &tmp_table_param[offset].recinfo,
-                                                      error, 1, NULL))
-              {
-                  do_delete= 0;
-                  DBUG_RETURN(1);			// Not a table_is_full error
-              }
-              found++;
+            do_delete= 0;
+            DBUG_RETURN(1);			// Not a table_is_full error
           }
-          error= 0;
+          found++;
+        }
+        error= 0;
       }
     }
   }
@@ -1523,7 +1568,7 @@ void multi_delete::abort_result_set()
     The same if all tables are transactional, regardless of where we are.
     In all other cases do attempt deletes ...
   */
-  if (do_delete && normal_tables &&
+  if (do_delete && normal_tables && !direct_dml_done &&
       (table_being_deleted != delete_tables ||
        !table_being_deleted->table->file->has_transactions_and_rollback()))
   {
@@ -1668,8 +1713,12 @@ int multi_delete::rowid_table_deletes(TABLE *table, bool ignore)
     if (unlikely((local_error= table->file->ha_rnd_pos(table->record[0],
                                                        (uchar*)rowid.ptr()))))
     {
-      // Table aliased to itself had key deleted already
-      continue;
+      // Table aliased to itself had key deleted already.
+      // HA_ERR_END_OF_FILE is returned by federated/tina in some cases.
+      if (local_error == HA_ERR_KEY_NOT_FOUND || local_error == HA_ERR_END_OF_FILE)
+        continue;
+      err_table= table;
+      goto err;
     }
 
     bool trg_skip_row= false;
@@ -1736,6 +1785,46 @@ err:
 
 
 /*
+  The engine has performed the whole multi-table DELETE on its own, the
+  statement was pushed down through the select_handler interface. Remember
+  the row counts reported by the engine and check whether modified tables
+  were transactional. send_eof() will need this info to binlog the statement
+  correctly.
+*/
+
+void multi_delete::direct_update_delete_done(ha_rows found_rows,
+                                             ha_rows affected_rows)
+{
+  DBUG_ENTER("multi_delete::direct_update_delete_done");
+
+  found= found_rows;
+  deleted= affected_rows;
+  direct_dml_done= true;
+
+  /*
+    Do the same as multi_delete's initialize_tables() and send_data():
+    walk the tables that we delete from and check if they are transactional
+  */
+  for (TABLE_LIST *walk= delete_tables; walk; walk= walk->next_local)
+  {
+    TABLE_LIST *tbl= walk->table ? walk :
+                     walk->correspondent_table->find_table_for_update();
+    if (!tbl || !tbl->table)
+      continue;
+    if (tbl->table->file->has_transactions())
+      transactional_tables= 1;
+    else
+    {
+      normal_tables= 1;
+      if (deleted)
+        thd->transaction->stmt.modified_non_trans_table= TRUE;
+    }
+  }
+  DBUG_VOID_RETURN;
+}
+
+
+/*
   Send ok to the client
 
   return:  0 success
@@ -1748,7 +1837,7 @@ bool multi_delete::send_eof()
   THD_STAGE_INFO(thd, stage_deleting_from_reference_tables);
 
   /* Does deletes for the last n - 1 tables, returns 0 if ok */
-  int local_error= do_deletes();		// returns 0 if success
+  int local_error= direct_dml_done ? 0 : do_deletes(); // returns 0 if success
 
   /* compute a total error to know if something failed */
   local_error= local_error || error;
@@ -1788,7 +1877,14 @@ bool multi_delete::send_eof()
       else
         errcode= query_error_code(thd, killed_status == NOT_KILLED);
       thd->used|= THD::THREAD_SPECIFIC_USED;
-      StatementBinlog stmt_binlog(thd, thd->binlog_need_stmt_format(transactional_tables));
+      /*
+        When the engine has performed the whole DELETE on its own no row
+        events were produced, so the statement must be binlogged in statement
+        format regardless of binlog_format, otherwise the change would not be
+        replicated.
+      */
+      StatementBinlog stmt_binlog(thd, direct_dml_done ||
+                                  thd->binlog_need_stmt_format(transactional_tables));
       if (unlikely(thd->binlog_query(THD::ROW_QUERY_TYPE,
                                      thd->query(), thd->query_length(),
                                      transactional_tables, FALSE, FALSE,
@@ -1848,7 +1944,8 @@ void  Sql_cmd_delete::remove_order_by_without_limit(THD *thd)
 bool Sql_cmd_delete::processing_as_multitable_delete_prohibited(THD *thd)
 {
   return
-    (thd->lex->has_returning());
+    (thd->lex->has_returning() ||
+     thd->lex->period_conditions.is_set());
 }
 
 

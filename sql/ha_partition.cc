@@ -104,7 +104,8 @@ static int read_with_icp(TABLE* table,
     return func(record_buf);
 
   int error= func(table->record[0]);
-  memcpy(record_buf, table->record[0], record_buf_len);
+  if (likely(!error))
+    memcpy(record_buf, table->record[0], record_buf_len);
   return error;
 }
 
@@ -5981,7 +5982,7 @@ int ha_partition::common_index_read(uchar *buf, bool have_start_key)
     m_start_key.length= key_len= calculate_key_len(table, active_index,
                                                    m_start_key.key,
                                                    m_start_key.keypart_map);
-    DBUG_PRINT("info", ("have_start_key map %lu find_flag %u len %u",
+    DBUG_PRINT("info", ("have_start_key map %u find_flag %u len %u",
                         m_start_key.keypart_map, m_start_key.flag, key_len));
     DBUG_ASSERT(key_len);
   }
@@ -6437,7 +6438,7 @@ int ha_partition::multi_range_key_create_key(RANGE_SEQ_IF *seq,
     DBUG_PRINT("info",("partition range->range_flag: %u", range->range_flag));
     DBUG_PRINT("info",("partition start_key->key: %p", start_key->key));
     DBUG_PRINT("info",("partition start_key->length: %u", start_key->length));
-    DBUG_PRINT("info",("partition start_key->keypart_map: %lu",
+    DBUG_PRINT("info",("partition start_key->keypart_map: %u",
                        start_key->keypart_map));
     DBUG_PRINT("info",("partition start_key->flag: %u", start_key->flag));
 
@@ -6462,7 +6463,7 @@ int ha_partition::multi_range_key_create_key(RANGE_SEQ_IF *seq,
     end_key= &range->end_key;
     DBUG_PRINT("info",("partition end_key->key: %p", end_key->key));
     DBUG_PRINT("info",("partition end_key->length: %u", end_key->length));
-    DBUG_PRINT("info",("partition end_key->keypart_map: %lu",
+    DBUG_PRINT("info",("partition end_key->keypart_map: %u",
                        end_key->keypart_map));
     DBUG_PRINT("info",("partition end_key->flag: %u", end_key->flag));
     if (end_key->key)
@@ -7930,7 +7931,7 @@ int ha_partition::handle_unordered_next(uchar *buf, bool is_next_same)
   Common routine to handle index_prev with unordered scan
 
   SYNOPSIS
-    handle_unordered_next()
+    handle_unordered_prev()
     out:buf                       Read row in MySQL Row Format
 
   RETURN VALUE
@@ -7967,7 +7968,8 @@ int ha_partition::handle_unordered_prev(uchar *buf)
   if (likely(!(error= file->ha_index_prev(buf))))
   {
     if (m_unordered_prefix_len &&
-        key_cmp_if_same(table, m_start_key.key, 0, m_unordered_prefix_len))
+        key_cmp_if_same(table, m_start_key.key, active_index,
+                        m_unordered_prefix_len))
       error = HA_ERR_END_OF_FILE;
     else
     {
@@ -8038,7 +8040,10 @@ int ha_partition::handle_unordered_scan_next_partition(uchar * buf,
       i= bitmap_get_first_set(&m_part_info->read_partitions);
   }
 
-  while (i >= m_part_spec.start_part && i <= m_part_spec.end_part)
+  for (; i >= m_part_spec.start_part && i <= m_part_spec.end_part;
+       i= reverse_order ?
+         bitmap_get_prev_set(&m_part_info->read_partitions, i) :
+         bitmap_get_next_set(&m_part_info->read_partitions, i))
   {
     int error;
     handler *file= m_file[i];
@@ -8093,10 +8098,6 @@ int ha_partition::handle_unordered_scan_next_partition(uchar * buf,
     if (saved_error != HA_ERR_KEY_NOT_FOUND)
       saved_error= error;
     DBUG_PRINT("info", ("END_OF_FILE/KEY_NOT_FOUND on partition %u", i));
-    if (reverse_order)
-      i= bitmap_get_prev_set(&m_part_info->read_partitions, i);
-    else
-      i= bitmap_get_next_set(&m_part_info->read_partitions, i);
   }
   if (saved_error == HA_ERR_END_OF_FILE)
     m_part_spec.start_part= NO_CURRENT_PART_ID;
@@ -8207,11 +8208,22 @@ int ha_partition::handle_ordered_index_scan(uchar *buf, bool reverse_order)
       /* Caller has specified reverse_order */
       break;
     case partition_index_first:
+      /*
+        We don't call read_with_icp() here as full index scans are not done
+        with ICP.
+      */
+      DBUG_ASSERT(!pushed_idx_cond);
       error= file->ha_index_first(rec_buf_ptr);
       reverse_order= FALSE;
       break;
     case partition_index_last:
-      error= file->ha_index_last(rec_buf_ptr);
+      error= read_with_icp(table,
+                           pushed_idx_cond != nullptr,
+                           rec_buf_ptr,
+                           m_rec_length,
+                           [file] (uchar* read_buf) {
+                             return file->ha_index_last(read_buf);
+                           });
       reverse_order= TRUE;
       break;
     case partition_read_range:
@@ -8400,6 +8412,20 @@ void ha_partition::return_record_by_parent()
   DBUG_ASSERT(0);
 }
 
+bool ha_partition::vers_can_native(THD *thd)
+{
+  /* Ensure that all partitions can handle native partition */
+  for (uint i= 0; i < m_tot_parts; i++)
+    if (!m_file[i]->vers_can_native(thd))
+      return 0;
+
+  if (thd->lex->part_info)
+  {
+    /* PARTITION BY SYSTEM_TIME is not supported for now */
+    return thd->lex->part_info->part_type != VERSIONING_PARTITION;
+  }
+  return 1;
+}
 
 /**
   Add index_next/prev from partitions without exact match.
@@ -8737,7 +8763,14 @@ int ha_partition::handle_ordered_prev(uchar *buf)
   uchar *rec_buf= queue_top(&m_queue) + ORDERED_REC_OFFSET;
   handler *file= m_file[part_id];
 
-  if (unlikely((error= file->ha_index_prev(rec_buf))))
+  error= read_with_icp(table,
+                       pushed_idx_cond != nullptr,
+                       rec_buf,
+                       m_rec_length,
+                       [file] (uchar* read_buf) {
+                         return file->ha_index_prev(read_buf);
+                       });
+  if (unlikely(error))
   {
     if (error == HA_ERR_END_OF_FILE && m_queue.elements)
     {
@@ -10876,6 +10909,19 @@ ha_partition::check_if_supported_inplace_alter(TABLE *altered_table,
     DBUG_RETURN(HA_ALTER_ERROR);
 
   ha_table_option_struct *orig_opst= ha_alter_info->create_info->option_struct;
+  /*
+    Per-partition engine options must be taken from the new table definition.
+    The engine compares create_info->option_struct (the new options) against
+    handler::option_struct (the options the partition was opened with), and the
+    latter is m_part_info's option_struct_part. Using m_part_info here would
+    make the engine compare the old options against themselves.
+
+    altered_table was opened from the new .frm, where parse_engine_part_options()
+    has merged the new table-level options into every partition_element.
+  */
+  DBUG_ASSERT(altered_table->part_info);
+  DBUG_ASSERT(altered_table->part_info->get_tot_partitions() == m_tot_parts);
+
   do {
     result= HA_ALTER_INPLACE_NO_LOCK;
     /* Set all to NULL, including the terminating one. */
@@ -10884,7 +10930,7 @@ ha_partition::check_if_supported_inplace_alter(TABLE *altered_table,
 
     ha_alter_info->handler_flags |= ALTER_PARTITIONED;
     orig_flags= ha_alter_info->handler_flags;
-    partition_element_iterator part_it(m_part_info->partitions);
+    partition_element_iterator part_it(altered_table->part_info->partitions);
     for (index= 0; index < m_tot_parts; index++)
     {
       ha_alter_info->create_info->option_struct= (part_it++)->option_struct_part;
@@ -10944,14 +10990,22 @@ bool ha_partition::prepare_inplace_alter_table(TABLE *altered_table,
   part_inplace_ctx=
     static_cast<class ha_partition_inplace_ctx*>(ha_alter_info->handler_ctx);
 
+  /* Per-partition engine options, see check_if_supported_inplace_alter(). */
+  DBUG_ASSERT(altered_table->part_info);
+  DBUG_ASSERT(altered_table->part_info->get_tot_partitions() == m_tot_parts);
+
+  ha_table_option_struct *orig_opst= ha_alter_info->create_info->option_struct;
+  partition_element_iterator part_it(altered_table->part_info->partitions);
   for (index= 0; index < m_tot_parts && !error; index++)
   {
+    ha_alter_info->create_info->option_struct= (part_it++)->option_struct_part;
     ha_alter_info->handler_ctx= part_inplace_ctx->handler_ctx_array[index];
     if (m_file[index]->ha_prepare_inplace_alter_table(altered_table,
                                                       ha_alter_info))
       error= true;
     part_inplace_ctx->handler_ctx_array[index]= ha_alter_info->handler_ctx;
   }
+  ha_alter_info->create_info->option_struct= orig_opst;
   ha_alter_info->handler_ctx= part_inplace_ctx;
 
   DBUG_RETURN(error);
@@ -11386,6 +11440,7 @@ void ha_partition::get_auto_increment(ulonglong offset, ulonglong increment,
     part_share->next_auto_inc_val+= nb_desired_values * increment;
 
     unlock_auto_increment();
+    DEBUG_SYNC(ha_thd(), "ha_partition_get_auto_increment_after_reservation");
     DBUG_PRINT("info", ("*first_value: %lu", (ulong) *first_value));
     *nb_reserved_values= nb_desired_values;
   }
@@ -11418,7 +11473,8 @@ void ha_partition::release_auto_increment()
         we can lower the reserved value.
       */
       if (next_insert_id < next_auto_inc_val &&
-          auto_inc_interval_for_cur_row.maximum() >= next_auto_inc_val)
+          auto_inc_interval_for_cur_row.maximum() >= next_auto_inc_val &&
+          next_insert_id >= auto_inc_interval_for_cur_row.minimum())
       {
         THD *thd= ha_thd();
         /*

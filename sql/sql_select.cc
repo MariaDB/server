@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2024, MariaDB Corporation.
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -53,6 +53,7 @@
 #include "sql_window.h"
 #include "tztime.h"
 
+#include "debug.h"               // debug_crash_here
 #include "debug_sync.h"          // DEBUG_SYNC
 #include <m_ctype.h>
 #include <my_bit.h>
@@ -71,6 +72,7 @@
 #include "derived_handler.h"
 #include "opt_hints.h"
 #include "opt_group_by_cardinality.h"
+#include "opt_plan_refinement.h"
 
 /*
   A key part number that means we're using a fulltext scan.
@@ -515,7 +517,7 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
   found_records= accepted_rows= 0;
   fetch_limit= HA_POS_ERROR;
   thd= thd_arg;
-  sum_funcs= sum_funcs2= 0;
+  sum_funcs= 0;
   procedure= 0;
   having= tmp_having= having_history= 0;
   having_is_correlated= false;
@@ -529,7 +531,6 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
   simple_order= 0;
   simple_group= 0;
   ordered_index_usage= ordered_index_void;
-  need_distinct= 0;
   skip_sort_order= 0;
   with_two_phase_optimization= 0;
   save_qep= 0;
@@ -558,7 +559,6 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
   no_rows_in_result_called= 0;
   positions= best_positions= 0;
   pushdown_query= 0;
-  original_join_tab= 0;
   explain= NULL;
   tmp_table_keep_current_rowid= 0;
   allowed_top_level_tables= 0;
@@ -577,7 +577,7 @@ void JOIN::init(THD *thd_arg, List<Item> &fields_arg,
   first_select= sub_select;
   group_sent= 0;
 
-  outer_ref_cond= pseudo_bits_cond= NULL;
+  outer_ref_cond= NULL;
   in_to_exists_where= NULL;
   in_to_exists_having= NULL;
   emb_sjm_nest= NULL;
@@ -993,6 +993,7 @@ bool vers_select_conds_t::init_from_sysvar(THD *thd)
 {
   vers_asof_timestamp_t &in= thd->variables.vers_asof_timestamp;
   type= (vers_system_time_t) in.type;
+  from_sysvar= (type != SYSTEM_TIME_UNSPECIFIED);
   delete_history= false;
   start.unit= VERS_TIMESTAMP;
   if (type != SYSTEM_TIME_UNSPECIFIED && type != SYSTEM_TIME_ALL)
@@ -1315,6 +1316,21 @@ int SELECT_LEX::vers_setup_conds(THD *thd, TABLE_LIST *tables)
         DBUG_RETURN(-1);
     }
 
+#ifdef WITH_PARTITION_STORAGE_ENGINE
+    partition_info *part_info= table->table->part_info;
+    if (part_info && part_info->vers_info &&
+        !table->partition_names &&
+        !vers_conditions.was_set() &&
+        !vers_conditions.from_sysvar)
+    {
+      /*
+        No row_end condition: prune_partitions() restricts read_partitions
+        to now_part on each execution, with the same conditions.
+      */
+      vers_conditions.set_all();
+    }
+#endif
+
     if (vers_conditions.is_set())
     {
       if (vers_conditions.was_set() &&
@@ -1461,7 +1477,6 @@ JOIN::prepare(TABLE_LIST *tables_init, COND *conds_init, uint og_num,
                       select_lex, select_lex->select_number, this));
   select_lex->join= this;
   join_list= &select_lex->top_join_list;
-  union_part= unit_arg->is_unit_op();
 
   Json_writer_object trace_wrapper(thd);
   Json_writer_object trace_prepare(thd, "join_preparation");
@@ -2028,7 +2043,13 @@ int JOIN::optimize()
     if (optimization_state != JOIN::NOT_OPTIMIZED)
       return FALSE;
     optimization_state= JOIN::OPTIMIZATION_IN_PROGRESS;
+    bool first_optimization= select_lex->first_cond_optimization;
     res= optimize_inner();
+    if (unlikely(res) && first_optimization)
+    {
+      /* A failed first optimization may leave the statement half-done */
+      thd->lex->needs_reprepare= true;
+    }
   }
   if (!with_two_phase_optimization)
   {
@@ -2247,7 +2268,6 @@ JOIN::optimize_inner()
   do_send_rows = (unit->lim.get_select_limit()) ? 1 : 0;
 
   set_allowed_join_cache_types();
-  need_distinct= TRUE;
 
   Json_writer_object trace_wrapper(thd);
   Json_writer_object trace_prepare(thd, "join_optimization");
@@ -2315,8 +2335,6 @@ JOIN::optimize_inner()
     select_lex->update_used_tables();
   }
   
-  eval_select_list_used_tables();
-
   table_count= select_lex->leaf_tables.elements;
 
   if (select_lex->options & OPTION_SCHEMA_TABLE &&
@@ -2523,8 +2541,11 @@ JOIN::optimize_inner()
       optimizer_flag(thd, OPTIMIZER_SWITCH_COND_PUSHDOWN_FROM_HAVING) &&
       cond_value != Item::COND_FALSE)
   {
-    having=
-      select_lex->pushdown_from_having_into_where(thd, having);
+    if (select_lex->pushdown_from_having_into_where(thd, &having))
+    {
+      error= 1;
+      DBUG_RETURN(1);
+    }
     if (select_lex->attach_to_conds.elements != 0)
     {
       conds= and_new_conditions_to_optimized_cond(thd, conds, &cond_equal,
@@ -2896,9 +2917,15 @@ int JOIN::optimize_stage2()
       Unlock all tables, except sequences, as accessing these may still
       require table updates. It's safe to ignore result code as all
       tables where opened for read only.
+
+      A const table's row stays in record[0] and is read from there for the
+      rest of the statement, so a table that answered the read with pointers
+      into memory it shares with other connections has to stay locked too --
+      see HA2_CANNOT_ACCESS_ROWDATA_AFTER_UNLOCK.
     */
     (void) mysql_unlock_some_tables(thd, table, const_tables,
-                                    GET_LOCK_SKIP_SEQUENCES);
+                                    GET_LOCK_SKIP_SEQUENCES |
+                                    GET_LOCK_SKIP_ZERO_COPY_ROWS);
   }
   if (!conds && outer_join)
   {
@@ -3583,7 +3610,6 @@ int JOIN::optimize_stage2()
     tmp_table_param.precomputed_group_by= TRUE;
     if (join_tab->is_using_agg_loose_index_scan())
     {
-      need_distinct= FALSE;
       tmp_table_param.precomputed_group_by= FALSE;
     }
   }
@@ -3806,7 +3832,6 @@ bool JOIN::make_aggr_tables_info()
   if (join_tab && top_join_tab_count && tables_list)
   {
     join_tab[top_join_tab_count - 1].fields= &fields_list;
-    join_tab[top_join_tab_count - 1].all_fields= &all_fields;
   }
 
   /*
@@ -3925,7 +3950,6 @@ bool JOIN::make_aggr_tables_info()
 
         //todo: new:
         curr_tab->ref_array= &items1;
-        curr_tab->all_fields= &tmp_all_fields1;
         curr_tab->fields= &tmp_fields_list1;
 
         DBUG_RETURN(thd->is_error());
@@ -4013,7 +4037,6 @@ bool JOIN::make_aggr_tables_info()
     // Need to set them now for correct group_fields setup, reset at the end.
     set_items_ref_array(items1);
     curr_tab->ref_array= &items1;
-    curr_tab->all_fields= &tmp_all_fields1;
     curr_tab->fields= &tmp_fields_list1;
     set_postjoin_aggr_write_func(curr_tab);
 
@@ -4155,7 +4178,6 @@ bool JOIN::make_aggr_tables_info()
       curr_all_fields= &tmp_all_fields2;
       set_items_ref_array(items2);
       curr_tab->ref_array= &items2;
-      curr_tab->all_fields= &tmp_all_fields2;
       curr_tab->fields= &tmp_fields_list2;
       set_postjoin_aggr_write_func(curr_tab);
 
@@ -4240,7 +4262,6 @@ bool JOIN::make_aggr_tables_info()
       JOIN_TAB *last_tab= join_tab + top_join_tab_count + aggr_tables - 1;
       // Set grouped fields on the last table
       last_tab->ref_array= &items3;
-      last_tab->all_fields= &tmp_all_fields3;
       last_tab->fields= &tmp_fields_list3;
     }
     if (make_sum_func_list(*curr_all_fields, *curr_fields_list, true))
@@ -5211,112 +5232,6 @@ void JOIN::cleanup_item_list(List<Item> &items) const
       item->cleanup();
   }
   DBUG_VOID_RETURN;
-}
-
-
-/**
-  @brief
-    Look for provision of the select_handler interface by a foreign engine.
-    Must not be called directly, use find_single_select_handler() or
-    find_partial_select_handler() instead.
-
-  @param
-    thd             The thread handler
-    select_lex      SELECT_LEX object, must be passed in the cases of:
-                    - single select pushdown
-                    - partial pushdown (part of a UNION/EXCEPT/INTERSECT)
-                    Must be NULL in case of entire unit pushdown
-    select_lex_unit SELECT_LEX_UNIT object, must be passed in the cases of:
-                    - entire unit pushdown
-                    - partial pushdown (part of a UNION/EXCEPT/INTERSECT)
-                    Must be NULL in case of single select pushdown
-
-  @details
-    The function checks that this is an upper level select and if so looks
-    through its tables searching for one whose handlerton owns a
-    create_select call-back function. If the call of this function returns
-    a select_handler interface object then the server will push the select
-    query into this engine.
-    This function does not check if the select has tables from
-    different engines. Such a check must be done inside each engine's
-    create_select function.
-    Also the engine's create_select function must perform other checks
-    to make sure the engine can execute the query.
-
-  @retval the found select_handler if the search is successful
-          0  otherwise
-*/
-
-static
-select_handler *find_select_handler_inner(THD *thd,
-                                    SELECT_LEX *select_lex,
-                                    SELECT_LEX_UNIT *select_lex_unit)
-{
-  // Pushdown is not supported for non-top-level SELECTs
-  if (select_lex->master_unit()->outer_select())
-    return 0;
-
-  TABLE_LIST *tbl= nullptr;
-  // For SQLCOM_INSERT_SELECT the server takes TABLE_LIST
-  // from thd->lex->query_tables and skips its first table
-  // b/c it is the target table for the INSERT..SELECT.
-  if (thd->lex->sql_command != SQLCOM_INSERT_SELECT)
-  {
-    tbl= select_lex->join->tables_list;
-  }
-  else if (thd->lex->query_tables &&
-           thd->lex->query_tables->next_global)
-  {
-    tbl= thd->lex->query_tables->next_global;
-  }
-  else
-    return 0;
-
-  for (;tbl; tbl= tbl->next_global)
-  {
-    if (!tbl->table)
-      continue;
-    handlerton *ht= tbl->table->file->partition_ht();
-    if (!ht->create_select)
-      continue;
-    select_handler *sh= ht->create_select(thd, select_lex, select_lex_unit);
-    if (sh)
-      return sh;
-  }
-  return 0;
-}
-
-
-/**
-  Wrapper for find_select_handler_inner() for the case of single select
-  pushdown. See more comments at the description of
-  find_select_handler_inner()
-
-*/
-select_handler *find_single_select_handler(THD *thd, SELECT_LEX *select_lex)
-{
-  return find_select_handler_inner(thd, select_lex, nullptr);
-}
-
-
-/**
-  Wrapper for find_select_handler_inner() for the case of partial select
-  pushdown. Partial pushdown means that a unit (i.e. multiple selects combined
-  with UNION/EXCEPT/INTERSECT operators) cannot be pushed down to
-  the storage engine as a whole but some particular selects of this unit can.
-  For example,
-    SELECT a FROM federated.t1  -- can be pushed down to Federated
-    UNION
-    SELECT b FROM local.t2      -- cannot be pushed down, executed locally
-
-  See more comments at the description of find_select_handler_inner()
-
-*/
-select_handler *
-find_partial_select_handler(THD *thd, SELECT_LEX *select_lex,
-                            SELECT_LEX_UNIT *select_lex_unit)
-{
-  return find_select_handler_inner(thd, select_lex, select_lex_unit);
 }
 
 
@@ -7504,7 +7419,7 @@ static bool add_key_part(DYNAMIC_ARRAY *keyuse_array, KEY_FIELD *key_field)
         MDEV-24931: For materialized derived tables, don't add hash-join
         KEYUSE entries beyond max_key_parts(). Excess entries would cause
         generate_derived_keys_for_table() to build a key with more parts
-        than key_part_map (64 bits) or Bitmap<64> can represent.
+        than key_part_map can represent.
       */
       if (form->pos_in_table_list &&
           form->pos_in_table_list->is_materialized_derived())
@@ -8739,6 +8654,221 @@ const char* dbug_print_join_prefix(const POSITION *join_positions,
   else
     return "Couldn't fit into buffer";
 }
+
+/*
+  Debugger helper function for visualizing a JOIN_TAB and its context.
+
+  Shows the tab's identity, neighbors in the join_tab array, the
+  JOIN::return_tab pointer, the writing_null_complements flag, and
+  the logical execution call chain from do_select() down to this tab.
+
+    (gdb)  p dbug_print(join_tab)
+
+
+  NOTE: for nice formatting in gdb:
+    (gdb) printf "%s", dbug_print(join_tab-1)
+
+  NOTE: for nice formatting in lldb:
+    (lldb) p printf("%s", dbug_print(join_tab))
+*/
+
+static const char *dbug_next_select_func_name(Next_select_func func)
+{
+  if (!func)                              return "(null)";
+  if (func == sub_select)                 return "sub_select";
+  if (func == sub_select_cache)           return "sub_select_cache";
+  if (func == sub_select_postjoin_aggr)   return "sub_select_postjoin_aggr";
+  if (func == end_send)                   return "end_send";
+  if (func == end_send_group)             return "end_send_group";
+  if (func == end_write)                  return "end_write";
+  if (func == end_write_group)            return "end_write_group";
+  if (func == end_update)                 return "end_update";
+  if (func == end_unique_update)          return "end_unique_update";
+  return "(unknown)";
+}
+
+static void dbug_str_append_tab_brief(String *out, const JOIN_TAB *t)
+{
+  char tmp[64];
+  size_t len= (size_t)snprintf(tmp, sizeof(tmp), "[%p]", t);
+  out->append(tmp, len);
+  if (t && t->table)
+  {
+    out->append(" \"", 2);
+    out->append(t->table->alias);
+    out->append('"');
+  }
+}
+
+static char dbug_join_tab_print_buf[16384];
+
+const char *dbug_print_join_tab(const JOIN_TAB *tab)
+{
+  char *buf= dbug_join_tab_print_buf;
+  String str(buf, sizeof(dbug_join_tab_print_buf), &my_charset_bin);
+  str.length(0);
+  char tmp[64];
+  size_t len;
+
+  if (!tab)
+    return "(JOIN_TAB*)NULL";
+
+  JOIN *join= tab->join;
+
+  /* Compute position in the join_tab array */
+  int tab_idx= -1;
+  int total_tabs= 0;
+  if (join && join->join_tab)
+  {
+    tab_idx= (int)(tab - join->join_tab);
+    total_tabs= join->top_join_tab_count + join->aggr_tables;
+  }
+
+  /* Header */
+  str.append("JOIN_TAB ", 9);
+  dbug_str_append_tab_brief(&str, tab);
+  str.append('\n');
+
+  /* Position in array */
+  if (tab_idx >= 0)
+  {
+    str.append("  position: #", 13);
+    len= (size_t)snprintf(tmp, sizeof(tmp), "%d of %u", tab_idx+1, total_tabs);
+    str.append(tmp, len);
+    str.append(" (join_tab array ", 17);
+    len= (size_t)snprintf(tmp, sizeof(tmp), "[%p]", join->join_tab);
+    str.append(tmp, len);
+    str.append(")\n", 2);
+  }
+
+  /* Access type */
+  str.append("  type: ", 8);
+  str.append(join_type_str[tab->type], strlen(join_type_str[tab->type]));
+  str.append('\n');
+
+  /* Neighbors */
+  if (tab_idx > 0)
+  {
+    str.append("  prev: ", 8);
+    dbug_str_append_tab_brief(&str, tab - 1);
+    str.append(" (", 2);
+    str.append(join_type_str[(tab - 1)->type], strlen(join_type_str[(tab - 1)->type]));
+    str.append(")\n", 2);
+  }
+  else
+    str.append("  prev: (none)\n", 15);
+
+  if (tab_idx >= 0 && (tab_idx + 1) < total_tabs)
+  {
+    str.append("  next: ", 8);
+    dbug_str_append_tab_brief(&str, tab + 1);
+    str.append(" (", 2);
+    str.append(join_type_str[(tab + 1)->type], strlen(join_type_str[(tab + 1)->type]));
+    str.append(")\n", 2);
+  }
+  else
+    str.append("  next: (none)\n", 15);
+
+  /* return_tab */
+  str.append("  return_tab: ", 14);
+  if (join && join->return_tab)
+  {
+    dbug_str_append_tab_brief(&str, join->return_tab);
+    if (join->join_tab)
+    {
+      int ret_idx= (int)(join->return_tab - join->join_tab);
+      len= (size_t)snprintf(tmp, sizeof(tmp), " (#%d)", ret_idx+1);
+      str.append(tmp, len);
+    }
+    str.append('\n');
+  }
+  else
+    str.append("(null)\n", 7);
+
+  /* next_select function pointer */
+  str.append("  next_select: ", 15);
+  str.append(dbug_next_select_func_name(tab->next_select), strlen(dbug_next_select_func_name(tab->next_select)));
+  str.append('\n');
+
+  /* Outer join pointers */
+  if (tab->first_inner)
+  {
+    str.append("  first_inner: ", 15);
+    dbug_str_append_tab_brief(&str, tab->first_inner);
+    str.append('\n');
+  }
+  if (tab->last_inner)
+  {
+    str.append("  last_inner: ", 14);
+    dbug_str_append_tab_brief(&str, tab->last_inner);
+    str.append('\n');
+  }
+  if (tab->first_upper)
+  {
+    str.append("  first_upper: ", 15);
+    dbug_str_append_tab_brief(&str, tab->first_upper);
+    str.append('\n');
+  }
+
+  /* select_cond */
+  str.append("  select_cond: ", 15);
+  if (tab->select_cond)
+  {
+    len= (size_t)snprintf(tmp, sizeof(tmp), "[%p]", tab->select_cond);
+    str.append(tmp, len);
+    str.append("  ", 2);
+    const char* item_buf= nullptr;
+    item_buf= dbug_print_item(tab->select_cond);
+    str.append(item_buf, strlen(item_buf));
+    str.append('\n');
+  }
+  else
+  {
+    str.append("(none)", 6);
+    str.append('\n');
+  }
+
+  /*
+    Logical call chain from do_select() to this tab.
+
+    do_select() calls join->first_select(join, join_tab[const_tables], ...),
+    which is typically sub_select.  Each tab's next_select is then used to
+    advance to the next tab in the nested loop.
+  */
+  if (join && join->join_tab && tab_idx >= 0)
+  {
+    int start= (int)join->const_tables;
+
+    for (int i= start; i < total_tabs; i++)
+    {
+      const JOIN_TAB *t= &join->join_tab[i];
+      str.append("    #", 5);
+      len= (size_t)snprintf(tmp, sizeof(tmp), "%d ", i+1);
+      str.append(tmp, len);
+      dbug_str_append_tab_brief(&str, t);
+      str.append(" (", 2);
+      str.append(join_type_str[t->type], strlen(join_type_str[t->type]));
+      str.append(')');
+
+      str.append("  next_select=", 14);
+      str.append(dbug_next_select_func_name(t->next_select), strlen(dbug_next_select_func_name(t->next_select)));
+
+      if (i == tab_idx)
+        str.append("  <-- current", 13);
+
+      str.append('\n');
+    }
+  }
+
+  if (str.c_ptr_safe() == buf)
+    return buf;
+  else
+    return "Couldn't fit into buffer";
+}
+
+
+const char *dbug_print(const JOIN_TAB *x)    { return dbug_print_join_tab(x); }
+
 #endif
 
 /**
@@ -11374,8 +11504,8 @@ double table_after_join_selectivity(JOIN *join, uint idx, JOIN_TAB *s,
     */
     if (!is_hash_join_key_no(key) && table->opt_range_keys.is_set(key))
     {
-      key_part_map quick_key_map= (key_part_map(1) <<
-                                   table->opt_range[key].key_parts) - 1;
+      key_part_map quick_key_map=
+                       make_prev_keypart_map(table->opt_range[key].key_parts);
       if (s->type == JT_RANGE ||
           (table->opt_range[key].rows && (table->const_key_parts[key] & 1)))
       {
@@ -11922,7 +12052,16 @@ double recompute_join_cost_with_limit(const JOIN *join, bool skip_sorting,
          In 11.0+, that time is already included in pos->read_time)
       */
       partial_join_cost -= pos->read_time*fraction;
-      DBUG_ASSERT(partial_join_cost >= 0.0);
+      /*
+        Handle possible rounding errors when
+        partial_join_cost==pos->read_time*fraction:
+        The rounding error grows with the cost, so the tolerance is taken
+        in proportion to it.
+        Catch larger negatives, proceed with non-negative cost.
+      */
+      DBUG_ASSERT(partial_join_cost >= -DBL_EPSILON*pos->read_time*fraction);
+      if (partial_join_cost < 0.0)
+        partial_join_cost= 0.0;
 
       /* Add the cost of the new access method we've got: */
       partial_join_cost= COST_ADD(partial_join_cost, *first_table_cost);
@@ -12663,6 +12802,9 @@ int JOIN_TAB::make_scan_filter()
                                   join->const_table_map | table->map,
                                   table->map, -1, FALSE, TRUE)))
     {
+      move_expensive_args_last(join->thd, tmp);
+      if (join->thd->is_error())
+        DBUG_RETURN(1);
       DBUG_EXECUTE("where",print_where(tmp,"cache", QT_ORDINARY););
       if (!(cache_select=
             (SQL_SELECT*) join->thd->memdup((uchar*) select,
@@ -13625,8 +13767,9 @@ static bool create_hj_key_for_table(JOIN *join, JOIN_TAB *join_tab,
               are_tables_local(join_tab, curr->used_tables))
             break;
         }
-        if (curr == keyuse)
-           key_parts++;
+        if (curr == keyuse &&
+            ++key_parts >= MAX_REF_PARTS)
+          break;
       }
     }
     first_keyuse= FALSE;
@@ -13678,6 +13821,13 @@ static bool create_hj_key_for_table(JOIN *join, JOIN_TAB *join_tab,
             break;
           }
         }
+      }
+      if (add_key_part &&
+          (uint) (key_part_info - keyinfo->key_part) >= key_parts)
+      {
+        /* Key is full (capped at MAX_REF_PARTS above); not used by ref */
+        keyuse->keypart= NO_KEYPART;
+        add_key_part= FALSE;
       }
       if (add_key_part)
       {
@@ -13790,6 +13940,7 @@ static bool create_ref_for_key(JOIN *join, JOIN_TAB *j,
       }
       keyuse++;
     } while (keyuse->table == table && keyuse->key == key);
+    DBUG_ASSERT(keyparts <= MAX_REF_PARTS);
 
     if (!keyparts && allow_full_scan)
     {
@@ -13867,7 +14018,10 @@ static bool create_ref_for_key(JOIN *join, JOIN_TAB *j,
       Item *real= (keyuse->val)->real_item();
       if (keyuse->null_rejecting && (real->type() == Item::FIELD_ITEM) &&
           ((Item_field*)real)->field->maybe_null())
+      {
+        DBUG_ASSERT(i < MAX_REF_PARTS);
         j->ref.null_rejecting|= (key_part_map)1 << i;
+      }
 
       keyuse_uses_no_tables= keyuse_uses_no_tables && !keyuse->used_tables;
       j->ref.uses_splitting |= (keyuse->validity_ref != NULL);
@@ -14082,6 +14236,7 @@ static void add_not_null_conds(JOIN *join)
     {
       for (uint keypart= 0; keypart < tab->ref.key_parts; keypart++)
       {
+        DBUG_ASSERT(keypart < MAX_REF_PARTS);
         if (tab->ref.null_rejecting & ((key_part_map)1 << keypart))
         {
           Item *item= tab->ref.items[keypart];
@@ -14391,6 +14546,26 @@ bool build_tmp_join_prefix_cond(JOIN *join, JOIN_TAB *last_tab, Item **ret)
 }
 
 
+/*
+  Find the last top level table in the join order that is neither
+  const nor a materialized semijoin nest.  Return its index in
+  join->join_tab, or a value below join->const_tables when no such
+  table exists.
+*/
+
+static uint
+get_last_top_base_tab_idx(const JOIN *join)
+{
+  uint i;
+  for (i= join->top_join_tab_count - 1; i >= join->const_tables; i--)
+  {
+    if (!join->join_tab[i].bush_children)
+      break;
+  }
+  return i;
+}
+
+
 static bool
 make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
 {
@@ -14404,6 +14579,10 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
                                           "attached_conditions_computation");
     add_not_null_conds(join);
     table_map used_tables;
+
+    /* Step #1 and Step #2 both decide from this index. */
+    const uint last_top_base_tab_idx= get_last_top_base_tab_idx(join);
+
     /*
       Step #1: Extract constant condition
        - Extract and check the constant part of the WHERE 
@@ -14469,42 +14648,39 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
           join->exec_const_cond= const_cond;
         }
 
-        if (join->table_count != join->const_tables)
         {
-          COND *outer_ref_cond= make_cond_for_table(thd, cond,
-                                                    join->const_table_map |
-                                                    OUTER_REF_TABLE_BIT,
-                                                    OUTER_REF_TABLE_BIT,
-                                                    -1, FALSE, FALSE);
-          if (outer_ref_cond)
+          /*
+            Collect the conjuncts that are checked once for each execution
+            of the query, before the join reads a table that is not const.
+            Each refers to at least one pseudo table in pseudo_bits and to
+            no table that is not const.
+
+            A conjunct that refers to a column of an outer query is always
+            collected, because that column has one value for each
+            execution.  rand() takes a new value on each call, and a
+            conjunct that calls it is checked for each row of the last top
+            level table that is neither const nor a materialized semijoin
+            nest.  When no such table exists, the join returns at most one
+            row, and its rand() conjuncts are collected here.
+          */
+          table_map pseudo_bits= OUTER_REF_TABLE_BIT;
+          if (last_top_base_tab_idx < join->const_tables)
+            pseudo_bits= PSEUDO_TABLE_BITS;
+          COND *pseudo_cond= make_cond_for_table(thd, cond,
+                                                 join->const_table_map |
+                                                 pseudo_bits,
+                                                 pseudo_bits,
+                                                 -1, FALSE, FALSE);
+          if (pseudo_cond)
           {
-            add_cond_and_fix(thd, &outer_ref_cond, join->outer_ref_cond);
-            join->outer_ref_cond= outer_ref_cond;
+            add_cond_and_fix(thd, &pseudo_cond, join->outer_ref_cond);
+            move_expensive_args_last(thd, pseudo_cond);
+            join->outer_ref_cond= pseudo_cond;
 
             Json_writer_object trace(thd);
-            trace.add("outer_ref_cond", outer_ref_cond);
+            trace.add("outer_ref_cond", pseudo_cond);
           }
-          else if (thd->is_error())
-            DBUG_RETURN(1);
-        }
-        else
-        {
-          COND *pseudo_bits_cond=
-            make_cond_for_table(thd, cond,
-                                join->const_table_map |
-                                PSEUDO_TABLE_BITS,
-                                PSEUDO_TABLE_BITS,
-                                -1, FALSE, FALSE);
-          if (pseudo_bits_cond)
-          {
-            add_cond_and_fix(thd, &pseudo_bits_cond,
-                             join->pseudo_bits_cond);
-            join->pseudo_bits_cond= pseudo_bits_cond;
-
-            Json_writer_object trace(thd);
-            trace.add("pseudo_bits_cond", pseudo_bits_cond);
-          }
-          else if (thd->is_error())
+          if (thd->is_error())
             DBUG_RETURN(1);
         }
       }
@@ -14515,13 +14691,6 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
     */
 
     uint i;
-    for (i= join->top_join_tab_count - 1; i >= join->const_tables; i--)
-    {
-      if (!join->join_tab[i].bush_children)
-        break;
-    }
-    uint last_top_base_tab_idx= i;
-
     table_map save_used_tables= 0;
     used_tables=((select->const_tables=join->const_table_map) |
 		 OUTER_REF_TABLE_BIT | RAND_TABLE_BIT);
@@ -15167,6 +15336,20 @@ make_join_select(JOIN *join,SQL_SELECT *select,COND *cond)
         i++;
     }
 
+    for (tab= first_depth_first_tab(join); tab;
+         tab= next_depth_first_tab(join, tab))
+    {
+      if (tab->select_cond)
+        move_expensive_args_last(thd, tab->select_cond);
+      if (tab->select && tab->select->cond &&
+          tab->select->cond != tab->select_cond)
+        move_expensive_args_last(thd, tab->select->cond);
+      if (tab->on_precond)
+        move_expensive_args_last(thd, tab->on_precond);
+    }
+    if (thd->is_error())
+      DBUG_RETURN(1);
+
     if (unlikely(thd->trace_started()))
     {
       trace_attached_comp.end();
@@ -15455,29 +15638,6 @@ void JOIN::drop_unused_derived_keys()
 
 
 /*
-  Evaluate the bitmap of used tables for items from the select list
-*/
-
-inline void JOIN::eval_select_list_used_tables()
-{
-  select_list_used_tables= 0;
-  Item *item;
-  List_iterator_fast<Item> it(fields_list);
-  while ((item= it++))
-  {
-    select_list_used_tables|= item->used_tables();
-  }
-  Item_outer_ref *ref;
-  List_iterator_fast<Item_outer_ref> ref_it(select_lex->inner_refs_list);
-  while ((ref= ref_it++))
-  {
-    item= ref->outer_ref;
-    select_list_used_tables|= item->used_tables();
-  }
-}
-
-
-/*
   Determine {after which table we'll produce ordered set} 
 
   SYNOPSIS
@@ -15726,11 +15886,13 @@ end_sj_materialize(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
       DBUG_RETURN(NESTED_LOOP_ERROR); /* purecov: inspected */
     if (unlikely((error= table->file->ha_write_tmp_row(table->record[0]))))
     {
+      bool is_duplicate;
       /* create_myisam_from_heap will generate error if needed */
       if (table->file->is_fatal_error(error, HA_CHECK_DUP) &&
           create_internal_tmp_table_from_heap(thd, table,
-                                              sjm->sjm_table_param.start_recinfo, 
-                                              &sjm->sjm_table_param.recinfo, error, 1, NULL))
+                                              sjm->sjm_table_param.start_recinfo,
+                                              &sjm->sjm_table_param.recinfo,
+                                              error, 1, &is_duplicate, NULL))
         DBUG_RETURN(NESTED_LOOP_ERROR); /* purecov: inspected */
     }
   }
@@ -17355,14 +17517,6 @@ void JOIN::cleanup(bool full)
   if (full)
     have_query_plan= QEP_DELETED;
 
-  if (original_join_tab)
-  {
-    /* Free the original optimized join created for the group_by_handler */
-    join_tab= original_join_tab;
-    original_join_tab= 0;
-    table_count= original_table_count;
-  }
-
   if (join_tab)
   {
     JOIN_TAB *tab;
@@ -17458,7 +17612,7 @@ void JOIN::cleanup(bool full)
         }
       }
     }
-    free_pushdown_handlers(*join_list);
+    free_derived_pushdown_handlers(*join_list);
   }
   /* Restore ref array to original state */
   if (current_ref_ptrs != items0)
@@ -17469,22 +17623,23 @@ void JOIN::cleanup(bool full)
 }
 
 /**
-  Clean up all derived pushdown handlers in this join.
+  Clean up all derived pushdown handlers in this join list.
 
   @detail
     Note that dt_handler is picked at the prepare stage (as opposed
     to optimization stage where one could expect this).
     Because of that, we have to do cleanups in this function that is called
-    from JOIN::cleanup() and not in JOIN_TAB::cleanup.
+    from JOIN::cleanup() and SELECT_LEX::cleanup() (for statements that fail
+    before a JOIN is created) and not in JOIN_TAB::cleanup.
  */
-void JOIN::free_pushdown_handlers(List<TABLE_LIST>& join_list)
+void free_derived_pushdown_handlers(List<TABLE_LIST>& join_list)
 {
   List_iterator<TABLE_LIST> li(join_list);
   TABLE_LIST *table_ref;
   while ((table_ref= li++))
   {
     if (table_ref->nested_join)
-      free_pushdown_handlers(table_ref->nested_join->join_list);
+      free_derived_pushdown_handlers(table_ref->nested_join->join_list);
     if (table_ref->pushdown_derived)
     {
       delete table_ref->pushdown_derived;
@@ -17977,6 +18132,10 @@ return_zero_rows(JOIN *join, select_result *result, List<TABLE_LIST> *tables,
   if (!join->send_row_on_empty_set())
   {
     join->thd->limit_found_rows= 0;
+  }
+  else
+  {
+    join->thd->limit_found_rows= send_row ? 1 : 0;
   }
 
   if (!(result->send_result_set_metadata(*fields,
@@ -21661,7 +21820,7 @@ Field *Item::tmp_table_field_from_field_type_maybe_null(MEM_ROOT *root,
   DBUG_ASSERT(!param->make_copy_field() || type() == CONST_ITEM);
   DBUG_ASSERT(!is_result_field());
   Field *result;
-  if ((result= tmp_table_field_from_field_type(root, table)))
+  if ((result= tmp_table_field_from_field_type(root, table, param)))
   {
     if (result && is_explicit_null)
       result->is_created_from_null_item= true;
@@ -21670,7 +21829,8 @@ Field *Item::tmp_table_field_from_field_type_maybe_null(MEM_ROOT *root,
 }
 
 
-Field *Item_sum::create_tmp_field(MEM_ROOT *root, bool group, TABLE *table)
+Field *Item_sum::create_tmp_field(MEM_ROOT *root, bool group, TABLE *table,
+                                  const Tmp_field_param *param)
 {
   Field *UNINIT_VAR(new_field);
 
@@ -21685,7 +21845,7 @@ Field *Item_sum::create_tmp_field(MEM_ROOT *root, bool group, TABLE *table)
   case TIME_RESULT:
   case DECIMAL_RESULT:
   case STRING_RESULT:
-    new_field= tmp_table_field_from_field_type(root, table);
+    new_field= tmp_table_field_from_field_type(root, table, param);
     break;
   case ROW_RESULT:
     // This case should never be chosen
@@ -21726,8 +21886,8 @@ Item_field::create_tmp_field_from_item_field(MEM_ROOT *root, TABLE *new_table,
     create_tmp_field_from_field() can't be used for tmp field creation.
   */
   if (((maybe_null() && in_rollup()) ||
-      (new_table->in_use->create_tmp_table_for_derived && /* for mat. view/dt */
-       orig_item && orig_item->maybe_null())) &&
+       (new_table->in_use->create_tmp_table_for_derived && /* for mat. view/dt */
+        orig_item && orig_item->maybe_null())) &&
       !field->maybe_null())
   {
     /*
@@ -21738,7 +21898,7 @@ Item_field::create_tmp_field_from_item_field(MEM_ROOT *root, TABLE *new_table,
     */
     Record_addr rec(orig_item ? orig_item->maybe_null() : maybe_null());
     const Type_handler *handler= type_handler()->
-                                   type_handler_for_tmp_table(this);
+      type_handler_for_tmp_table(this, param);
     result= handler->make_and_init_table_field(root, new_name,
                                                rec, *this, new_table);
   }
@@ -21755,7 +21915,7 @@ Item_field::create_tmp_field_from_item_field(MEM_ROOT *root, TABLE *new_table,
   {
     bool tmp_maybe_null= param->modify_item() ? maybe_null() :
                                                 field->maybe_null();
-    result= field->create_tmp_field(root, new_table, tmp_maybe_null);
+    result= field->create_tmp_field(root, new_table, tmp_maybe_null, param);
     if (result && ! param->modify_item())
       result->field_name= *new_name;
   }
@@ -21774,9 +21934,13 @@ Field *Item_field::create_tmp_field_ex(MEM_ROOT *root, TABLE *table,
   src->set_field(field);
   if (!(result= create_tmp_field_from_item_field(root, table, NULL, param)))
     return NULL;
+  /*
+    field can be a nullable trigger field, its null_ptr is not in record[0],
+    so the default value is taken from the table field
+  */
   if (!(field->flags & NO_DEFAULT_VALUE_FLAG) &&
       field->eq_def(result))
-    src->set_default_field(field);
+    src->set_default_field(field->table->field[field->field_index]);
   return result;
 }
 
@@ -21792,7 +21956,7 @@ Field *Item_default_value::create_tmp_field_ex(MEM_ROOT *root, TABLE *table,
       as the we have to calculate the default value before we can use it.
     */
      get_tmp_field_src(src, param);
-     Field *result= tmp_table_field_from_field_type(root, table);
+     Field *result= tmp_table_field_from_field_type(root, table, param);
      if (result && param->modify_item())
        result_field= result;
      return result;
@@ -21830,6 +21994,49 @@ Field *Item_ref::create_tmp_field_ex(MEM_ROOT *root, TABLE *table,
 }
 
 
+
+Field *Item_type_holder::create_tmp_field_ex(MEM_ROOT *root, TABLE *table,
+                                             Tmp_field_src *src,
+                                             const Tmp_field_param *param)
+{
+  const Type_handler *type_handler= Item_type_holder::real_type_handler();
+  const Type_handler *tmp_handler=
+    type_handler->type_handler_for_tmp_table(this, param);
+  /*
+    Only enter the blob_key path when BOTH conditions hold:
+    1. type_handler_for_tmp_table() returned blob_key_type_handler()
+       (implies part_of_unique_key is true)
+    2. The original type IS a blob (dynamic_cast succeeds)
+
+    Condition 1 excludes xmltype (its override returns itself, never
+    blob_key).  Condition 2 excludes VARCHAR types that were promoted
+    to blob_key via varstring_type_handler() -> too_big_for_varchar()
+    -> blob_type_handler(). Without condition 2, wide VARCHAR columns
+    would get promoted to blob in the main table (which has
+    part_of_unique_key=true for UNION DISTINCT) but stay as VARCHAR in
+    the incremental table of a recursive CTE (which has
+    part_of_unique_key=false), causing a reclength mismatch assertion.
+  */
+  if (tmp_handler == Type_handler::blob_key_type_handler() &&
+      dynamic_cast<const Type_handler_blob_common*>(type_handler))
+  {
+    Field *field= tmp_handler->
+      make_and_init_table_field(root, &name, Record_addr(maybe_null()),
+                                *this, table);
+    if (field)
+    {
+      ((Field_blob*) field)->set_pack_length(
+        static_cast<const Type_handler_blob_common*>(
+          Type_handler::blob_type_handler(max_length, NULL))->length_bytes());
+    }
+    return field;
+  }
+  return type_handler->
+    make_and_init_table_field(root, &name, Record_addr(maybe_null()),
+                              *this, table);
+}
+
+
 void Item_result_field::get_tmp_field_src(Tmp_field_src *src,
                                           const Tmp_field_param *param)
 {
@@ -21851,7 +22058,7 @@ Item_result_field::create_tmp_field_ex_from_handler(
                                           TABLE *table,
                                           Tmp_field_src *src,
                                           const Tmp_field_param *param,
-                                          const Type_handler *h)
+                                          const Type_handler *type_handler)
 {
   /*
     Possible Item types:
@@ -21864,10 +22071,12 @@ Item_result_field::create_tmp_field_ex_from_handler(
   DBUG_ASSERT(type() != NULL_ITEM);
   get_tmp_field_src(src, param);
   Field *result;
-  if ((result= h->make_and_init_table_field(root, &name,
-                                            Record_addr(maybe_null()),
-                                            *this, table)) &&
-      param->modify_item())
+
+  result= type_handler->make_and_init_table_field_ex(root, &name,
+                                                     Record_addr(maybe_null()),
+                                                     *this, param, table);
+
+  if (result && param->modify_item())
     result_field= result;
   return result;
 }
@@ -21879,7 +22088,7 @@ Field *Item_func_sp::create_tmp_field_ex(MEM_ROOT *root, TABLE *table,
 {
   Field *result;
   get_tmp_field_src(src, param);
-  if ((result= sp_result_field->create_tmp_field(root, table)))
+  if ((result= sp_result_field->create_tmp_field(root, table, param)))
   {
     result->field_name= name;
     if (param->modify_item())
@@ -21933,6 +22142,8 @@ static bool make_json_valid_expr(TABLE *table, Field *field)
   @param make_copy_field
                        Set when using with rollup when we want to have
                        an exact copy of the field.
+  @param part_of_unique_key
+                       Field is part of unique key
   @retval
     0                  on error
   @retval
@@ -21945,11 +22156,13 @@ Field *create_tmp_field(TABLE *table, Item *item,
                         Field **default_field,
                         bool group, bool modify_item,
                         bool table_cant_handle_bit_fields,
-                        bool make_copy_field)
+                        bool make_copy_field,
+                        bool part_of_unique_key)
 {
   Tmp_field_src src;
   Tmp_field_param prm(group, modify_item, table_cant_handle_bit_fields,
-                      make_copy_field);
+                      make_copy_field, part_of_unique_key || group,
+                      table->group_concat);
   Field *result= item->create_tmp_field_ex(table->in_use->mem_root,
                                            table, &src, &prm);
   if (is_json_type(item) && make_json_valid_expr(table, result))
@@ -21959,6 +22172,13 @@ Field *create_tmp_field(TABLE *table, Item *item,
   *default_field= src.default_field();
   if (src.item_result_field())
     *((*copy_func)++)= src.item_result_field();
+  if (result)
+  {
+    if (part_of_unique_key)
+      result->flags|= FIELD_PART_OF_TMP_UNIQUE | UNIQUE_KEY_FLAG;
+    if (group)
+      result->flags|= UNIQUE_KEY_FLAG;
+  }
   return result;
 }
 
@@ -22004,6 +22224,7 @@ Create_tmp_table::Create_tmp_table(ORDER *group, bool distinct,
                                    ha_rows rows_limit)
    :m_alloced_field_count(0),
     m_using_unique_constraint(false),
+    m_heap_expected(false),
     m_temp_pool_slot(MY_BIT_NONE),
     m_group(group),
     m_distinct(distinct),
@@ -22130,6 +22351,19 @@ TABLE *Create_tmp_table::start(THD *thd,
   */
   fn_format(path, path, mysql_tmpdir, "", MY_REPLACE_EXT|MY_UNPACK_FILENAME);
 
+  /*
+    Early engine prediction.  Returns heap_hton unless session-level
+    overrides (tmp_memory_table_size=0, etc.) force a disk-based engine.
+    We use this to avoid the too_big_for_varchar() / group_length >=
+    MAX_BLOB_WIDTH bail-outs that would force m_using_unique_constraint
+    for HEAP tables that natively support blob keys.
+
+    Note: pick_engine() also reads m_using_unique_constraint, which is
+    false at this point.  The guards below that set it to true are gated
+    by !m_heap_expected, so there is no circular dependency in practice.
+  */
+  m_heap_expected= (pick_engine(thd) == heap_hton);
+
   if (m_group)
   {
     ORDER **prev= &m_group;
@@ -22144,19 +22378,18 @@ TABLE *Create_tmp_table::start(THD *thd,
         param->group_parts--;
         continue;
       }
-      else
-        prev= &(tmp->next);
+      prev= &(tmp->next);
       /*
-        marker == 4 means two things:
+        marker == MARKER_NULL_KEY means two things:
         - store NULLs in the key, and
         - convert BIT fields to 64-bit long, needed because MEMORY tables
           can't index BIT fields.
       */
       (*tmp->item)->marker= MARKER_NULL_KEY; // Store null in key
-      if ((*tmp->item)->too_big_for_varchar())
+      if (!m_heap_expected && (*tmp->item)->too_big_for_varchar())
         m_using_unique_constraint= true;
     }
-    if (param->group_length >= MAX_BLOB_WIDTH)
+    if (!m_heap_expected && param->group_length >= MAX_BLOB_WIDTH)
       m_using_unique_constraint= true;
     if (m_group)
       m_distinct= 0;                           // Can't use distinct
@@ -22239,6 +22472,7 @@ TABLE *Create_tmp_table::start(THD *thd,
 
   table->s= share;
   init_tmp_table_share(thd, share, "", 0, "(temporary)", tmpname, true);
+  share->tmp_table= RESULT_TMP_TABLE;
   share->blob_field= blob_field;
   share->table_charset= param->table_charset;
   share->primary_key= MAX_KEY;               // Indicate no primary key
@@ -22329,6 +22563,8 @@ bool Create_tmp_table::add_fields(THD *thd,
     if (type == Item::SUM_FUNC_ITEM && !m_group && !m_save_sum_fields)
     {						/* Can't calc group yet */
       Item_sum *sum_item= (Item_sum *) item;
+      /* There is actually no need to clear result_field */
+      DBUG_ASSERT(!sum_item->result_field);
       sum_item->result_field=0;
       for (uint i= 0 ; i < sum_item->get_arg_count() ; i++)
       {
@@ -22340,9 +22576,11 @@ bool Create_tmp_table::add_fields(THD *thd,
             create_tmp_field(table, arg, &copy_func,
                              tmp_from_field, &m_default_field[fieldnr],
                              m_group != 0, not_all_columns,
-                             distinct_record_structure , false);
+                             distinct_record_structure, false,
+                             (current_counter == distinct));
           if (!new_field)
             goto err;					// Should be OOM
+
           tmp_from_field++;
 
           thd->mem_root= mem_root_save;
@@ -22366,14 +22604,13 @@ bool Create_tmp_table::add_fields(THD *thd,
             */
             arg->set_maybe_null();
           }
-          if (current_counter == distinct)
-            new_field->flags|= FIELD_PART_OF_TMP_UNIQUE;
         }
       }
 
       /*
-        If the aggregate has FILTER, materialize the predicate into the tmp table
-        and rewrite it to read from the tmp row (we compute aggregates later).
+        If the aggregate has FILTER, materialize the predicate into the tmp
+        table and rewrite it to read from the tmp row (we compute aggregates
+        later).
       */
       if (sum_item->has_filter())
       {
@@ -22385,7 +22622,7 @@ bool Create_tmp_table::add_fields(THD *thd,
             create_tmp_field(table, fexpr, &copy_func,
                              tmp_from_field, &m_default_field[fieldnr],
                              m_group != 0, not_all_columns,
-                             distinct_record_structure, false);
+                             distinct_record_structure, false, false);
           if (!new_field)
             goto err;
           tmp_from_field++;
@@ -22440,37 +22677,38 @@ bool Create_tmp_table::add_fields(THD *thd,
                          */
                          item->marker == MARKER_NULL_KEY ||
                          param->bit_fields_as_long,
-                         param->force_copy_fields);
+                         param->force_copy_fields,
+                         (current_counter == distinct));
       if (unlikely(!new_field))
       {
         if (unlikely(thd->is_fatal_error || item->cols() == 1))
           goto err;                             // Got OOM
         continue;                               // Some kind of const item
       }
+
       if (type == Item::SUM_FUNC_ITEM)
       {
         Item_sum *agg_item= (Item_sum *) item;
         /*
-          Update the result field only if it has never been set, or if the
-          created temporary table is not to be used for subquery
-          materialization.
+          Set agg_item->result_field to point to its image in the temporary
+          table. Do this only when this temporary table is created without
+          TMP_TABLE_ALL_COLUMNS flag (and so not_all_columns=true).
 
-          The reason is that for subqueries that require
-          materialization as part of their plan, we create the
-          'external' temporary table needed for IN execution, after
-          the 'internal' temporary table needed for grouping.  Since
-          both the external and the internal temporary tables are
-          created for the same list of SELECT fields of the subquery,
-          setting 'result_field' for each invocation of
-          create_tmp_table overrides the previous value of
-          'result_field'.
+          In this case, the temporary table will be read by going through the
+          select list and its item->result_field pointers. The most common
+          examples of this are GROUP BY operation and buffering for
+          SQL_BUFFER_RESULT).
 
-          The condition below prevents the creation of the external
-          temp table to override the 'result_field' that was set for
-          the internal temp table.
+          Note that SELECT has one "select list" but may be processed with
+          multiple temporary tables. It is therefore important to only set
+          result_field to point to the right temporary table.
+          That's why we assert here that we don't set it twice.
         */
-        if (!agg_item->result_field || !param->materialized_subquery)
+        if (not_all_columns)
+        {
+          DBUG_ASSERT(!agg_item->result_field);
           agg_item->result_field= new_field;
+        }
       }
       tmp_from_field++;
 
@@ -22484,8 +22722,6 @@ bool Create_tmp_table::add_fields(THD *thd,
         m_group_null_items++;
         new_field->flags|= GROUP_FLAG;
       }
-      if (current_counter == distinct)
-        new_field->flags|= FIELD_PART_OF_TMP_UNIQUE;
     }
   }
 
@@ -22510,34 +22746,44 @@ err:
 }
 
 
+/*
+  Predict which engine a temporary table will use, based on session
+  variables and the current m_using_unique_constraint / m_select_options
+  state.  Called early (before fields are added) to set m_heap_expected,
+  and again from choose_engine().
+*/
+
+handlerton *Create_tmp_table::pick_engine(THD *thd)
+{
+  if (m_using_unique_constraint ||
+      (m_select_options & TMP_TABLE_FORCE_MYISAM) ||
+      thd->variables.tmp_memory_table_size == 0)
+    return TMP_ENGINE_HTON;
+  return heap_hton;
+}
+
+
 bool Create_tmp_table::choose_engine(THD *thd, TABLE *table,
                                      TMP_TABLE_PARAM *param)
 {
   TABLE_SHARE *share= table->s;
   DBUG_ENTER("Create_tmp_table::choose_engine");
-  /*
-    If result table is small; use a heap, otherwise TMP_TABLE_HTON (Aria)
-    In the future we should try making storage engine selection more dynamic
-  */
 
-  if (share->blob_fields || m_using_unique_constraint ||
-      (m_select_options & TMP_TABLE_FORCE_MYISAM) ||
-      thd->variables.tmp_memory_table_size == 0)
-  {
-    share->db_plugin= ha_lock_engine(0, TMP_ENGINE_HTON);
-    table->file= get_new_handler(share, &table->mem_root,
-                                 share->db_type());
-    if (m_group &&
-	(param->group_parts > table->file->max_key_parts() ||
-	 param->group_length > table->file->max_key_length()))
-      m_using_unique_constraint= true;
-  }
-  else
-  {
-    share->db_plugin= ha_lock_engine(0, heap_hton);
-    table->file= get_new_handler(share, &table->mem_root,
-                                 share->db_type());
-  }
+  handlerton *engine= pick_engine(thd);
+  share->db_plugin= ha_lock_engine(0, engine);
+  table->file= get_new_handler(share, &table->mem_root, share->db_type());
+
+  /*
+    When a disk engine was chosen for reasons other than key limits
+    (e.g. TMP_TABLE_FORCE_MYISAM, tmp_memory_table_size=0),
+    the GROUP BY key may still exceed the disk engine's max_key_parts()
+    or max_key_length().  Fall back to unique constraint hash dedup.
+  */
+  if (engine == TMP_ENGINE_HTON && m_group &&
+      (param->group_parts > table->file->max_key_parts() ||
+       param->group_length > table->file->max_key_length()))
+    m_using_unique_constraint= true;
+
   DBUG_RETURN(!table->file);
 }
 
@@ -22582,9 +22828,14 @@ bool Create_tmp_table::finalize(THD *thd,
   if (!m_using_unique_constraint)
     share->reclength+= m_group_null_items; // null flag is stored separately
 
-  if (share->blob_fields == 0)
+  if (share->blob_fields == 0 || share->db_type() == heap_hton)
   {
-    /* We need to ensure that first byte is not 0 for the delete link */
+    /*
+      We need to ensure that first byte is not 0 for the delete link.
+      HEAP uses fixed-width rows even with blobs (blob data lives in
+      separate continuation records within the same HP_BLOCK, not
+      inline in the primary record), so it still needs this guard.
+    */
     if (m_field_count[other])
       m_null_count[other]++;
     else
@@ -22603,11 +22854,14 @@ bool Create_tmp_table::finalize(THD *thd,
   if (!share->reclength)
     share->reclength= 1;                // Dummy select
   share->stored_rec_length= share->reclength;
-  /* Use packed rows if there is blobs or a lot of space to gain */
-  if (share->blob_fields ||
-      (string_total_length() >= STRING_TOTAL_LENGTH_TO_PACK_ROWS &&
-       (share->reclength / string_total_length() <= RATIO_TO_PACK_ROWS ||
-        string_total_length() / string_count() >= AVG_STRING_LENGTH_TO_PACK_ROWS)))
+  /*
+    HEAP does not use recinfo->type, so packed format is harmless for HEAP.
+    It is needed for correct packing when converting to Aria.
+  */
+  if ((share->blob_fields ||
+       (string_total_length() >= STRING_TOTAL_LENGTH_TO_PACK_ROWS &&
+        (share->reclength / string_total_length() <= RATIO_TO_PACK_ROWS ||
+         string_total_length() / string_count() >= AVG_STRING_LENGTH_TO_PACK_ROWS))))
     use_packed_rows= 1;
 
   {
@@ -22638,8 +22892,13 @@ bool Create_tmp_table::finalize(THD *thd,
     share->null_bytes= share->null_bytes_for_compare= whole_null_pack_length;
   }
 
-  if (share->blob_fields == 0)
+  if (share->blob_fields == 0 || share->db_type() == heap_hton)
   {
+    /*
+      Same first-byte guard as above: HEAP with blobs still uses
+      fixed-width rows and needs a non-zero first byte for the
+      delete-link mechanism.
+    */
     null_counter[(m_field_count[other] ? other : distinct)]++;
   }
 
@@ -22739,7 +22998,7 @@ bool Create_tmp_table::finalize(THD *thd,
   else
     share->max_rows= (ha_rows) (((share->db_type() == heap_hton) ?
                                  MY_MIN(thd->variables.tmp_memory_table_size,
-                                     thd->variables.max_heap_table_size) :
+                                        thd->variables.max_heap_table_size) :
                                  thd->variables.tmp_disk_table_size) /
                                 MY_ALIGN(share->reclength, sizeof(char*)));
   set_if_bigger(share->max_rows,1);		// For dummy start options
@@ -22792,12 +23051,8 @@ bool Create_tmp_table::finalize(THD *thd,
       m_key_part_info->offset= field->offset(table->record[0]);
       m_key_part_info->length= (uint16) field->key_length();
       m_key_part_info->type=   (uint8) field->key_type();
-      m_key_part_info->key_type =
-	((ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_TEXT ||
-	 (ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_VARTEXT1 ||
-	 (ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_VARTEXT2) ?
-	0 : FIELDFLAG_BINARY;
-      m_key_part_info->key_part_flag= 0;
+      m_key_part_info->key_type= field->binary() ? FIELDFLAG_BINARY : 0;
+      m_key_part_info->key_part_flag= field->key_part_flag();
       if (!m_using_unique_constraint)
       {
         cur_group->buff=(char*) m_group_buff;
@@ -22815,13 +23070,95 @@ bool Create_tmp_table::finalize(THD *thd,
           (*cur_group->item)->base_flags&= ~item_base_t::MAYBE_NULL;
         }
 
+        /*
+          For blob/geometry GROUP BY keys,
+          m_key_part_info->length, set from field->key_length(),
+          contains 0 (blobs) or packlength (geometry), both too
+          small to hold actual data. Use the item's max_length
+          capped to MAX_BLOB_WIDTH so new_key_field gets a
+          usable size.
+        */
+        uint32 key_field_length= m_key_part_info->length;
+        if ((field->flags & BLOB_FLAG) &&
+            key_field_length <= ((Field_blob*) field)->length_size())
+        {
+          key_field_length= MY_MIN((*cur_group->item)->max_length,
+                                   (MAX_BLOB_WIDTH - 4 - 1));
+          /*
+            Verify that the group buffer has room for this blob key
+            field.  For native blob columns calc_group_buffer() sees
+            the blob type from the start and always allocates enough
+            space.  This can only overflow when a varchar is promoted
+            to blob after calc_group_buffer() has already sized the
+            buffer (varchar-to-blob promotion path).
+          */
+          uint32 need= key_field_length + 4 /* length_bytes */ +
+                        MY_TEST(maybe_null);
+          if (m_group_buff + need >
+              param->group_buff + param->group_length)
+          {
+            m_using_unique_constraint= true;
+            DBUG_ASSERT(0);                    // Should be impossible
+            break;
+          }
+        }
+        /*
+          Set key_part_flag from the actual field type AFTER the overflow
+          check.  This ensures that if we break out due to a promoted
+          blob overflowing the group buffer, key_part_flag retains the
+          original SQL-layer value (HA_VAR_LENGTH_PART for varchar),
+          not HA_BLOB_PART.  This prevents rebuild_key_from_group_buff()
+          from being called on a key buffer that has varchar format.
+        */
+        m_key_part_info->key_part_flag= field->key_part_flag();
+
+        /* Create a new field which value is stored in the group buffer */
 	if (!(cur_group->field= field->new_key_field(thd->mem_root,table,
                                                      m_group_buff +
                                                      MY_TEST(maybe_null),
-                                                     m_key_part_info->length,
+                                                     key_field_length,
                                                      field->null_ptr,
                                                      field->null_bit)))
 	  goto err; /* purecov: inspected */
+
+        /*
+          Mark that a key segment is a blob. Needed for
+          create_internal_tmp_table_from_heap to convert keys with blobs
+          to unique.
+        */
+        if (cur_group->field->flags & BLOB_FLAG)
+        {
+          /* We only come here for Field_blob_key's */
+          DBUG_ASSERT(cur_group->field[0].key_length() ==
+                      4 + portable_sizeof_char_ptr);
+          /* Tell engine to that this key includes a blob */
+          keyinfo->flags|= HA_BLOB_PART_KEY;
+        }
+
+        /*
+          Verify key_part_info consistency with the GROUP BY key field.
+          A blob key field must have VARTEXT4/VARBINARY4 type and the
+          matching key_length so heap_prepare_hp_create_info() takes the
+          direct blob path (with its own DBUG_ASSERTs) rather than the
+          VARTEXT2 promotion path that silently patches stale values.
+        */
+        DBUG_ASSERT(!(cur_group->field->flags & BLOB_FLAG) ||
+                    (m_key_part_info->length ==
+                     4 + portable_sizeof_char_ptr));
+        DBUG_ASSERT(!(cur_group->field->flags & BLOB_FLAG) ||
+                    ((ha_base_keytype) m_key_part_info->type ==
+                     HA_KEYTYPE_VARBINARY4 ||
+                     (ha_base_keytype) m_key_part_info->type ==
+                     HA_KEYTYPE_VARTEXT4));
+        DBUG_ASSERT(!(m_key_part_info->key_part_flag & HA_BLOB_PART) ||
+                    (cur_group->field->flags & BLOB_FLAG));
+        /*
+          Set store_length for all GROUP BY key parts so
+          rebuild_key_from_group_buff() can advance through the key buffer.
+          store_length = key field pack_length + null flag byte.
+        */
+        m_key_part_info->store_length=
+            cur_group->field->key_pack_length() + MY_TEST(maybe_null);
 
 	if (maybe_null)
 	{
@@ -22838,7 +23175,7 @@ bool Create_tmp_table::finalize(THD *thd,
           cur_group->buff++;                        // Pointer to field data
 	  m_group_buff++;                         // Skip null flag
 	}
-        m_group_buff+= cur_group->field->pack_length();
+        m_group_buff+= cur_group->field->key_pack_length();
       }
       keyinfo->key_length+=  m_key_part_info->length;
     }
@@ -22873,9 +23210,17 @@ bool Create_tmp_table::finalize(THD *thd,
       */
       keyinfo->flags|= HA_UNIQUE_HASH;
     }
+    /*
+      HEAP-specific: skip null-bits helper key part.
+      HEAP handles NULLs per-segment in its hash index, so it does not
+      need the extra null-key-part that MyISAM/Aria use for unique blob
+      constraints.
+    */
+    bool need_null_key_part= share->have_unique_constraint() &&
+                             share->db_type() != heap_hton &&
+                             null_pack_length[distinct];
     keyinfo->user_defined_key_parts= m_field_count[distinct] +
-       ((keyinfo->flags & HA_UNIQUE_HASH) ? 
-         MY_TEST(null_pack_length[distinct]) : 0);
+       MY_TEST(need_null_key_part);
     keyinfo->ext_key_parts= keyinfo->user_defined_key_parts;
     keyinfo->usable_key_parts= keyinfo->user_defined_key_parts;
     table->distinct= 1;
@@ -22922,23 +23267,31 @@ bool Create_tmp_table::finalize(THD *thd,
       blobs can distinguish NULL from 0. This extra field is not needed
       when we do not use UNIQUE indexes for blobs.
     */
-    if (null_pack_length[distinct] && (keyinfo->flags & HA_UNIQUE_HASH))
+    if (need_null_key_part)
     {
       m_key_part_info->null_bit=0;
       m_key_part_info->offset= null_pack_base[distinct];
       m_key_part_info->length= null_pack_length[distinct];
+      /*
+        Use empty_clex_str (not null_clex_str) for the field name:
+        HEAP keeps share->keys visible to EXPLAIN, which iterates
+        key parts and calls strlen() on the name.  A NULL name from
+        null_clex_str causes SIGSEGV in Explain_index_use::set().
+        Empty string keeps the implicit field invisible in output.
+      */
       m_key_part_info->field= new Field_string(table->record[0],
                                              (uint32) m_key_part_info->length,
                                              (uchar*) 0,
                                              (uint) 0,
                                              Field::NONE,
-                                             &null_clex_str, &my_charset_bin);
+                                             &empty_clex_str, &my_charset_bin);
       if (!m_key_part_info->field)
         goto err;
       m_key_part_info->field->init(table);
       m_key_part_info->key_type=FIELDFLAG_BINARY;
       m_key_part_info->type=    HA_KEYTYPE_BINARY;
       m_key_part_info->fieldnr= m_key_part_info->field->field_index + 1;
+      m_key_part_info->key_part_flag= m_key_part_info->field->key_part_flag();
       m_key_part_info++;
     }
     /* Create a distinct key over the columns we are going to return */
@@ -22946,19 +23299,21 @@ bool Create_tmp_table::finalize(THD *thd,
          i < share->fields;
          i++, reg_field++)
     {
-      if (!((*reg_field)->flags & FIELD_PART_OF_TMP_UNIQUE))
+      Field *field= *reg_field;
+      if (!(field->flags & FIELD_PART_OF_TMP_UNIQUE))
         continue;
-      m_key_part_info->field= *reg_field;
-      (*reg_field)->flags |= PART_KEY_FLAG;
+      m_key_part_info->field= field;
+      field->flags |= PART_KEY_FLAG;
       if (m_key_part_info == keyinfo->key_part)
-        (*reg_field)->key_start.set_bit(0);
-      m_key_part_info->null_bit= (*reg_field)->null_bit;
-      m_key_part_info->null_offset= (uint) ((*reg_field)->null_ptr -
+        field->key_start.set_bit(0);
+      m_key_part_info->null_bit= field->null_bit;
+      m_key_part_info->null_offset= (uint) (field->null_ptr -
                                           (uchar*) table->record[0]);
 
-      m_key_part_info->offset=   (*reg_field)->offset(table->record[0]);
-      m_key_part_info->length=   (uint16) (*reg_field)->pack_length();
-      m_key_part_info->fieldnr= (*reg_field)->field_index + 1;
+      m_key_part_info->offset=   field->offset(table->record[0]);
+      m_key_part_info->length=   (uint16) field->key_pack_length();
+      m_key_part_info->fieldnr= field->field_index + 1;
+      m_key_part_info->key_part_flag= field->key_part_flag();
       /* TODO:
         The below method of computing the key format length of the
         key part is a copy/paste from opt_range.cc, and table.cc.
@@ -22969,21 +23324,41 @@ bool Create_tmp_table::finalize(THD *thd,
       */
       m_key_part_info->store_length= m_key_part_info->length;
 
-      if ((*reg_field)->real_maybe_null())
+      if (field->real_maybe_null())
       {
         m_key_part_info->store_length+= HA_KEY_NULL_LENGTH;
         m_key_part_info->key_part_flag |= HA_NULL_PART;
       }
-      m_key_part_info->key_part_flag|= (*reg_field)->key_part_flag();
-      m_key_part_info->store_length+= (*reg_field)->key_part_length_bytes();
+
+      m_key_part_info->store_length+= field->key_part_length_bytes();
       keyinfo->key_length+= m_key_part_info->store_length;
 
-      m_key_part_info->type=     (uint8) (*reg_field)->key_type();
-      m_key_part_info->key_type =
-	((ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_TEXT ||
-	 (ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_VARTEXT1 ||
-	 (ha_base_keytype) m_key_part_info->type == HA_KEYTYPE_VARTEXT2) ?
-	0 : FIELDFLAG_BINARY;
+      m_key_part_info->type=     (uint8) field->key_type();
+      m_key_part_info->key_type= field->binary() ? FIELDFLAG_BINARY : 0;
+
+      if (field->flags & BLOB_FLAG)
+      {
+        /*
+          Tell engine to that this key includes a blob
+          Heap engine will store blob key as length + pointer
+          This is safe as for unique detection we will never
+          try to read the data through a key.
+        */
+        keyinfo->flags|= HA_BLOB_PART_KEY;
+        m_key_part_info->length= 4 + portable_sizeof_char_ptr;
+        m_key_part_info->store_length= m_key_part_info->length;
+        m_key_part_info->type= (field->binary() ?
+                                HA_KEYTYPE_VARBINARY4 :
+                                HA_KEYTYPE_VARTEXT4);
+      }
+
+      DBUG_ASSERT(!(m_key_part_info->key_part_flag & HA_BLOB_PART) ||
+                  m_key_part_info->length == 4 + portable_sizeof_char_ptr);
+      DBUG_ASSERT(!(m_key_part_info->key_part_flag & HA_BLOB_PART) ||
+                  ((ha_base_keytype) m_key_part_info->type ==
+                   HA_KEYTYPE_VARBINARY4 ||
+                   (ha_base_keytype) m_key_part_info->type ==
+                   HA_KEYTYPE_VARTEXT4));
 
       m_key_part_info++;
     }
@@ -23544,7 +23919,7 @@ bool create_internal_tmp_table(TABLE *table, KEY *org_keyinfo,
       */
       if (keyinfo->key_length > table->file->max_key_length() ||
           keyinfo->user_defined_key_parts > table->file->max_key_parts() ||
-          (keyinfo->flags & HA_UNIQUE_HASH))
+          (keyinfo->flags & (HA_UNIQUE_HASH | HA_BLOB_PART_KEY)))
       {
         if (!(keyinfo->flags & (HA_NOSAME | HA_UNIQUE_HASH)))
         {
@@ -23793,7 +24168,7 @@ bool create_internal_tmp_table(TABLE *table, KEY *org_keyinfo,
 	seg->type=
 	((keyinfo->key_part[i].key_type & FIELDFLAG_BINARY) ?
 	 HA_KEYTYPE_VARBINARY2 : HA_KEYTYPE_VARTEXT2);
-	seg->bit_start= (uint8)(field->pack_length() - portable_sizeof_char_ptr);
+        seg->bit_start= (uint8) ((Field_blob*) field)->pack_length_no_ptr();
 	seg->flag= HA_BLOB_PART;
 	seg->length=0;			// Whole blob in unique constraint
       }
@@ -23854,30 +24229,360 @@ bool create_internal_tmp_table(TABLE *table, KEY *org_keyinfo,
 
 
 /*
-  If a HEAP table gets full, create a internal table in MyISAM or Maria
-  and copy all rows to this
+  Default row copier of create_internal_tmp_table_from_heap(): copy the
+  rows in table scan order, then append the pending record[0], whose write
+  filled the in-memory table, as a new row.
 
-  In case of error, my_error() or handler::print_error() will be called.
-  Note that in case of error, table->file->ha_rnd_end() may have been called!
+  The pending row is appended from write_pending_row(), after the bulk
+  insert of the copy has ended, because the on-disk tmp engine serves a
+  bulk insert into an internal table with the indexes of that table
+  disabled (@see ha_maria::start_bulk_insert()). The pending row is the
+  only row of the conversion that can be a duplicate, so it is also the
+  only one whose write must be checked.
+*/
+
+class Tmp_table_default_copier: public Tmp_table_row_copier
+{
+public:
+  Tmp_table_default_copier(bool ignore_last_dupp_key_error_arg)
+    : ignore_last_dupp_key_error(ignore_last_dupp_key_error_arg) {}
+
+  int copy_rows(TABLE *from, TABLE *to) override;
+  int write_pending_row(TABLE *from, TABLE *to) override;
+
+private:
+  bool ignore_last_dupp_key_error;
+};
+
+
+int Tmp_table_default_copier::copy_rows(TABLE *from, TABLE *to)
+{
+  THD *thd= from->in_use;
+  int write_err;
+  DBUG_ENTER("Tmp_table_default_copier::copy_rows");
+
+  /*
+    copy all old rows from heap table to MyISAM table
+    This is the only code that uses record[1] to read/write but this
+    is safe as this is a temporary MyISAM table without timestamp/autoincrement
+    or partitioning.
+  */
+  while (!from->file->ha_rnd_next(to->record[1]))
+  {
+    write_err= to->file->ha_write_tmp_row(to->record[1]);
+    DBUG_EXECUTE_IF("raise_error", write_err= HA_ERR_FOUND_DUPP_KEY ;);
+    if (write_err)
+      DBUG_RETURN(write_err);
+    if (unlikely(thd->check_killed()))
+      DBUG_RETURN(-1);                          // The error is already reported
+  }
+
+  DBUG_RETURN(0);
+}
+
+
+int Tmp_table_default_copier::write_pending_row(TABLE *from, TABLE *to)
+{
+  int write_err;
+  DBUG_ENTER("Tmp_table_default_copier::write_pending_row");
+
+  /* copy row that filled HEAP table */
+  write_err= to->file->ha_write_tmp_row(from->record[0]);
+  DBUG_EXECUTE_IF("dup_pending_tmp_table_row",
+                  write_err= HA_ERR_FOUND_DUPP_UNIQUE ;);
+  if (unlikely(write_err))
+  {
+    if (to->file->is_fatal_error(write_err, HA_CHECK_DUP) ||
+        !ignore_last_dupp_key_error)
+      DBUG_RETURN(write_err);
+    duplicate_row_error= true;
+  }
+  DBUG_RETURN(0);
+}
+
+
+/*
+  The pending row is written from record[0], whose blob values can point
+  into the HEAP handler's shared reassembly buffer. Reading the other rows
+  of the table overwrites that buffer, so copy the values into memory that
+  stays valid until the pending row has been written.
+*/
+
+int Window_rowid_remapper::materialize_pending_blobs(TABLE *from)
+{
+  size_t total= 0;
+  uchar *pos;
+  uint *bf_end= from->s->blob_field + from->s->blob_fields;
+  DBUG_ENTER("Window_rowid_remapper::materialize_pending_blobs");
+
+  for (uint *bf= from->s->blob_field; bf < bf_end; bf++)
+  {
+    Field_blob *fb= (Field_blob*) from->field[*bf];
+    if (!fb->is_null())
+      total+= fb->get_length();
+  }
+  if (!total)
+    DBUG_RETURN(0);
+
+  if (!(pending_blob_buf= (uchar*) my_malloc(PSI_INSTRUMENT_ME, total,
+                                             MYF(MY_WME))))
+    DBUG_RETURN(-1);                            // The error is reported
+
+  pos= pending_blob_buf;
+  for (uint *bf= from->s->blob_field; bf < bf_end; bf++)
+  {
+    Field_blob *fb= (Field_blob*) from->field[*bf];
+    uint32 length;
+    if (fb->is_null() || !(length= fb->get_length()))
+      continue;
+    memcpy(pos, fb->get_ptr(), length);
+    fb->set_ptr(length, pos);
+    pos+= length;
+  }
+  DBUG_RETURN(0);
+}
+
+
+int Window_rowid_remapper::copy_rows(TABLE *from, TABLE *to)
+{
+  THD *thd= from->in_use;
+  /* The rowid sequence is either an array in memory or a temporary file */
+  const bool in_file= !sort->has_filesort_result_in_memory();
+  /* A position occupies the first bytes of its possibly wider slot */
+  const uint pos_length= from->file->ref_length;
+  uchar ref_buf[TMP_TABLE_MAX_REF_LENGTH];
+  uchar new_slot[TMP_TABLE_MAX_REF_LENGTH];
+  uchar *read_slot, *next_read_slot;
+  IO_CACHE new_seq;
+  int error;
+  my_bool found_pending __attribute__((unused))= FALSE;
+  DBUG_ENTER("Window_rowid_remapper::copy_rows");
+
+  new_ref_length= to->file->ref_length;
+  rows= (in_file ?
+         (ha_rows) (sort->io_cache.end_of_file / ref_length) :
+         sort->return_rows);
+
+  DBUG_ASSERT(ref_length <= TMP_TABLE_MAX_REF_LENGTH);
+  /*
+    The sequence slots fit the position of any engine an internal tmp table
+    can use (@see Filesort::min_ref_length). Should that ever break, the
+    sequence can not be rewritten in place: give up on the conversion and
+    let the caller report that the table is full.
+  */
+  if (new_ref_length > ref_length)
+  {
+    DBUG_ASSERT(0);
+    DBUG_RETURN(HA_ERR_RECORD_FILE_FULL);
+  }
+
+  if (materialize_pending_blobs(from))
+    DBUG_RETURN(-1);                            // The error is reported
+
+  if (in_file)
+  {
+    if (open_cached_file(&new_seq, mysql_tmpdir, TEMP_PREFIX,
+                         DISK_CHUNK_SIZE, MYF(MY_WME)))
+      DBUG_RETURN(-1);                          // The error is reported
+    if (reinit_io_cache(&sort->io_cache, READ_CACHE, 0, 0, 0))
+    {
+      error= -1;                                // The error is reported
+      goto err;
+    }
+  }
+
+  /*
+    The slots keep their width: a new position, which the check above
+    guarantees to fit, replaces the old one in the very slot it was read
+    from, zero-padded to the slot by new_slot.
+  */
+  bzero(new_slot, sizeof(new_slot));
+  read_slot= ref_buf;
+  next_read_slot= sort->record_pointers;
+
+  for (ha_rows n= rows; n != 0; n--)
+  {
+    uchar *record;
+    my_bool is_pending;
+
+    if (in_file)
+    {
+      if (my_b_read(&sort->io_cache, read_slot, ref_length))
+      {
+        error= -1;                              // The error is reported
+        goto err;
+      }
+    }
+    else
+    {
+      read_slot= next_read_slot;
+      next_read_slot+= ref_length;
+    }
+
+    if ((is_pending= !memcmp(read_slot, pending_ref, pos_length)))
+      record= from->record[0];                  // Its new image, not stored yet
+    else
+    {
+      if ((error= from->file->ha_rnd_pos(from->record[1], read_slot)))
+        goto err;
+      record= from->record[1];
+    }
+
+    if ((error= to->file->ha_write_tmp_row(record)))
+      goto err;
+    to->file->position(record);
+
+    /*
+      To keep the data at the same size as before, we store all row
+      pointers at the original ref length. Because of that we need to
+      use 'new_slot' as a temporary space, as new_ref_length may be less
+      than ref_length.
+    */
+    memcpy(new_slot, to->file->ref, new_ref_length);
+    if (in_file)
+    {
+      if (my_b_write(&new_seq, new_slot, ref_length))
+      {
+        error= -1;                              // The error is reported
+        goto err;
+      }
+    }
+    else
+      memcpy(read_slot, new_slot, ref_length);
+
+    if (is_pending)
+    {
+      memcpy(new_pending_ref_buf, to->file->ref, new_ref_length);
+      found_pending= TRUE;
+    }
+  }
+  /* The row that did not fit is one of the rows of the sequence */
+  DBUG_ASSERT(found_pending);
+
+  if (unlikely(thd->check_killed()))
+  {
+    error= -1;                                  // The error is reported
+    goto err;
+  }
+
+  if (in_file)
+  {
+    /*
+      Frame cursors read the sequence through slave caches of the master
+      cache, linked to it through next_file_user. The link survives the
+      replacement of the master, on the same address, so that the slaves
+      can still be ended when the cursors are told that the rowids were
+      rewritten, which re-creates them from the new master.
+    */
+    IO_CACHE *file_users= sort->io_cache.next_file_user;
+    /*
+      Make sure the file exists behind the cache: the readers of the
+      sequence seek in it, also when everything fits in the cache buffer.
+    */
+    if (my_b_flush_io_cache(&new_seq, 1) ||
+        reinit_io_cache(&new_seq, READ_CACHE, 0, 0, 0))
+    {
+      error= -1;                                // The error is reported
+      goto err;
+    }
+    close_cached_file(&sort->io_cache);
+    sort->io_cache= new_seq;
+    /*
+      The new master lives at the same address as the old one, so the
+      circular next_file_user list of the slaves does not need adjusting.
+    */
+    sort->io_cache.next_file_user= file_users;
+  }
+  DBUG_RETURN(0);
+
+err:
+  if (in_file)
+    close_cached_file(&new_seq);
+  DBUG_RETURN(error);
+}
+
+
+/*
+  Convert a HEAP tmp table that got full to a table in the on-disk tmp engine
+
+  SYNOPSIS
+    create_internal_tmp_table_from_heap()
+
+    thd                         Thread handle
+    table                       The HEAP table that ran out of memory.
+                                On success it is converted in place to use
+                                the on-disk engine (its handler and share
+                                are swapped for the new table's).
+    start_recinfo               Pointer to the first column definition of
+                                the table (used to create the new table).
+    end_recinfo                 Pointer to the end of the column
+                                definitions; may be updated by
+                                create_internal_tmp_table().
+    error                       The handler error that triggered the call.
+                                Only HA_ERR_RECORD_FILE_FULL on a HEAP
+                                table is handled; any other error/engine
+                                is reported and treated as fatal.
+    ignore_last_dupp_key_error  If TRUE, a duplicate-key error while
+                                writing the pending row (see below) is not
+                                treated as fatal; *is_duplicate is set
+                                instead.  Used e.g. for GROUP BY / DISTINCT.
+    is_duplicate                Set to TRUE when the pending row was a
+                                duplicate and the error was ignored, to
+                                FALSE otherwise.  Must be non-NULL.
+    copier                      Copies the rows; NULL for the default
+                                copier, which appends the pending row:
+                                table->record[0] holds a new row that
+                                overflowed the HEAP table and still needs
+                                to be written to the new table.  A caller
+                                for which the overflow happened while
+                                updating an existing row passes its own
+                                copier: table->record[0] then holds the
+                                failed update's new image of a row that is
+                                already in the table and must not be
+                                appended as an extra row.
+
+  DESCRIPTION OF THE COPY
+    The rows already stored in the HEAP table are copied by
+    Tmp_table_row_copier::copy_rows() within a bulk insert into the new
+    table, which the on-disk tmp engine may serve with the indexes of
+    that table disabled.  Those rows already satisfy every unique
+    constraint of the table, so they need no checking.  The pending row
+    does not, so it is written afterwards, by
+    Tmp_table_row_copier::write_pending_row(), once the bulk insert has
+    ended and the indexes are back in place.
+
+  DESCRIPTION
+    Creates a new internal temporary table using the on-disk tmp engine
+    (MyISAM or Aria) and copies all rows of the full HEAP table into it
+    with 'copier'.  On success the HEAP table is dropped and 'table' is
+    updated in place to refer to the new on-disk table, so callers can
+    keep using the same TABLE pointer.
+
+  RETURN
+    0   Success; 'table' now uses the on-disk engine
+    1   Error.  my_error() or handler::print_error() has been called.
+        Note that in this case table->file->ha_rnd_end() may already have
+        been called.
 */
 
 
 bool
 create_internal_tmp_table_from_heap(THD *thd, TABLE *table,
                                     TMP_ENGINE_COLUMNDEF *start_recinfo,
-                                    TMP_ENGINE_COLUMNDEF **recinfo, 
+                                    TMP_ENGINE_COLUMNDEF **end_recinfo,
                                     int error,
                                     bool ignore_last_dupp_key_error,
-                                    bool *is_duplicate)
+                                    bool *is_duplicate,
+                                    Tmp_table_row_copier *copier)
 {
   TABLE new_table;
   TABLE_SHARE share;
   const char *save_proc_info;
   int write_err= 0;
   String tmp_alias;
+  Tmp_table_default_copier default_copier(ignore_last_dupp_key_error);
   DBUG_ENTER("create_internal_tmp_table_from_heap");
-  if (is_duplicate)
-    *is_duplicate= FALSE;
+  *is_duplicate= FALSE;
 
   if (table->s->db_type() != heap_hton || error != HA_ERR_RECORD_FILE_FULL)
   {
@@ -23907,7 +24612,7 @@ create_internal_tmp_table_from_heap(THD *thd, TABLE *table,
 
   new_table.no_rows= table->no_rows;
   if (create_internal_tmp_table(&new_table, table->key_info, start_recinfo,
-                                recinfo,
+                                end_recinfo,
                                 thd->lex->first_select_lex()->options |
 			        thd->variables.option_bits))
     goto err2;
@@ -23930,37 +24635,31 @@ create_internal_tmp_table_from_heap(THD *thd, TABLE *table,
     new_table.file->ha_start_bulk_insert(table->file->stats.records);
   }
 
+  if (!copier)
+    copier= &default_copier;
+  write_err= copier->copy_rows(table, &new_table);
+
+  if (!new_table.no_rows)
+  {
+    /* Also in case of errors, to end the bulk insert mode of the handler */
+    int end_err= new_table.file->ha_end_bulk_insert();
+    if (end_err && !write_err)
+      write_err= end_err;
+  }
   /*
-    copy all old rows from heap table to MyISAM table
-    This is the only code that uses record[1] to read/write but this
-    is safe as this is a temporary MyISAM table without timestamp/autoincrement
-    or partitioning.
+    Only now, with the indexes of the new table in place, can a write be
+    checked against them, so this is where the pending row goes.
   */
-  while (!table->file->ha_rnd_next(new_table.record[1]))
+  if (!write_err)
+    write_err= copier->write_pending_row(table, &new_table);
+
+  if (write_err)
   {
-    write_err= new_table.file->ha_write_tmp_row(new_table.record[1]);
-    DBUG_EXECUTE_IF("raise_error", write_err= HA_ERR_FOUND_DUPP_KEY ;);
-    if (write_err)
-      goto err;
-    if (unlikely(thd->check_killed()))
-      goto err_killed;
-  }
-  if (!new_table.no_rows && (write_err= new_table.file->ha_end_bulk_insert()))
+    if (write_err < 0)
+      goto err_killed;                          // The error is already reported
     goto err;
-  /* copy row that filled HEAP table */
-  if (unlikely((write_err=new_table.file->ha_write_tmp_row(table->record[0]))))
-  {
-    if (new_table.file->is_fatal_error(write_err, HA_CHECK_DUP) ||
-	!ignore_last_dupp_key_error)
-      goto err;
-    if (is_duplicate)
-      *is_duplicate= TRUE;
   }
-  else
-  {
-    if (is_duplicate)
-      *is_duplicate= FALSE;
-  }
+  *is_duplicate= copier->duplicate_row_error;
 
   /* remove heap table and change to use myisam table */
   (void) table->file->ha_rnd_end();
@@ -24030,7 +24729,8 @@ free_tmp_table(THD *thd, TABLE *entry)
       as it will mark the transaction read/write
     */
     DBUG_ASSERT(entry->s->tmp_table == SYSTEM_TMP_TABLE ||
-                entry->s->tmp_table == INTERNAL_TMP_TABLE);
+                entry->s->tmp_table == INTERNAL_TMP_TABLE ||
+                entry->s->tmp_table == RESULT_TMP_TABLE);
     entry->file->drop_table(entry->s->path.str);
     delete entry->file;
     entry->file= NULL;
@@ -24040,6 +24740,19 @@ free_tmp_table(THD *thd, TABLE *entry)
   /* free blobs */
   for (Field **ptr=entry->field ; *ptr ; ptr++)
     (*ptr)->free();
+  /*
+    Free GROUP BY key fields. group->field is created by new_key_field()
+    and points into the group buffer, not into entry->field[], so the
+    loop above doesn't cover them.
+    TABLE::group is a union with TABLE::context (for hlindexes) but is
+    NULL-initialized by bzero in create_tmp_table and only set non-NULL
+    by finalize() for GROUP BY tables.  Callers that pass a non-NULL
+    group to create_tmp_table must heap-allocate the ORDER (e.g. via
+    alloc_root) so table->group remains valid until free_tmp_table.
+  */
+  for (ORDER *group= entry->group ; group ; group= group->next)
+    if (group->field)
+      group->field->free();
 
   if (entry->temp_pool_slot != MY_BIT_NONE)
     temp_pool_clear_bit(entry->temp_pool_slot);
@@ -24222,12 +24935,11 @@ do_select(JOIN *join, Procedure *procedure)
       HAVING will be checked after processing aggregate functions,
       But WHERE should checked here (we alredy have read tables).
       Notice that make_join_select() splits all conditions in this case
-      into two groups exec_const_cond and outer_ref_cond.
-      If join->table_count == join->const_tables then it is
-      sufficient to check only the condition pseudo_bits_cond.
+      into two groups exec_const_cond and outer_ref_cond.  exec_const_cond
+      is checked before the join starts, and it is sufficient to check
+      only the condition outer_ref_cond.
     */
-    DBUG_ASSERT(join->outer_ref_cond == NULL);
-    if (!join->pseudo_bits_cond || join->pseudo_bits_cond->val_bool())
+    if (!join->outer_ref_cond || join->outer_ref_cond->val_bool())
     {
       // HAVING will be checked by end_select
       error= (*end_select)(join, 0, 0);
@@ -26150,6 +26862,7 @@ end_send(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
   {
     if (join->procedure && join->procedure->end_of_records())
       DBUG_RETURN(NESTED_LOOP_ERROR);
+    debug_crash_here("ddl_log_create_after_send_data");
     DBUG_RETURN(NESTED_LOOP_OK);
   }
 
@@ -26305,6 +27018,7 @@ end_send_group(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
     join->fields.
   */
   List<Item> *fields= join_tab ? (join_tab-1)->fields : join->fields;
+  bool empty_set_send_rollup_total= false;
   DBUG_ENTER("end_send_group");
 
   if (!join->items3.is_null() && join->current_ref_ptrs != join->items3)
@@ -26316,7 +27030,8 @@ end_send_group(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
 
     if (!join->group_sent &&
         (join->first_record ||
-         (end_of_records && !join->group && !join->group_optimized_away)))
+         join->need_empty_set_row(end_of_records,
+                                  &empty_set_send_rollup_total)))
     {
       table_map cleared_tables= (table_map) 0;
       if (join->procedure)
@@ -26372,7 +27087,8 @@ end_send_group(JOIN *join, JOIN_TAB *join_tab, bool end_of_records)
 	    join->send_records++;
             join->group_sent= true;
 	  }
-	  if (unlikely(join->rollup.state != ROLLUP::STATE_NONE && error <= 0))
+	  if (unlikely(join->rollup.state != ROLLUP::STATE_NONE &&
+                 !empty_set_send_rollup_total && error <= 0))
 	  {
 	    if (join->rollup_send_data((uint) (idx+1)))
 	      error= 1;
@@ -26473,10 +27189,10 @@ end_write(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
         if (likely(!table->file->is_fatal_error(error, HA_CHECK_DUP)))
 	  goto end;                             // Ignore duplicate keys
         bool is_duplicate;
-	if (create_internal_tmp_table_from_heap(join->thd, table, 
+	if (create_internal_tmp_table_from_heap(join->thd, table,
                                                 join_tab->tmp_table_param->start_recinfo,
                                                 &join_tab->tmp_table_param->recinfo,
-                                                error, 1, &is_duplicate))
+                                                error, 1, &is_duplicate, NULL))
 	  DBUG_RETURN(NESTED_LOOP_ERROR);        // Not a table_is_full error
         if (is_duplicate)
           goto end;
@@ -26525,6 +27241,60 @@ end:
   @seealso end_unique_update()
 */
 
+/*
+  Convert a HEAP temp table to Aria after ha_update_tmp_row() fails with
+  HA_ERR_RECORD_FILE_FULL, then re-locate the duplicate row and retry the
+  update.
+
+  After conversion the HEAP blocks are freed, so any blob pointers in
+  record[0] that referenced HEAP memory become dangling.  We re-derive
+  record[0] by reading the pre-update row from Aria (ha_rnd_pos into
+  record[1], restore_record, update_tmptable_sum_func) before retrying.
+  update_field() is stateless (reads result_field + args[0], writes
+  result_field) so re-running it on the pre-update values is safe and
+  produces the correct post-update result.
+
+  @return 0  success (table converted, update applied, index re-opened)
+  @return -1 error (already printed)
+*/
+
+static int
+convert_heap_to_aria_update(JOIN *join, JOIN_TAB *join_tab,
+                            TABLE *table, int error)
+{
+  bool is_duplicate;
+  if (create_internal_tmp_table_from_heap(join->thd, table,
+                                     join_tab->tmp_table_param->start_recinfo,
+                                          &join_tab->tmp_table_param->recinfo,
+                                          error, 1, &is_duplicate, NULL))
+    return -1;
+  DBUG_ASSERT(is_duplicate);
+  table->file->get_dup_key(HA_ERR_FOUND_DUPP_KEY);
+  if (unlikely((error= table->file->ha_rnd_init(0))))
+  {
+    table->file->print_error(error, MYF(0));
+    return -1;
+  }
+  error= table->file->ha_rnd_pos(table->record[1],
+                                   table->file->dup_ref);
+  if (likely(!error))
+  {
+    restore_record(table, record[1]);
+    update_tmptable_sum_func(join->sum_funcs, table);
+    error= table->file->ha_update_tmp_row(table->record[1],
+                                           table->record[0]);
+  }
+  if (unlikely(error) ||
+      unlikely((error= table->file->ha_rnd_end())) ||
+      unlikely((error= table->file->ha_index_init(0, 0))))
+  {
+    table->file->print_error(error, MYF(0));
+    return -1;
+  }
+  return 0;
+}
+
+
 static enum_nested_loop_state
 end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
 	   bool end_of_records)
@@ -26567,8 +27337,9 @@ end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
     if (unlikely((error= table->file->ha_update_tmp_row(table->record[1],
                                                         table->record[0]))))
     {
-      table->file->print_error(error,MYF(0));	/* purecov: inspected */
-      DBUG_RETURN(NESTED_LOOP_ERROR);            /* purecov: inspected */
+      if (convert_heap_to_aria_update(join, join_tab, table, error))
+        DBUG_RETURN(NESTED_LOOP_ERROR);
+      join_tab->aggr->set_write_func(end_unique_update);
     }
     goto end;
   }
@@ -26579,10 +27350,11 @@ end_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
     DBUG_RETURN(NESTED_LOOP_ERROR);           /* purecov: inspected */
   if (unlikely((error= table->file->ha_write_tmp_row(table->record[0]))))
   {
+    bool is_duplicate;
     if (create_internal_tmp_table_from_heap(join->thd, table,
                                        join_tab->tmp_table_param->start_recinfo,
                                             &join_tab->tmp_table_param->recinfo,
-                                            error, 0, NULL))
+                                            error, 0, &is_duplicate, NULL))
       DBUG_RETURN(NESTED_LOOP_ERROR);            // Not a table_is_full error
     /* Change method to update rows */
     if (unlikely((error= table->file->ha_index_init(0, 0))))
@@ -26620,7 +27392,7 @@ end_unique_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
     DBUG_RETURN(NESTED_LOOP_OK);
 
   init_tmptable_sum_functions(join->sum_funcs);
-  copy_fields(join_tab->tmp_table_param);		// Groups are copied twice.
+  copy_fields(join_tab->tmp_table_param);     // Groups are copied twice.
   if (copy_funcs(join_tab->tmp_table_param->items_to_copy, join->thd))
     DBUG_RETURN(NESTED_LOOP_ERROR);           /* purecov: inspected */
 
@@ -26653,8 +27425,9 @@ end_unique_update(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
     if (unlikely((error= table->file->ha_update_tmp_row(table->record[1],
                                                         table->record[0]))))
     {
-      table->file->print_error(error,MYF(0));	/* purecov: inspected */
-      DBUG_RETURN(NESTED_LOOP_ERROR);            /* purecov: inspected */
+      if (convert_heap_to_aria_update(join, join_tab, table, error))
+        DBUG_RETURN(NESTED_LOOP_ERROR);
+      rnd_inited= true;
     }
     if (!rnd_inited &&
         ((error= table->file->ha_rnd_end()) ||
@@ -26692,13 +27465,15 @@ end_write_group(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
 {
   TABLE *table= join_tab->table;
   int	  idx= -1;
+  bool empty_set_send_rollup_total= false;
   DBUG_ENTER("end_write_group");
 
   join->accepted_rows++;
   if (!join->first_record || end_of_records ||
       (idx=test_if_group_changed(join->group_fields)) >= 0)
   {
-    if (join->first_record || (end_of_records && !join->group))
+    if (join->first_record ||
+        join->need_empty_set_row(end_of_records, &empty_set_send_rollup_total))
     {
       table_map cleared_tables= (table_map) 0;
       if (join->procedure)
@@ -26716,14 +27491,16 @@ end_write_group(JOIN *join, JOIN_TAB *join_tab __attribute__((unused)),
 	if (!join_tab->having || join_tab->having->val_bool())
 	{
           int error= table->file->ha_write_tmp_row(table->record[0]);
+          bool is_duplicate;
           if (unlikely(error) &&
               create_internal_tmp_table_from_heap(join->thd, table,
                                           join_tab->tmp_table_param->start_recinfo,
                                           &join_tab->tmp_table_param->recinfo,
-                                                   error, 0, NULL))
+                                          error, 0, &is_duplicate, NULL))
 	    DBUG_RETURN(NESTED_LOOP_ERROR);
         }
-        if (unlikely(join->rollup.state != ROLLUP::STATE_NONE))
+        if (unlikely(join->rollup.state != ROLLUP::STATE_NONE &&
+                     !empty_set_send_rollup_total))
 	{
           if (unlikely(join->rollup_write_data((uint) (idx+1),
                                                join_tab->tmp_table_param,
@@ -26823,32 +27600,47 @@ bool test_if_ref(Item *root_cond, Item_field *left_item,Item *right_item)
 
     Item *ref_item=part_of_refkey(field->table,field);
     if (ref_item && (ref_item->eq(right_item,1) || 
-		     ref_item->real_item()->eq(right_item,1)))
+                     ref_item->real_item()->eq(right_item,1)))
     {
       right_item= right_item->real_item();
       if (right_item->type() == Item::FIELD_ITEM)
-	return (field->eq_def(((Item_field *) right_item)->field));
+        return (field->eq_def(((Item_field *) right_item)->field));
       /* remove equalities injected by IN->EXISTS transformation */
       else if (right_item->type() == Item::CACHE_ITEM)
         return ((Item_cache *)right_item)->eq_def (field);
       if (right_item->const_item() && !(right_item->is_null()))
       {
-	/*
-	  We can remove binary fields and numerical fields except float,
-	  as float comparison isn't 100 % safe
-	  We have to keep normal strings to be able to check for end spaces
-	*/
-	if (field->binary() &&
-	    field->real_type() != MYSQL_TYPE_STRING &&
-	    field->real_type() != MYSQL_TYPE_VARCHAR &&
-	    (field->type() != MYSQL_TYPE_FLOAT || field->decimals() == 0))
-	{
-	  return !right_item->save_in_field_no_warnings(field, 1);
-	}
+        /*
+          We can remove binary fields and numerical fields except float,
+          as float comparison isn't 100 % safe
+          We have to keep normal strings to be able to check for end spaces
+        */
+        if (field->binary() &&
+            field->real_type() != MYSQL_TYPE_STRING &&
+            field->real_type() != MYSQL_TYPE_VARCHAR &&
+            (field->type() != MYSQL_TYPE_FLOAT || field->decimals() == 0))
+        {
+          if (right_item->save_in_field_no_warnings(field, 1))
+            return 0;                           // keep test
+          /*
+            Some Field::store() methods round or truncate the value without
+            reporting it, e.g. 46.5 stored into an INT column becomes 47.
+            The ref access then finds rows that do not match the original
+            condition, so remove the test only if the stored value is equal
+            to the constant. An integer constant stored into an integer
+            field without an error is always exact.
+          */
+          if (field->cmp_type() == INT_RESULT &&
+              right_item->cmp_type() == INT_RESULT)
+            return 1;
+          THD *thd= field->table->in_use;
+          int cmp= stored_field_cmp_to_item_no_warnings(thd, field, right_item);
+          return !cmp;
+        }
       }
     }
   }
-  return 0;					// keep test
+  return 0;                                     // keep test
 }
 
 
@@ -28558,8 +29350,15 @@ JOIN_TAB::remove_duplicates()
   table->file->info(HA_STATUS_VARIABLE);
   table->reginfo.lock_type=TL_WRITE;
 
-  if (table->s->db_type() == heap_hton ||
-      (!table->s->blob_fields &&
+  /*
+    remove_dup_with_hash_index() copies field data into a flat key buffer
+    via make_sort_key_part() and compares with memcmp.  For LONGBLOB
+    fields, sort_length() returns UINT_MAX32, making the key buffer
+    impractically large.  Fall back to the row-by-row compare path
+    for tables with blobs.
+  */
+  if (!table->s->blob_fields &&
+      (table->s->db_type() == heap_hton ||
        ((ALIGN_SIZE(keylength) + HASH_OVERHEAD) * table->file->stats.records <
 	thd->variables.sortbuff_size)))
     error= remove_dup_with_hash_index(join->thd, table, field_count,
@@ -29161,6 +29960,21 @@ int setup_order(THD *thd, Ref_ptr_array ref_pointer_array, TABLE_LIST *tables,
 }
 
 
+/*
+  Is item one of the expressions of the GROUP BY list?  find_order_in_list()
+  has already pointed every ORDER entry at its select list expression; direct
+  comparison is sufficient.
+*/
+
+static bool item_in_group_list(ORDER *order, Item *item)
+{
+  for (ORDER *ord= order; ord; ord= ord->next)
+    if (*ord->item == item)
+      return true;
+  return false;
+}
+
+
 /**
   Intitialize the GROUP BY list.
 
@@ -29209,7 +30023,6 @@ setup_group(THD *thd, Ref_ptr_array ref_pointer_array, TABLE_LIST *tables,
     if (find_order_in_list(thd, ref_pointer_array, tables, ord, fields,
                            all_fields, true, true, from_window_spec))
       return 1;
-    (*ord->item)->marker= MARKER_UNDEF_POS;		/* Mark found */
     if ((*ord->item)->with_sum_func() && context_analysis_place == IN_GROUP_BY)
     {
       my_error(ER_WRONG_GROUP_FIELD, MYF(0), (*ord->item)->full_name());
@@ -29259,7 +30072,7 @@ setup_group(THD *thd, Ref_ptr_array ref_pointer_array, TABLE_LIST *tables,
     while (field && (item=li++))
     {
       if (item->type() != Item::SUM_FUNC_ITEM &&
-          item->marker != MARKER_UNDEF_POS &&
+          !item_in_group_list(order, item) &&
           !item->const_item() &&
           !(item->real_item()->type() == Item::FIELD_ITEM &&
             item->used_tables() & OUTER_REF_TABLE_BIT))
@@ -29591,7 +30404,9 @@ void calc_group_buffer(TMP_TABLE_PARAM *param, ORDER *group)
     if (field)
     {
       enum_field_types type;
-      if ((type= field->type()) == MYSQL_TYPE_BLOB)
+      DBUG_ASSERT((bool) (field->flags & BLOB_FLAG) ==
+                  is_any_blob_field_type(field->type()));
+      if (is_any_blob_field_type(type= field->type()))
 	key_length+=MAX_BLOB_WIDTH;		// Can't be used as a key
       else if (type == MYSQL_TYPE_VARCHAR || type == MYSQL_TYPE_VAR_STRING)
         key_length+= field->field_length + HA_KEY_BLOB_LENGTH;
@@ -29601,7 +30416,7 @@ void calc_group_buffer(TMP_TABLE_PARAM *param, ORDER *group)
         key_length+= 8;                         // Big enough
       }
       else
-	key_length+= field->pack_length();
+	key_length+= field->key_pack_length();
     }
     else
     { 
@@ -29630,12 +30445,12 @@ void calc_group_buffer(TMP_TABLE_PARAM *param, ORDER *group)
       case STRING_RESULT:
       {
         enum enum_field_types type= group_item->field_type();
-        if (type == MYSQL_TYPE_BLOB)
+        if (is_any_blob_field_type(type))
           key_length+= MAX_BLOB_WIDTH;		// Can't be used as a key
         else
         {
           /*
-            Group strings are taken as varstrings and require an length field.
+            Group strings are taken as varstrings and require a length field.
             A field is not yet created by create_tmp_field_ex()
             and the sizes should match up.
           */
@@ -29888,7 +30703,7 @@ setup_copy_fields(THD *thd, TMP_TABLE_PARAM *param,
 	*/
 	field= item->field;
 	item->result_field=field->make_new_field(thd->mem_root,
-                                                 field->table, 1);
+                                                 field->table, 1, 0);
         /*
           We need to allocate one extra byte for null handling and
           another extra byte to not get warnings from purify in
@@ -31015,11 +31830,13 @@ int JOIN::rollup_write_data(uint idx, TMP_TABLE_PARAM *tmp_table_param_arg,
       if (unlikely((write_error=
                     table_arg->file->ha_write_tmp_row(table_arg->record[0]))))
       {
-	if (create_internal_tmp_table_from_heap(thd, table_arg, 
+        bool is_duplicate;
+	if (create_internal_tmp_table_from_heap(thd, table_arg,
                                                 tmp_table_param_arg->start_recinfo,
                                                 &tmp_table_param_arg->recinfo,
-                                                write_error, 0, NULL))
-	  return 1;		     
+                                                write_error, 0, &is_duplicate,
+                                                NULL))
+	  return 1;
       }
     }
   }
@@ -31231,7 +32048,7 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
       be able to print the engine statistics.
     */
     if (table->file->handler_stats &&
-        table->s->tmp_table != INTERNAL_TMP_TABLE)
+        table->s->tmp_table != RESULT_TMP_TABLE)
       eta->handler_for_stats= table->file;
 
     if (likely(thd->lex->analyze_stmt))
@@ -31378,6 +32195,7 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
       store_key **key_ref= ref.key_copy;
       for (uint kp= 0; kp < ref.key_parts; kp++)
       {
+        DBUG_ASSERT(kp < MAX_REF_PARTS);
         if ((key_part_map(1) << kp) & ref.const_ref_part_map)
         {
           if (!(eta->ref_list.append_str(thd->mem_root, "const")))
@@ -31441,7 +32259,10 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
       }
 
       if (key_name_buf.length())
-        eta->key.set_pseudo_key(thd->mem_root, key_name_buf.c_ptr_safe());
+      {
+        Lex_ident_column tmp(key_name_buf.ptr(), key_name_buf.length());
+        eta->key.set_pseudo_key(thd->mem_root, &tmp);
+      }
     }
   }
   
@@ -31569,6 +32390,8 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
         eta->push_extra(ET_SCANNED_1_DATABASE);
       else
         eta->push_extra(ET_SCANNED_ALL_DATABASES);
+      if (table_list->is_table_read_plan->is_optimized_query)
+        eta->push_extra(ET_IS_FAST_PATH);
     }
 
     if (quick_type == QUICK_SELECT_I::QS_TYPE_GROUP_MIN_MAX)
@@ -31838,7 +32661,6 @@ int JOIN::save_explain_data_intern(Explain_query *output,
 
     xpl_sel->exec_const_cond= exec_const_cond;
     xpl_sel->outer_ref_cond= outer_ref_cond;
-    xpl_sel->pseudo_bits_cond= pseudo_bits_cond;
     if (tmp_having)
       xpl_sel->having= tmp_having;
     else
@@ -32445,6 +33267,16 @@ enum explainable_cmd_type get_explainable_cmd_type(THD *thd)
 }
 
 
+/*
+  Print a table of the target list of a multi-table DELETE, i.e. of the list
+  of the tables the rows are deleted from.
+
+  The grammar accepts only a (possibly qualified) table name or an alias
+  there, and not a table reference with an alias like the USING clause does.
+  So a table that is given an alias in the USING clause has to be referred to
+  by this alias alone, otherwise the printed statement cannot be parsed back.
+*/
+
 void TABLE_LIST::print_leaf_tables(THD *thd, String *str,
                               enum_query_type query_type)
 {
@@ -32452,9 +33284,17 @@ void TABLE_LIST::print_leaf_tables(THD *thd, String *str,
   {
     for (TABLE_LIST *tbl= merge_underlying_list; tbl; tbl= tbl->next_local)
       tbl->print_leaf_tables(thd, str, query_type);
+    return;
   }
-  else
-    print(thd, 0, str, query_type);
+
+  const Lex_ident_table name= view_name.str ? Lex_ident_table(view_name)
+                                            : table_name;
+  if (!name.streq(alias))
+  {
+    append_identifier_opt_casedn(thd, str, alias, lower_case_table_names == 1);
+    return;
+  }
+  print(thd, 0, str, query_type);
 }
 
 
@@ -32742,8 +33582,12 @@ void st_select_lex::print(THD *thd, String *str, enum_query_type query_type)
       str->append(get_explainable_cmd_name(sel_type));
       print_hints(thd, str);
     }
-    if (sel_type == DELETE_CMD)
+    if (sel_type == DELETE_CMD && top_join_list.elements)
     {
+      /*
+        This is a DELETE statement that has not originally been a single-table
+        DELETE. Print it as "DELETE FROM tbl1, tbl2 USING ..."
+      */
       str->append(STRING_WITH_LEN(" from "));
       bool first= true;
       for (TABLE_LIST *target_tbl= thd->lex->auxiliary_table_list.first;
@@ -32763,11 +33607,14 @@ void st_select_lex::print(THD *thd, String *str, enum_query_type query_type)
     }
     if (sel_type == UPDATE_CMD || sel_type == DELETE_CMD)
     {
-      if (join)
+      if (join && top_join_list.elements)
         print_join(thd, 0, str, &top_join_list, query_type);
       else
       {
+        /* This was originally a single-table UPDATE/DELETE. */
         bool first= true;
+        if (sel_type == DELETE_CMD)
+          str->append(STRING_WITH_LEN("from "));
         List_iterator_fast<TABLE_LIST> li(leaf_tables);
         TABLE_LIST *tbl;
         while ((tbl= li++))
@@ -34530,9 +35377,9 @@ void JOIN::init_join_cache_and_keyread()
           depends on are automatically added to the read_set - because they're
           needed to calculate the vcol.
           But if we're doing keyread, vcol is taken
-          from the index, not calculated, and base columns do not need to  be
-          in the read set. To ensure this we try to set the read_set to only
-          the key-parts of the indexes.
+          from the index, not calculated. The below call adds the key-parts
+          to the read_set, and for virtual columns also adds any base columns
+          they depend on.
 
           Another side effect of this is
             Lets say you have a query
@@ -34543,7 +35390,8 @@ void JOIN::init_join_cache_and_keyread()
           c, which is not a problem as we read all the columns from the index
           tuple.
       */
-      table->mark_index_columns(table->file->keyread, table->read_set);
+      bitmap_clear_all(table->read_set);
+      table->mark_index_columns_for_read(table->file->keyread);
       /*
         Also mark in the read_set vcol fields whose "extra" index
         coverings contain the keyread key, so that they are included
@@ -35183,8 +36031,21 @@ bool Sql_cmd_dml::execute_inner(THD *thd)
   SELECT_LEX *select_lex= unit->first_select();
   JOIN *join= select_lex->join;
 
-  // look for select_handler provided by engines
-  select_lex->pushdown_select= find_single_select_handler(thd, select_lex);
+  /*
+    Look for a handler provided by engines. This is the execution path of a
+    multi-table UPDATE/DELETE, for which an engine may take over the whole
+    statement through the multi_upddel_handler interface.
+  */
+  switch (thd->lex->sql_command) {
+  case SQLCOM_UPDATE:
+  case SQLCOM_UPDATE_MULTI:
+  case SQLCOM_DELETE:
+  case SQLCOM_DELETE_MULTI:
+    select_lex->pushdown_select= find_multi_upddel_handler(thd, lex);
+    break;
+  default:
+    select_lex->pushdown_select= find_single_select_handler(thd, select_lex);
+  }
 
   if (join->optimize())
     goto err;

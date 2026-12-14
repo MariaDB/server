@@ -50,16 +50,9 @@ ulong rpl_semi_sync_master_clients          = 0;
 ulonglong rpl_semi_sync_master_net_wait_time = 0;
 ulonglong rpl_semi_sync_master_trx_wait_time = 0;
 
-Repl_semi_sync_master repl_semisync_master;
+Repl_semi_sync_master *repl_semisync_master;
 Ack_receiver ack_receiver;
 
-/*
-  structure to save transaction log filename and position
-*/
-typedef struct Trans_binlog_info {
-  my_off_t log_pos;
-  char log_file[FN_REFLEN];
-} Trans_binlog_info;
 
 static int get_wait_time(const struct timespec& start_ts);
 
@@ -68,9 +61,8 @@ static ulonglong timespec_to_usec(const struct timespec *ts)
   return (ulonglong) ts->tv_sec * TIME_MILLION + ts->tv_nsec / TIME_THOUSAND;
 }
 
-static int
-signal_waiting_transaction(THD *waiting_thd, bool thd_valid,
-                           const char *binlog_file, my_off_t binlog_pos)
+static void
+signal_waiting_transaction(THD *waiting_thd, bool thd_valid)
 {
   /*
     It is possible that the connection thd waiting for an ACK was killed. In
@@ -83,7 +75,6 @@ signal_waiting_transaction(THD *waiting_thd, bool thd_valid,
   */
   if (waiting_thd && thd_valid)
     mysql_cond_signal(&waiting_thd->COND_wakeup_ready);
-  return 0;
 }
 
 /*******************************************************************************
@@ -123,6 +114,22 @@ Active_tranx::~Active_tranx()
   m_num_entries      = 0;
 }
 
+
+Active_tranx_file_pos::Active_tranx_file_pos(mysql_mutex_t *lock,
+                                             mysql_cond_t *cond,
+                                             ulong trace_level)
+  : Active_tranx(lock, cond, trace_level)
+{
+}
+
+
+Active_tranx_gtid::Active_tranx_gtid(mysql_mutex_t *lock, mysql_cond_t *cond,
+                                     ulong trace_level)
+  : Active_tranx(lock, cond, trace_level)
+{
+}
+
+
 unsigned int Active_tranx::calc_hash(const unsigned char *key, size_t length)
 {
   unsigned int nr = 1, nr2 = 4;
@@ -136,35 +143,55 @@ unsigned int Active_tranx::calc_hash(const unsigned char *key, size_t length)
   return((unsigned int) nr);
 }
 
-unsigned int Active_tranx::get_hash_value(const char *log_file_name,
-                                          my_off_t    log_file_pos)
+
+unsigned int
+Active_tranx_file_pos::get_hash_value(const Repl_semi_sync_trx_info *inf)
 {
-  unsigned int hash1 = calc_hash((const unsigned char *)log_file_name,
-                                 strlen(log_file_name));
-  unsigned int hash2 = calc_hash((const unsigned char *)(&log_file_pos),
-                                 sizeof(log_file_pos));
+  unsigned int hash1 = calc_hash((const unsigned char *)inf->log_file,
+                                 strlen(inf->log_file));
+  unsigned int hash2 = calc_hash((const unsigned char *)(&inf->log_pos),
+                                 sizeof(inf->log_pos));
 
   return (hash1 + hash2) % m_num_entries;
 }
 
-int Active_tranx::compare(const char *log_file_name1, my_off_t log_file_pos1,
-                          const char *log_file_name2, my_off_t log_file_pos2)
+
+unsigned int
+Active_tranx_gtid::get_hash_value(const Repl_semi_sync_trx_info *inf)
 {
-  int cmp = strcmp(log_file_name1, log_file_name2);
+  DBUG_ASSERT(inf->gtid.seq_no != 0);
+  unsigned int hash = calc_hash((const unsigned char *)&inf->gtid,
+                                sizeof(inf->gtid));
+
+  return hash % m_num_entries;
+}
+
+
+bool
+Active_tranx_file_pos::compare(const Repl_semi_sync_trx_info *inf1,
+                               const Repl_semi_sync_trx_info *inf2)
+{
+  int cmp = strcmp(inf1->log_file, inf2->log_file);
 
   if (cmp != 0)
     return cmp;
 
-  if (log_file_pos1 > log_file_pos2)
+  if (inf1->log_pos != inf2->log_pos)
     return 1;
-  else if (log_file_pos1 < log_file_pos2)
-    return -1;
   return 0;
 }
 
+
+bool
+Active_tranx_gtid::compare(const Repl_semi_sync_trx_info *inf1,
+                           const Repl_semi_sync_trx_info *inf2)
+{
+  return memcmp(&inf1->gtid, &inf2->gtid, sizeof(rpl_gtid));
+}
+
+
 int Active_tranx::insert_tranx_node(THD *thd_to_wait,
-                                    const char *log_file_name,
-                                    my_off_t log_file_pos)
+                                    const Repl_semi_sync_trx_info *inf)
 {
   Tranx_node  *ins_node;
   int         result = 0;
@@ -175,17 +202,20 @@ int Active_tranx::insert_tranx_node(THD *thd_to_wait,
   ins_node = m_allocator.allocate_node();
   if (!ins_node)
   {
-    sql_print_error("%s: transaction node allocation failed for: (%s, %lu)",
+    sql_print_error("%s: transaction node allocation failed for: (%s, %lu) "
+                    "GTID %u-%u-%llu",
                     "Active_tranx:insert_tranx_node",
-                    log_file_name, (ulong)log_file_pos);
+                    inf->log_file, (ulong)inf->log_pos, inf->gtid.domain_id,
+                    inf->gtid.server_id, (ulonglong)inf->gtid.seq_no);
     result = -1;
     goto l_end;
   }
 
   /* insert the binlog position in the active transaction list. */
-  strncpy(ins_node->log_name, log_file_name, FN_REFLEN-1);
+  strncpy(ins_node->log_name, inf->log_file, FN_REFLEN-1);
   ins_node->log_name[FN_REFLEN-1] = 0; /* make sure it ends properly */
-  ins_node->log_pos = log_file_pos;
+  ins_node->log_pos = inf->log_pos;
+  ins_node->gtid= inf->gtid;
   ins_node->thd= thd_to_wait;
   ins_node->thd_valid= false;
 
@@ -196,83 +226,44 @@ int Active_tranx::insert_tranx_node(THD *thd_to_wait,
   }
   else
   {
-    int cmp = compare(ins_node, m_trx_rear);
-    if (cmp > 0)
-    {
-      /* Compare with the tail first.  If the transaction happens later in
-       * binlog, then make it the new tail.
-       */
-      m_trx_rear->next = ins_node;
-      m_trx_rear        = ins_node;
-    }
-    else
-    {
-      /* Otherwise, it is an error because the transaction should hold the
-       * mysql_bin_log.LOCK_log when appending events.
-       */
-      sql_print_error("%s: binlog write out-of-order, tail (%s, %lu), "
-                      "new node (%s, %lu)", "Active_tranx:insert_tranx_node",
-                      m_trx_rear->log_name, (ulong)m_trx_rear->log_pos,
-                      ins_node->log_name, (ulong)ins_node->log_pos);
-      result = -1;
-      goto l_end;
-    }
+    DBUG_ASSERT(compare(ins_node, m_trx_rear)
+                 /* Must not try to insert same position twice */);
+    /* Insert the new transaction at the tail of the list. */
+    m_trx_rear->next = ins_node;
+    m_trx_rear = ins_node;
   }
 
-  hash_val = get_hash_value(ins_node->log_name, ins_node->log_pos);
+  hash_val = get_hash_value(inf);
   ins_node->hash_next = m_trx_htb[hash_val];
   m_trx_htb[hash_val]   = ins_node;
 
-  DBUG_PRINT("semisync", ("%s: insert (%s, %lu) in entry(%u)",
+  DBUG_PRINT("semisync", ("%s: insert (%s, %lu) %u-%u-%llu in entry(%u)",
                           "Active_tranx:insert_tranx_node",
                           ins_node->log_name, (ulong)ins_node->log_pos,
-                          hash_val));
+                          inf->gtid.domain_id, inf->gtid.server_id,
+                          (ulonglong)inf->gtid.seq_no, hash_val));
  l_end:
 
   DBUG_RETURN(result);
 }
 
-bool Active_tranx::is_tranx_end_pos(const char *log_file_name,
-                                    my_off_t    log_file_pos)
-{
-  DBUG_ENTER("Active_tranx::is_tranx_end_pos");
-
-  unsigned int hash_val = get_hash_value(log_file_name, log_file_pos);
-  Tranx_node *entry = m_trx_htb[hash_val];
-
-  while (entry != NULL)
-  {
-    if (compare(entry, log_file_name, log_file_pos) == 0)
-      break;
-
-    entry = entry->hash_next;
-  }
-
-  DBUG_PRINT("semisync", ("%s: probe (%s, %lu) in entry(%u)",
-                          "Active_tranx::is_tranx_end_pos",
-                          log_file_name, (ulong)log_file_pos, hash_val));
-
-  DBUG_RETURN(entry != NULL);
-}
-
-void Active_tranx::clear_active_tranx_nodes(
-    const char *log_file_name, my_off_t log_file_pos,
-    active_tranx_action pre_delete_hook)
+void Active_tranx::clear_active_tranx_nodes(const Repl_semi_sync_trx_info *inf)
 {
   Tranx_node *new_front;
+  bool found= false;
 
   DBUG_ENTER("Active_tranx::::clear_active_tranx_nodes");
 
   new_front= m_trx_front;
-  while (new_front)
+  while (new_front && !found)
   {
-    if ((log_file_name != NULL) &&
-        compare(new_front, log_file_name, log_file_pos) > 0)
-      break;
-    pre_delete_hook(new_front->thd, new_front->thd_valid,
-                    new_front->log_name, new_front->log_pos);
+    if ((inf != NULL) && !compare(new_front, inf))
+      found= true;  /* Stop after deleting the specified node */
+    signal_waiting_transaction(new_front->thd, new_front->thd_valid);
     new_front = new_front->next;
   }
+  /* We should never try to delete something that's not in the list. */
+  DBUG_ASSERT(inf == NULL || found);
 
   if (new_front == NULL)
   {
@@ -309,7 +300,7 @@ void Active_tranx::clear_active_tranx_nodes(
 #endif
 
       /* Remove the node from the hash table. */
-      unsigned int hash_val = get_hash_value(curr_node->log_name, curr_node->log_pos);
+      unsigned int hash_val = get_hash_value(curr_node);
       Tranx_node **hash_ptr = &(m_trx_htb[hash_val]);
       while ((*hash_ptr) != NULL)
       {
@@ -344,18 +335,43 @@ void Active_tranx::clear_active_tranx_nodes(
   DBUG_VOID_RETURN;
 }
 
-void Active_tranx::unlink_thd_as_waiter(const char *log_file_name,
-                                        my_off_t log_file_pos)
+
+/*
+  Given a slave connection position (containing potentially multiple
+  GTIDs), return the last node in the list of pending semi-sync transactions
+  that is contained in the slave position, if any.
+*/
+Tranx_node *
+Active_tranx::find_latest_semi_sync_trx(slave_connection_state *state)
+{
+  Tranx_node *cur_node, *found_node= nullptr;
+
+  cur_node= m_trx_front;
+  while (cur_node)
+  {
+    rpl_gtid *gtid= state->find(cur_node->gtid.domain_id);
+    if (gtid &&
+        gtid->server_id == cur_node->gtid.server_id &&
+        gtid->seq_no == cur_node->gtid.seq_no)
+      found_node= cur_node;
+    cur_node= cur_node->next;
+  }
+
+  return found_node;
+}
+
+
+void Active_tranx::unlink_thd_as_waiter(const Repl_semi_sync_trx_info *inf)
 {
   DBUG_ENTER("Active_tranx::unlink_thd_as_waiter");
   mysql_mutex_assert_owner(m_lock);
 
-  unsigned int hash_val = get_hash_value(log_file_name, log_file_pos);
+  unsigned int hash_val = get_hash_value(inf);
   Tranx_node *entry = m_trx_htb[hash_val];
 
   while (entry != NULL)
   {
-    if (compare(entry, log_file_name, log_file_pos) == 0)
+    if (!compare(entry, inf))
       break;
 
     entry = entry->hash_next;
@@ -371,25 +387,124 @@ void Active_tranx::unlink_thd_as_waiter(const char *log_file_name,
 }
 
 Tranx_node *
-Active_tranx::is_thd_waiter(THD *thd_to_check, const char *log_file_name,
-                            my_off_t log_file_pos)
+Active_tranx::is_thd_waiter(Repl_semi_sync_trx_info *inf)
 {
   DBUG_ENTER("Active_tranx::assert_thd_is_waiter");
   mysql_mutex_assert_owner(m_lock);
 
-  unsigned int hash_val = get_hash_value(log_file_name, log_file_pos);
+  unsigned int hash_val = get_hash_value(inf);
   Tranx_node *entry = m_trx_htb[hash_val];
 
   while (entry != NULL)
   {
-    if (compare(entry, log_file_name, log_file_pos) == 0)
+    if (!compare(entry, inf))
+    {
       break;
+    }
 
     entry = entry->hash_next;
   }
 
   DBUG_RETURN(entry);
 }
+
+
+Repl_semi_sync_trx_info::Repl_semi_sync_trx_info()
+{
+  gtid.domain_id= 0;
+  gtid.server_id= 0;
+  gtid.seq_no= 0;
+  log_file= "";
+  log_pos= 0;
+}
+
+
+Repl_semi_sync_trx_info::Repl_semi_sync_trx_info(const char *file_name_,
+                                                 my_off_t log_pos_)
+{
+  gtid.domain_id= 0;
+  gtid.server_id= 0;
+  gtid.seq_no= 0;
+  log_file= file_name_;
+  log_pos= log_pos_;
+}
+
+Repl_semi_sync_trx_info::Repl_semi_sync_trx_info(const char *file_name_,
+                                                 my_off_t log_pos_,
+                                                 const rpl_gtid *gtid_)
+{
+  gtid= *gtid_;
+  log_file= file_name_;
+  log_pos= log_pos_;
+}
+
+
+Trans_binlog_info::Trans_binlog_info()
+  : Repl_semi_sync_trx_info(nullptr, 0)
+{
+  file_name_buf[0]= '\0';
+  /*
+    We pass NULL to the parent constructor for Repl_semi_sync_trx_info::log_file
+    and override it here in the subclass constructor, since otherwise some GCC
+    warn about passing the address of uninitialized file_name_buf as a
+    const char *.
+    (See also https://gcc.gnu.org/bugzilla/show_bug.cgi?id=100417).
+  */
+  log_file= file_name_buf;
+}
+
+
+Trans_binlog_info::Trans_binlog_info(const char *file_name,
+                                     my_off_t log_pos)
+  : Repl_semi_sync_trx_info(nullptr, log_pos)
+{
+  strmake_buf(file_name_buf, file_name);
+  log_file= file_name_buf;
+}
+
+
+Trans_binlog_info::Trans_binlog_info(const char *file_name,
+                                     my_off_t log_pos,
+                                     const rpl_gtid *gtid)
+  : Repl_semi_sync_trx_info(nullptr, log_pos, gtid)
+{
+  strmake_buf(file_name_buf, file_name);
+  log_file= file_name_buf;
+}
+
+
+void
+Trans_binlog_info::set(const Repl_semi_sync_trx_info *inf)
+{
+  strmake_buf(file_name_buf, inf->log_file);
+  gtid= inf->gtid;
+  log_file= file_name_buf;
+  log_pos= inf->log_pos;
+}
+
+
+void
+Trans_binlog_info::set(const char *log_file_, my_off_t log_pos_,
+                       const rpl_gtid *gtid_)
+{
+  strmake_buf(file_name_buf, log_file_);
+  gtid= *gtid_;
+  log_file= file_name_buf;
+  log_pos= log_pos_;
+}
+
+
+void
+Trans_binlog_info::clear()
+{
+  file_name_buf[0]= '\0';
+  log_file= NULL;
+  log_pos= 0;
+  gtid.domain_id= 0;
+  gtid.server_id= 0;
+  gtid.seq_no= 0;
+}
+
 
 /*******************************************************************************
  *
@@ -417,17 +532,13 @@ Active_tranx::is_thd_waiter(THD *thd_to_check, const char *log_file_name,
 Repl_semi_sync_master::Repl_semi_sync_master()
   : m_active_tranxs(NULL),
     m_init_done(false),
-    m_reply_file_name_inited(false),
-    m_reply_file_pos(0L),
-    m_wait_file_name_inited(false),
-    m_wait_file_pos(0),
+    m_reply_inf_inited(false),
+    m_reply_inf(),
     m_master_enabled(false),
     m_wait_timeout(0L),
     m_state(0),
     m_wait_point(0)
 {
-  m_reply_file_name[0]= '\0';
-  m_wait_file_name[0]= '\0';
 }
 
 int Repl_semi_sync_master::init_object()
@@ -461,7 +572,12 @@ int Repl_semi_sync_master::init_object()
   return result;
 }
 
-int Repl_semi_sync_master::enable_master()
+
+int
+Repl_semi_sync_master::enable_master(Active_tranx *
+                                     (*tranx_alloc)(mysql_mutex_t *,
+                                                    mysql_cond_t *,
+                                                    unsigned long))
 {
   int result = 0;
 
@@ -470,13 +586,11 @@ int Repl_semi_sync_master::enable_master()
 
   if (!get_master_enabled())
   {
-    m_active_tranxs=
-        new Active_tranx(&LOCK_binlog, &COND_binlog_send, m_trace_level);
+    m_active_tranxs= tranx_alloc(&LOCK_binlog, &COND_binlog_send, m_trace_level);
     if (m_active_tranxs != NULL)
     {
-      m_commit_file_name_inited = false;
-      m_reply_file_name_inited  = false;
-      m_wait_file_name_inited   = false;
+      m_commit_inf_inited = false;
+      m_reply_inf_inited  = false;
 
       set_master_enabled(true);
       m_state = true;
@@ -494,6 +608,27 @@ int Repl_semi_sync_master::enable_master()
   return result;
 }
 
+
+int
+Repl_semi_sync_master_file_pos::enable_master()
+{
+  return Repl_semi_sync_master::enable_master
+    ([](mysql_mutex_t *l, mysql_cond_t *c, unsigned long t) -> Active_tranx * {
+      return new Active_tranx_file_pos(l, c, t);
+    });
+}
+
+
+int
+Repl_semi_sync_master_gtid::enable_master()
+{
+  return Repl_semi_sync_master::enable_master
+    ([](mysql_mutex_t *l, mysql_cond_t *c, unsigned long t) -> Active_tranx * {
+      return new Active_tranx_gtid(l, c, t);
+    });
+}
+
+
 void Repl_semi_sync_master::disable_master()
 {
   /* Must have the lock when we do enable of disable. */
@@ -510,9 +645,8 @@ void Repl_semi_sync_master::disable_master()
     delete m_active_tranxs;
     m_active_tranxs = NULL;
 
-    m_reply_file_name_inited = false;
-    m_wait_file_name_inited  = false;
-    m_commit_file_name_inited = false;
+    m_reply_inf_inited = false;
+    m_commit_inf_inited = false;
 
     set_master_enabled(false);
   }
@@ -584,8 +718,7 @@ void Repl_semi_sync_master::remove_slave()
       wait anymore.
     */
     DBUG_ASSERT(m_active_tranxs);
-    m_active_tranxs->clear_active_tranx_nodes(NULL, 0,
-                                              signal_waiting_transaction);
+    m_active_tranxs->clear_active_tranx_nodes(NULL);
   }
   unlock();
 }
@@ -604,9 +737,6 @@ int Repl_semi_sync_master::report_reply_packet(uint32 server_id,
                                                ulong packet_len)
 {
   int result= 1;                                // Assume error
-  char log_file_name[FN_REFLEN+1];
-  my_off_t log_file_pos;
-  ulong log_file_len = 0;
   DBUG_ENTER("Repl_semi_sync_master::report_reply_packet");
 
   DBUG_EXECUTE_IF("semisync_corrupt_magic",
@@ -628,32 +758,10 @@ int Repl_semi_sync_master::report_reply_packet(uint32 server_id,
     goto l_end;
   }
 
-  if (unlikely(packet_len < REPLY_BINLOG_NAME_OFFSET))
-  {
-    sql_print_error("Read semi-sync reply length error: packet is too small: %lu",
-                    packet_len);
+  result= report_reply_packet_inner(server_id, packet, packet_len);
+  if (unlikely(result))
     goto l_end;
-  }
 
-  log_file_pos = uint8korr(packet + REPLY_BINLOG_POS_OFFSET);
-  log_file_len = packet_len - REPLY_BINLOG_NAME_OFFSET;
-  if (unlikely(log_file_len >= FN_REFLEN))
-  {
-    sql_print_error("Read semi-sync reply binlog file length too large: %llu",
-                    (ulonglong) log_file_pos);
-    goto l_end;
-  }
-  strncpy(log_file_name, (const char*)packet + REPLY_BINLOG_NAME_OFFSET, log_file_len);
-  log_file_name[log_file_len] = 0;
-
-  DBUG_ASSERT(dirname_length(log_file_name) == 0);
-
-  DBUG_PRINT("semisync", ("%s: Got reply(%s, %lu) from server %u",
-                          "Repl_semi_sync_master::report_reply_packet",
-                          log_file_name, (ulong)log_file_pos, server_id));
-
-  rpl_semi_sync_master_get_ack++;
-  report_reply_binlog(server_id, log_file_name, log_file_pos);
   DBUG_RETURN(0);
 
 l_end:
@@ -668,93 +776,195 @@ l_end:
   DBUG_RETURN(result);
 }
 
-int Repl_semi_sync_master::report_reply_binlog(uint32 server_id,
-                                               const char *log_file_name,
-                                               my_off_t log_file_pos)
+int
+Repl_semi_sync_master_file_pos::report_reply_packet_inner(uint32 server_id,
+                                                          const uchar *packet,
+                                                          ulong packet_len)
 {
-  int   cmp;
-  bool  need_copy_send_pos = true;
+  char log_file_name[FN_REFLEN+1];
+  my_off_t log_file_pos;
+  ulong log_file_len = 0;
 
-  DBUG_ENTER("Repl_semi_sync_master::report_reply_binlog");
+  if (unlikely(packet_len < REPLY_BINLOG_NAME_OFFSET))
+  {
+    sql_print_error("Read semi-sync reply length error: packet is too small: %lu",
+                    packet_len);
+    return 1;
+  }
+
+  log_file_pos = uint8korr(packet + REPLY_BINLOG_POS_OFFSET);
+  log_file_len = packet_len - REPLY_BINLOG_NAME_OFFSET;
+  if (unlikely(log_file_len >= FN_REFLEN))
+  {
+    sql_print_error("Read semi-sync reply binlog file length too large: %llu",
+                    (ulonglong) log_file_pos);
+    return 1;
+  }
+  strncpy(log_file_name, (const char*)packet + REPLY_BINLOG_NAME_OFFSET, log_file_len);
+  log_file_name[log_file_len] = 0;
+
+  DBUG_ASSERT(dirname_length(log_file_name) == 0);
+
+  DBUG_PRINT("semisync", ("%s: Got reply(%s, %lu) from server %u",
+                          "Repl_semi_sync_master::report_reply_packet",
+                          log_file_name, (ulong)log_file_pos, server_id));
+
+  rpl_semi_sync_master_get_ack++;
+  report_reply_binlog_file_pos(server_id, log_file_name, log_file_pos);
+
+  return 0;
+}
+
+
+int
+Repl_semi_sync_master_gtid::report_reply_packet_inner(uint32 server_id,
+                                                      const uchar *packet,
+                                                      ulong packet_len)
+{
+  rpl_gtid gtid;
+
+  if (unlikely(packet_len < REPLY_MESSAGE_GTID_LENGTH))
+  {
+    sql_print_error("Read semi-sync reply length error: packet is too small: %lu",
+                    packet_len);
+    return 1;
+  }
+
+  gtid.domain_id= uint4korr(packet + REPLY_GTID_OFFSET);
+  gtid.server_id= uint4korr(packet + REPLY_GTID_OFFSET + 4);
+  gtid.seq_no= uint8korr(packet + REPLY_GTID_OFFSET + 4 + 4);
+
+  DBUG_PRINT("semisync", ("%s: Got reply GTID %u-%u-%llu from server %u",
+                          "Repl_semi_sync_master::report_reply_packet",
+                          gtid.domain_id, gtid.server_id,
+                          (ulonglong)gtid.seq_no, server_id));
+
+  rpl_semi_sync_master_get_ack++;
+  report_reply_binlog_gtid(server_id, &gtid);
+
+  return 0;
+}
+
+
+int
+Repl_semi_sync_master_file_pos::report_reply_binlog_file_pos(uint32 server_id,
+                                                             const char *log_file_name,
+                                                             my_off_t log_file_pos)
+{
+  Tranx_node *tranx_entry;
+  int res= 0;
 
   if (!(get_master_enabled()))
-    DBUG_RETURN(0);
+    return 0;
 
   lock();
 
   /* This is the real check inside the mutex. */
-  if (!get_master_enabled())
-    goto l_end;
+  if (get_master_enabled())
+  {
+    const rpl_gtid zero_gtid= {0, 0, 0};
+    Repl_semi_sync_trx_info inf(log_file_name, log_file_pos, &zero_gtid);
+    tranx_entry= m_active_tranxs->is_thd_waiter(&inf);
+    if (tranx_entry)
+      inf.gtid= tranx_entry->gtid;
+    res= report_reply_binlog(server_id, &inf, tranx_entry);
+  }
+
+  unlock();
+
+  return res;
+}
+
+
+int
+Repl_semi_sync_master_gtid::report_reply_binlog_gtid(uint32 server_id,
+                                                     const rpl_gtid *gtid,
+                                                     bool have_gtid)
+{
+  int res= 0;
+
+  if (!(get_master_enabled()))
+    return 0;
+
+  lock();
+
+  /* This is the real check inside the mutex. */
+  if (get_master_enabled())
+  {
+    Trans_binlog_info inf("", 0, gtid);
+    Tranx_node *tranx_entry= nullptr;
+    if (have_gtid)
+    {
+      tranx_entry= m_active_tranxs->is_thd_waiter(&inf);
+      if (tranx_entry)
+        inf.set(tranx_entry->log_name, tranx_entry->log_pos, gtid);
+    }
+    res= report_reply_binlog(server_id,
+                             (have_gtid ? &inf : nullptr),
+                             tranx_entry);
+  }
+
+  unlock();
+
+  return res;
+
+}
+
+
+int
+Repl_semi_sync_master::report_reply_binlog(uint32 server_id,
+                                           Repl_semi_sync_trx_info *inf,
+                                           Tranx_node *tranx_entry)
+{
+  DBUG_ENTER("Repl_semi_sync_master::report_reply_binlog");
 
   if (!is_on())
     /* We check to see whether we can switch semi-sync ON. */
-    try_switch_on(server_id, log_file_name, log_file_pos);
+    try_switch_on(server_id, inf);
 
-  /* The position should increase monotonically, if there is only one
-   * thread sending the binlog to the slave.
-   * In reality, to improve the transaction availability, we allow multiple
-   * sync replication slaves.  So, if any one of them get the transaction,
-   * the transaction session in the master can move forward.
+  /* If we have multiple semi-sync slaves connected, another one might already
+   * have ack'ed this one, and removed it from the list.
    */
-  if (m_reply_file_name_inited)
+  if (tranx_entry)
   {
-    cmp = Active_tranx::compare(log_file_name, log_file_pos,
-                               m_reply_file_name, m_reply_file_pos);
-
-    /* If the requested position is behind the sending binlog position,
-     * would not adjust sending binlog position.
-     * We based on the assumption that there are multiple semi-sync slave,
-     * and at least one of them should be up to date.
-     * If all semi-sync slaves are behind, at least initially, the master
-     * can find the situation after the waiting timeout.  After that, some
-     * slaves should catch up quickly.
-     */
-    if (cmp < 0)
-    {
-      /* If the position is behind, do not copy it. */
-      need_copy_send_pos = false;
-    }
-  }
-
-  if (need_copy_send_pos)
-  {
-    strmake_buf(m_reply_file_name, log_file_name);
-    m_reply_file_pos = log_file_pos;
-    m_reply_file_name_inited = true;
+    /* We got a new ack, update the replied-so-far position. */
+    m_reply_inf.set(inf);
+    m_reply_inf_inited = true;
 
     /* Remove all active transaction nodes before this point. */
     DBUG_ASSERT(m_active_tranxs != NULL);
-    m_active_tranxs->clear_active_tranx_nodes(log_file_name, log_file_pos,
-                                              signal_waiting_transaction);
-    if (m_active_tranxs->is_empty())
-      m_wait_file_name_inited= false;
+    m_active_tranxs->clear_active_tranx_nodes(inf);
 
-    DBUG_PRINT("semisync", ("%s: Got reply at (%s, %lu)",
+    DBUG_PRINT("semisync", ("%s: Got reply at (%s, %lu) GTID %u-%u-%llu",
                             "Repl_semi_sync_master::report_reply_binlog",
-                            log_file_name, (ulong)log_file_pos));
+                            inf->log_file, (ulong)inf->log_pos,
+                            inf->gtid.domain_id, inf->gtid.server_id,
+                            (ulonglong)inf->gtid.seq_no));
   }
-
-
- l_end:
-  unlock();
-
 
   DBUG_RETURN(0);
 }
 
-int Repl_semi_sync_master::wait_after_sync(const char *log_file,
-                                           my_off_t log_pos)
+int Repl_semi_sync_master::wait_after_sync(THD *trans_thd,
+                                           const char *log_file,
+                                           my_off_t log_pos,
+                                           const rpl_gtid *gtid)
 {
-  if (!get_master_enabled())
+  if (!get_master_enabled() || skips_ack(trans_thd))
     return 0;
 
   int ret= 0;
   if(log_pos &&
      wait_point() == SEMI_SYNC_MASTER_WAIT_POINT_AFTER_BINLOG_SYNC)
-    ret= commit_trx(log_file + dirname_length(log_file), log_pos);
+  {
+    Repl_semi_sync_trx_info inf(log_file + dirname_length(log_file), log_pos,
+                                gtid);
+    ret= commit_trx(&inf);
+  }
 
   return ret;
 }
+
 
 int Repl_semi_sync_master::wait_after_commit(THD* thd, bool all)
 {
@@ -762,8 +972,6 @@ int Repl_semi_sync_master::wait_after_commit(THD* thd, bool all)
     return 0;
 
   int ret= 0;
-  const char *log_file;
-  my_off_t log_pos;
 
   bool is_real_trans=
     (all || thd->transaction->all.ha_list == 0);
@@ -772,21 +980,18 @@ int Repl_semi_sync_master::wait_after_commit(THD* thd, bool all)
     in report_binlog_update
   */
   Trans_binlog_info *log_info= thd->semisync_info;
-  log_file= log_info && log_info->log_file[0] ? log_info->log_file : 0;
-  log_pos= log_info ? log_info->log_pos : 0;
+  bool got_info= log_info && !log_info->is_clear();
 
-  DBUG_ASSERT(!log_file || dirname_length(log_file) == 0);
+  DBUG_ASSERT(!log_info || !log_info->log_file ||
+              dirname_length(log_info->log_file) == 0);
 
   if (is_real_trans &&
-      log_pos &&
+      got_info &&
       wait_point() == SEMI_SYNC_MASTER_WAIT_POINT_AFTER_STORAGE_COMMIT)
-    ret= commit_trx(log_file, log_pos);
+    ret= commit_trx(log_info);
 
-  if (is_real_trans && log_info)
-  {
-    log_info->log_file[0]= 0;
-    log_info->log_pos= 0;
-  }
+  if (is_real_trans && got_info)
+    log_info->clear();
 
   return ret;
 }
@@ -802,33 +1007,54 @@ int Repl_semi_sync_master::wait_after_rollback(THD *thd, bool all)
 int Repl_semi_sync_master::report_binlog_update(THD *trans_thd,
                                                 THD *waiter_thd,
                                                 const char *log_file,
-                                                my_off_t log_pos)
+                                                my_off_t log_pos,
+                                                const rpl_gtid *gtid)
 {
   if (get_master_enabled())
   {
     Trans_binlog_info *log_info;
+    const char *file_name_without_dir= log_file + dirname_length(log_file);
+
+    if (skips_ack(trans_thd))
+    {
+      /*
+        Not registered for an ACK, so wait_after_commit() must not wait for
+        one either. It takes the position to wait for from semisync_info,
+        which may still hold that of an earlier transaction, so clear it.
+      */
+      if ((log_info= trans_thd->semisync_info))
+      {
+        log_info->log_file= "";
+        log_info->log_pos= 0;
+      }
+      return 0;
+    }
 
     if (!(log_info= trans_thd->semisync_info))
     {
-      if(!(log_info= (Trans_binlog_info*)my_malloc(PSI_INSTRUMENT_ME,
-                                            sizeof(Trans_binlog_info), MYF(0))))
+      /*
+        Use my_malloc() to allocate the memory so THD can free it without
+        having to know the Trans_binlog_info implementation.
+      */
+      void *mem= my_malloc(PSI_INSTRUMENT_ME,
+                           sizeof(Trans_binlog_info), MYF(0));
+      if (!mem)
         return 1;
-      trans_thd->semisync_info= log_info;
+      trans_thd->semisync_info= log_info=
+        new(mem) Trans_binlog_info(file_name_without_dir, log_pos, gtid);
     }
-    safe_strcpy(log_info->log_file, sizeof(log_info->log_file), 
-                log_file + dirname_length(log_file));
-    log_info->log_pos = log_pos;
-
-    return write_tranx_in_binlog(waiter_thd, log_info->log_file,
-                                 log_pos);
+    else
+      log_info->set(file_name_without_dir, log_pos, gtid);
+    return write_tranx_in_binlog(waiter_thd, log_info);
   }
 
   return 0;
 }
 
 int Repl_semi_sync_master::dump_start(THD* thd,
-                                   const char *log_file,
-                                   my_off_t log_pos)
+                                      const char *log_file,
+                                      my_off_t log_pos,
+                                      slave_connection_state *gtid_state)
 {
   if (!thd->semi_sync_slave)
     return 0;
@@ -842,17 +1068,89 @@ int Repl_semi_sync_master::dump_start(THD* thd,
   }
 
   add_slave();
-  report_reply_binlog(thd->variables.server_id,
-                      log_file + dirname_length(log_file), log_pos);
-  sql_print_information("Start semi-sync binlog_dump to slave "
-                        "(server_id: %ld), pos(%s, %lu)",
-                        (long) thd->variables.server_id, log_file,
-                        (ulong) log_pos);
+  dump_start_inner(thd, log_file, log_pos, gtid_state);
 
   /* Mark that semi-sync net->pkt_nr is not reliable */
   thd->net.pkt_nr_can_be_reset= 1;
   return 0;
 }
+
+
+void
+Repl_semi_sync_master_file_pos::dump_start_inner(THD* thd,
+                                                 const char *log_file,
+                                                 my_off_t log_pos,
+                                                 slave_connection_state *gtid_state)
+{
+  report_reply_binlog_file_pos(thd->variables.server_id,
+                               log_file + dirname_length(log_file), log_pos);
+  sql_print_information("Start semi-sync binlog_dump to slave "
+                        "(server_id: %ld), pos(%s, %lu)",
+                        (long) thd->variables.server_id, log_file,
+                        (ulong) log_pos);
+}
+
+
+void
+Repl_semi_sync_master_gtid::dump_start_inner(THD* thd,
+                                             const char *log_file,
+                                             my_off_t log_pos,
+                                             slave_connection_state *gtid_state)
+{
+  /*
+    Find the latest GTID that this connecting slave has already ack'ed,
+    if any.
+  */
+  rpl_gtid acked_gtid{0, 0, 0};
+  bool any_acked= latest_gtid(gtid_state, &acked_gtid);
+  report_reply_binlog_gtid(server_id, &acked_gtid, any_acked);
+  sql_print_information("Start semi-sync binlog_dump to slave "
+                        "(server_id: %ld), GTID %u-%u-%llu",
+                        (long) thd->variables.server_id, acked_gtid.domain_id,
+                        acked_gtid.server_id, (ulonglong)acked_gtid.seq_no);
+}
+
+
+bool
+Repl_semi_sync_master_gtid::latest_gtid(slave_connection_state *gtid_state,
+                                        rpl_gtid *out_gtid)
+{
+  bool found_any_gtid= false;
+  rpl_gtid *gtid;
+  Tranx_node *tranx_node;
+
+  lock();
+
+  if (m_commit_inf_inited)
+  {
+    /* Check if the slave is connecting at our current commit point. */
+    gtid= gtid_state->find(m_commit_inf.gtid.domain_id);
+    if (gtid &&
+        gtid->server_id == m_commit_inf.gtid.server_id &&
+        gtid->seq_no == m_commit_inf.gtid.seq_no)
+    {
+      *out_gtid= m_commit_inf.gtid;
+      found_any_gtid= true;
+      goto l_found;
+    }
+  }
+
+  if (get_master_enabled())
+  {
+    /* Check if slave is connecting at any of our pending acks. */
+    tranx_node= m_active_tranxs->find_latest_semi_sync_trx(gtid_state);
+    if (tranx_node)
+    {
+      *out_gtid= tranx_node->gtid;
+      found_any_gtid= true;
+    }
+  }
+
+l_found:
+  unlock();
+  return found_any_gtid;
+}
+
 
 void Repl_semi_sync_master::dump_end(THD* thd)
 {
@@ -866,8 +1164,7 @@ void Repl_semi_sync_master::dump_end(THD* thd)
   ack_receiver.remove_slave(thd);
 }
 
-int Repl_semi_sync_master::commit_trx(const char *trx_wait_binlog_name,
-                                      my_off_t trx_wait_binlog_pos)
+int Repl_semi_sync_master::commit_trx(Repl_semi_sync_trx_info *inf)
 {
   bool success= 0;
   DBUG_ENTER("Repl_semi_sync_master::commit_trx");
@@ -875,14 +1172,13 @@ int Repl_semi_sync_master::commit_trx(const char *trx_wait_binlog_name,
   if (!rpl_semi_sync_master_clients && !rpl_semi_sync_master_wait_no_slave)
   {
     lock();
-    m_active_tranxs->unlink_thd_as_waiter(trx_wait_binlog_name,
-                                          trx_wait_binlog_pos);
+    m_active_tranxs->unlink_thd_as_waiter(inf);
     unlock();
     rpl_semi_sync_master_no_transactions++;
     DBUG_RETURN(0);
   }
 
-  if (get_master_enabled() && trx_wait_binlog_name)
+  if (get_master_enabled())
   {
     struct timespec start_ts;
     struct timespec abstime;
@@ -904,10 +1200,11 @@ int Repl_semi_sync_master::commit_trx(const char *trx_wait_binlog_name,
     if (!get_master_enabled() || !is_on())
       goto l_end;
 
-    DBUG_PRINT("semisync", ("%s: wait pos (%s, %lu), repl(%d)",
+    DBUG_PRINT("semisync", ("%s: wait pos (%s, %lu) GTID %u-%u-%llu, repl(%d)",
                             "Repl_semi_sync_master::commit_trx",
-                            trx_wait_binlog_name, (ulong)trx_wait_binlog_pos,
-                            (int)is_on()));
+                            inf->log_file, (ulong)inf->log_pos,
+                            inf->gtid.domain_id, inf->gtid.server_id,
+                            (ulonglong)inf->gtid.seq_no, (int)is_on()));
 
     while (is_on() && !(aborted= thd_killed(thd)))
     {
@@ -918,55 +1215,33 @@ int Repl_semi_sync_master::commit_trx(const char *trx_wait_binlog_name,
         break;
       }
 
-      if (m_reply_file_name_inited)
-      {
-        int cmp = Active_tranx::compare(m_reply_file_name, m_reply_file_pos,
-                                        trx_wait_binlog_name,
-                                        trx_wait_binlog_pos);
-        if (cmp >= 0)
-        {
-          /* We have already sent the relevant binlog to the slave: no need to
-           * wait here.
-           */
-          DBUG_PRINT("semisync", ("%s: Binlog reply is ahead (%s, %lu),",
-                                  "Repl_semi_sync_master::commit_trx",
-                                  m_reply_file_name,
-                                  (ulong)m_reply_file_pos));
-          success= 1;
-          break;
-        }
-      }
-
-      Tranx_node *tranx_entry=
-        m_active_tranxs->is_thd_waiter(thd, trx_wait_binlog_name,
-                                       trx_wait_binlog_pos);
+      Tranx_node *tranx_entry= m_active_tranxs->is_thd_waiter(inf);
       /* In between the binlogging of this transaction and this wait, it is
-       * possible that our entry in Active_tranx was removed (i.e. if
-       * semi-sync was switched off and on). It is also possible that the
-       * event was already sent to a slave; however, we don't know if
-       * semi-sync was on or off at that time, so an ACK may never come. So
-       * skip the wait. Note that rpl_semi_sync_master_request_acks was
-       * already incremented in report_binlog_update(), so to keep
-       * rpl_semi_sync_master_yes/no_tx consistent with it, we check for a
-       * semi-sync restart _after_ checking the reply state.
+       * possible that our entry in Active_tranx was removed (i.e. if a later
+       * transaction already processed its ack, or if semi-sync was switched
+       * off and on). It is also possible that the event was already sent to a
+       * slave; however, we don't know if semi-sync was on or off at that
+       * time, so an ACK may never come. So skip the wait. Note that
+       * rpl_semi_sync_master_request_acks was already incremented in
+       * report_binlog_update(), so to keep rpl_semi_sync_master_yes/no_tx
+       * consistent with it, we check for a semi-sync restart _after_ checking
+       * the reply state.
        */
-      if (unlikely(!tranx_entry))
+      if (!tranx_entry)
       {
         DBUG_EXECUTE_IF(
-            "semisync_log_skip_trx_wait",
+          "semisync_log_skip_trx_wait",
+          if (!m_reply_inf_inited ||
+               m_active_tranxs->compare(inf, &m_reply_inf))
             sql_print_information(
-                "Skipping semi-sync wait for transaction at pos %s, %lu. This "
-                "should be because semi-sync turned off and on during the "
-                "lifetime of this transaction.", trx_wait_binlog_name,
-                static_cast<unsigned long>(trx_wait_binlog_pos)););
-
-        /* The only known reason for a missing entry at this point is if
-         * semi-sync was turned off then on, so on debug builds, we track
-         * the number of times semi-sync turned off at binlogging, and compare
-         * to the current value. */
-        DBUG_ASSERT(rpl_semi_sync_master_off_times >
-                    thd->expected_semi_sync_offs);
-
+                "Skipping semi-sync wait for transaction at pos %s, %lu "
+                "GTID %u-%u-%llu. This could be because semi-sync turned off "
+                "and on during the lifetime of this transaction, or simply "
+                "because a later ack was received first.", inf->log_file,
+                static_cast<unsigned long>(inf->log_pos),
+                inf->gtid.domain_id, inf->gtid.server_id,
+                (ulonglong)inf->gtid.seq_no););
+        success= 1;
         break;
       }
 
@@ -980,37 +1255,6 @@ int Repl_semi_sync_master::commit_trx(const char *trx_wait_binlog_name,
       */
       tranx_entry->thd_valid= true;
 
-      /* Let us update the info about the minimum binlog position of waiting
-       * threads.
-       */
-      if (m_wait_file_name_inited)
-      {
-        int cmp = Active_tranx::compare(trx_wait_binlog_name,
-                                        trx_wait_binlog_pos,
-                                        m_wait_file_name, m_wait_file_pos);
-        if (cmp <= 0)
-        {
-          /* This thd has a lower position, let's update the minimum info. */
-          strmake_buf(m_wait_file_name, trx_wait_binlog_name);
-          m_wait_file_pos = trx_wait_binlog_pos;
-
-          rpl_semi_sync_master_wait_pos_backtraverse++;
-          DBUG_PRINT("semisync", ("%s: move back wait position (%s, %lu),",
-                                  "Repl_semi_sync_master::commit_trx",
-                                  m_wait_file_name, (ulong)m_wait_file_pos));
-        }
-      }
-      else
-      {
-        strmake_buf(m_wait_file_name, trx_wait_binlog_name);
-        m_wait_file_pos = trx_wait_binlog_pos;
-        m_wait_file_name_inited = true;
-
-        DBUG_PRINT("semisync", ("%s: init wait position (%s, %lu),",
-                                "Repl_semi_sync_master::commit_trx",
-                                m_wait_file_name, (ulong)m_wait_file_pos));
-      }
-
       /* In semi-synchronous replication, we wait until the binlog-dump
        * thread has received the reply on the relevant binlog segment from the
        * replication slave.
@@ -1023,8 +1267,8 @@ int Repl_semi_sync_master::commit_trx(const char *trx_wait_binlog_name,
 
       DBUG_PRINT("semisync", ("%s: wait %lu ms for binlog sent (%s, %lu)",
                               "Repl_semi_sync_master::commit_trx",
-                              m_wait_timeout,
-                              m_wait_file_name, (ulong)m_wait_file_pos));
+                              m_wait_timeout, inf->log_file,
+                              (ulong)inf->log_pos));
 
       create_timeout(&abstime, &start_ts);
       wait_result= mysql_cond_timedwait(&thd->COND_wakeup_ready, &LOCK_binlog,
@@ -1035,10 +1279,13 @@ int Repl_semi_sync_master::commit_trx(const char *trx_wait_binlog_name,
       {
         /* This is a real wait timeout. */
         sql_print_warning("Timeout waiting for reply of binlog (file: %s, pos:"
-                          " %lu), last semi-sync at file %s, position %lu.",
-                          trx_wait_binlog_name, (ulong)trx_wait_binlog_pos,
-                          (m_reply_file_name[0] == '\0') ? "(none)" :
-                           m_reply_file_name, (ulong)m_reply_file_pos);
+                          "%lu), last semi-sync at file %s, position %lu "
+                          "GTID %u-%u-%llu.",
+                          inf->log_file, (ulong)inf->log_pos,
+                          (m_reply_inf.log_file[0] == '\0') ? "(none)" :
+                          m_reply_inf.log_file, (ulong)m_reply_inf.log_pos,
+                          m_reply_inf.gtid.domain_id, m_reply_inf.gtid.server_id,
+                          (ulonglong)m_reply_inf.gtid.seq_no);
         rpl_semi_sync_master_wait_timeouts++;
 
         /* switch semi-sync off */
@@ -1053,8 +1300,7 @@ int Repl_semi_sync_master::commit_trx(const char *trx_wait_binlog_name,
         {
           DBUG_PRINT("semisync", ("Replication semi-sync getWaitTime fail at "
                                   "wait position (%s, %lu)",
-                                  trx_wait_binlog_name,
-                                  (ulong)trx_wait_binlog_pos));
+                                  inf->log_file, (ulong)inf->log_pos));
           rpl_semi_sync_master_timefunc_fails++;
         }
         else
@@ -1071,17 +1317,17 @@ int Repl_semi_sync_master::commit_trx(const char *trx_wait_binlog_name,
             */
             bool valid_wakeup=
                 (!get_master_enabled() || !is_on() || thd->is_killed() ||
-                 0 <= Active_tranx::compare(
-                          m_reply_file_name, m_reply_file_pos,
-                          trx_wait_binlog_name, trx_wait_binlog_pos));
+                 tranx_entry != NULL);
             if (!valid_wakeup)
             {
               sql_print_warning(
                   "Thread awaiting semi-sync ACK was awoken before its "
                   "ACK. THD (%llu), Wait coord: (%s, %llu), ACK coord: (%s, "
-                  "%llu)",
-                  thd->thread_id, trx_wait_binlog_name, trx_wait_binlog_pos,
-                  m_reply_file_name, m_reply_file_pos);
+                  "%llu  GTID %u-%u-%llu)",
+                  thd->thread_id, inf->log_file, (ulonglong)inf->log_pos,
+                  m_reply_inf.log_file, (ulonglong)m_reply_inf.log_pos,
+                  m_reply_inf.gtid.domain_id, m_reply_inf.gtid.server_id,
+                  (ulonglong)m_reply_inf.gtid.seq_no);
             }
           });
         }
@@ -1094,8 +1340,7 @@ int Repl_semi_sync_master::commit_trx(const char *trx_wait_binlog_name,
       signals our COND var invalidly.
     */
     if (aborted)
-      m_active_tranxs->unlink_thd_as_waiter(trx_wait_binlog_name,
-                                            trx_wait_binlog_pos);
+      m_active_tranxs->unlink_thd_as_waiter(inf);
 
     /*
       At this point, the binlog file and position of this transaction
@@ -1104,8 +1349,7 @@ int Repl_semi_sync_master::commit_trx(const char *trx_wait_binlog_name,
       mysql_cond_timedwait
     */
     DBUG_ASSERT(aborted || !m_active_tranxs || m_active_tranxs->is_empty() ||
-                !m_active_tranxs->is_tranx_end_pos(trx_wait_binlog_name,
-                                                   trx_wait_binlog_pos));
+                !m_active_tranxs->is_thd_waiter(inf));
 
   l_end:
     /* Update the status counter. */
@@ -1146,8 +1390,7 @@ void Repl_semi_sync_master::switch_off()
 
   /* Clear the active transaction list. */
   if (m_active_tranxs)
-    m_active_tranxs->clear_active_tranx_nodes(NULL, 0,
-                                              signal_waiting_transaction);
+    m_active_tranxs->clear_active_tranx_nodes(NULL);
 
   if (m_state)
   {
@@ -1155,32 +1398,29 @@ void Repl_semi_sync_master::switch_off()
 
 
     rpl_semi_sync_master_off_times++;
-    m_wait_file_name_inited   = false;
-    m_reply_file_name_inited  = false;
+    m_reply_inf_inited  = false;
     sql_print_information("Semi-sync replication switched OFF.");
   }
   DBUG_VOID_RETURN;
 }
 
 int Repl_semi_sync_master::try_switch_on(int server_id,
-                                         const char *log_file_name,
-                                         my_off_t log_file_pos)
+                                         const Repl_semi_sync_trx_info *inf)
 {
   bool semi_sync_on = false;
 
   DBUG_ENTER("Repl_semi_sync_master::try_switch_on");
 
-  /* If the current sending event's position is larger than or equal to the
-   * 'largest' commit transaction binlog position, the slave is already
+  /* If the current sending event's position is equal to the
+   * current commit transaction binlog position, the slave is already
    * catching up now and we can switch semi-sync on here.
-   * If m_commit_file_name_inited indicates there are no recent transactions,
+   * If m_commit_inf_inited indicates there are no recent transactions,
    * we can enable semi-sync immediately.
    */
-  if (m_commit_file_name_inited)
+  if (m_commit_inf_inited)
   {
-    int cmp = Active_tranx::compare(log_file_name, log_file_pos,
-                                   m_commit_file_name, m_commit_file_pos);
-    semi_sync_on = (cmp >= 0);
+    bool cmp= !inf || m_active_tranxs->compare(inf, &m_commit_inf);
+    semi_sync_on= !cmp;
   }
   else
   {
@@ -1192,10 +1432,15 @@ int Repl_semi_sync_master::try_switch_on(int server_id,
     /* Switch semi-sync replication on. */
     m_state = true;
 
-    sql_print_information("Semi-sync replication switched ON with slave (server_id: %d) "
-                          "at (%s, %lu)",
-                          server_id, log_file_name,
-                          (ulong)log_file_pos);
+    if (inf)
+      sql_print_information("Semi-sync replication switched ON with slave (server_id: %d) "
+                            "at (%s, %lu) GTID %u-%u-%llu",
+                            server_id, inf->log_file, (ulong)inf->log_pos,
+                            inf->gtid.domain_id, inf->gtid.server_id,
+                            (ulonglong)inf->gtid.seq_no);
+    else
+      sql_print_information("Semi-sync replication switched ON with slave (server_id: %d)",
+                            server_id);
   }
 
   DBUG_RETURN(0);
@@ -1217,9 +1462,9 @@ int Repl_semi_sync_master::reserve_sync_header(String* packet)
 int Repl_semi_sync_master::update_sync_header(THD* thd, unsigned char *packet,
                                               const char *log_file_name,
                                               my_off_t log_file_pos,
+                                              const rpl_gtid *gtid,
                                               bool* need_sync)
 {
-  int  cmp = 0;
   bool sync = false;
   DBUG_ENTER("Repl_semi_sync_master::update_sync_header");
 
@@ -1232,6 +1477,7 @@ int Repl_semi_sync_master::update_sync_header(THD* thd, unsigned char *packet,
     DBUG_RETURN(0);
   }
 
+  Repl_semi_sync_trx_info inf(log_file_name, log_file_pos, gtid);
   lock();
 
   /* This is the real check inside the mutex. */
@@ -1241,44 +1487,23 @@ int Repl_semi_sync_master::update_sync_header(THD* thd, unsigned char *packet,
   if (is_on())
   {
     /* semi-sync is ON */
-    if (m_reply_file_name_inited)
+    Tranx_node *tranx_entry=
+      m_active_tranxs->is_thd_waiter(&inf);
+    if (!tranx_entry)
     {
-      cmp = Active_tranx::compare(log_file_name, log_file_pos,
-                                 m_reply_file_name, m_reply_file_pos);
-      if (cmp <= 0)
-      {
-        /* If we have already got the reply for the event, then we do
-         * not need to sync the transaction again.
-         */
-        goto l_end;
-      }
-    }
-
-    cmp = 1;
-    if (m_wait_file_name_inited)
-      cmp = Active_tranx::compare(log_file_name, log_file_pos,
-                                 m_wait_file_name, m_wait_file_pos);
-
-    /* If we are already waiting for some transaction replies which
-     * are later in binlog, do not wait for this one event.
-     */
-    if (cmp >= 0)
-    {
-      /*
-       * We only wait if the event is a transaction's ending event.
+      /* If we have already got the reply for the event, then we do
+       * not need to sync the transaction again.
        */
-      DBUG_ASSERT(m_active_tranxs != NULL);
-      sync = m_active_tranxs->is_tranx_end_pos(log_file_name,
-                                               log_file_pos);
+      goto l_end;
     }
+    sync= true;
   }
   else
   {
-    if (m_commit_file_name_inited)
+    if (m_commit_inf_inited)
     {
-      int cmp = Active_tranx::compare(log_file_name, log_file_pos,
-                                     m_commit_file_name, m_commit_file_pos);
-      sync = (cmp >= 0);
+      bool cmp=  m_active_tranxs->compare(&inf, &m_commit_inf);
+      sync =!cmp;
     }
     else
     {
@@ -1290,10 +1515,10 @@ int Repl_semi_sync_master::update_sync_header(THD* thd, unsigned char *packet,
                           "Repl_semi_sync_master::update_sync_header",
                           thd->variables.server_id, log_file_name,
                           (ulong)log_file_pos, sync, (int)is_on()));
-  *need_sync= sync;
 
  l_end:
   unlock();
+  *need_sync= sync;
 
   /*
     We do not need to clear sync flag in packet because we set it to 0 when we
@@ -1305,9 +1530,26 @@ int Repl_semi_sync_master::update_sync_header(THD* thd, unsigned char *packet,
   DBUG_RETURN(0);
 }
 
-int Repl_semi_sync_master::write_tranx_in_binlog(THD *thd,
-                                                 const char *log_file_name,
-                                                 my_off_t log_file_pos)
+
+int
+Repl_semi_sync_master_gtid::update_sync_header(THD* thd, unsigned char *packet,
+                                               const char *log_file_name,
+                                               my_off_t log_file_pos,
+                                               const rpl_gtid *gtid,
+                                               bool* need_sync)
+{
+  int res= Repl_semi_sync_master::update_sync_header(thd, packet, log_file_name,
+                                                     log_file_pos, gtid,
+                                                     need_sync);
+  if (*need_sync)
+    packet[2]|= k_packet_flag_gtid;
+  return res;
+}
+
+
+int
+Repl_semi_sync_master::write_tranx_in_binlog(THD *thd,
+                                             const Repl_semi_sync_trx_info *inf)
 {
   int result = 0;
 
@@ -1321,54 +1563,43 @@ int Repl_semi_sync_master::write_tranx_in_binlog(THD *thd,
   if (!get_master_enabled())
     goto l_end;
 
-  /* Update the 'largest' transaction commit position seen so far even
+  /* Update the current transaction commit position seen so far even
    * though semi-sync is switched off.
-   * It is much better that we update m_commit_file* here, instead of
+   * It is much better that we update m_commit_inf here, instead of
    * inside commit_trx().  This is mostly because update_sync_header()
-   * will watch for m_commit_file* to decide whether to switch semi-sync
+   * will watch for m_commit_inf to decide whether to switch semi-sync
    * on. The detailed reason is explained in function update_sync_header().
    */
-  if (m_commit_file_name_inited)
+  if (m_commit_inf_inited)
   {
-    int cmp = Active_tranx::compare(log_file_name, log_file_pos,
-                                    m_commit_file_name, m_commit_file_pos);
-    if (cmp > 0)
-    {
-      /* This is a larger position, let's update the maximum info. */
-      strncpy(m_commit_file_name, log_file_name, FN_REFLEN-1);
-      m_commit_file_name[FN_REFLEN-1] = 0; /* make sure it ends properly */
-      m_commit_file_pos = log_file_pos;
-    }
+    /* Should not try to add the same position twice. */
+    DBUG_ASSERT( m_active_tranxs->compare(inf, &m_commit_inf));
   }
   else
-  {
-    strncpy(m_commit_file_name, log_file_name, FN_REFLEN-1);
-    m_commit_file_name[FN_REFLEN-1] = 0; /* make sure it ends properly */
-    m_commit_file_pos = log_file_pos;
-    m_commit_file_name_inited = true;
-  }
+    m_commit_inf_inited = true;
+
+  m_commit_inf.set(inf);
 
   if (is_on() &&
       (rpl_semi_sync_master_clients || rpl_semi_sync_master_wait_no_slave))
   {
     DBUG_ASSERT(m_active_tranxs != NULL);
-    if(m_active_tranxs->insert_tranx_node(thd, log_file_name, log_file_pos))
+    if(m_active_tranxs->insert_tranx_node(thd, inf))
     {
       /*
         if insert tranx_node failed, print a warning message
         and turn off semi-sync
       */
-      sql_print_warning("Semi-sync failed to insert tranx_node for binlog file: %s, position: %lu",
-                        log_file_name, (ulong)log_file_pos);
+      sql_print_warning("Semi-sync failed to insert tranx_node for binlog "
+                        "file: %s, position: %lu GTID %u-%u-%llu",
+                        inf->log_file, (ulong)inf->log_pos, inf->gtid.domain_id,
+                        inf->gtid.server_id, (ulonglong)inf->gtid.seq_no);
       switch_off();
     }
     else
     {
       rpl_semi_sync_master_request_ack++;
 
-#ifndef DBUG_OFF
-      thd->expected_semi_sync_offs= rpl_semi_sync_master_off_times;
-#endif
     }
   }
 
@@ -1437,9 +1668,8 @@ int Repl_semi_sync_master::after_reset_master()
 
   m_state = get_master_enabled() ? 1 : 0;
 
-  m_wait_file_name_inited   = false;
-  m_reply_file_name_inited  = false;
-  m_commit_file_name_inited = false;
+  m_reply_inf_inited  = false;
+  m_commit_inf_inited = false;
 
   rpl_semi_sync_master_yes_transactions = 0;
   rpl_semi_sync_master_no_transactions = 0;
@@ -1561,6 +1791,7 @@ static int get_wait_time(const struct timespec& start_ts)
 
 void semi_sync_master_deinit()
 {
-  repl_semisync_master.cleanup();
+  if (repl_semisync_master)
+    repl_semisync_master->cleanup();
   ack_receiver.cleanup();
 }

@@ -59,10 +59,6 @@ ENDIF()
 INCLUDE_DIRECTORIES(
 ${CMAKE_SOURCE_DIR}/include
 ${CMAKE_SOURCE_DIR}/sql
-${LIBFMT_INCLUDE_DIR}
-${PCRE_INCLUDE_DIRS}
-${ZLIB_INCLUDE_DIRS}
-${SSL_INCLUDE_DIRS}
 ${CMAKE_BINARY_DIR}/sql
 )
 
@@ -89,10 +85,6 @@ ADD_CUSTOM_COMMAND(
 )
 
 ADD_DEFINITIONS(-DMYSQL_SERVER -DHAVE_EVENT_SCHEDULER)
-
-IF(SSL_DEFINES)
- ADD_DEFINITIONS(${SSL_DEFINES})
-ENDIF()
 
 SET (SQL_SOURCE
                ${CMAKE_CURRENT_BINARY_DIR}/yy_mariadb.cc
@@ -156,7 +148,8 @@ SET (SQL_SOURCE
                events.cc ../sql-common/my_user.c
                partition_info.cc rpl_utility.cc rpl_utility_server.cc
                rpl_injector.cc sql_locale.cc
-               rpl_rli.cc rpl_mi.cc sql_servers.cc sql_audit.cc
+               rpl_rli.cc rpl_mi.cc rpl_info_file.cc rpl_master_info_file.cc
+               sql_servers.cc sql_audit.cc
                sql_connect.cc scheduler.cc sql_partition_admin.cc
                sql_profile.cc event_parse_data.cc sql_alter.cc
                sql_signal.cc mdl.cc sql_admin.cc
@@ -167,6 +160,7 @@ SET (SQL_SOURCE
                grant.cc
                sql_explain.cc
                sql_analyze_stmt.cc
+               sql_backup.cc sql_backup_interface.h backup_stages.h
                sql_join_cache.cc
                create_options.cc multi_range_read.cc
                opt_histogram_json.cc
@@ -190,6 +184,7 @@ SET (SQL_SOURCE
                sql_sequence.cc sql_sequence.h ha_sequence.h
                sql_tvc.cc sql_tvc.h
                opt_split.cc
+               opt_plan_refinement.cc opt_plan_refinement.h
                rowid_filter.cc rowid_filter.h
                optimizer_costs.h optimizer_defaults.h
                opt_trace.cc
@@ -197,7 +192,7 @@ SET (SQL_SOURCE
                opt_context_store_replay.cc
                table_cache.cc encryption.cc temporary_tables.cc
                json_table.cc
-               proxy_protocol.cc backup.cc xa.cc
+               proxy_protocol.cc backup.cc backup.h xa.cc
                socketpair.c socketpair.h
                opt_vcol_substitution.h
                opt_vcol_substitution.cc
@@ -255,11 +250,11 @@ ADD_LIBRARY(sql STATIC ${SQL_SOURCE})
 MAYBE_DISABLE_IPO(sql)
 DTRACE_INSTRUMENT(sql)
 TARGET_LINK_LIBRARIES(sql
-  mysys mysys_ssl dbug strings vio pcre2-8
+  mysys mysys_ssl dbug strings vio MariaDB::pcre2-8
   tpool
   online_alter_log
   ${LIBWRAP} ${LIBCRYPT} ${CMAKE_DL_LIBS} ${CMAKE_THREAD_LIBS_INIT}
-  ${SSL_LIBRARIES}
+  MariaDB::OpenSSL MariaDB::fmt
   ${LIBSYSTEMD})
 IF(TARGET pcre2)
   ADD_DEPENDENCIES(sql pcre2)
@@ -332,6 +327,11 @@ IF(MSVC OR CMAKE_SYSTEM_NAME MATCHES AIX)
     SET_TARGET_PROPERTIES(server PROPERTIES AIX_EXPORT_ALL_SYMBOLS TRUE)
   ENDIF()
   MYSQL_INSTALL_TARGETS(server DESTINATION  ${INSTALL_BINDIR} COMPONENT Server)
+    IF(MSVC)
+      # ARCHIVE = server.lib only, not server.dll, enough for linking plugins
+      INSTALL(TARGETS server EXPORT mariadb-plugin-targets ARCHIVE
+              DESTINATION ${INSTALL_LIBDIR} COMPONENT Development)
+    ENDIF()
 ENDIF()
 
 ADD_LIBRARY(sql_builtins STATIC ${CMAKE_CURRENT_BINARY_DIR}/sql_builtin.cc)
@@ -570,13 +570,21 @@ ENDIF(WIN32)
 
 IF(NOT WITH_WSREP)
   SET(EXCL_WSREP "wsrep_[a-np-z]*.h")
+ELSE()
+  INSTALL(DIRECTORY ../wsrep-lib/include/wsrep
+    DESTINATION ${INSTALL_INCLUDEDIR}/server/private COMPONENT Development
+    FILES_MATCHING PATTERN "*.hpp")
+  INSTALL(FILES ../wsrep-lib/wsrep-API/v26/wsrep_api.h
+    DESTINATION ${INSTALL_INCLUDEDIR}/server/private
+    COMPONENT Development)
 ENDIF()
 INSTALL(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/lex_hash.h
     ${CMAKE_CURRENT_BINARY_DIR}/lex_token.h
     DESTINATION ${INSTALL_INCLUDEDIR}/server/private
     COMPONENT Development)
-INSTALL(DIRECTORY . DESTINATION ${INSTALL_INCLUDEDIR}/server/private COMPONENT Development
+INSTALL(DIRECTORY .
+  DESTINATION ${INSTALL_INCLUDEDIR}/server/private COMPONENT Development
   FILES_MATCHING PATTERN "*.h"
   PATTERN share EXCLUDE
   PATTERN "${EXCL_WSREP}" EXCLUDE

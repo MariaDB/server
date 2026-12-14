@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2015, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2020, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -35,6 +35,9 @@
 #include "sql_select.h"
 #include "debug_sync.h"
 #include "sql_queue.h"
+
+/* reject unrealistic cases */
+#define MAX_SORT_LENGTH (UINT_MAX32/2)
 
 static uint make_sortkey(Sort_param *, uchar *, uchar *, bool);
 
@@ -153,7 +156,8 @@ void Sort_param::init_for_filesort(TABLE *table, Filesort *filesort,
   }
   DBUG_ASSERT((using_addon_fields() == 0 || addon_length != 0));
 
-  setup_lengths_and_limit(table, sortlen, addon_length, limit_rows_arg);
+  setup_lengths_and_limit(table, sortlen, addon_length, limit_rows_arg,
+                          filesort->min_ref_length);
   accepted_rows= filesort->accepted_rows;
 }
 
@@ -161,12 +165,13 @@ void Sort_param::init_for_filesort(TABLE *table, Filesort *filesort,
 void Sort_param::setup_lengths_and_limit(TABLE *table,
                                          uint sort_len_arg,
                                          uint addon_length_arg,
-                                         ha_rows limit_rows_arg)
+                                         ha_rows limit_rows_arg,
+                                         uint min_ref_length_arg)
 {
   sort_form= table;
   sort_length= sort_len_arg;
   limit_rows= limit_rows_arg;
-  ref_length= table->file->ref_length;
+  ref_length= MY_MAX(table->file->ref_length, min_ref_length_arg);
 
   if (addon_length_arg)
   {
@@ -305,8 +310,14 @@ SORT_INFO *filesort(THD *thd, TABLE *table, Filesort *filesort,
   error= 1;
   sort->found_rows= HA_POS_ERROR;
 
-  param.sort_keys= sort_keys;
   sort_len= sortlength(thd, sort_keys, &allow_packing_for_sortkeys);
+  if (sort_len >= MAX_SORT_LENGTH)
+  {
+    my_error(ER_OUT_OF_SORTMEMORY,MYF(0));
+    goto err;
+  }
+
+  param.sort_keys= sort_keys;
   param.init_for_filesort(table, filesort, sort_len, limit_rows);
   if (!param.accepted_rows)
     param.accepted_rows= &not_used;
@@ -316,6 +327,7 @@ SORT_INFO *filesort(THD *thd, TABLE *table, Filesort *filesort,
 
   sort->addon_fields=  param.addon_fields;
   sort->sort_keys= param.sort_keys;
+  sort->ref_length= param.ref_length;
 
   if (select && select->quick)
     thd->inc_status_sort_range();
@@ -400,8 +412,8 @@ SORT_INFO *filesort(THD *thd, TABLE *table, Filesort *filesort,
     param.using_pq= false;
 
     /* Allocate sort buffer. Use as much memory as possible. */
-    size_t min_sort_memory= MY_MAX(MIN_SORT_MEMORY,
-                                   param.sort_length*MERGEBUFF2);
+    ulonglong min_sort_memory= MY_MAX(MIN_SORT_MEMORY,
+                                      (ulonglong)param.sort_length*MERGEBUFF2);
     set_if_bigger(min_sort_memory, sizeof(Merge_chunk*) * MERGEBUFF2);
     while (memory_available >= min_sort_memory)
     {
@@ -419,7 +431,7 @@ SORT_INFO *filesort(THD *thd, TABLE *table, Filesort *filesort,
     }
     if (memory_available < min_sort_memory)
     {
-      my_error(ER_OUT_OF_SORTMEMORY,MYF(ME_ERROR_LOG + ME_FATAL));
+      my_error(ER_OUT_OF_SORTMEMORY, MYF(0));
       goto err;
     }
     tracker->report_sort_buffer_size(sort->sort_buffer_size());
@@ -1457,8 +1469,11 @@ static uint make_sortkey(Sort_param *param, uchar *to, uchar *ref_pos,
   }
   else
   {
-    /* Save filepos last */
-    memcpy((uchar*) to, ref_pos, (size_t) param->ref_length);
+    /* Save filepos last, zero-padded to its slot (@see Filesort::min_ref_length) */
+    uint ref_length= param->sort_form->file->ref_length;
+    memcpy((uchar*) to, ref_pos, (size_t) ref_length);
+    if (param->ref_length != ref_length)
+      bzero((uchar*) to + ref_length, param->ref_length - ref_length);
     to+= param->ref_length;
   }
   return static_cast<uint>(to - orig_to);
@@ -2146,7 +2161,7 @@ sortlength(THD *thd, Sort_keys *sort_keys, bool *allow_packing_for_sortkeys)
   }
 
   for (SORT_FIELD *sortorder= sort_keys->begin();
-       sortorder != sort_keys->end();
+       sortorder != sort_keys->end() && length < MAX_SORT_LENGTH;
        sortorder++)
   {
     sortorder->suffix_length= 0;
@@ -2200,7 +2215,6 @@ sortlength(THD *thd, Sort_keys *sort_keys, bool *allow_packing_for_sortkeys)
       set_if_smaller(sortorder->length, thd->variables.max_sort_length);
       set_if_smaller(sortorder->original_length, thd->variables.max_sort_length);
     }
-    DBUG_ASSERT(length < UINT_MAX32 - sortorder->length);
     length+= sortorder->length;
 
     sort_keys->increment_size_of_packable_fields(sortorder->length_bytes);
@@ -2392,20 +2406,7 @@ void change_double_for_sort(double nr,uchar *to)
   }
   else
   {
-#ifdef WORDS_BIGENDIAN
-    memcpy(tmp, &nr, sizeof(nr));
-#else
-    {
-      uchar *ptr= (uchar*) &nr;
-#if defined(__FLOAT_WORD_ORDER) && (__FLOAT_WORD_ORDER == __BIG_ENDIAN)
-      tmp[0]= ptr[3]; tmp[1]=ptr[2]; tmp[2]= ptr[1]; tmp[3]=ptr[0];
-      tmp[4]= ptr[7]; tmp[5]=ptr[6]; tmp[6]= ptr[5]; tmp[7]=ptr[4];
-#else
-      tmp[0]= ptr[7]; tmp[1]=ptr[6]; tmp[2]= ptr[5]; tmp[3]=ptr[4];
-      tmp[4]= ptr[3]; tmp[5]=ptr[2]; tmp[6]= ptr[1]; tmp[7]=ptr[0];
-#endif
-    }
-#endif
+    mi_float8store(tmp, nr);
     if (tmp[0] & 128)				/* Negative */
     {						/* make complement */
       uint i;

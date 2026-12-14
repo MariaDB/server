@@ -150,6 +150,7 @@ typedef enum { SLAVE_THD_IO, SLAVE_THD_SQL} SLAVE_THD_TYPE;
 static int process_io_rotate(Master_info* mi, Rotate_log_event* rev);
 static bool wait_for_relay_log_space(Relay_log_info* rli);
 static bool io_slave_killed(Master_info* mi);
+static void slave_io_vio_callback(void *arg, void *vio);
 static bool sql_slave_killed(rpl_group_info *rgi);
 static int init_slave_thread(THD*, Master_info *, SLAVE_THD_TYPE);
 static void make_slave_skip_errors_printable(void);
@@ -1337,8 +1338,7 @@ int start_slave_threads(THD *thd,
     while one of the threads is running, they are in use and cannot be
     removed.
   */
-  if (mi->using_gtid != Master_info::USE_GTID_NO &&
-      !mi->slave_running && !mi->rli.slave_running)
+  if (mi->is_gtid_supported() && !mi->slave_running && !mi->rli.slave_running)
   {
     /*
       purge_relay_logs() clears the mi->rli.group_master_log_pos.
@@ -1356,8 +1356,9 @@ int start_slave_threads(THD *thd,
     strmake(mi->rli.group_master_log_name, mi->master_log_name,
             sizeof(mi->rli.group_master_log_name)-1);
 
-    error= rpl_load_gtid_state(&mi->gtid_current_pos, mi->using_gtid ==
-                                             Master_info::USE_GTID_CURRENT_POS);
+    error= rpl_load_gtid_state(&mi->gtid_current_pos,
+                               mi->using_gtid() ==
+                               Master_info::USE_GTID_CURRENT_POS);
     mi->events_queued_since_last_gtid= 0;
     mi->gtid_reconnect_event_skip_count= 0;
 
@@ -1649,7 +1650,7 @@ static int get_master_version_and_clock(MYSQL* mysql, Master_info* mi)
   MYSQL_ROW master_row;
   uint full_version= mysql_get_server_version(mysql);
   uint version= full_version/ 10000;
-  uint32_t heartbeat_period= mi->master_heartbeat_period;
+  uint32_t heartbeat_period= mi->master_heartbeat_period.get_value();
   DBUG_ENTER("get_master_version_and_clock");
 
   /*
@@ -2037,7 +2038,7 @@ when it try to get the value of TIME_ZONE global variable from master.";
     // The user variable is in nanoseconds
     static const char query_format[]=
       "SET @master_heartbeat_period= %" PRIu32 "000""000";
-    char query[sizeof(query_format) + Int_IO_CACHE::BUF_SIZE<uint32_t>];
+    char query[sizeof(query_format) + INT_BUFFER_SIZE];
     my_snprintf(query, sizeof(query), query_format, heartbeat_period);
 
     DBUG_EXECUTE_IF("simulate_slave_heartbeat_network_error",
@@ -2280,8 +2281,11 @@ past_checksum:
     int rc= DBUG_IF("simulate_slave_capability_old_53") ?
         mysql_real_query(mysql, STRING_WITH_LEN("SET @mariadb_slave_capability="
                          STRINGIFY_ARG(MARIA_SLAVE_CAPABILITY_ANNOTATE))) :
+      ( DBUG_IF("simulate_slave_capability_old_12_3") ?
         mysql_real_query(mysql, STRING_WITH_LEN("SET @mariadb_slave_capability="
-                         STRINGIFY_ARG(MARIA_SLAVE_CAPABILITY_MINE)));
+                         STRINGIFY_ARG(MARIA_SLAVE_CAPABILITY_ENGINE_BINLOG))) :
+        mysql_real_query(mysql, STRING_WITH_LEN("SET @mariadb_slave_capability="
+                         STRINGIFY_ARG(MARIA_SLAVE_CAPABILITY_MINE))));
     if (unlikely(rc))
     {
       if (check_io_slave_killed(mi, NULL))
@@ -2309,15 +2313,17 @@ past_checksum:
 after_set_capability:
 #endif
 
-  if (!(mi->master_supports_gtid= version >= 10))
+  /* Setup gtid usage depending on user values and what master supports */
+  mi->master_use_gtid.reset_to_user_value();
+  if (mi->is_gtid_supported() && version < 10)
   {
     sql_print_information(
         "Slave I/O thread: Falling back to Using_Gtid=No because "
         "master does not support GTIDs");
-    mi->using_gtid= Master_info::USE_GTID_NO;
+    mi->master_use_gtid.disable_gtid();
   }
 
-  if (mi->using_gtid != Master_info::USE_GTID_NO)
+  if (mi->is_gtid_supported())
   {
     /* Request dump to start from slave replication GTID state. */
     int rc;
@@ -3091,7 +3097,7 @@ void store_master_info(THD *thd, Master_info *mi, TABLE *table,
   // Master_Ssl_Crlpath
   store_string_or_null(field++, mi->master_ssl_crlpath);
   // Using_Gtid
-  store_string_or_null(field++, mi->using_gtid_astext(mi->using_gtid));
+  store_string_or_null(field++, mi->using_gtid_astext(mi->using_gtid()));
   // Gtid_IO_Pos
   {
     mi->gtid_current_pos.to_string(&tmp);
@@ -3135,7 +3141,7 @@ void store_master_info(THD *thd, Master_info *mi, TABLE *table,
   (*field++)->store((ulonglong) mi->rli.max_relay_log_size, true);
   (*field++)->store(mi->rli.executed_entries, true);
   (*field++)->store((uint)      mi->received_heartbeats, true);
-  (*field++)->store(mi->master_heartbeat_period / 1000.0);
+  (*field++)->store(mi->master_heartbeat_period.get_value() / 1000.0);
   (*field++)->store(gtid_pos->ptr(), gtid_pos->length(), &my_charset_bin);
 
   /*
@@ -3671,22 +3677,60 @@ apply_event_and_update_pos_apply(Log_event* ev, THD* thd, rpl_group_info *rgi,
 	exec_res = 0;
         break;
       default:
+        {
           WSREP_DEBUG("SQL apply failed, res %d conflict state: %s",
                       exec_res, wsrep_thd_transaction_state_str(thd));
           /*
-            async replication thread should be stopped, if failure was
-            not due to optimistic parallel applying or if node
-            has dropped from cluster
+            wsrep_ready can stay ON for a while after the node has
+            actually dropped, since group communication fails before
+            the non-Primary view is delivered - use the wsrep client
+            error state instead. Stop and report on node-dropped, or
+            a wsrep error not covered by optimistic/aggressive
+            parallel retrying. A wsrep error left to that retrying
+            still needs a MariaDB error raised here, or nothing
+            retries or reports it; ER_LOCK_DEADLOCK is a normal
+            temporary error.
            */
+          const bool node_dropped= !wsrep_ready_get();
+          const bool wsrep_failed=
+            thd->wsrep_cs().current_error() != wsrep::e_success;
+          const bool conservative_parallel=
+            rli->mi->using_parallel() &&
+            rli->mi->parallel_mode <= SLAVE_PARALLEL_CONSERVATIVE;
+          const bool optimistic_parallel=
+            rli->mi->using_parallel() &&
+            rli->mi->parallel_mode > SLAVE_PARALLEL_CONSERVATIVE;
+
+          WSREP_DEBUG("apply_event_and_update_pos_apply: thd %lld exec_res %d "
+                      "node_dropped %d wsrep_failed %d conservative_parallel %d "
+                      "optimistic_parallel %d wsrep_err %s wsrep_trx_state %s "
+                      "query: %s",
+                      thd->thread_id, exec_res, node_dropped, wsrep_failed,
+                      conservative_parallel, optimistic_parallel,
+                      wsrep::to_c_string(thd->wsrep_cs().current_error()),
+                      wsrep_thd_transaction_state_str(thd),
+                      wsrep_thd_query(thd));
+
           if (thd->system_thread == SYSTEM_THREAD_SLAVE_SQL &&
-              ((rli->mi->using_parallel() &&
-                rli->mi->parallel_mode <= SLAVE_PARALLEL_CONSERVATIVE) ||
-                !wsrep_ready_get())) {
+              (conservative_parallel || node_dropped ||
+               (wsrep_failed && !optimistic_parallel))) {
             rli->abort_slave= 1;
-            rli->report(ERROR_LEVEL, ER_UNKNOWN_COM_ERROR, rgi->gtid_info(),
-                        "Node has dropped from cluster");
+            if (node_dropped)
+              rli->report(ERROR_LEVEL, ER_UNKNOWN_COM_ERROR, rgi->gtid_info(),
+                          "Node has dropped from cluster");
+            else if (wsrep_failed)
+              rli->report(ERROR_LEVEL, ER_UNKNOWN_COM_ERROR, rgi->gtid_info(),
+                          "wsrep applying failed: %s",
+                          wsrep::to_c_string(thd->wsrep_cs().current_error()));
+            else
+              rli->report(ERROR_LEVEL, ER_UNKNOWN_COM_ERROR, rgi->gtid_info(),
+                          "Failed to apply event, wsrep transaction state: %s",
+                          wsrep_thd_transaction_state_str(thd));
           }
+          else if (wsrep_failed && optimistic_parallel && !thd->is_error())
+            my_error(ER_LOCK_DEADLOCK, MYF(0));
           break;
+        }
       }
       mysql_mutex_unlock(&thd->LOCK_thd_data);
     }
@@ -4278,8 +4322,7 @@ static int exec_relay_log_event(THD* thd, Relay_log_info* rli,
 
       rli->last_seen_gtid= serial_rgi->current_gtid;
       rli->last_trans_retry_count= serial_rgi->trans_retries;
-      if (opt_gtid_ignore_duplicates &&
-          rli->mi->using_gtid != Master_info::USE_GTID_NO)
+      if (opt_gtid_ignore_duplicates && rli->mi->is_gtid_supported())
       {
         int res= rpl_global_gtid_slave_state->check_duplicate_gtid
           (&serial_rgi->current_gtid, serial_rgi);
@@ -4484,7 +4527,7 @@ static int try_to_reconnect(THD *thd, MYSQL *mysql, Master_info *mi,
   {
     char buf[256];
     StringBuffer<100> tmp;
-    if (mi->using_gtid != Master_info::USE_GTID_NO)
+    if (mi->is_gtid_supported())
     {
       tmp.append(STRING_WITH_LEN("; GTID position '"));
       mi->gtid_current_pos.append_to_string(&tmp);
@@ -4568,12 +4611,6 @@ pthread_handler_t handle_slave_io(void *arg)
   thd->set_psi(PSI_CALL_get_thread());
 
   pthread_detach_this_thread();
-  /*
-    Remember where our stack is. This is needed for this function as
-    there are a lot of stack variables. It will be fixed in store_globals()
-    called by init_slave_thread().
-  */
-  thd->thread_stack= (void*) &thd; // remember where our stack is
   mi->clear_error();
   if (init_slave_thread(thd, mi, SLAVE_THD_IO))
   {
@@ -4604,7 +4641,7 @@ pthread_handler_t handle_slave_io(void *arg)
       then will not be able to record the GTIDs we receive. But if using GTID,
       we must give up.
     */
-    if (mi->using_gtid != Master_info::USE_GTID_NO || opt_gtid_strict_mode)
+    if (mi->is_gtid_supported() || opt_gtid_strict_mode)
       goto err;
   }
 
@@ -4622,7 +4659,7 @@ pthread_handler_t handle_slave_io(void *arg)
   // we can get killed during safe_connect
   if (!safe_connect(thd, mysql, mi))
   {
-    if (mi->using_gtid == Master_info::USE_GTID_NO)
+    if (!mi->is_gtid_supported())
       sql_print_information("Slave I/O thread: connected to master '%s@%s:%d',"
                             "replication started in log '%s' at position %llu",
                             mi->user, mi->host, mi->port,
@@ -4644,7 +4681,7 @@ pthread_handler_t handle_slave_io(void *arg)
 
 connected:
 
-  if (mi->using_gtid != Master_info::USE_GTID_NO)
+  if (mi->is_gtid_supported())
   {
     /*
       When the IO thread (re)connects to the master using GTID, it will
@@ -4816,7 +4853,7 @@ Stopping slave I/O thread due to out-of-memory error from master");
       if (repl_semisync_slave.
           slave_read_sync_header((const uchar*) mysql->net.read_pos + 1,
                                  event_len,
-                                 &(mi->semi_ack), &event_buf, &event_len))
+                                 mi, &event_buf, &event_len))
       {
         mi->report(ERROR_LEVEL, ER_SLAVE_FATAL_ERROR, NULL,
                    ER_THD(thd, ER_SLAVE_FATAL_ERROR),
@@ -4873,7 +4910,7 @@ Stopping slave I/O thread due to out-of-memory error from master");
         goto err;
       }
 
-      if (repl_semisync_slave.get_slave_enabled() &&
+      if (repl_semisync_slave.get_slave_enabled(mi) &&
           mi->semi_sync_reply_enabled &&
           (mi->semi_ack & SEMI_SYNC_NEED_ACK))
       {
@@ -4887,7 +4924,7 @@ Stopping slave I/O thread due to out-of-memory error from master");
               !debug_sync_set_action(current_thd, STRING_WITH_LEN(act)));
         };);
 #endif
-        if (repl_semisync_slave.slave_reply(mi))
+        if (repl_semisync_slave.slave_reply(mi, mi->semi_ack))
         {
           /*
             Master is not responding (gone away?) or it has turned semi sync
@@ -4911,13 +4948,13 @@ Stopping slave I/O thread due to out-of-memory error from master");
           mi->semi_sync_reply_enabled= 0;
         }
       }
-      if (mi->using_gtid == Master_info::USE_GTID_NO &&
+      if (!mi->is_gtid_supported() &&
           /*
             If rpl_semi_sync_slave_delay_master is enabled, we will flush
             master info only when ack is needed. This may lead to at least one
             group transaction delay but affords better performance improvement.
           */
-          (!repl_semisync_slave.get_slave_enabled() ||
+          (!repl_semisync_slave.get_slave_enabled(mi) ||
            (!(mi->semi_ack & SEMI_SYNC_SLAVE_DELAY_SYNC) ||
             (mi->semi_ack & (SEMI_SYNC_NEED_ACK)))) &&
           (DBUG_IF("failed_flush_master_info") ||
@@ -4964,7 +5001,7 @@ log space");
 err:
   THD_STAGE_INFO(thd, stage_ending_io_thread);
   // print the current replication position
-  if (mi->using_gtid == Master_info::USE_GTID_NO)
+  if (!mi->is_gtid_supported())
     sql_print_information("Slave I/O thread exiting, read up to log '%s', "
                           "position %llu, master %s:%d", IO_RPL_LOG_NAME, mi->master_log_pos,
                            mi->host, mi->port);
@@ -4997,7 +5034,7 @@ err:
     mi->mysql=0;
   }
   write_ignored_events_info_to_relay_log(thd, mi);
-  if (mi->using_gtid != Master_info::USE_GTID_NO)
+  if (mi->is_gtid_supported())
     flush_master_info(mi, TRUE, TRUE);
   THD_STAGE_INFO(thd, stage_waiting_for_slave_mutex_on_exit);
   thd->add_status_to_global();
@@ -5158,7 +5195,7 @@ slave_output_error_info(rpl_group_info *rgi, THD *thd)
   if (unlikely(udf_error))
   {
     StringBuffer<100> tmp;
-    if (rli->mi->using_gtid != Master_info::USE_GTID_NO)
+    if (rli->mi->is_gtid_supported())
     {
       tmp.append(STRING_WITH_LEN("; GTID position '"));
       rpl_append_gtid_state(&tmp, false);
@@ -5173,7 +5210,7 @@ slave_output_error_info(rpl_group_info *rgi, THD *thd)
   else
   {
     StringBuffer<100> tmp;
-    if (rli->mi->using_gtid != Master_info::USE_GTID_NO)
+    if (rli->mi->is_gtid_supported())
     {
       tmp.append(STRING_WITH_LEN("; GTID position '"));
       rpl_append_gtid_state(&tmp, false);
@@ -5224,7 +5261,6 @@ pthread_handler_t handle_slave_sql(void *arg)
 
   serial_rgi= new rpl_group_info(rli);
   thd = new THD(next_thread_id()); // note that contructor of THD uses DBUG_ !
-  thd->thread_stack= (void*) &thd; // Big stack, remember where our stack is
   thd->system_thread_info.rpl_sql_info= &sql_info;
 
   DBUG_ASSERT(rli->inited);
@@ -5343,7 +5379,7 @@ pthread_handler_t handle_slave_sql(void *arg)
   serial_rgi->gtid_sub_id= 0;
   serial_rgi->gtid_pending= false;
   rli->last_seen_gtid= serial_rgi->current_gtid;
-  if (mi->using_gtid != Master_info::USE_GTID_NO && mi->using_parallel() &&
+  if (mi->is_gtid_supported() && mi->using_parallel() &&
       rli->restart_gtid_pos.count() > 0)
   {
     /*
@@ -5410,11 +5446,12 @@ pthread_handler_t handle_slave_sql(void *arg)
   if (global_system_variables.log_warnings)
   {
     StringBuffer<100> tmp;
-    if (mi->using_gtid != Master_info::USE_GTID_NO)
+    if (mi->is_gtid_supported())
     {
       tmp.append(STRING_WITH_LEN("; GTID position '"));
       rpl_append_gtid_state(&tmp,
-                            mi->using_gtid==Master_info::USE_GTID_CURRENT_POS);
+                            mi->using_gtid() ==
+                            Master_info::USE_GTID_CURRENT_POS);
       tmp.append(STRING_WITH_LEN("'"));
     }
     sql_print_information("Slave SQL thread initialized, starting replication "
@@ -5447,7 +5484,7 @@ pthread_handler_t handle_slave_sql(void *arg)
       then will not be able to record the GTIDs we receive. But if using GTID,
       we must give up.
     */
-    if (mi->using_gtid != Master_info::USE_GTID_NO || opt_gtid_strict_mode)
+    if (mi->is_gtid_supported() || opt_gtid_strict_mode)
       goto err;
   }
   /* Re-load the set of mysql.gtid_slave_posXXX tables available. */
@@ -5483,7 +5520,7 @@ pthread_handler_t handle_slave_sql(void *arg)
     strmake_buf(saved_master_log_name, rli->group_master_log_name);
     saved_log_pos= rli->group_relay_log_pos;
     saved_master_log_pos= rli->group_master_log_pos;
-    if (mi->using_gtid != Master_info::USE_GTID_NO)
+    if (mi->is_gtid_supported())
     {
       saved_skip_gtid_pos.append(STRING_WITH_LEN(", GTID '"));
       rpl_append_gtid_state(&saved_skip_gtid_pos, false);
@@ -5526,7 +5563,7 @@ pthread_handler_t handle_slave_sql(void *arg)
     if (saved_skip && rli->slave_skip_counter == 0)
     {
       StringBuffer<100> tmp;
-      if (mi->using_gtid != Master_info::USE_GTID_NO)
+      if (mi->is_gtid_supported())
       {
         tmp.append(STRING_WITH_LEN(", GTID '"));
         rpl_append_gtid_state(&tmp, false);
@@ -5604,7 +5641,7 @@ pthread_handler_t handle_slave_sql(void *arg)
   /* Thread stopped. Print the current replication position to the log */
   {
     StringBuffer<100> tmp;
-    if (mi->using_gtid != Master_info::USE_GTID_NO)
+    if (mi->is_gtid_supported())
     {
       tmp.append(STRING_WITH_LEN("; GTID position '"));
       rpl_append_gtid_state(&tmp, false);
@@ -5638,7 +5675,7 @@ pthread_handler_t handle_slave_sql(void *arg)
   thd->catalog= 0;
   thd->reset_query();
   thd->reset_db(&null_clex_str);
-  if (rli->mi->using_gtid != Master_info::USE_GTID_NO)
+  if (rli->mi->is_gtid_supported())
   {
     ulong domain_count;
     my_bool save_log_all_errors= thd->log_all_errors;
@@ -6025,17 +6062,6 @@ static int queue_event(Master_info* mi, const uchar *buf, ulong event_len)
   case ROTATE_EVENT:
   {
     /*
-      This is normally done in Log_event::read_log_event(),
-      but we bypass it here because it's expensive and costs dynamic memory.
-    */
-    if (unlikely(ROTATE_EVENT >
-      mi->rli.relay_log.description_event_for_queue->number_of_event_types))
-    {
-      // The current FDE does not support `ROTATE_EVENT`.
-      error= ER_SLAVE_RELAY_LOG_WRITE_FAILURE;
-      goto err;
-    }
-    /*
       RSC_1 and RSC_2 below rewrite the fake Rotate (the one that opens a
       connection, naming the binary log file the dump starts in; the file
       switches later in the connection send more, but by then the first
@@ -6076,8 +6102,7 @@ static int queue_event(Master_info* mi, const uchar *buf, ulong event_len)
     }
 
     Rotate_log_event rev(buf, event_has_checksum ?
-                         event_len - BINLOG_CHECKSUM_LEN : event_len,
-                         mi->rli.relay_log.description_event_for_queue);
+                         event_len - BINLOG_CHECKSUM_LEN : event_len);
     bool master_changed= false;
     bool maybe_crashed= false;
     // Exclude server start scenario
@@ -6306,8 +6331,7 @@ static int queue_event(Master_info* mi, const uchar *buf, ulong event_len)
     Heartbeat_log_event hb(buf,
                            mi->rli.relay_log.relay_log_checksum_alg
                            != BINLOG_CHECKSUM_ALG_OFF ?
-                           event_len - BINLOG_CHECKSUM_LEN : event_len,
-                           mi->rli.relay_log.description_event_for_queue);
+                           event_len - BINLOG_CHECKSUM_LEN : event_len);
     if (!hb.is_valid())
     {
       error= ER_SLAVE_HEARTBEAT_FAILURE;
@@ -6433,14 +6457,14 @@ static int queue_event(Master_info* mi, const uchar *buf, ulong event_len)
 
     if (Gtid_log_event::peek(buf, event_len, checksum_alg,
                              &event_gtid.domain_id, &event_gtid.server_id,
-                             &event_gtid.seq_no, &gtid_flag,
-                             rli->relay_log.description_event_for_queue))
+                             &event_gtid.seq_no, &gtid_flag))
     {
       error= ER_SLAVE_RELAY_LOG_WRITE_FAILURE;
       goto err;
     }
     got_gtid_event= true;
-    if (mi->using_gtid == Master_info::USE_GTID_NO)
+    mi->current_gtid= event_gtid;
+    if (!mi->is_gtid_supported())
       goto default_action;
     if (unlikely(mi->gtid_reconnect_event_skip_count))
     {
@@ -6533,8 +6557,7 @@ static int queue_event(Master_info* mi, const uchar *buf, ulong event_len)
               mi->gtid_current_pos.find(mi->last_queued_gtid.domain_id),);
 
       // Slave gtid state must not have updated yet to the last received gtid.
-      DBUG_ASSERT((mi->using_gtid == Master_info::USE_GTID_NO ||
-                   !opt_gtid_strict_mode) ||
+      DBUG_ASSERT((!mi->is_gtid_supported() || !opt_gtid_strict_mode) ||
                   (!gtid_in_slave_state ||
                    !(*gtid_in_slave_state == mi->last_queued_gtid)));
 
@@ -6601,8 +6624,8 @@ dbug_gtid_accept:
     */
     mi->do_accept_own_server_id=
       (s_id == global_system_variables.server_id &&
-       repl_semisync_slave.get_slave_enabled() && opt_gtid_strict_mode &&
-       mi->using_gtid != Master_info::USE_GTID_NO &&
+       repl_semisync_slave.get_slave_enabled(mi) && opt_gtid_strict_mode &&
+       mi->is_gtid_supported() &&
         !mysql_bin_log.check_strict_gtid_sequence(event_gtid.domain_id,
                                                   event_gtid.server_id,
                                                   event_gtid.seq_no,
@@ -6616,8 +6639,7 @@ dbug_gtid_accept:
   case QUERY_COMPRESSED_EVENT:
     inc_pos= event_len;
     if ((error=
-         query_event_uncompress(rli->relay_log.description_event_for_queue,
-                                checksum_alg == BINLOG_CHECKSUM_ALG_CRC32,
+         query_event_uncompress(checksum_alg == BINLOG_CHECKSUM_ALG_CRC32,
                                 buf, event_len, new_buf_arr,
                                 sizeof(new_buf_arr),
                                 &is_malloc, &new_buf, &event_len)))
@@ -6641,8 +6663,7 @@ dbug_gtid_accept:
     inc_pos = event_len;
     {
       if ((error=
-           row_log_event_uncompress(rli->relay_log.description_event_for_queue,
-                                    checksum_alg == BINLOG_CHECKSUM_ALG_CRC32,
+           row_log_event_uncompress(checksum_alg == BINLOG_CHECKSUM_ALG_CRC32,
                                     buf, event_len, new_buf_arr,
                                     sizeof(new_buf_arr),
                                     &is_malloc, &new_buf, &event_len)))
@@ -6673,9 +6694,7 @@ dbug_gtid_accept:
       is_rows_event= true;
       mi->rows_event_tracker.update(mi->master_log_name,
                                     mi->master_log_pos,
-                                    buf,
-                                    mi->rli.relay_log.
-                                    description_event_for_queue);
+                                    buf);
 
       DBUG_EXECUTE_IF("simulate_stmt_end_rows_event_loss",
                       {
@@ -6740,7 +6759,7 @@ dbug_gtid_accept:
                       }
                     };);
 
-    if (mi->using_gtid != Master_info::USE_GTID_NO)
+    if (mi->is_gtid_supported())
     {
       if (likely(mi->gtid_event_seen))
       {
@@ -6952,8 +6971,7 @@ dbug_gtid_accept:
     if (LOG_EVENT_IS_QUERY((Log_event_type) buf[EVENT_TYPE_OFFSET]) ||
         LOG_EVENT_IS_LOAD_DATA((Log_event_type) buf[EVENT_TYPE_OFFSET]))
     {
-      time_t end_time= query_event_get_end_time(
-          buf, rli->relay_log.description_event_for_queue);
+      time_t end_time= query_event_get_end_time(buf);
       set_if_bigger(rli->newest_master_timestamp, end_time);
     }
     else if (((Log_event_type) buf[EVENT_TYPE_OFFSET]) == XID_EVENT)
@@ -6996,7 +7014,7 @@ dbug_gtid_accept:
   mysql_mutex_unlock(log_lock);
 
   if (likely(!error) &&
-      mi->using_gtid != Master_info::USE_GTID_NO &&
+      mi->is_gtid_supported() &&
       mi->events_queued_since_last_gtid > 0 &&
       ( (mi->last_queued_gtid_standalone &&
          (LOG_EVENT_IS_QUERY((Log_event_type)(uchar)
@@ -7104,25 +7122,35 @@ void end_relay_log_info(Relay_log_info* rli)
 
 
 /**
-  Hook to detach the active VIO before closing a connection handle.
+  The MYSQL_OPT_VIO_CALLBACK of the connection to the master. The client calls
+  it with the vio as soon as it is created, i.e. before connect() and the wait
+  for the server greeting, and with NULL right before the vio is deleted.
 
-  The client API might close the connection (and associated data)
-  in case it encounters a unrecoverable (network) error. This hook
-  is called from the client code before the VIO handle is deleted
-  allows the thread to detach the active vio so it does not point
-  to freed memory.
+  Until the connect succeeds the vio is not THD::active_vio, so for a master
+  that accepts the TCP connection but never answers (frozen host, dropped
+  packets) THD::awake() cannot interrupt the IO thread, and STOP SLAVE waits
+  for slave_net_timeout. With the vio set as active_vio, awake() shuts it
+  down and the blocking wait returns at once.
 
-  Other calls to THD::clear_active_vio throughout this module are
-  redundant due to the hook but are left in place for illustrative
-  purposes.
+  The client might also delete the vio on an unrecoverable (network) error, the
+  NULL notification makes the THD forget it, so that active_vio never points to
+  freed memory.
+
+  STOP SLAVE sets mi->abort_slave before it calls awake(). If it already did,
+  the vio is shut down here, since awake() found no active vio.
 */
 
-extern "C" void slave_io_thread_detach_vio()
+static void slave_io_vio_callback(void *arg, void *vio_arg)
 {
 #ifdef SIGNAL_WITH_VIO_CLOSE
-  THD *thd= current_thd;
-  if (thd && thd->slave_thread)
-    thd->clear_active_vio();
+  Master_info *mi= static_cast<Master_info *>(arg);
+  Vio *vio= static_cast<Vio *>(vio_arg);
+  THD *thd= mi->io_thd;
+  mysql_mutex_lock(&thd->LOCK_thd_data);
+  thd->active_vio= vio;
+  if (vio && mi->abort_slave)
+    vio_shutdown(vio, SHUT_RDWR);
+  mysql_mutex_unlock(&thd->LOCK_thd_data);
 #endif
 }
 
@@ -7178,6 +7206,8 @@ static int connect_to_master(THD* thd, MYSQL* mysql, Master_info* mi,
 
   setup_mysql_connection_for_master(mi->mysql, mi, slave_net_timeout);
   mysql_options(mysql, MYSQL_OPT_USE_THREAD_SPECIFIC_MEMORY, &my_true);
+  mysql_options(mysql, MYSQL_OPT_VIO_CALLBACK, (void *) slave_io_vio_callback);
+  mysql_options(mysql, MYSQL_OPT_VIO_CALLBACK_ARG, mi);
 
   /* we disallow empty users */
   if (mi->user[0] == 0)
@@ -7870,104 +7900,6 @@ end:
 
 
 /**
-   Detects, based on master's version (as found in the relay log), if master
-   has a certain bug.
-   @param rli Relay_log_info which tells the master's version
-   @param bug_id Number of the bug as found in bugs.mysql.com
-   @param report bool report error message, default TRUE
-
-   @param pred Predicate function that will be called with @c param to
-   check for the bug. If the function return @c true, the bug is present,
-   otherwise, it is not.
-
-   @param param  State passed to @c pred function.
-
-   @return TRUE if master has the bug, FALSE if it does not.
-*/
-bool rpl_master_has_bug(const Relay_log_info *rli, uint bug_id, bool report,
-                        bool (*pred)(const void *), const void *param,
-                        bool maria_master)
-{
-  struct st_version_range_for_one_bug {
-    uint        bug_id;
-    Version introduced_in; // first version with bug
-    Version fixed_in;      // first version with fix
-  };
-  static struct st_version_range_for_one_bug versions_for_their_bugs[]=
-  {
-    {24432, { 5, 0, 24 }, { 5, 0, 38 } },
-    {24432, { 5, 1, 12 }, { 5, 1, 17 } },
-    {33029, { 5, 0,  0 }, { 5, 0, 58 } },
-    {33029, { 5, 1,  0 }, { 5, 1, 12 } },
-    {37426, { 5, 1,  0 }, { 5, 1, 26 } },
-  };
-  static struct st_version_range_for_one_bug versions_for_our_bugs[]=
-  {
-    {29621, { 10, 3, 36 }, { 10, 3, 39 } },
-    {29621, { 10, 4, 26 }, { 10, 4, 29 } },
-    {29621, { 10, 5, 17 }, { 10, 5, 20 } },
-    {29621, { 10, 6, 9  }, { 10, 6, 13 } },
-    {29621, { 10, 7, 5  }, { 10, 7, 9 } },
-    {29621, { 10, 8, 4  }, { 10, 8, 8  } },
-    {29621, { 10, 9, 2  }, { 10, 9, 6  } },
-    {29621, { 10, 10,1  }, { 10, 10,4  } },
-    {29621, { 10, 11,1  }, { 10, 11,3  } },
-  };
-  const Version &master_ver=
-    rli->relay_log.description_event_for_sql_thread->server_version_split;
-  struct st_version_range_for_one_bug* versions_for_all_bugs= maria_master ?
-    versions_for_our_bugs : versions_for_their_bugs;
-  uint all_size= maria_master ?
-    sizeof(versions_for_our_bugs)/sizeof(*versions_for_our_bugs) :
-    sizeof(versions_for_their_bugs)/sizeof(*versions_for_their_bugs);
-
-  for (uint i= 0; i < all_size; i++)
-  {
-    const Version &introduced_in= versions_for_all_bugs[i].introduced_in;
-    const Version &fixed_in= versions_for_all_bugs[i].fixed_in;
-    if ((versions_for_all_bugs[i].bug_id == bug_id) &&
-        introduced_in <= master_ver &&
-        fixed_in > master_ver &&
-        (pred == NULL || (*pred)(param)))
-    {
-      const char *bug_source= maria_master ?
-        "https://jira.mariadb.org/browse/MDEV-" :
-        "http://bugs.mysql.com/bug.php?id=";
-      if (!report)
-	return TRUE;
-      // a short message for SHOW SLAVE STATUS (message length constraints)
-      my_printf_error(ER_UNKNOWN_ERROR, "master may suffer from"
-                      " %s%u"
-                      " so slave stops; check error log on slave"
-                      " for more info", MYF(0), bug_source, bug_id);
-      // a verbose message for the error log
-      rli->report(ERROR_LEVEL, ER_UNKNOWN_ERROR, NULL,
-                  "According to the master's version ('%s'),"
-                  " it is probable that master suffers from this bug:"
-                      " %s%u"
-                      " and thus replicating the current binary log event"
-                      " may make the slave's data become different from the"
-                      " master's data."
-                      " To take no risk, slave refuses to replicate"
-                      " this event and stops."
-                      " We recommend that all updates be stopped on the"
-                      " master and slave, that the data of both be"
-                      " manually synchronized,"
-                      " that master's binary logs be deleted,"
-                      " that master be upgraded to a version at least"
-                      " equal to '%d.%d.%d'. Then replication can be"
-                      " restarted.",
-                      rli->relay_log.description_event_for_sql_thread->server_version,
-                      bug_source,
-                      bug_id,
-                      fixed_in[0], fixed_in[1], fixed_in[2]);
-      return TRUE;
-    }
-  }
-  return FALSE;
-}
-
-/**
    BUG#33029, For all 5.0 up to 5.0.58 exclusive, and 5.1 up to 5.1.12
    exclusive, if one statement in a SP generated AUTO_INCREMENT value
    by the top statement, all statements after it would be considered
@@ -7982,25 +7914,23 @@ bool rpl_master_erroneous_autoinc(THD *thd)
   if (thd->rgi_slave)
   {
     DBUG_EXECUTE_IF("simulate_bug33029", return TRUE;);
-    return rpl_master_has_bug(thd->rgi_slave->rli, 33029, FALSE, NULL, NULL);
+    return rpl_master_has_bug(thd->rgi_slave->rli, RPL_BUG_MYSQL_33029, FALSE,
+                              NULL, NULL);
   }
   return FALSE;
 }
 
 
-static bool get_row_event_stmt_end(const uchar *buf,
-                                   const Format_description_log_event *fdle)
+static bool get_row_event_stmt_end(const uchar *buf)
 {
-  uint8 const common_header_len= fdle->common_header_len;
-  Log_event_type event_type= (Log_event_type)(uchar)buf[EVENT_TYPE_OFFSET];
-
-  uint8 const post_header_len= fdle->post_header_len[event_type-1];
+  uint8 const common_header_len=
+    Format_description_log_event::common_header_len;
   const uchar *flag_start= buf + common_header_len;
   /*
     The term 4 below signifies that master is of 'an intermediate source', see
     Rows_log_event::Rows_log_event.
   */
-  flag_start += RW_MAPID_OFFSET + ((post_header_len == 6) ? 4 : RW_FLAGS_OFFSET);
+  flag_start += RW_MAPID_OFFSET + RW_FLAGS_OFFSET;
 
   return (uint2korr(flag_start) & Rows_log_event::STMT_END_F) != 0;
 }
@@ -8026,8 +7956,7 @@ void Rows_event_tracker::reset()
 */
 
 void Rows_event_tracker::update(const char *file_name, my_off_t pos,
-                                const uchar *buf,
-                                const Format_description_log_event *fdle)
+                                const uchar *buf)
 {
   DBUG_ENTER("Rows_event_tracker::update");
   if (!first_seen)
@@ -8037,7 +7966,7 @@ void Rows_event_tracker::update(const char *file_name, my_off_t pos,
   }
   last_seen= pos;
   DBUG_ASSERT(stmt_end_seen == 0);              // We can only have one
-  stmt_end_seen= get_row_event_stmt_end(buf, fdle);
+  stmt_end_seen= get_row_event_stmt_end(buf);
   DBUG_VOID_RETURN;
 };
 

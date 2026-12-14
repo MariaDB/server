@@ -192,19 +192,22 @@ select * from t1 order by 1, 2, 3;
 select @@gtid_binlog_state;
 drop table t1;
 stop slave;
+--disable_warnings
 reset slave;
+--enable_warnings
 
 --echo cluster 2 node 1
 --connection node_4
 stop slave;
+--disable_warnings
 reset slave;
+--enable_warnings
 
 --echo cluster 1 node 1
 --connection node_1
 change master to master_use_gtid=no, ignore_server_ids=();
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 set global GTID_SLAVE_POS="";
 --sleep 2
@@ -213,30 +216,25 @@ set global GTID_SLAVE_POS="";
 --connection node_4
 change master to master_use_gtid=no, ignore_server_ids=();
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 set global GTID_SLAVE_POS="";
 
 --connection node_2
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 --connection node_3
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 --connection node_5
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 --connection node_6
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 #--enable_parsing
 #
@@ -404,8 +402,7 @@ drop table t1;
 stop slave;
 change master to master_use_gtid=no, ignore_server_ids=();
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 set global GTID_SLAVE_POS="";
 
@@ -414,28 +411,23 @@ set global GTID_SLAVE_POS="";
 stop slave;
 change master to master_use_gtid=no, ignore_server_ids=();
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 set global GTID_SLAVE_POS="";
 
 --connection node_2
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 --connection node_3
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 --connection node_5
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 --connection node_6
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;

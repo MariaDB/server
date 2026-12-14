@@ -185,6 +185,8 @@ SET(INNOBASE_SOURCES
 	handler/handler0alter.cc
 	handler/innodb_binlog.cc
 	handler/i_s.cc
+	handler/backup_innodb.h
+	handler/backup_innodb.cc
 	ibuf/ibuf0ibuf.cc
 	include/btr0btr.h
 	include/btr0btr.inl
@@ -197,7 +199,6 @@ SET(INNOBASE_SOURCES
 	include/btr0types.h
 	include/buf0buddy.h
 	include/buf0buf.h
-	include/buf0buf.inl
 	include/buf0checksum.h
 	include/buf0dblwr.h
 	include/buf0dump.h
@@ -438,7 +439,7 @@ MYSQL_ADD_PLUGIN(innobase ${INNOBASE_SOURCES} STORAGE_ENGINE
   MODULE_OUTPUT_NAME ha_innodb
   DEFAULT RECOMPILE_FOR_EMBEDDED
   LINK_LIBRARIES
-	${ZLIB_LIBRARIES}
+	MariaDB::zlib
 	${NUMA_LIBRARY}
 	${LIBSYSTEMD}
 	${LINKER_SCRIPT}

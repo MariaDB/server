@@ -580,8 +580,11 @@ public:
   /* Truncate temporary files if needed. Used with change_user */
   void truncate_tmp_files()
   {
-    stmt_cache.truncate_cache_file();
-    trx_cache.truncate_cache_file();
+    if (!opt_binlog_engine_hton)
+    {
+      stmt_cache.truncate_cache_file();
+      trx_cache.truncate_cache_file();
+    }
   }
 
   binlog_cache_data* get_binlog_cache_data(bool is_transactional)
@@ -705,6 +708,28 @@ private:
   binlog_cache_mngr(const binlog_cache_mngr& info);
 };
 
+
+/*
+  Remove all row event from all binlog caches and clear all caches.
+  This is only called from CREATE .. SELECT, in which case it safe to delete
+  also events from the statement cache.
+*/
+
+void THD::binlog_remove_rows_events()
+{
+  binlog_cache_mngr *cache_mngr= binlog_get_cache_mngr();
+  DBUG_ENTER("THD::binlog_remove_rows_events");
+
+  if (!cache_mngr ||
+      (!WSREP_EMULATE_BINLOG_NNULL(this) && !mysql_bin_log.is_open()))
+    DBUG_VOID_RETURN;
+
+  MYSQL_BIN_LOG::remove_pending_rows_event(this, &cache_mngr->stmt_cache);
+  MYSQL_BIN_LOG::remove_pending_rows_event(this, &cache_mngr->trx_cache);
+  cache_mngr->reset(1,1);
+  DBUG_VOID_RETURN;
+}
+
 /**
   The function handles the first phase of two-phase binlogged ALTER.
   On master binlogs START ALTER when that is configured to do so.
@@ -807,7 +832,7 @@ bool write_bin_log_start_alter(THD *thd, bool& partial_alter,
       deferred for the second logging phase.
     */
     thd->set_binlog_flags_for_alter(Gtid_log_event::FL_START_ALTER_E1);
-    if(write_bin_log_with_if_exists(thd, false, false, if_exists, false))
+    if (write_bin_log_with_if_exists(thd, false, false, if_exists, false) > 0)
     {
       DBUG_ASSERT(thd->is_error());
 
@@ -2023,7 +2048,7 @@ int binlog_init(void *p)
     binlog_tp.start_consistent_snapshot= binlog_start_consistent_snapshot;
   }
   binlog_tp.flags= HTON_NO_ROLLBACK;
-  auto plugin= (st_plugin_int*)p;
+  st_plugin_int *plugin= (st_plugin_int*)p;
   plugin->data= &binlog_tp;
   return setup_transaction_participant(plugin);
 }
@@ -2837,6 +2862,8 @@ int binlog_commit(THD *thd, bool all, bool ro_1pc)
 
   thd->backup_stage(&org_stage);
   THD_STAGE_INFO(thd, stage_binlog_write);
+
+  thd->in_binlog_commit= 1;
   if (!cache_mngr->stmt_cache.empty())
   {
 #ifdef WITH_WSREP
@@ -2878,6 +2905,7 @@ int binlog_commit(THD *thd, bool all, bool ro_1pc)
     */
     cache_mngr->reset(false, true);
     THD_STAGE_INFO(thd, org_stage);
+    thd->in_binlog_commit= 0;
     DBUG_RETURN(error);
   }
 
@@ -2916,6 +2944,7 @@ int binlog_commit(THD *thd, bool all, bool ro_1pc)
     cache_mngr->trx_cache.set_prev_position(MY_OFF_T_UNDEF);
 
   THD_STAGE_INFO(thd, org_stage);
+  thd->in_binlog_commit= 0;
   DBUG_RETURN(error);
 }
 
@@ -4506,15 +4535,15 @@ bool MYSQL_BIN_LOG::open_index_file(const char *index_file_name_arg,
     Create an index file that will hold all file names uses for logging.
     Add new entries to the end of it.
   */
-  myf opt= MY_UNPACK_FILENAME;
+  myf opt= MY_UNPACK_FILENAME | MY_SAFE_PATH;
   if (!index_file_name_arg)
   {
     index_file_name_arg= log_name;    // Use same basename for index file
-    opt= MY_UNPACK_FILENAME | MY_REPLACE_EXT;
+    opt= MY_UNPACK_FILENAME | MY_REPLACE_EXT | MY_SAFE_PATH;
   }
-  fn_format(index_file_name, index_file_name_arg, mysql_data_home,
-            ".index", opt);
-  if ((index_file_nr= mysql_file_open(m_key_file_log_index,
+  if (!fn_format(index_file_name, index_file_name_arg, mysql_data_home,
+                ".index", opt) ||
+      (index_file_nr= mysql_file_open(m_key_file_log_index,
                                       index_file_name,
                                       O_RDWR | O_CREAT | O_BINARY | O_CLOEXEC,
                                       MYF(MY_WME))) < 0 ||
@@ -5207,11 +5236,12 @@ int MYSQL_BIN_LOG::find_log_pos(LOG_INFO *linfo, const char *log_name,
       error= LOG_INFO_EOF;
       goto end;
     }
-  }
+    log_name_len= (uint) strlen(full_log_name);
 
-  log_name_len= log_name ? (uint) strlen(full_log_name) : 0;
-  DBUG_PRINT("enter", ("log_name: %s, full_log_name: %s", 
-                       log_name ? log_name : "NULL", full_log_name));
+    DBUG_PRINT("enter", ("log_name: %s, full_log_name: %s",
+                         log_name, full_log_name));
+
+  }
 
   /* As the file is flushed, we can't get an error here */
   error= reinit_io_cache(&index_file, READ_CACHE, (my_off_t) 0, 0, 0);
@@ -6561,6 +6591,16 @@ MYSQL_BIN_LOG::engine_purge_logs_by_size(ulonglong max_total_size)
 
 
 /*
+  Three parameter state object describes the exclusive rhs of the
+  purgeable range (left is the past). The state modification is
+  guarded by LOCK_index.
+*/
+static bool waiting_for_slave_to_change_binlog= 0;
+static ulonglong purge_sending_new_binlog_file= 0;
+static char purge_binlog_name[FN_REFLEN];
+static bool purge_warning_given= 0;
+
+/*
   @param  log_file_name_arg  Name of log file to check
   @param  interactive        True if called by a PURGE BINLOG command.
 
@@ -6577,12 +6617,6 @@ MYSQL_BIN_LOG::engine_purge_logs_by_size(ulonglong max_total_size)
   sending_new_binlog_file, cached in purge_sending_new_binlog_file,
   is incremented every time a slave changes to use a new binary log.
 */
-
-static bool waiting_for_slave_to_change_binlog= 0;
-static ulonglong purge_sending_new_binlog_file= 0;
-static char purge_binlog_name[FN_REFLEN];
-static bool purge_warning_given= 0;
-
 bool
 MYSQL_BIN_LOG::can_purge_log(const char *log_file_name_arg,
                              bool interactive)
@@ -6591,12 +6625,24 @@ MYSQL_BIN_LOG::can_purge_log(const char *log_file_name_arg,
   const char *reason;
 
   DBUG_ASSERT(is_relay_log || !opt_binlog_engine_hton);
-  if (is_active(log_file_name_arg) ||
-      (!is_relay_log && waiting_for_slave_to_change_binlog &&
-       purge_sending_new_binlog_file == sending_new_binlog_file &&
-       !strcmp(log_file_name_arg, purge_binlog_name)))
+  mysql_mutex_assert_owner(&LOCK_index);
+
+  if (is_active(log_file_name_arg))
   {
     reason= "it is the current active binlog";
+    goto error;
+  }
+  /*
+    If purge_sending_new_binlog_file == sending_new_binlog_file then
+    no dump thread has changed the state since we last computed it,
+    and we can re-use that state for the check.
+  */
+  if (!interactive && !is_relay_log && waiting_for_slave_to_change_binlog &&
+      purge_sending_new_binlog_file == sending_new_binlog_file &&
+      !strcmp(log_file_name_arg, purge_binlog_name))
+  {
+    reason= "it is in use by a slave thread or less than "
+      "'slave_connections_needed_for_purge' slaves have processed it";
     goto error;
   }
 
@@ -7271,7 +7317,7 @@ bool use_trans_cache(const THD* thd, bool is_transactional)
 {
   if (is_transactional)
     return 1;
-  auto *const cache_mngr= thd->binlog_get_cache_mngr();
+  const binlog_cache_mngr *cache_mngr= thd->binlog_get_cache_mngr();
 
   return ((thd->is_current_stmt_binlog_format_row() ||
            thd->variables.binlog_direct_non_trans_update) ? 0 :
@@ -8060,7 +8106,7 @@ int binlog_flush_pending_rows_event(THD *thd, bool stmt_end,
                                     binlog_cache_data *cache_data)
 {
   int error= 0;
-  auto *pending= cache_data->pending();
+  Rows_log_event *pending= cache_data->pending();
   if (pending)
   {
     /*
@@ -8397,13 +8443,18 @@ MYSQL_BIN_LOG::write_gtid_event(THD *thd, binlog_cache_data *cache_data,
   if (opt_binlog_engine_hton)
   {
     DBUG_ASSERT(cache_data != nullptr);
-    uint32_t avail= (uint32_t)(dest->write_end - dest->write_pos);
+    uint64_t total= my_b_tell(dest);
+    uint32_t avail=
+      unlikely(total >= binlog_max_spill_size) ? 0 :
+      MY_MIN((uint32_t)(dest->write_end - dest->write_pos),
+             (uint32_t)(binlog_max_spill_size - total));
     if (unlikely(avail < Gtid_log_event::max_size) &&
         avail < gtid_event.get_size())
     {
       /*
-        The GTID event doesn't fit in the cache, so we have to spill the
-        contents as oob event data.
+        The GTID event doesn't fit in the cache (or within
+        binlog_max_spill_size), so we have to spill the contents as oob event
+        data.
       */
       if (my_b_flush_io_cache(dest, 0))
         DBUG_RETURN(true);
@@ -8567,7 +8618,6 @@ binlog_recover_gtid_state(rpl_binlog_state_base *state,
                           handler_binlog_reader *reader)
 {
   String packet;
-  Format_description_log_event fd_event(4);
 
   if (reader)
   {
@@ -8587,8 +8637,7 @@ binlog_recover_gtid_state(rpl_binlog_state_base *state,
       uchar flags2;
       if (Gtid_log_event::peek((uchar*) packet.ptr(), packet.length(),
                                BINLOG_CHECKSUM_ALG_OFF, &gtid.domain_id,
-                               &gtid.server_id, &gtid.seq_no, &flags2,
-                               &fd_event))
+                               &gtid.server_id, &gtid.seq_no, &flags2))
         return true;
       state->update_nolock(&gtid);
     }
@@ -8998,9 +9047,6 @@ err:
           after-sync and after-commit semisync methods are mostly the same; the
           change has already become visible to other connections on the master
           when it is binlogged.
-
-          ToDo: If semi-sync is enabled, obtain the binlog coords from the
-          engine to be waited for later at after-commit.
         */
         mysql_mutex_lock(&LOCK_after_binlog_sync);
         mysql_mutex_unlock(&LOCK_log);
@@ -9013,10 +9059,21 @@ err:
           mysql_mutex_unlock(&LOCK_commit_ordered);
           goto engine_fail;
         }
+
+#ifdef HAVE_REPLICATION
+        if (unlikely(repl_semisync_master->get_master_enabled()) &&
+            semisync_report_update_engine(thd, engine_context->out_file_no,
+                                          engine_context->out_offset,
+                                          commit_gtid))
+        {
+          mysql_mutex_unlock(&LOCK_commit_ordered);
+          goto engine_fail;
+        }
+#endif
         mysql_mutex_unlock(&LOCK_commit_ordered);
         cache_mngr->last_commit_pos_file.engine_file_no=
           engine_context->out_file_no;
-        cache_mngr->last_commit_pos_offset= engine_context->out_file_no;
+        cache_mngr->last_commit_pos_offset= engine_context->out_offset;
 
         if (unlikely((*opt_binlog_engine_hton->binlog_write_direct)
                      (file, engine_context, commit_gtid)))
@@ -9033,12 +9090,13 @@ err:
       {
         my_off_t offset= my_b_tell(file);
         bool check_purge= false;
+        const rpl_gtid *commit_gtid= thd->get_last_commit_gtid();
 
         if (likely(!error))
         {
           bool synced;
 
-          update_gtid_index((uint32)offset, thd->get_last_commit_gtid());
+          update_gtid_index((uint32)offset, commit_gtid);
 
           if ((error= flush_and_sync(&synced)))
           {
@@ -9050,8 +9108,9 @@ err:
             mysql_mutex_assert_not_owner(&LOCK_after_binlog_sync);
             mysql_mutex_assert_not_owner(&LOCK_commit_ordered);
 #ifdef HAVE_REPLICATION
-            if (repl_semisync_master.report_binlog_update(thd, thd,
-                                                         log_file_name, offset))
+            if (repl_semisync_master->report_binlog_update(thd, thd,
+                                                           log_file_name, offset,
+                                                           commit_gtid))
             {
               sql_print_error("Failed to run 'after_flush' hooks");
               error= 1;
@@ -9085,7 +9144,9 @@ err:
         mysql_mutex_assert_owner(&LOCK_after_binlog_sync);
         mysql_mutex_assert_not_owner(&LOCK_commit_ordered);
 #ifdef HAVE_REPLICATION
-        if (repl_semisync_master.wait_after_sync(log_file_name, offset))
+        if (likely(!error) &&
+            repl_semisync_master->wait_after_sync(thd, log_file_name, offset,
+                                                  commit_gtid))
         {
           error=1;
           /* error is already printed inside hook */
@@ -10526,6 +10587,36 @@ end:
   DBUG_RETURN(result);
 }
 
+
+int
+MYSQL_BIN_LOG::semisync_report_update_engine(THD *thd, uint64_t file_no,
+                                             uint64_t log_pos,
+                                             const rpl_gtid *gtid)
+{
+  int res= 0;
+
+#ifdef HAVE_REPLICATION
+
+  DBUG_ASSERT(repl_semisync_master->get_master_enabled());
+  DBUG_ASSERT(opt_binlog_engine_hton);
+  /*
+    When using engine-implemented binlog, we are using GTID for semi-sync
+    acknowledgement. We still supply a binlog file name, but it is only used
+    in diagnostic messages.
+  */
+  char filename_buf[FN_REFLEN];
+  if (file_no != ~(uint64_t)0)
+    (*opt_binlog_engine_hton->get_filename)(filename_buf, file_no);
+  else
+    filename_buf[0]= '\0';
+  res= repl_semisync_master->report_binlog_update(thd, thd, filename_buf,
+                                                  (my_off_t)log_pos, gtid);
+#endif
+
+  return res;
+}
+
+
 inline bool
 MYSQL_BIN_LOG::write_transaction_to_binlog_events(group_commit_entry *entry)
 {
@@ -10627,13 +10718,27 @@ MYSQL_BIN_LOG::write_transaction_with_group_commit(group_commit_entry *entry)
         {
           cache_mngr->last_commit_pos_file.engine_file_no=
             engine_context->out_file_no;
-          cache_mngr->last_commit_pos_offset= engine_context->out_file_no;
+          cache_mngr->last_commit_pos_offset= engine_context->out_offset;
 
           /* Mark to call binlog_write_direct() later. */
           cache_mngr->need_write_direct= TRUE;
         }
       }
     }
+
+#ifdef HAVE_REPLICATION
+    if (opt_binlog_engine_hton && likely(!entry->error) &&
+        unlikely(repl_semisync_master->get_master_enabled()) &&
+        semisync_report_update_engine(entry->thd,
+                                      cache_mngr->last_commit_pos_file.engine_file_no,
+                                      cache_mngr->last_commit_pos_offset,
+                                      entry->thd->get_last_commit_gtid()))
+    {
+      entry->error= ER_ERROR_ON_WRITE;
+      entry->commit_errno= -1;
+      entry->error_cache= NULL;
+    }
+#endif
 
     group_commit_entry *next= entry->next;
     if (!next)
@@ -10903,7 +11008,8 @@ void MYSQL_BIN_LOG::trx_group_commit_with_engines(group_commit_entry *leader,
     else
     {
 #ifdef HAVE_REPLICATION
-      if (unlikely(repl_semisync_master.get_master_enabled()))
+      if (!opt_binlog_engine_hton &&
+          unlikely(repl_semisync_master->get_master_enabled()))
       {
         DEBUG_SYNC(leader->thd, "commit_before_update_binlog_end_pos");
         bool any_error= false;
@@ -10921,22 +11027,19 @@ void MYSQL_BIN_LOG::trx_group_commit_with_engines(group_commit_entry *leader,
             will perform the wait. If AFTER_SYNC, the binlog group commit leader
             will perform the wait on behalf of the user thread.
           */
-          THD *waiter_thd= (repl_semisync_master.wait_point() ==
+          THD *waiter_thd= (repl_semisync_master->wait_point() ==
                             SEMI_SYNC_MASTER_WAIT_POINT_AFTER_STORAGE_COMMIT)
                                ? current->thd
                                : leader->thd;
-          char buf[FN_REFLEN];
-          const char *filename= buf;
-          if (opt_binlog_engine_hton)
-            (*opt_binlog_engine_hton->get_filename)
-              (buf, current->cache_mngr->last_commit_pos_file.engine_file_no);
-          else
-            filename= current->cache_mngr->last_commit_pos_file.legacy_name;
           if (likely(!current->error) &&
-              unlikely(repl_semisync_master.
-                       report_binlog_update(current->thd, waiter_thd, filename,
+              unlikely(repl_semisync_master->
+                       report_binlog_update(current->thd, waiter_thd,
+                                            current->cache_mngr->
+                                            last_commit_pos_file.legacy_name,
                                             (my_off_t)current->cache_mngr->
-                                            last_commit_pos_offset)))
+                                            last_commit_pos_offset,
+                                            current->thd->
+                                            get_last_commit_gtid())))
           {
             current->error= ER_ERROR_ON_WRITE;
             current->commit_errno= -1;
@@ -11019,7 +11122,7 @@ void MYSQL_BIN_LOG::trx_group_commit_with_engines(group_commit_entry *leader,
     costly two-phase commit between binlog and engine.
   */
   if (!opt_binlog_engine_hton &&
-      unlikely(repl_semisync_master.get_master_enabled()))
+      unlikely(repl_semisync_master->get_master_enabled()))
   {
     mysql_mutex_assert_not_owner(&LOCK_prepare_ordered);
     mysql_mutex_assert_not_owner(&LOCK_log);
@@ -11032,11 +11135,10 @@ void MYSQL_BIN_LOG::trx_group_commit_with_engines(group_commit_entry *leader,
     {
       last= current->next == NULL;
       if (likely(!current->error))
-        current->error=
-          repl_semisync_master.wait_after_sync(current->cache_mngr->
-                                               last_commit_pos_file.legacy_name,
-                                               (my_off_t)current->cache_mngr->
-                                               last_commit_pos_offset);
+        current->error= repl_semisync_master->wait_after_sync(current->thd,
+            current->cache_mngr->last_commit_pos_file.legacy_name,
+            (my_off_t)current->cache_mngr->last_commit_pos_offset,
+            current->thd->get_last_commit_gtid());
       first= false;
     }
   }
@@ -11134,13 +11236,28 @@ void MYSQL_BIN_LOG::trx_group_commit_with_engines(group_commit_entry *leader,
         {
           cache_mngr->last_commit_pos_file.engine_file_no=
             engine_context->out_file_no;
-          cache_mngr->last_commit_pos_offset= engine_context->out_file_no;
+          cache_mngr->last_commit_pos_offset= engine_context->out_offset;
 
           /* Mark to call binlog_write_direct later. */
           cache_mngr->need_write_direct= TRUE;
         }
       }
     }
+
+#ifdef HAVE_REPLICATION
+    if (opt_binlog_engine_hton &&
+        unlikely(repl_semisync_master->get_master_enabled()) &&
+        likely(!current->error) &&
+        semisync_report_update_engine(current->thd,
+                                      cache_mngr->last_commit_pos_file.engine_file_no,
+                                      cache_mngr->last_commit_pos_offset,
+                                      current->thd->get_last_commit_gtid()))
+    {
+      current->error= ER_ERROR_ON_WRITE;
+      current->commit_errno= -1;
+      current->error_cache= NULL;
+    }
+#endif
 
     current->thd->wakeup_subsequent_commits(current->error);
 
@@ -11993,6 +12110,13 @@ int vprint_msg_to_log(enum loglevel level, const char *format, va_list args)
   char   buff[1024];
   size_t length;
   DBUG_ENTER("vprint_msg_to_log");
+
+  /*
+    Not conditional on opt_validate_config: --validate-config may be
+    parsed after options whose warnings are already printed.
+  */
+  if (level == WARNING_LEVEL)
+    validate_config_has_warnings= 1;
 
   length= my_vsnprintf(buff, sizeof(buff), format, args);
   print_buffer_to_file(level, buff, length);
@@ -13055,7 +13179,7 @@ TC_LOG_BINLOG::log_and_order(THD *thd, my_xid xid, bool all,
   binlog_cache_mngr *cache_mngr= thd->binlog_setup_trx_data();
   if (!cache_mngr)
   {
-    WSREP_DEBUG("Skipping empty log_xid: %s", thd->query());
+    WSREP_DEBUG("Skipping empty log_xid: %s", wsrep_thd_query(thd));
     DBUG_RETURN(0);
   }
 
@@ -14286,10 +14410,10 @@ int TC_LOG_BINLOG::recover(LOG_INFO *linfo, const char *last_log_name,
       case XID_EVENT:
       if (do_xa)
       {
-        xid_recovery_member *member=
-          (xid_recovery_member*)
-          my_hash_search(&xids, (uchar*) &static_cast<Xid_log_event*>(ev)->xid,
-                         sizeof(my_xid));
+        Xid_log_event *xid_ev= (Xid_log_event*) ev;
+
+        xid_recovery_member *member= (xid_recovery_member *)
+          my_hash_search(&xids, (uchar*) &xid_ev->xid, sizeof(my_xid));
 #ifndef HAVE_REPLICATION
         {
           if (member)
@@ -14299,6 +14423,12 @@ int TC_LOG_BINLOG::recover(LOG_INFO *linfo, const char *last_log_name,
         if (ctx.decide_or_assess(member, round, fdle, linfo, end_pos))
           goto err2;
 #endif
+        DBUG_PRINT("xid", ("Xid_event xid: %llu", xid_ev->xid));
+        uchar *x= (uchar *) memdup_root(&mem_root,
+                                        (uchar*) &xid_ev->xid,
+                                        sizeof(xid_ev->xid));
+        if (!x || my_hash_insert(&ddl_log_ids, x))
+          goto err2;
       }
       break;
       case QUERY_EVENT:
@@ -14306,7 +14436,7 @@ int TC_LOG_BINLOG::recover(LOG_INFO *linfo, const char *last_log_name,
         Query_log_event *query_ev= (Query_log_event*) ev;
         if (query_ev->xid)
         {
-          DBUG_PRINT("QQ", ("xid: %llu xid", query_ev->xid));
+          DBUG_PRINT("xid", ("Query_log_event xid: %llu", query_ev->xid));
           DBUG_ASSERT(sizeof(query_ev->xid) == sizeof(my_xid));
           uchar *x= (uchar *) memdup_root(&mem_root,
                                           (uchar*) &query_ev->xid,
@@ -14934,7 +15064,7 @@ TC_LOG_BINLOG::set_status_variables(THD *thd)
   if (thd && opt_bin_log)
   {
     mysql_mutex_lock(&thd->LOCK_thd_data);
-    auto cache_mngr= thd->binlog_get_cache_mngr();
+    binlog_cache_mngr *cache_mngr= thd->binlog_get_cache_mngr();
     if (cache_mngr)
     {
       if (opt_binlog_engine_hton)
@@ -15126,7 +15256,7 @@ void wsrep_thd_binlog_trx_reset(THD * thd)
     cache_mngr->reset(false, true);
     if (!cache_mngr->stmt_cache.empty())
     {
-      WSREP_DEBUG("pending events in stmt cache, sql: %s", thd->query());
+      WSREP_DEBUG("pending events in stmt cache, sql: %s", wsrep_thd_query(thd));
       cache_mngr->stmt_cache.reset();
     }
   }
@@ -15164,8 +15294,7 @@ void wsrep_register_binlog_handler(THD *thd, bool trx)
     back a statement or a transaction. However, notifications do not happen
     if the binary log is set as read/write.
   */
-  binlog_cache_mngr *cache_mngr= thd->binlog_get_cache_mngr();
-  /* cache_mngr may be missing e.g. in mtr test ev51914.test */
+  binlog_cache_mngr *cache_mngr= thd->binlog_setup_trx_data();
   if (cache_mngr)
   {
     /*

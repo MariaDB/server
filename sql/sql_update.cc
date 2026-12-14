@@ -28,6 +28,7 @@
 #include "sql_parse.h"                          // cleanup_items
 #include "sql_partition.h"                   // partition_key_modified
 #include "sql_select.h"
+#include "opt_plan_refinement.h"
 #include "sql_view.h"                           // check_key_in_view
 #include "sp_head.h"
 #include "sql_trigger.h"
@@ -638,7 +639,15 @@ bool Sql_cmd_update::update_single_table(THD *thd)
       }
     }
   }
-  
+
+  /* Done after range analysis, which depends on the order of conjuncts */
+  if (select && select->cond)
+  {
+    move_expensive_args_last(thd, select->cond);
+    if (thd->is_error())
+      goto err;
+  }
+
   /* 
     Query optimization is finished at this point.
      - Save the decisions in the query plan
@@ -724,7 +733,7 @@ bool Sql_cmd_update::update_single_table(THD *thd)
   DBUG_PRINT("info", ("virtual_columns_marked_for_read: %s", table->check_virtual_columns_marked_for_read() ? "TRUE" : "FALSE"));
   DBUG_PRINT("info", ("virtual_columns_marked_for_write: %s", table->check_virtual_columns_marked_for_write() ? "TRUE" : "FALSE"));
   if ((table->file->ha_table_flags() & HA_CAN_DIRECT_UPDATE_AND_DELETE) &&
-      !has_triggers && !binlog_is_row &&
+      !has_triggers && !binlog_is_row && !thd->lex->has_returning() &&
       !query_plan.using_io_buffer && !ignore &&
       !table->check_virtual_columns_marked_for_read() &&
       !table->check_virtual_columns_marked_for_write())
@@ -1365,7 +1374,7 @@ update_end:
       my_ok(thd, (thd->client_capabilities & CLIENT_FOUND_ROWS) ?
                   found : updated, id, buff);
 
-    if (thd->get_stmt_da()->is_bulk_op())
+    if (thd->get_stmt_da()->is_bulk_op() && !thd->in_bulk_sub_stmt())
     {
       /*
         Update the diagnostics message sent to a client with number of actual
@@ -1846,6 +1855,7 @@ multi_update::multi_update(THD *thd_arg, TABLE_LIST *table_list,
     transactional_tables(0),
     ignore(ignore_arg),
     error_handled(0),
+    direct_dml_done(0),
     prepared(0),
     updated_sys_ver(0),
     tables_to_update(get_table_map(fields))
@@ -2206,8 +2216,10 @@ multi_update::initialize_tables(JOIN *join)
     TABLE *table=table_ref->table;
     uint index= table_ref->shared;
     List<Item> temp_fields;
-    ORDER     group;
     TMP_TABLE_PARAM *tmp_param;
+    ORDER *group= (ORDER*) alloc_root(thd->mem_root, sizeof(*group));
+    if (!group)
+      DBUG_RETURN(1);
 
     table->file->prepare_for_modify(true, true);
 
@@ -2300,19 +2312,20 @@ loop_end:
     temp_fields.append(fields_for_table[index]);
 
     /* Make an unique key over the first field to avoid duplicated updates */
-    bzero((char*) &group, sizeof(group));
-    group.direction= ORDER::ORDER_ASC;
-    group.item= (Item**) temp_fields.head_ref();
+    bzero((char*) group, sizeof(*group));
+    group->direction= ORDER::ORDER_ASC;
+    group->item= (Item**) temp_fields.head_ref();
 
     tmp_param= &tmp_table_param[index];
     tmp_param->init();
     tmp_param->tmp_name="update";
     tmp_param->field_count= temp_fields.elements;
     tmp_param->func_count=  temp_fields.elements - 1;
-    calc_group_buffer(tmp_param, &group);
+    calc_group_buffer(tmp_param, group);
     tmp_tables[index]=create_tmp_table(thd, tmp_param, temp_fields,
-                                     (ORDER*) &group, 0, 0,
-                                     TMP_TABLE_ALL_COLUMNS, HA_POS_ERROR, &empty_clex_str);
+                                     (ORDER*) group, 0, 0,
+                                     TMP_TABLE_ALL_COLUMNS, HA_POS_ERROR,
+                                     &empty_clex_str);
     if (!tmp_tables[index])
       DBUG_RETURN(1);
     tmp_tables[index]->file->extra(HA_EXTRA_WRITE_CACHE);
@@ -2555,10 +2568,11 @@ int multi_update::send_data(List<Item> &not_used_values)
         if (error != HA_ERR_FOUND_DUPP_KEY &&
             error != HA_ERR_FOUND_DUPP_UNIQUE)
         {
+          bool is_duplicate;
           if (create_internal_tmp_table_from_heap(thd, tmp_table,
                                                   tmp_table_param[offset].start_recinfo,
                                                   &tmp_table_param[offset].recinfo,
-                                                  error, 1, NULL))
+                                                  error, 1, &is_duplicate, NULL))
           {
             do_update= 0;
             DBUG_RETURN(1);			// Not a table_is_full error
@@ -2614,7 +2628,7 @@ void multi_update::abort_result_set()
   if (! trans_safe)
   {
     DBUG_ASSERT(thd->transaction->stmt.modified_non_trans_table);
-    if (do_update && table_count > 1)
+    if (do_update && table_count > 1 && !direct_dml_done)
     {
       /* Add warning here */
       (void) do_updates();
@@ -2794,10 +2808,12 @@ int multi_update::do_updates()
 
       /* Copy data from temporary table to current table */
       for (copy_field_ptr=copy_field;
-	   copy_field_ptr != copy_field_end;
-	   copy_field_ptr++)
+	         copy_field_ptr != copy_field_end;
+	         copy_field_ptr++)
       {
-	(*copy_field_ptr->do_copy)(copy_field_ptr);
+      	(*copy_field_ptr->do_copy)(copy_field_ptr);
+        if (thd->is_error())
+          goto err2;
         copy_field_ptr->to_field->set_has_explicit_value();
       }
 
@@ -2831,8 +2847,13 @@ int multi_update::do_updates()
             goto err2;
           }
         }
-        if (has_vers_fields && table->versioned())
-          table->vers_update_fields();
+        /*
+          Virtual fields are computed again because they may depend on the
+          system fields, which are set only after compare_record().
+        */
+        if (has_vers_fields && table->versioned() &&
+            table->vers_update_fields_vcols())
+          goto err2;
 
         if (unlikely((local_error=
                       table->file->ha_update_row(table->record[1],
@@ -2930,6 +2951,45 @@ err2:
 }
 
 
+/*
+  The engine has performed the whole multi-table UPDATE on its own, the
+  statement was pushed down through the select_handler interface. Remember
+  the row counts reported by the engine and check whether modified tables
+  were transactional. send_eof() will need this info to binlog the statement
+  correctly.
+*/
+
+void multi_update::direct_update_delete_done(ha_rows found_rows,
+                                             ha_rows affected_rows)
+{
+  DBUG_ENTER("multi_update::direct_update_delete_done");
+
+  found= found_rows;
+  updated= affected_rows;
+  direct_dml_done= true;
+
+  /*
+    Do the same as multi_update::do_updates() does:
+    walk the tables that were updated and check if they were transactional
+  */
+  for (TABLE_LIST *cur_table= update_tables; cur_table;
+       cur_table= cur_table->next_local)
+  {
+    TABLE *table= cur_table->table;
+    if (!table)
+      continue;
+    if (table->file->has_transactions_and_rollback())
+      transactional_tables= TRUE;
+    else if (updated)
+    {
+      trans_safe= FALSE;
+      thd->transaction->stmt.modified_non_trans_table= TRUE;
+    }
+  }
+  DBUG_VOID_RETURN;
+}
+
+
 /* out: 1 if error, 0 if success */
 
 bool multi_update::send_eof()
@@ -2940,13 +3000,13 @@ bool multi_update::send_eof()
   DBUG_ENTER("multi_update::send_eof");
   THD_STAGE_INFO(thd, stage_updating_reference_tables);
 
-  /* 
+  /*
      Does updates for the last n - 1 tables, returns 0 if ok;
      error takes into account killed status gained in do_updates()
   */
   int local_error= thd->is_error();
   if (likely(!local_error))
-    local_error = (table_count) ? do_updates() : 0;
+    local_error= (table_count && !direct_dml_done) ? do_updates() : 0;
   /*
     if local_error is not set ON until after do_updates() then
     later carried out killing should not affect binlogging.
@@ -2994,7 +3054,14 @@ bool multi_update::send_eof()
       else
         errcode= query_error_code(thd, killed_status == NOT_KILLED);
 
-      bool force_stmt= thd->binlog_need_stmt_format(transactional_tables);
+      /*
+        When the engine has performed the whole UPDATE on its own no row
+        events were produced, so the statement must be binlogged in statement
+        format regardless of binlog_format, otherwise the change would not be
+        replicated.
+      */
+      bool force_stmt= direct_dml_done ||
+                       thd->binlog_need_stmt_format(transactional_tables);
       if (!force_stmt)
         for (TABLE *table= all_tables->table; table; table= table->next)
         {
@@ -3057,8 +3124,9 @@ bool Sql_cmd_update::processing_as_multitable_update_prohibited(THD *thd)
 {
   SELECT_LEX *const select_lex = thd->lex->first_select_lex();
   return
-    (select_lex->order_list.elements &&
-     select_lex->limit_params.select_limit);
+    ((select_lex->order_list.elements &&
+      select_lex->limit_params.select_limit) ||
+     thd->lex->period_conditions.is_set());
 }
 
 

@@ -50,8 +50,6 @@ static bool sql_log_bin_off= false;
 static uint opt_protocol=0;
 static myf error_flags; /* flags to pass to my_printf_error, like ME_BELL */
 
-static my_bool ex_status_printed = 0; /* First output is not relative. */
-
 #include <sslopt-vars.h>
 
 static void print_version(void);
@@ -882,7 +880,7 @@ static int execute_commands(MYSQL *mysql,int argc, char **argv)
       MYSQL_ROW row;
 
       new_line=1;
-      if (mysql_query(mysql,"show /*!40003 GLOBAL */ variables") ||
+      if (mysql_query(mysql,"show global variables") ||
 	  !(res=mysql_store_result(mysql)))
       {
 	my_printf_error(0, "unable to show variables; error: '%s'", error_flags,
@@ -904,7 +902,7 @@ static int execute_commands(MYSQL *mysql,int argc, char **argv)
       void (*func) (MYSQL_RES*, MYSQL_ROW, uint);
 
       new_line = 1;
-      if (mysql_query(mysql, "show /*!50002 GLOBAL */ status") ||
+      if (mysql_query(mysql, "show global status") ||
 	  !(res = mysql_store_result(mysql)))
       {
 	my_printf_error(0, "unable to show status; error: '%s'", error_flags,
@@ -926,7 +924,6 @@ static int execute_commands(MYSQL *mysql,int argc, char **argv)
         (*func)(res, row, rownr++);
       print_top(res);
 
-      ex_status_printed = 1; /* From now on the output will be relative */
       mysql_free_result(res);
       break;
     }

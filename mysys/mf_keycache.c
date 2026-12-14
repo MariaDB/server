@@ -492,6 +492,7 @@ int init_simple_key_cache(void *keycache_,
     DBUG_RETURN(0);
   }
 
+  keycache->warm_blocks= 0;
   keycache->blocks_used= keycache->blocks_unused= 0;
   keycache->global_blocks_changed= 0;
   keycache->global_cache_w_requests= keycache->global_cache_r_requests= 0;
@@ -549,7 +550,7 @@ int init_simple_key_cache(void *keycache_,
         blocks--;
       keycache->allocated_mem_size= blocks * keycache->key_cache_block_size;
       if ((keycache->block_mem= my_large_malloc(&keycache->allocated_mem_size,
-                                                MYF(0))))
+                                                my_large_pages_flag)))
       {
         /*
 	  Allocate memory for blocks, hash_links and hash entries;

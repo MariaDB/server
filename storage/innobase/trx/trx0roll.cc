@@ -30,6 +30,7 @@ Created 3/26/1996 Heikki Tuuri
 #include <mysql/service_wsrep.h>
 
 #include "fsp0fsp.h"
+#include "fts0fts.h"
 #include "lock0lock.h"
 #include "mach0data.h"
 #include "pars0pars.h"
@@ -45,6 +46,10 @@ Created 3/26/1996 Heikki Tuuri
 #include "trx0undo.h"
 #include "log.h"
 
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #ifdef UNIV_PFS_THREAD
 mysql_pfs_key_t	trx_rollback_clean_thread_key;
 #endif
@@ -56,6 +61,9 @@ tpool::waitable_task rollback_all_recovered_task(trx_rollback_all_recovered,
 
 /** true if trx_rollback_all_recovered() thread is active */
 bool			trx_rollback_is_active;
+/** Protects trx_rollback_is_active for trx_rollback_wait_for_recovered() */
+static std::mutex		trx_rollback_recovered_mutex;
+static std::condition_variable	trx_rollback_recovered_cond;
 
 /** In crash recovery, the current trx to be rolled back; NULL otherwise */
 const trx_t*		trx_roll_crash_recv_trx;
@@ -152,6 +160,8 @@ dberr_t trx_t::rollback_low(const undo_no_t *savept) noexcept
       else if (!apply_online_log)
         apply_online_log= j->first->is_native_online_ddl();
     }
+    if (fts_trx)
+      fts_trx_rollback(this, limit);
     MONITOR_INC(MONITOR_TRX_ROLLBACK_SAVEPOINT);
   }
 
@@ -494,6 +504,9 @@ void trx_rollback_all_recovered(void*)
 	ut_ad(!recv_sys.rpo);
 
 	if (trx_sys.rw_trx_hash.size()) {
+		DBUG_EXECUTE_IF("ib_delay_recovered_rollback",
+				std::this_thread::sleep_for(
+					std::chrono::seconds(10)););
 		ib::info() << "Starting in background the rollback of"
 			" recovered transactions";
 		trx_rollback_recovered(true);
@@ -501,7 +514,24 @@ void trx_rollback_all_recovered(void*)
 			" completed";
 	}
 
-	trx_rollback_is_active = false;
+	{
+		std::lock_guard<std::mutex> g{trx_rollback_recovered_mutex};
+		trx_rollback_is_active = false;
+	}
+	trx_rollback_recovered_cond.notify_all();
+}
+
+/** Block until trx_rollback_all_recovered() has completed. */
+void trx_rollback_wait_for_recovered()
+{
+	std::unique_lock<std::mutex> lk{trx_rollback_recovered_mutex};
+	if (!trx_rollback_is_active)
+		return;
+	ib::info() << "Waiting for the rollback of recovered transactions"
+		" to complete before applying replication events";
+	trx_rollback_recovered_cond.wait(
+		lk, [] { return !trx_rollback_is_active; });
+	ib::info() << "Rollback of recovered transactions completed";
 }
 
 /****************************************************************//**

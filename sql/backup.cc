@@ -35,6 +35,7 @@
 #include "sql_handler.h"                        // mysql_ha_cleanup_no_free
 #include <my_sys.h>
 #include <strfunc.h>                           // strconvert()
+#include "sql_acl.h"                            // Check_global_access
 #include "debug_sync.h"
 #ifdef WITH_WSREP
 #include "wsrep_server_state.h"
@@ -50,7 +51,9 @@ TYPELIB backup_stage_names= CREATE_TYPELIB_FOR(stage_names);
 static MDL_ticket *backup_flush_ticket;
 static File volatile backup_log= -1;
 static int backup_log_error= 0;
+#ifndef DBUG_OFF
 static backup_stages backup_stage;
+#endif
 
 static bool backup_start(THD *thd);
 static bool backup_flush(THD *thd);
@@ -68,13 +71,19 @@ void backup_init()
   backup_flush_ticket= 0;
   backup_log= -1;
   backup_log_error= 0;
+#ifndef DBUG_OFF
   backup_stage= BACKUP_FINISHED;
+#endif
 }
 
 bool run_backup_stage(THD *thd, backup_stages stage)
 {
   backup_stages next_stage;
   DBUG_ENTER("run_backup_stage");
+
+  if (check_global_access(thd, RELOAD_ACL) ||
+      check_global_access(thd, SELECT_ACL))
+    DBUG_RETURN(1);
 
   if (thd->current_backup_stage == BACKUP_FINISHED)
   {
@@ -132,7 +141,9 @@ bool run_backup_stage(THD *thd, backup_stages stage)
     case BACKUP_END:
       res= backup_end(thd);
       break;
+    case BACKUP_PREPARE:
     case BACKUP_FINISHED:
+    case BACKUP_ABORTED:
       DBUG_ASSERT(0);
     }
     if (res)
@@ -141,7 +152,9 @@ bool run_backup_stage(THD *thd, backup_stages stage)
       my_error(ER_BACKUP_STAGE_FAILED, MYF(0), stage_names[(uint) stage]);
       DBUG_RETURN(1);
     }
+#ifndef DBUG_OFF
     backup_stage= next_stage;
+#endif
     next_stage= (backup_stages) ((uint) next_stage + 1);
   } while ((uint) next_stage <= (uint) stage);
 
@@ -175,7 +188,9 @@ static bool backup_start(THD *thd)
 
   /* this will be reset if this stage fails */
   thd->current_backup_stage= BACKUP_START;
+#ifndef DBUG_OFF
   backup_stage= BACKUP_START;
+#endif
 
   /*
     Wait for old backup to finish and block ddl's so that we can start the
@@ -241,6 +256,30 @@ static bool backup_flush(THD *thd)
   DBUG_RETURN(0);
 }
 
+class MDL_ignore_deadlock_handler : public Internal_error_handler
+{
+public:
+  int handled_errors;
+  MDL_ignore_deadlock_handler(): handled_errors(0) {}
+  ~MDL_ignore_deadlock_handler() override = default;
+
+  bool handle_condition(THD *thd,
+                        uint sql_errno,
+                        const char* sqlstate,
+                        Sql_condition::enum_warning_level *level,
+                        const char* msg,
+                        Sql_condition ** cond_hdl) override
+  {
+    *cond_hdl= NULL;
+    if (sql_errno == ER_LOCK_DEADLOCK)
+    {
+      handled_errors++;
+      return  1;
+    }
+    return 0;
+  }
+};
+
 /**
   backup_block_ddl()
 
@@ -266,6 +305,7 @@ static bool backup_flush(THD *thd)
 
 /* Retry to get inital lock for 0.1 + 0.5 + 2.25 + 11.25 + 56.25 = 70.35 sec */
 #define MAX_RETRY_COUNT 5
+
 
 static bool backup_block_ddl(THD *thd)
 {
@@ -342,23 +382,31 @@ static bool backup_block_ddl(THD *thd)
     ddl statements like
     RENAME TABLE t1 TO t2, t3 TO t3
     and the MDL happens in the middle of it.
- */
+  */
   THD_STAGE_INFO(thd, stage_waiting_for_ddl);
   sleep_time= 100;                              // Start with 0.1 seconds
   for (uint i= 0 ; i <= MAX_RETRY_COUNT ; i++)
   {
-    if (!thd->mdl_context.upgrade_shared_lock(backup_flush_ticket,
-                                              MDL_BACKUP_WAIT_DDL,
-                                              thd->variables.lock_wait_timeout))
+    int error;
+    MDL_ignore_deadlock_handler error_handler;
+    thd->push_internal_handler(&error_handler);
+    error= thd->mdl_context.upgrade_shared_lock(backup_flush_ticket,
+                                                MDL_BACKUP_WAIT_DDL,
+                                                thd->variables.
+                                                lock_wait_timeout);
+    thd->pop_internal_handler();
+    if (!error)
       break;
-    if (thd->get_stmt_da()->sql_errno() != ER_LOCK_DEADLOCK || thd->killed ||
-        i == MAX_RETRY_COUNT)
+
+    if (thd->is_error() || thd->killed || i == MAX_RETRY_COUNT)
     {
       /*
         Could be a timeout. Downgrade lock to what is was before this function
         was called so that this function can be called again
       */
       backup_flush_ticket->downgrade_lock(MDL_BACKUP_FLUSH);
+      if (!thd->is_error() && ! thd->killed && error_handler.handled_errors)
+        my_error(ER_LOCK_DEADLOCK, MYF(0));
       goto err;
     }
     thd->clear_error();                         // Forget the DEADLOCK error
@@ -458,7 +506,9 @@ bool backup_end(THD *thd)
     // This is needed as we may call backup_end without backup_block_commit
     stop_ddl_logging();
     backup_flush_ticket= 0;
+#ifndef DBUG_OFF
     backup_stage= BACKUP_FINISHED;
+#endif
     thd->current_backup_stage= BACKUP_FINISHED;
     thd->mdl_context.release_lock(old_ticket);
 #ifdef WITH_WSREP
@@ -590,46 +640,53 @@ static void stop_ddl_logging()
 }
 
 
-static inline char *add_str_to_buffer(char *ptr, const LEX_CSTRING *from)
+/*
+  Inline (stack) part of the log record buffer; enough for typical DDL,
+  longer records spill over to the heap.
+*/
+static constexpr size_t BACKUP_LOG_RECORD_PREALLOC= 512;
+
+static inline bool add_str_to_buffer(String *str, const LEX_CSTRING *from)
 {
-  if (from->length)                           // If length == 0, str may be 0
-    memcpy(ptr, from->str, from->length);
-  ptr[from->length]= '\t';
-  return ptr+ from->length + 1;
+  // If length == 0, str may be 0
+  return (from->length && str->append(from->str, from->length)) ||
+         str->append('\t');
 }
 
-static char *add_name_to_buffer(char *ptr, const LEX_CSTRING *from)
+static bool add_name_to_buffer(String *str, const LEX_CSTRING *from)
 {
-  LEX_CSTRING tmp;
-  char buff[NAME_LEN*4];
+  /* Each source byte gives at most mbmaxlen bytes, +1 for strconvert's '\0' */
+  size_t max_length= from->length * my_charset_filename.mbmaxlen + 1;
   uint errors;
 
-  tmp.str= buff;
-  tmp.length= strconvert(system_charset_info, from->str, from->length,
-                         &my_charset_filename, buff, sizeof(buff), &errors);
-  return add_str_to_buffer(ptr, &tmp);
+  if (str->reserve(max_length))
+    return true;
+  char *to= (char*) str->end();
+  str->length(str->length() +
+              strconvert(system_charset_info, from->str, from->length,
+                         &my_charset_filename, to, max_length, &errors));
+  return str->append('\t');
 }
 
 
-static char *add_id_to_buffer(char *ptr, const LEX_CUSTRING *from)
+static bool add_id_to_buffer(String *str, const LEX_CUSTRING *from)
 {
   LEX_CSTRING tmp;
   char buff[MY_UUID_STRING_LENGTH];
 
   if (!from->length)
-    return add_str_to_buffer(ptr, (LEX_CSTRING*) from);
+    return add_str_to_buffer(str, (LEX_CSTRING*) from);
 
   tmp.str= buff;
   tmp.length= MY_UUID_STRING_LENGTH;
   my_uuid2str(from->str, buff, 1);
-  return add_str_to_buffer(ptr, &tmp);
+  return add_str_to_buffer(str, &tmp);
 }
 
 
-static char *add_bool_to_buffer(char *ptr, bool value) {
-  *(ptr++) = value ? '1' : '0';
-  *(ptr++) = '\t';
-  return ptr;
+static bool add_bool_to_buffer(String *str, bool value)
+{
+  return str->append(value ? '1' : '0') || str->append('\t');
 }
 
 /*
@@ -656,8 +713,7 @@ void backup_log_ddl(const backup_log_info *info)
       mysql_mutex_unlock(&LOCK_backup_log);
       return;
     }
-    /* Enough place for db.table *2 + query + engine_name * 2 + tabs+ uuids */
-    char buff[NAME_CHAR_LEN*4+20+40*2+10+MY_UUID_STRING_LENGTH*2], *ptr= buff;
+    StringBuffer<BACKUP_LOG_RECORD_PREALLOC> buff;
     char timebuff[20];
     struct tm current_time;
     LEX_CSTRING tmp_lex;
@@ -673,28 +729,35 @@ void backup_log_ddl(const backup_log_info *info)
                              current_time.tm_hour,
                              current_time.tm_min,
                              current_time.tm_sec);
-    ptr= add_str_to_buffer(ptr, &tmp_lex);
+    bool error= add_str_to_buffer(&buff, &tmp_lex);
 
-    ptr= add_str_to_buffer(ptr,  &info->query);
-    ptr= add_str_to_buffer(ptr,  &info->org_storage_engine_name);
-    ptr= add_bool_to_buffer(ptr, info->org_partitioned);
-    ptr= add_name_to_buffer(ptr, &info->org_database);
-    ptr= add_name_to_buffer(ptr, &info->org_table);
-    ptr= add_id_to_buffer(ptr,   &info->org_table_id);
+    error|= add_str_to_buffer(&buff,  &info->query);
+    error|= add_str_to_buffer(&buff,  &info->org_storage_engine_name);
+    error|= add_bool_to_buffer(&buff, info->org_partitioned);
+    error|= add_name_to_buffer(&buff, &info->org_database);
+    error|= add_name_to_buffer(&buff, &info->org_table);
+    error|= add_id_to_buffer(&buff,   &info->org_table_id);
 
     /*
       The following fields are only set in case of rename, repair or
       alter table
     */
-    ptr= add_str_to_buffer(ptr,  &info->new_storage_engine_name);
-    ptr= add_bool_to_buffer(ptr, info->new_partitioned);
-    ptr= add_name_to_buffer(ptr, &info->new_database);
-    ptr= add_name_to_buffer(ptr, &info->new_table);
-    ptr= add_id_to_buffer(ptr,   &info->new_table_id);
+    error|= add_str_to_buffer(&buff,  &info->new_storage_engine_name);
+    error|= add_bool_to_buffer(&buff, info->new_partitioned);
+    error|= add_name_to_buffer(&buff, &info->new_database);
+    error|= add_name_to_buffer(&buff, &info->new_table);
+    error|= add_id_to_buffer(&buff,   &info->new_table_id);
 
-    ptr[-1]= '\n';                              // Replace last tab with nl
-    if (mysql_file_write(backup_log, (uchar*) buff, (size_t) (ptr-buff),
-                         MYF(MY_FNABP)))
+    if (!error)
+    {
+      buff.length(buff.length() - 1);          // Remove last tab
+      error= buff.append('\n');                // ... and replace it with nl
+    }
+
+    if (error)
+      backup_log_error= ENOMEM;
+    else if (mysql_file_write(backup_log, (const uchar*) buff.ptr(),
+                              buff.length(), MYF(MY_FNABP)))
       backup_log_error= my_errno;
     mysql_mutex_unlock(&LOCK_backup_log);
   }

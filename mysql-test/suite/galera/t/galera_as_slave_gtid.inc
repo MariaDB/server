@@ -77,22 +77,21 @@ DROP TABLE t1;
 --source include/wait_condition.inc
 
 STOP SLAVE;
+--disable_warnings
 RESET SLAVE ALL;
+--enable_warnings
 SET GLOBAL gtid_slave_pos = "";
 
 --echo #cleanup
 --connection node_1
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 
 --connection node_2
 set global wsrep_on=OFF;
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc
 set global wsrep_on=ON;
 
 --connection node_3
---source include/kill_binlog_dump_threads.inc
-reset master;
+--source include/reset_master.inc

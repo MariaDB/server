@@ -942,7 +942,6 @@ int close_thread_tables(THD *thd) noexcept
 
   if (thd->locked_tables_mode)
   {
-
     /* Ensure we are calling ha_reset() for all used tables */
     mark_used_tables_as_free_for_reuse(thd, thd->open_tables);
 
@@ -1867,8 +1866,6 @@ bool TABLE::vers_switch_partition(THD *thd, TABLE_LIST *table_list,
         }
         break;
     }
-    DBUG_ASSERT(!thd->lex->last_table() ||
-                !thd->lex->last_table()->vers_conditions.delete_history);
   }
 
   if (table_list->partition_names)
@@ -2146,7 +2143,8 @@ bool open_table(THD *thd, TABLE_LIST *table_list, Open_table_context *ot_ctx)
 
   if (table_list->open_strategy == TABLE_LIST::OPEN_IF_EXISTS)
   {
-    if (!ha_table_exists(thd, &table_list->db, &table_list->table_name))
+    if (!ha_table_exists(thd, &table_list->db, &table_list->table_name,
+                         NULL, NULL, NULL, 0))
       DBUG_RETURN(FALSE);
   }
   else if (table_list->open_strategy == TABLE_LIST::OPEN_STUB)
@@ -3051,21 +3049,46 @@ Locked_tables_list::reopen_tables(THD *thd, bool need_reopen)
   DBUG_RETURN(FALSE);
 }
 
-/**
-  Add back a locked table to the locked list that we just removed from it.
-  This is needed in CREATE OR REPLACE TABLE where we are dropping, creating
-  and re-opening a locked table.
 
-  @return 0  0k
-  @return 1  error
+/**
+  Re-attach a re-created table to the LOCK TABLES state.
+
+  Used by CREATE OR REPLACE TABLE under LOCK TABLES.  The original table
+  was locked when LOCK TABLES was issued; CREATE OR REPLACE then either
+  dropped it (and created a new one) or renamed it to a backup name and
+  created a new one in its place.  In both cases a fresh TABLE has been
+  opened and a temporary lock taken for it, and we now have to make that
+  TABLE part of the existing LOCK TABLES set again.
+
+  The new table's lock is merged into thd->lock, the locked-tables list
+  entry is re-pointed at the new TABLE, its recorded lock type is
+  refreshed and the MDL lock is downgraded to match.
+
+  @param thd            Thread handle
+  @param dst_table_list Locked-tables list entry to re-point at the new
+                        table (the table's original pos_in_locked_tables)
+  @param table          The newly created/re-opened table to attach
+  @param lock           Temporary lock taken for the new table; merged
+                        into thd->lock on success (the caller then clears
+                        its own reference so it is not unlocked twice)
+  @param relink_lock    Whether to re-link dst_table_list into the
+                        locked-tables list.  TRUE when the original entry
+                        was unlinked (the table was dropped); FALSE in the
+                        atomic-rename path where the entry was never
+                        removed and must not be added a second time.
+
+  @return 0  Ok
+  @return 1  Error (out of memory while merging the lock)
 */
 
 bool Locked_tables_list::restore_lock(THD *thd, TABLE_LIST *dst_table_list,
-                                      TABLE *table, MYSQL_LOCK *lock)
+                                      TABLE *table, MYSQL_LOCK *lock,
+                                      bool relink_lock)
 {
   MYSQL_LOCK *merged_lock;
   DBUG_ENTER("restore_lock");
-  DBUG_ASSERT(!strcmp(dst_table_list->table_name.str, table->s->table_name.str));
+  DBUG_ASSERT(!strcmp(dst_table_list->table_name.str,
+                      table->s->table_name.str));
 
   /* Ensure we have the memory to add the table back */
   if (!(merged_lock= mysql_lock_merge(thd->lock, lock)))
@@ -3081,7 +3104,8 @@ bool Locked_tables_list::restore_lock(THD *thd, TABLE_LIST *dst_table_list,
   dst_table_list->lock_type= table->reginfo.lock_type;
   table->pos_in_locked_tables= dst_table_list;
 
-  add_back_last_deleted_lock(dst_table_list);
+  if (relink_lock)
+    add_back_last_deleted_lock(dst_table_list);
 
   table->mdl_ticket->downgrade_lock(table->reginfo.lock_type >=
                                     TL_FIRST_WRITE ?
@@ -3090,6 +3114,7 @@ bool Locked_tables_list::restore_lock(THD *thd, TABLE_LIST *dst_table_list,
 
   DBUG_RETURN(0);
 }
+
 
 /*
   Add back the last deleted lock structure.
@@ -3182,6 +3207,9 @@ check_and_update_table_version(THD *thd,
   }
 
   DBUG_EXECUTE_IF("reprepare_each_statement", return inject_reprepare(thd););
+  DBUG_EXECUTE_IF("reprepare_bulk_not_first_iteration",
+                  if (thd->is_bulk_op() && thd->get_stmt_da()->is_set())
+                    return inject_reprepare(thd););
   return FALSE;
 }
 
@@ -3301,7 +3329,7 @@ ret:
 static bool open_table_entry_fini(THD *thd, TABLE_SHARE *share, TABLE *entry)
 {
   if (Table_triggers_list::check_n_load(thd, &share->db,
-                                        &share->table_name, entry, 0))
+                                        &share->table_name, entry, false, 0))
     return TRUE;
 
   /*
@@ -3578,8 +3606,17 @@ Open_table_context::recover_from_failed_open()
     case OT_ADD_HISTORY_PARTITION:
       DEBUG_SYNC(m_thd, "add_history_partition");
       if (!m_thd->locked_tables_mode)
+      {
+        /*
+          Change sql_command temporary to ensure that we can repair tables in
+          CREATE...SELECT.
+        */
+        enum_sql_command save_sql_command= m_thd->lex->sql_command;
+        m_thd->lex->sql_command= SQLCOM_REPAIR;
         result= lock_table_names(m_thd, m_thd->lex->create_info, m_failed_table,
                                 NULL, get_timeout(), 0);
+        m_thd->lex->sql_command= save_sql_command;
+      }
       else
       {
         DBUG_ASSERT(!result);
@@ -3733,8 +3770,8 @@ Open_table_context::recover_from_failed_open()
       }
       /*
         Rollback to start of the current statement to release exclusive lock
-        on table which was discovered but preserve locks from previous statements
-        in current transaction.
+        on table which was discovered but preserve locks from previous
+        statements in current transaction.
       */
       if (!result)
         m_thd->mdl_context.rollback_to_savepoint(start_of_statement_svp());
@@ -4166,6 +4203,7 @@ bool extend_table_list(THD *thd, TABLE_LIST *tables,
   return error;
 }
 
+static bool relink_internal_tables(THD *thd, TABLE_LIST *table_list);
 
 /**
   Handle table list element by obtaining metadata lock, opening table or view
@@ -4467,6 +4505,13 @@ open_and_process_table(THD *thd, TABLE_LIST *tables, uint *counter, uint flags,
   if (unlikely(error))
     goto end;
 
+  if (prelocking_strategy->relinks_internal_tables())
+  {
+    error= relink_internal_tables(thd, tables);
+    if (unlikely(error))
+      goto end;
+  }
+
   /* Copy grant information from TABLE_LIST instance to TABLE one. */
   tables->table->grant= tables->grant;
 
@@ -4524,7 +4569,7 @@ static bool upgrade_lock_if_not_exists(THD *thd,
     DEBUG_SYNC(thd,"create_table_before_check_if_exists");
     if (!create_info.or_replace() &&
         ha_table_exists(thd, &create_table->db, &create_table->table_name,
-                        NULL, &create_table->db_type))
+                        NULL, &create_table->db_type, NULL, 0))
     {
       if (create_info.if_not_exists())
       {
@@ -5102,10 +5147,10 @@ restart:
   }
 
   /*
-    After successful open of all tables, including MERGE parents and
-    children, attach the children to their parents. At end of statement,
-    the children are detached. Attaching and detaching are always done,
-    even under LOCK TABLES.
+    After successfully opening the tables, including MERGE parents and
+    children, attach the children to their parents (unless they are already
+    attached).  At the end of statement, the children are detached.  Attaching
+    and detaching are always attempted, even under LOCK TABLES.
 
     We also convert all TL_WRITE_DEFAULT and TL_READ_DEFAULT locks to
     appropriate "real" lock types to be used for locking and to be passed
@@ -5121,7 +5166,8 @@ restart:
     if (!tbl)
       continue;
 
-    if (tbl->file->ha_table_flags() & HA_CAN_MULTISTEP_MERGE)
+    if (tbl->file->ha_table_flags() & HA_CAN_MULTISTEP_MERGE &&
+        !tbl->file->extra(HA_EXTRA_IS_ATTACHED_CHILDREN))
     {
       /* MERGE tables need to access parent and child TABLE_LISTs. */
       if (tbl->file->extra(HA_EXTRA_ATTACH_CHILDREN))
@@ -5283,42 +5329,55 @@ bool table_already_fk_prelocked(TABLE_LIST *tl, LEX_CSTRING *db,
 }
 
 
-static TABLE_LIST *internal_table_exists(TABLE_LIST *global_list,
-                                         TABLE_LIST *table)
+/*
+  Find the first table at or after tl that was added to the statement's
+  table list for the internal tables of owner.
+*/
+
+static TABLE_LIST *next_internal_table(TABLE_LIST *tl, const TABLE_LIST *owner)
 {
-  do
-  {
-    if (global_list->table_name.str == table->table_name.str &&
-        global_list->db.str == table->db.str)
-      return global_list;
-  } while ((global_list= global_list->next_global));
+  for ( ; tl; tl= tl->next_global)
+    if (tl->linked_table_owner == owner)
+      return tl;
   return 0;
 }
 
 
+/*
+  "tables" (owner's TABLE::internal_tables) is matched against owner's
+  existing statement-list entries purely by position: the n-th entry
+  found by next_internal_table() is paired with the n-th table in
+  "tables", regardless of name. This relies on internal_tables being
+  rebuilt identically, in the same order, every time owner's TABLE is
+  (re)opened, since it is derived solely from the table's own vcol
+  definitions (see parse_vcol_defs()), which don't change across
+  re-executions of the same prepared statement. The DBUG_ASSERT below
+  checks that assumption still holds instead of silently relinking the
+  wrong dependency table.
+*/
+
 static bool
 add_internal_tables(THD *thd, Query_tables_list *prelocking_ctx,
-                    TABLE_LIST *tables)
+                    TABLE_LIST *tables, TABLE_LIST *owner)
 {
-  TABLE_LIST *global_table_list= prelocking_ctx->query_tables;
+  TABLE_LIST *existing= next_internal_table(prelocking_ctx->query_tables,
+                                            owner);
   DBUG_ENTER("add_internal_tables");
 
   do
   {
-    TABLE_LIST *tmp __attribute__((unused));
     DBUG_PRINT("info", ("table name: %s", tables->table_name.str));
     /*
-      Skip table if already in the list. Can happen with prepared statements
+      Reuse the existing entry for owner's internal table instead of
+      adding a duplicate. Can happen with prepared statements re-executed
+      after "owner" was closed and reopened in the meantime.
     */
-    if ((tmp= internal_table_exists(global_table_list, tables)))
+    if (existing)
     {
-      /*
-        Use the original value for the next local, used by the
-        original prepared statement. We cannot trust the original
-        next_local value as it may have been changed by a previous
-        statement using the same table.
-      */
-      tmp->linked_table= tables;
+      DBUG_ASSERT(existing->db.streq(tables->db));
+      DBUG_ASSERT(existing->table_name.streq(tables->table_name));
+      existing->linked_table= tables;
+      existing= next_internal_table(existing->next_global, owner);
       continue;
     }
 
@@ -5339,16 +5398,22 @@ add_internal_tables(THD *thd, Query_tables_list *prelocking_ctx,
 #endif
 
     TABLE_LIST *tl= thd->alloc<TABLE_LIST>(1);
+    /*
+      Deep-copy onto the statement's own arena (active here) instead of
+      aliasing "tables"'s copies, which live on the TABLE's own mem_root
+      and go stale once that TABLE is closed.
+    */
+    LEX_CSTRING db= thd->strmake_lex_cstring(tables->db);
+    LEX_CSTRING table_name= thd->strmake_lex_cstring(tables->table_name);
 
 #ifdef PROTECT_STATEMENT_MEMROOT
     if (read_only_mem_root)
       thd->mem_root->flags|= ROOT_FLAG_READ_ONLY;
 #endif
 
-    if (!tl)
+    if (!tl || !db.str || !table_name.str)
       DBUG_RETURN(TRUE);
-    tl->init_one_table_for_prelocking(&tables->db,
-                                      &tables->table_name,
+    tl->init_one_table_for_prelocking(&db, &table_name,
                                       NULL, tables->lock_type,
                                       TABLE_LIST::PRELOCK_NONE,
                                       0, 0,
@@ -5359,10 +5424,76 @@ add_internal_tables(THD *thd, Query_tables_list *prelocking_ctx,
       it to point to the opened table.
     */
     tl->linked_table= tables;
+    tl->linked_table_owner= owner;
+    tl->sequence= tables->sequence;
     DBUG_PRINT("info", ("table name: %s added", tables->table_name.str));
   } while ((tables= tables->next_global));
   DBUG_RETURN(FALSE);
 }
+
+
+/**
+  Point "table_list"'s own DEFAULT-sequence dependencies (see
+  add_internal_tables()) at the TABLE object just opened for it.
+
+  Unlike trigger/routine/FK discovery, this cannot be skipped once the
+  statement's table set is already known (has_prelocking_list):
+  "table_list" can still have been closed and reopened as a different
+  TABLE object since the previous execution, independently of whether the
+  set of tables changed. Runs for every table, every execution -- but,
+  like the discovery it replaces, only for the top-level statement: a
+  trigger/routine sub-statement (LTM_PRELOCKED) reuses the outer
+  statement's already-established entries and must not re-process them.
+
+  Called directly from open_and_process_table() rather than through
+  Prelocking_strategy::handle_table(), guarded by the caller on
+  Prelocking_strategy::relinks_internal_tables() so it doesn't run for
+  ALTER or INSERT DELAYED, whose statements can legitimately have
+  for_insert_data set on their own table_list without meaning "open my
+  DEFAULT-sequence dependencies".
+
+  The condition below preserves exactly what used to gate
+  add_internal_tables(), apart from has_prelocking_list (see above).
+  extend_table_list() used to call handle_table() when
+    A = (table_list->updating && table_list->lock_type >= TL_FIRST_WRITE)
+    B = thd->lex->default_used
+    A || B
+  held, and DML_prelocking_strategy::handle_table() then called
+  add_internal_tables() only when
+    C = table_list->for_insert_data
+    C || B
+  also held. Combined, that is (A || B) && (C || B), which simplifies to
+  (A && C) || B -- exactly the condition below. Loosening it (e.g.
+  dropping the updating/lock_type part) would relink tables that never
+  were before, such as a read-only join member of a DML statement that
+  merely contains a literal DEFAULT elsewhere.
+*/
+
+static bool relink_internal_tables(THD *thd, TABLE_LIST *table_list)
+{
+  TABLE *table= table_list->table;
+  bool error= false;
+  /*
+    Not mid-statement in a trigger/routine (LTM_PRELOCKED), this table has
+    its own DEFAULT-sequence dependencies to relink, and either this table
+    is itself a write target with insert data, or the statement uses
+    DEFAULT somewhere (see the derivation above).
+  */
+  if (thd->locked_tables_mode <= LTM_LOCK_TABLES &&
+      table->internal_tables &&
+      ((table_list->updating && table_list->lock_type >= TL_FIRST_WRITE &&
+        table_list->for_insert_data) || thd->lex->default_used))
+  {
+    Query_arena *arena, backup;
+    arena= thd->activate_stmt_arena_if_needed(&backup);
+    error= add_internal_tables(thd, thd->lex, table->internal_tables,
+                               table_list);
+    if (arena)
+      thd->restore_active_arena(arena, &backup);
+  }
+  return error;
+}
+
 
 /**
   Extend the table_list to include foreign tables for prelocking.
@@ -5520,27 +5651,6 @@ bool DML_prelocking_strategy::handle_table(THD *thd,
       return TRUE;
   }
 
-  /* Open any tables used by DEFAULT (like sequence tables) */
-  DBUG_PRINT("info", ("table: %p  name: %s  db: %s  flags: %u",
-                      table_list, table_list->table_name.str,
-                      table_list->db.str, table_list->for_insert_data));
-  if (table->internal_tables &&
-      (table_list->for_insert_data ||
-       thd->lex->default_used))
-  {
-    Query_arena *arena, backup;
-    bool error;
-    arena= thd->activate_stmt_arena_if_needed(&backup);
-    error= add_internal_tables(thd, prelocking_ctx,
-                               table->internal_tables);
-    if (arena)
-      thd->restore_active_arena(arena, &backup);
-    if (unlikely(error))
-    {
-      *need_prelocking= TRUE;
-      DBUG_RETURN(TRUE);
-    }
-  }
   DBUG_RETURN(FALSE);
 }
 
@@ -6278,7 +6388,14 @@ bool lock_tables(THD *thd, TABLE_LIST *tables, uint count, uint flags)
     TABLE **start,**ptr;
     bool found_first_not_own= 0;
 
-    if (!(ptr= start= thd->alloc<TABLE*>(count)))
+    if (unlikely(thd->lock))
+    {
+      my_error(ER_INTERNAL_ERROR, MYF(0),
+               "Trying to lock tables when there is already locked tables");
+      DBUG_RETURN(TRUE);
+    }
+
+    if (unlikely(!(ptr= start= thd->alloc<TABLE*>(count))))
       DBUG_RETURN(TRUE);
 
     /*
@@ -6496,6 +6613,13 @@ void close_tables_for_reopen(THD *thd, TABLE_LIST **tables,
     tmp->mdl_request.ticket= NULL;
     /* We have to cleanup translation tables of views. */
     tmp->cleanup_items();
+    /*
+      close_thread_tables() below closes the owning table too, freeing
+      the internal_tables node linked_table points to. Clear it so a
+      retry that skips relinking this owner can't write through it.
+    */
+    if (tmp->linked_table_owner)
+      tmp->linked_table= nullptr;
   }
   /*
     No need to commit/rollback the statement transaction: it's
@@ -8837,20 +8961,32 @@ bool setup_tables(THD *thd, Name_resolution_context *context,
       }
       else
       {
-        TABLE *table= table_list->table;
-        table->tablenr= table_list->tablenr_exec;
-        table->map= table_list->map_exec;
-        table->maybe_null= table_list->maybe_null_exec;
-        table->pos_in_table_list= table_list;
-
+        TABLE *tbl= table_list->table;
+        tbl->tablenr= table_list->tablenr_exec;
+        tbl->map= table_list->map_exec;
+        tbl->maybe_null= table_list->maybe_null_exec;
+        /*
+          If this is a MyISAM MERGE table then don't overwrite
+          pos_in_table_list on subsequent execution of a prepared statement
+          where that statement references a MyISAM MERGE table.  On the first
+          execution, the pos_in_table_list is set to a value from 'leaves'.
+          But on subsequent executions, that value was blindly overwritten from
+          'leaf_tables_exec'.  Most of the time that's safe, but not for the
+          MyISAM MERGE.  The MyISAM MERGE engine relies on this value being
+          stable between executions so that it can find the children spliced in
+          behind the parent (the merged children).
+        */
+        if (!(tbl->file->ha_table_flags() & HA_CAN_MULTISTEP_MERGE) ||
+            !tbl->pos_in_table_list)
+          tbl->pos_in_table_list= table_list;
         if (!table_list->opt_hints_table ||
-            !table_list->opt_hints_table->update_index_hint_maps(thd, table))
+            !table_list->opt_hints_table->update_index_hint_maps(thd, tbl))
         {
           /*
             Old-style index hints are processed only if
             new-style hints are not specified
           */
-          if (table_list->process_index_hints(table))
+          if (table_list->process_index_hints(tbl))
             DBUG_RETURN(1);
         }
       }
@@ -9974,7 +10110,6 @@ my_bool mysql_rm_tmp_tables(void)
 
   if (!(thd= new THD(0)))
     DBUG_RETURN(1);
-  thd->thread_stack= (void*) &thd;              // Big stack
   thd->store_globals();
 
   for (i=0; i<=mysql_tmpdir_list.max; i++)
@@ -9990,7 +10125,7 @@ my_bool mysql_rm_tmp_tables(void)
     {
       file=dirp->dir_entry+idx;
 
-      if (!strncmp(file->name, tmp_file_prefix, tmp_file_prefix_length))
+      if (is_tmp_table(file->name))
       {
         char *ext= fn_ext(file->name);
         size_t ext_len= strlen(ext);

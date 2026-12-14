@@ -1378,10 +1378,6 @@ os_file_rename_func(
 	os_file_type_t	type;
 	bool		exists;
 
-	/* New path must not exist. */
-	ut_ad(os_file_status(newpath, &exists, &type));
-	ut_ad(!exists);
-
 	/* Old path must exist. */
 	ut_ad(os_file_status(oldpath, &exists, &type));
 	ut_ad(exists);
@@ -1591,8 +1587,7 @@ bool os_file_set_size(const char *name, os_file_t file, os_offset_t size,
 					      size - current_size);
 #  endif
 		}
-	} while (err == EINTR
-		 && srv_shutdown_state <= SRV_SHUTDOWN_INITIATED);
+	} while (err == EINTR);
 
 	switch (err) {
 	case 0:
@@ -1602,7 +1597,6 @@ bool os_file_set_size(const char *name, os_file_t file, os_offset_t size,
 				" bytes for file %s failed with error %d",
 				size, name, err);
 		/* fall through */
-	case EINTR:
 		errno = err;
 		return false;
 	case EINVAL:
@@ -2017,7 +2011,15 @@ os_file_create_func(
 	);
 
 	DWORD		create_flag = OPEN_EXISTING;
-	DWORD		share_mode = read_only
+	/* BACKUP SERVER may invoke CreateHardLink() on a log file that
+	may concurrently be written to. This is why we must allow
+	FILE_SHARE_WRITE. This has the side effect that multiple InnoDB
+	instances may be concurrently started on the same log file.
+	However, InnoDB will not write any log before it has successfully
+	opened data files. As long as the multiple instances are also
+	opening the same InnoDB data files (such as the system tablespace),
+	they should fail to start up concurrently. */
+	DWORD		share_mode = read_only || type == OS_LOG_FILE
 		? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
 		: FILE_SHARE_READ | FILE_SHARE_DELETE;
 
@@ -2292,10 +2294,6 @@ os_file_rename_func(
 #ifdef UNIV_DEBUG
 	os_file_type_t	type;
 	bool		exists;
-
-	/* New path must not exist. */
-	ut_ad(os_file_status(newpath, &exists, &type));
-	ut_ad(!exists);
 
 	/* Old path must exist. */
 	ut_ad(os_file_status(oldpath, &exists, &type));
@@ -3608,7 +3606,7 @@ void fil_node_t::find_metadata(IF_WIN(,bool create)) noexcept
   struct stat statbuf;
   if (!fstat(file, &statbuf))
   {
-    block_size= statbuf.st_blksize;
+    block_size= uint32_t(statbuf.st_blksize);
 # ifdef __linux__
     on_ssd= fil_system.is_ssd(statbuf.st_dev);
 # endif

@@ -69,13 +69,16 @@ and the lock released later.
                   bitwise-ORed with 1 in recovery
 @param chain      buf_pool.page_hash cell for page_id
 @param block      preallocated buffer block (set to nullptr if consumed)
+@param fix        whether to buffer-fix the block if the page already exists
 @return pointer to the block
 @retval nullptr in case of an error
-@retval pointer to block | 1 if the page already exists in buf_pool */
+@retval pointer to block | 1 if the page already exists in buf_pool
+(buffer-fixed if fix holds, else nullptr | 1) */
 static buf_page_t *buf_page_init_for_read(const page_id_t page_id,
                                           ulint zip_size,
                                           buf_pool_t::hash_chain &chain,
-                                          buf_block_t *&block) noexcept
+                                          buf_block_t *&block,
+                                          bool fix) noexcept
 {
   buf_page_t *bpage= !zip_size || (zip_size & 1) ? &block->page : nullptr;
   constexpr uint32_t READ_BUF_FIX{buf_page_t::READ_FIX + 1};
@@ -85,33 +88,57 @@ static buf_page_t *buf_page_init_for_read(const page_id_t page_id,
   if (hash_page)
   {
   page_exists:
-    /* The page is already in the buffer pool. */
-    ut_d(const uint32_t state=) hash_page->fix();
-    ut_ad(state >= buf_page_t::FREED);
+    /* The page is already in the buffer pool. Only buffer-fix it for
+    a caller that will access it. buf_page_create_low() may observe
+    any buffer-fix on a page that is being allocated again. */
+#if defined UNIV_DEBUG || defined ENABLED_DEBUG_SYNC
+    uint32_t state;
+#endif
+    if (fix)
+    {
+#if defined UNIV_DEBUG || defined ENABLED_DEBUG_SYNC
+      state=
+#endif
+        hash_page->fix();
+      ut_ad(state >= buf_page_t::FREED);
+    }
+    else
+    {
+#ifdef ENABLED_DEBUG_SYNC
+      state= hash_page->state();
+#endif
+      hash_page= nullptr;
+    }
     hash_lock.unlock();
+#ifdef ENABLED_DEBUG_SYNC
+    if (buf_page_t::is_freed(state))
+      DEBUG_SYNC_C("buf_page_init_for_read_freed");
+#endif
     return reinterpret_cast<buf_page_t*>(uintptr_t(hash_page) | 1);
   }
+
+  zip_size&= ~1;
+  const uint16_t ssize= page_zip_des_t::calc_ssize(zip_size);
 
   if (UNIV_UNLIKELY(mysql_mutex_trylock(&buf_pool.mutex)))
   {
     hash_lock.unlock();
     mysql_mutex_lock(&buf_pool.mutex);
-    hash_lock.lock();
     hash_page= buf_pool.page_hash.get(page_id, chain);
-    if (hash_page)
+    hash_lock.lock();
+    if (UNIV_LIKELY_NULL(hash_page))
     {
+    unlock_and_fix:
       mysql_mutex_unlock(&buf_pool.mutex);
       goto page_exists;
     }
   }
 
-  zip_size&= ~1;
-
   if (UNIV_LIKELY(bpage != nullptr))
   {
     block= nullptr;
     reinterpret_cast<buf_block_t*>(bpage)->
-      initialise(page_id, zip_size & ~1, READ_BUF_FIX);
+      initialise(page_id, ssize, READ_BUF_FIX);
     /* x_unlock() will be invoked
     in buf_page_t::read_complete() by the io-handler thread. */
     bpage->lock.x_lock(true);
@@ -141,10 +168,11 @@ static buf_page_t *buf_page_init_for_read(const page_id_t page_id,
   else
   {
     hash_lock.unlock();
-    /* The compressed page must be allocated before the
-    control block (bpage), in order to avoid the
-    invocation of buf_buddy_relocate_block() on
-    uninitialized data. */
+    ut_ad(ut_is_2pow(zip_size));
+
+    /* The ROW_FORMAT=COMPRESSED page must be allocated before the
+    block descriptor bpage in order to avoid the invocation of
+    buf_buddy_relocate_block() on uninitialized data. */
     bool lru= false;
     void *data= buf_buddy_alloc(zip_size, &lru);
 
@@ -157,26 +185,21 @@ static buf_page_t *buf_page_init_for_read(const page_id_t page_id,
       if (UNIV_LIKELY_NULL(hash_page))
       {
         /* The block was added by some other thread. */
-        ut_d(const uint32_t state=) hash_page->fix();
-        ut_ad(state >= buf_page_t::FREED);
         buf_buddy_free(data, zip_size);
-        mysql_mutex_unlock(&buf_pool.mutex);
-        return reinterpret_cast<buf_page_t*>(uintptr_t(hash_page) | 1);
+        hash_lock.lock();
+        goto unlock_and_fix;
       }
     }
 
     bpage= static_cast<buf_page_t*>(ut_zalloc_nokey(sizeof *bpage));
-
-    page_zip_des_init(&bpage->zip);
-    page_zip_set_size(&bpage->zip, zip_size);
-    bpage->zip.data = (page_zip_t*) data;
 
     /* Because bpage is a compressed-only block descriptor, it cannot be
     passed to buf_pool.page_guess(), and therefore there is no risk of a
     a false match. Therefore, we can safely initialize bpage before
     acquiring hash_lock. */
     bpage->lock.init();
-    bpage->init(READ_BUF_FIX, page_id);
+    bpage->init(READ_BUF_FIX, page_id, ssize);
+    bpage->zip.data= static_cast<page_zip_t*>(data);
     bpage->lock.x_lock(true);
 
     hash_lock.lock();
@@ -273,7 +296,8 @@ buf_read_page_low(
     return nullptr;
   }
 
-  buf_page_t *bpage= buf_page_init_for_read(page_id, zip_size, chain, block);
+  buf_page_t *bpage= buf_page_init_for_read(page_id, zip_size, chain, block,
+                                            err != nullptr);
   if (UNIV_UNLIKELY(!bpage))
     goto fail;
   const bool exist(uintptr_t(bpage) & 1);
@@ -283,7 +307,7 @@ buf_read_page_low(
   {
     if (!err)
     {
-      bpage->unfix();
+      ut_ad(!bpage);
       bpage= reinterpret_cast<buf_page_t*>(-2);
     }
     else
@@ -451,8 +475,15 @@ ulint buf_read_ahead_random(const page_id_t page_id) noexcept
     transactional_shared_lock_guard<page_hash_latch> g
       {buf_pool.page_hash.lock_get(chain)};
     if (const buf_page_t *bpage= buf_pool.page_hash.get(i, chain))
-      if (bpage->is_accessed() && buf_page_peek_if_young(bpage) && !--count)
+    {
+      const auto state= bpage->zip.get_state();
+      /* A page qualifies if it was accessed by touch() or promoted, and
+      if it is not in buf_pool.LRU_old or is flagged for promotion. */
+      if (bpage->accessed_at() &&
+          (bpage->zip.is_promote(state) || !bpage->zip.old(state)) &&
+          !--count)
         goto read_ahead;
+    }
   }
 
 no_read_ahead:
@@ -672,7 +703,7 @@ failed:
         continue;
       goto fail;
     }
-    const unsigned accessed= bpage->is_accessed();
+    const unsigned accessed= bpage->accessed_at();
     if (i == page_id)
     {
       /* Read the natural predecessor and successor page addresses from
@@ -724,14 +755,18 @@ failed:
 
     if (!accessed)
       goto failed;
-    /* Note that buf_page_t::is_accessed() returns the time of the
-    first access. If some blocks of the extent existed in the buffer
-    pool at the time of a linear access pattern, the first access
-    times may be nonmonotonic, even though the latest access times
-    were linear. The threshold (srv_read_ahead_factor) should help a
-    little against this. */
-    bool fail= prev_accessed &&
-      (descending ? prev_accessed > accessed : prev_accessed < accessed);
+    /* Note that buf_page_t::accessed_at() returns the time of the
+    first access or of the last promotion in buf_pool.LRU. If some
+    blocks of the extent existed in the buffer pool at the time of a
+    linear access pattern, these times may be nonmonotonic, even
+    though the latest access times were linear. The threshold
+    (srv_read_ahead_factor) should help a little against this.
+
+    access_time wraps around every 65536 seconds, so the comparison is
+    done on the signed difference, not on the raw stamps, to stay
+    correct across that wrap (compare buf_page_t::touch_no_stamp()). */
+    const int16_t delta= int16_t(uint16_t(accessed) - uint16_t(prev_accessed));
+    bool fail= prev_accessed && (descending ? delta < 0 : delta > 0);
     prev_accessed= accessed;
     if (fail)
       goto failed;
@@ -791,14 +826,11 @@ void buf_read_recover(fil_space_t *space, const page_id_t page_id,
 
   if (init_lsn)
   {
-    buf_page_t *bpage= buf_page_init_for_read(page_id, zip_size, chain, block);
+    buf_page_t *bpage= buf_page_init_for_read(page_id, zip_size, chain, block,
+                                              false);
     if (UNIV_UNLIKELY(!bpage))
       goto fail;
-    const bool exist(uintptr_t(bpage) & 1);
-    bpage= reinterpret_cast<buf_page_t*>(uintptr_t(bpage) & ~uintptr_t{1});
-    bpage->unfix();
-
-    if (!exist)
+    if (!(uintptr_t(bpage) & 1))
       os_fake_read(IORequest{bpage, (buf_tmp_buffer_t*) &recs,
                              UT_LIST_GET_FIRST(space->chain),
                              IORequest::READ_ASYNC}, init_lsn);

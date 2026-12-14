@@ -773,6 +773,14 @@ void wsrep_node_address_init (const char* value)
 
 static void wsrep_slave_count_change_update ()
 {
+  /* wsrep_running_applier_threads is also written, under this same
+     lock, by a new applier thread starting (wsrep_mysqld.cc) and by
+     Wsrep_applier_service::check_exit_status() (an existing one
+     deciding to exit). The caller (wsrep_slave_threads_update()) must
+     hold LOCK_wsrep_slave_threads across this call and its own use of
+     wsrep_slave_count_change, so that no such add or remove can race
+     with reading/writing either variable here. */
+  mysql_mutex_assert_owner(&LOCK_wsrep_slave_threads);
   wsrep_slave_count_change = (wsrep_slave_threads - wsrep_running_applier_threads);
   WSREP_DEBUG("Change on slave threads: New %ld old %lu difference %d",
               wsrep_slave_threads, wsrep_running_applier_threads, wsrep_slave_count_change);
@@ -915,7 +923,8 @@ bool wsrep_trx_fragment_size_check (sys_var *self, THD* thd, set_var* var)
       return true;
     }
 
-    if (!ha_table_exists(thd, &WSREP_LEX_SCHEMA, &WSREP_LEX_STREAMING))
+    if (!ha_table_exists(thd, &WSREP_LEX_SCHEMA, &WSREP_LEX_STREAMING, 0,
+                         0, 0, 0))
     {
       push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
                           ER_WRONG_VALUE_FOR_VAR,
@@ -967,7 +976,8 @@ bool wsrep_trx_fragment_unit_check (sys_var *self, THD* thd, set_var* var)
       return true;
     }
 
-    if (!ha_table_exists(thd, &WSREP_LEX_SCHEMA, &WSREP_LEX_STREAMING))
+    if (!ha_table_exists(thd, &WSREP_LEX_SCHEMA, &WSREP_LEX_STREAMING,
+                         0, 0, 0, 0))
     {
       push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
                           ER_WRONG_VALUE_FOR_VAR,

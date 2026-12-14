@@ -23,12 +23,29 @@
   This file defines the API for server plugins that manage functions.
 */
 
+/**
+   @defgroup function_plugin_data Function Plugin
+   @ingroup plugin_types
+   API for Function plugin. (@ref MariaDB_FUNCTION_INTERFACE_VERSION)
+
+   This file defines the API for server plugins that manage functions.
+   @{
+*/
 #ifdef __cplusplus
 
 #include <mysql/plugin.h>
 
-/*
-  API for function plugins. (MariaDB_FUNCTION_PLUGIN)
+/**
+  API for function plugins.
+
+  An aggregate function's Create_func must create an Item_sum_plugin descendant.
+  Aggregate implementations consume rows in add_row() and use aggregation_arg()
+  to read values, including values replayed by DISTINCT. FILTER (WHERE ...) is
+  applied by the server: add_row() and remove_row() see only passing rows.
+  DISTINCT does not guarantee replay order; order-sensitive implementations
+  must override supports_distinct() to return false. Aggregates can implement
+  supports_removal() and remove_row() for moving window frames, and
+  val_native() to preserve a pluggable result type.
 */
 #define MariaDB_FUNCTION_INTERFACE_VERSION (MYSQL_VERSION_ID << 8)
 
@@ -50,5 +67,7 @@ public:
 
 
 #endif /* __cplusplus */
+
+/** @} */
 
 #endif /* MARIADB_PLUGIN_FUNCTION_INCLUDED */

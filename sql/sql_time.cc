@@ -850,7 +850,7 @@ bool calc_time_diff(const MYSQL_TIME *l_time1, const MYSQL_TIME *l_time2,
 
 
 /*
-  Compares 2 MYSQL_TIME structures
+  Compares 2 MYSQL_TIME structures. Handles negative values as well.
 
   SYNOPSIS
     my_time_compare()
@@ -867,8 +867,8 @@ bool calc_time_diff(const MYSQL_TIME *l_time1, const MYSQL_TIME *l_time2,
 
 int my_time_compare(const MYSQL_TIME *a, const MYSQL_TIME *b)
 {
-  ulonglong a_t= pack_time(a);
-  ulonglong b_t= pack_time(b);
+  longlong a_t= pack_time(a);
+  longlong b_t= pack_time(b);
 
   if (a_t < b_t)
     return -1;

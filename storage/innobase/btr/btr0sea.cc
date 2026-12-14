@@ -1419,7 +1419,6 @@ btr_search_guess_on_hash(
   }
 
   ut_ad(!block->page.is_read_fixed(state));
-  ut_ad(!block->page.is_write_fixed(state) || latch_mode == BTR_SEARCH_LEAF);
 
   const dict_index_t *block_index= block->index;
   if (index != block_index && index_id == block_index->id)
@@ -1441,7 +1440,7 @@ btr_search_guess_on_hash(
     buf_inc_get(mtr->trx);
 
   block->page.fix();
-  buf_page_make_young_if_needed(&block->page);
+  block->page.touch();
   static_assert(ulint{MTR_MEMO_PAGE_S_FIX} == ulint{BTR_SEARCH_LEAF}, "");
   static_assert(ulint{MTR_MEMO_PAGE_X_FIX} == ulint{BTR_MODIFY_LEAF}, "");
 

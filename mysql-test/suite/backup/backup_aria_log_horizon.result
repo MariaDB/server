@@ -1,0 +1,67 @@
+#
+# MDEV-39092 BACKUP SERVER of ENGINE=Aria: log end on an empty page
+#
+CREATE TABLE t1 (a VARCHAR(8000)) ENGINE=Aria;
+INSERT INTO t1 VALUES ('');
+SET @log='$log';
+SELECT LOAD_FILE(@log) IS NOT NULL log_found;
+log_found
+1
+CREATE FUNCTION free_bytes() RETURNS INT
+RETURN 8192 - LENGTH(TRIM(TRAILING 0xff FROM RIGHT(LOAD_FILE(@log), 8192)));
+CREATE PROCEDURE p() INSERT INTO t1
+SELECT REPEAT('a', IF(r BETWEEN 353 AND 8053, r - 53, 1000))
+FROM (SELECT free_bytes() r) d WHERE r;
+# Case 1: the empty page starts a new log buffer
+CALL p();
+CALL p();
+CALL p();
+CALL p();
+BACKUP SERVER TO '$BACKUP1';
+# Case 2: the empty page is after the end of a full log file
+CREATE PROCEDURE fill()
+BEGIN
+WHILE LENGTH(LOAD_FILE(@log)) < @@aria_log_file_size - 8192
+OR free_bytes() >= 5000 DO
+INSERT INTO t1 VALUES (REPEAT('b', 4000));
+END WHILE;
+INSERT INTO t1 VALUES (REPEAT('c', free_bytes() + 2000));
+END//
+CALL fill();
+CALL p();
+CALL p();
+CALL p();
+CALL p();
+BACKUP SERVER TO '$BACKUP2';
+# restart: --datadir=MYSQLTEST_VARDIR/tmp/bk1
+CHECK TABLE t1 EXTENDED;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT COUNT(*) = $rows1 AS rows_ok,
+SUM(LENGTH(a)) = $length1 AS length_ok FROM t1;
+rows_ok	length_ok
+1	1
+# restart: --datadir=MYSQLTEST_VARDIR/tmp/bk2
+CHECK TABLE t1 EXTENDED;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT COUNT(*) = $rows2 AS rows_ok,
+SUM(LENGTH(a)) = $length2 AS length_ok FROM t1;
+rows_ok	length_ok
+1	1
+# The log of the backup continues at the end of the full log file.
+INSERT INTO t1 VALUES ('d');
+# Kill the server
+# restart: --datadir=MYSQLTEST_VARDIR/tmp/bk2
+CHECK TABLE t1 EXTENDED;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+SELECT COUNT(*) = $rows2 + 1 AS rows_ok,
+SUM(LENGTH(a)) = $length2 + 1 AS length_ok FROM t1;
+rows_ok	length_ok
+1	1
+# restart
+DROP PROCEDURE fill;
+DROP PROCEDURE p;
+DROP FUNCTION free_bytes;
+DROP TABLE t1;

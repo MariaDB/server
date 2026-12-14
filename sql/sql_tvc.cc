@@ -403,6 +403,21 @@ bool table_value_constr::optimize(THD *thd)
   create_explain_query_if_not_exists(thd->lex, thd->mem_root);
   have_query_plan= QEP_AVAILABLE;
 
+  if (select_lex->first_cond_optimization)
+  {
+    /*
+      A TVC has no JOIN, so JOIN::optimize_inner() never does this for it.
+      Save the leaf tables and clear the flag here, otherwise code that runs
+      only on the first execution of a prepared statement or stored routine
+      (e.g. the leaf_tables_exec backup in mysql_insert_select_prepare())
+      runs again on every execution and allocates on the statement arena.
+    */
+    if (!select_lex->leaf_tables_saved && select_lex->save_leaf_tables(thd))
+      return true;
+    select_lex->leaf_tables_saved= true;
+    select_lex->first_cond_optimization= 0;
+  }
+
   if (select_lex->select_number != FAKE_SELECT_LEX_ID &&
       have_query_plan != QEP_NOT_PRESENT_YET &&
       thd->lex->explain && // for "SET" command in SPs.
@@ -894,6 +909,12 @@ static bool cmp_row_types(Item* item1, Item* item2)
   {
     Item *inner= item1->element_index(i);
     Item *outer= item2->element_index(i);
+    /*
+      A table value constructor cannot have a ROW as a column, so an IN
+      predicate with a nested ROW cannot be converted.
+    */
+    if (inner->cols() != 1 || outer->cols() != 1)
+      return true;
     if (!inner->type_handler()->subquery_type_allows_materialization(inner,
                                                                      outer,
                                                                      true))

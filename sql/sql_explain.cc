@@ -38,8 +38,32 @@ const char *pushed_unit_operation_text[4]=
   "PUSHED UNIT", "PUSHED UNION", "PUSHED INTERSECT", "PUSHED EXCEPT"
 };
 
-const char *pushed_derived_text= "PUSHED DERIVED";
-const char *pushed_select_text= "PUSHED SELECT";
+const char * const pushed_derived_text= "PUSHED DERIVED";
+const char * const pushed_select_text= "PUSHED SELECT";
+const char * const pushed_update_text= "PUSHED UPDATE";
+const char * const pushed_delete_text= "PUSHED DELETE";
+
+/*
+  A statement that was taken over by an engine has no local query plan, it is
+  reported as a single line carrying just the select type. Below are the
+  select types this applies to and the messages they are shown with in the
+  JSON output.
+*/
+
+static const char *get_pushed_down_select_text(const char *select_type)
+{
+  if (select_type == pushed_derived_text)
+    return "Pushed derived";
+  if (select_type == pushed_select_text)
+    return "Pushed select";
+  if (select_type == pushed_update_text)
+    return "Pushed update";
+  if (select_type == pushed_delete_text)
+    return "Pushed delete";
+  return nullptr;
+}
+
+
 /* See enum ha_parititon::partition_index_scan_method */
 const char *partitions_index_scan_method_str[]=
   {NULL, "merge_ordered_scans", "iterate_over_partitions", "both"};
@@ -1020,8 +1044,9 @@ int Explain_select::print_explain(Explain_query *query,
 {
   THD *thd= output->thd;
   MEM_ROOT *mem_root= thd->mem_root;
+  const char *pushed_down_msg;
 
-  if (select_type == pushed_derived_text || select_type == pushed_select_text)
+  if ((pushed_down_msg= get_pushed_down_select_text(select_type)))
   {
      print_explain_message_line(output, explain_flags, is_analyze,
                                 select_id /*select number*/,
@@ -1153,21 +1178,16 @@ void Explain_select::print_explain_json(Explain_query *query,
   bool started_cache= print_explain_json_cache(writer, is_analyze);
   bool started_subq_mat= print_explain_json_subq_materialization(writer,
                                                                  is_analyze);
-
-  if (message ||
-      select_type == pushed_derived_text ||
-      select_type == pushed_select_text)
+  const char *pushed_down_msg= get_pushed_down_select_text(select_type);
+  if (message || pushed_down_msg)
   {
     writer->add_member("query_block").start_object();
     writer->add_member("select_id").add_ll(select_id);
     add_linkage(writer);
 
     writer->add_member("table").start_object();
-    writer->add_member("message").add_str(select_type == pushed_derived_text ?
-                                          "Pushed derived" :
-                                          select_type == pushed_select_text ?
-                                          "Pushed select" :
-                                          message);
+    writer->add_member("message").
+      add_str(pushed_down_msg ? pushed_down_msg : message);
     writer->end_object();
 
     print_explain_json_for_children(query, writer, is_analyze);
@@ -1201,11 +1221,6 @@ void Explain_select::print_explain_json(Explain_query *query,
     {
       writer->add_member("outer_ref_condition");
       write_item(writer, outer_ref_cond);
-    }
-    if (pseudo_bits_cond)
-    {
-      writer->add_member("pseudo_bits_condition");
-      write_item(writer, pseudo_bits_cond);
     }
 
     /* we do not print HAVING which always evaluates to TRUE */
@@ -1480,17 +1495,20 @@ void Explain_table_access::fill_key_len_str(String *key_len_str,
 
 bool Explain_index_use::set(MEM_ROOT *mem_root, KEY *key, uint key_len_arg)
 {
-  if (set_pseudo_key(mem_root, key->name.str))
-    return 1;
+  uint len= 0;
+  KEY_PART_INFO *part, *part_end;
+
+  if (set_pseudo_key(mem_root, &key->name))
+    return 1;                                   // Out of memory
 
   key_len= key_len_arg;
-  uint len= 0;
-  for (uint i= 0; i < key->usable_key_parts; i++)
+  for (part= key->key_part, part_end= part+ key->usable_key_parts ;
+       part < part_end;
+       part++)
   {
-    if (!key_parts_list.append_str(mem_root,
-                                   key->key_part[i].field->field_name.str))
+    if (!key_parts_list.append_str(mem_root, &part->field->field_name))
       return 1;
-    len += key->key_part[i].store_length;
+    len+= part->store_length;
     if (len >= key_len_arg)
       break;
   }
@@ -1498,11 +1516,11 @@ bool Explain_index_use::set(MEM_ROOT *mem_root, KEY *key, uint key_len_arg)
 }
 
 
-bool Explain_index_use::set_pseudo_key(MEM_ROOT *root, const char* key_name_arg)
+bool Explain_index_use::set_pseudo_key(MEM_ROOT *root, const Lex_ident_column *name)
 {
-  if (key_name_arg)
+  if (name->str)
   {
-    if (!(key_name= strdup_root(root, key_name_arg)))
+    if (!(key_name= strmake_root(root, name->str, name->length)))
       return 1;
   }
   else
@@ -1763,13 +1781,20 @@ int Explain_table_access::print_explain(select_result_sink *output,
     pointer on allocated copy of the string
 */
 
+const char *String_list::append_str(MEM_ROOT *mem_root, const Lex_ident_column *str)
+{
+  char *cp;
+  if (!(cp = strmake_root(mem_root, str->str, str->length)))
+    return NULL;
+  push_back(cp, mem_root);
+  return cp;
+}
+
 const char *String_list::append_str(MEM_ROOT *mem_root, const char *str)
 {
-  size_t len= strlen(str);
   char *cp;
-  if (!(cp = (char*)alloc_root(mem_root, len+1)))
+  if (!(cp = strdup_root(mem_root, str)))
     return NULL;
-  memcpy(cp, str, len+1);
   push_back(cp, mem_root);
   return cp;
 }
@@ -1821,6 +1846,9 @@ void Explain_table_access::tag_to_json(Json_writer *writer,
       break;
     case ET_SKIP_OPEN_TABLE:
       writer->add_member("skip_open_table").add_bool(true);
+      break;
+    case ET_IS_FAST_PATH:
+      writer->add_member("is_fast_path").add_bool(true);
       break;
     case ET_OPEN_FRM_ONLY:
       writer->add_member("open_frm_only").add_bool(true);
@@ -2420,6 +2448,7 @@ const LEX_CSTRING extra_tag_text[]=
   { STRING_WITH_LEN("Scanned 0 databases") },
   { STRING_WITH_LEN("Scanned 1 database") },
   { STRING_WITH_LEN("Scanned all databases") },
+  { STRING_WITH_LEN("I_S fast path") },
 
   { STRING_WITH_LEN("Using index for group-by") }, // special handling
   { STRING_WITH_LEN("USING MRR: DONT PRINT ME") }, // special handling
@@ -3094,7 +3123,7 @@ int Explain_range_checked_fer::append_possible_keys_stat(MEM_ROOT *alloc,
     if (possible_keys.is_set(j))
     {
       if (!(keys_stat_names[j]= key_set.append_str(alloc,
-                                                   table->key_info[j].name.str)))
+                                                   &table->key_info[j].name)))
         return 1;
     }
     else

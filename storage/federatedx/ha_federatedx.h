@@ -177,6 +177,13 @@ public:
   virtual size_t max_query_size() const=0;
 
   virtual my_ulonglong affected_rows() const=0;
+  /*
+    Number of rows that matched the WHERE clause of the last statement.
+    For an UPDATE this can be larger than affected_rows() (rows that matched
+    but were left unchanged). When the server does not report it (e.g. for a
+    DELETE) this returns the same value as affected_rows().
+  */
+  virtual my_ulonglong matched_rows() const=0;
   virtual my_ulonglong last_insert_id() const=0;
 
   virtual int error_code()=0;
@@ -306,6 +313,8 @@ private:
                                      uint key_len,
                                      ha_rkey_function find_flag,
                                      FEDERATEDX_IO_RESULT **result);
+  int index_read_keep_result(uchar *buf, uint index, const uchar *key,
+                             uint key_len, ha_rkey_function find_flag);
   int real_query(const char *query, uint length);
   int real_connect(FEDERATEDX_SHARE *my_share, uint create_flag);
 public:
@@ -400,8 +409,9 @@ public:
   ha_rows estimate_rows_upper_bound() override;
   int index_read(uchar *buf, const uchar *key,
                  uint key_len, enum ha_rkey_function find_flag) override;
-  int index_read_idx(uchar *buf, uint idx, const uchar *key,
-                     uint key_len, enum ha_rkey_function find_flag);
+  int index_read_idx_map(uchar *buf, uint index, const uchar *key,
+                         key_part_map keypart_map,
+                         enum ha_rkey_function find_flag) override;
   int index_next(uchar *buf) override;
   int index_end() override;
   int read_range_first(const key_range *start_key,
@@ -462,6 +472,7 @@ public:
   const FEDERATEDX_SHARE *get_federatedx_share() const { return share; }
   friend class ha_federatedx_derived_handler;
   friend class ha_federatedx_select_handler;
+  friend class ha_federatedx_multi_upddel_handler;
   friend class federatedx_handler_base;
 };
 

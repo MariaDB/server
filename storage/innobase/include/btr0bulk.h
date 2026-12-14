@@ -30,6 +30,7 @@ Created 03/11/2014 Shaohua Wang
 #include "dict0dict.h"
 #include "rem0types.h"
 #include "page0cur.h"
+#include "page0zip.h"
 
 #include <vector>
 
@@ -77,7 +78,6 @@ public:
 #ifdef UNIV_DEBUG
 		m_total_data(0),
 #endif /* UNIV_DEBUG */
-		m_modify_clock(0),
 		m_err(DB_SUCCESS)
 	{
 		ut_ad(!dict_index_is_spatial(m_index));
@@ -92,8 +92,9 @@ public:
 
 	/** Initialize members and allocate page if needed and start mtr.
 	Note: must be called and only once right after constructor.
+	@param hint_page_no  page allocation hint, or 0
 	@return error code */
-	dberr_t init();
+	dberr_t init(uint32_t hint_page_no);
 
 	/** Insert a record in the page.
 	@param[in]	rec		record
@@ -125,9 +126,10 @@ public:
 	void commit(bool success);
 
 	/** Compress if it is compressed table
+	@param level  compression level
 	@return	true	compress successfully or no need to compress
 	@return	false	compress failed. */
-	bool compress();
+	bool compress(uint level);
 
 	/** Check whether the record needs to be stored externally.
 	@return	true
@@ -262,10 +264,6 @@ private:
 	ulint		m_total_data;
 #endif /* UNIV_DEBUG */
 
-	/** The modify clock value of the buffer block
-	when the block is re-pinned */
-	ib_uint64_t     m_modify_clock;
-
 	/** Operation result DB_SUCCESS or error code */
 	dberr_t		m_err;
 };
@@ -283,7 +281,8 @@ public:
 		dict_index_t*	index, trx_t*	trx)
 		:
 		m_index(index),
-		m_trx(trx)
+		m_trx(trx),
+		m_compression_level(page_zip_level)
 	{
 		ut_ad(!dict_index_is_spatial(index));
 	}
@@ -355,6 +354,11 @@ private:
 
 	/** Transaction */
 	trx_t*const		m_trx;
+
+	/** innodb_compression_level at the start of the bulk load.
+	Every page, including the copy of the top-level page in the
+	root page, must be compressed at the same level. */
+	const uint		m_compression_level;
 
 	/** Root page level */
 	ulint			m_root_level;

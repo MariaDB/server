@@ -32,10 +32,53 @@ struct Tranx_node {
   char              log_name[FN_REFLEN];
   bool              thd_valid;             /* thd is valid for signalling */
   my_off_t          log_pos;
+  rpl_gtid          gtid;
   THD               *thd;                   /* The thread awaiting an ACK */
   struct Tranx_node *next;            /* the next node in the sorted list */
   struct Tranx_node *hash_next;    /* the next node during hash collision */
 };
+
+
+/*
+  Encapsulate a reference to a binlog position used in semi-sync. Such a
+  position contains both the GTID and the filename/offset values.
+
+  This struct Repl_semi_sync_trx_info is used to pass such references
+  as function arguments, where the underlying memory for the log_file
+  filename string is managed separately by the caller.
+*/
+struct Repl_semi_sync_trx_info {
+  rpl_gtid gtid;
+  const char *log_file;
+  my_off_t log_pos;
+
+  Repl_semi_sync_trx_info();
+  Repl_semi_sync_trx_info(const char *file_name, my_off_t log_pos);
+  Repl_semi_sync_trx_info(const char *file_name, my_off_t log_pos,
+                          const rpl_gtid *gtid);
+};
+
+
+/*
+  Structure to save transaction log filename and position.
+
+  This struct Trans_binlog_info holds the same information (GTID and
+  filename/offset) as struct Repl_semi_sync_trx_info, but in addition
+  contains an embedded buffer that provides memory allocation/ownership
+  of the log_file filename string.
+*/
+struct Trans_binlog_info : public Repl_semi_sync_trx_info {
+  char file_name_buf[FN_REFLEN];
+
+  Trans_binlog_info();
+  Trans_binlog_info(const char *file_name, my_off_t log_pos);
+  Trans_binlog_info(const char *file_name, my_off_t log_pos, const rpl_gtid *gtid);
+  void set(const Repl_semi_sync_trx_info *inf);
+  void set(const char *log_file, my_off_t log_pos, const rpl_gtid *gtid);
+  void clear();
+  bool is_clear() { return log_pos == 0 && gtid.seq_no == 0; }
+};
+
 
 /**
   @class Tranx_node_allocator
@@ -293,19 +336,6 @@ private:
 };
 
 /**
-  Function pointer type to run on the contents of an Active_tranx node.
-
-  Return 0 for success, 1 for error.
-
-  Note Repl_semi_sync_master::LOCK_binlog is not guaranteed to be held for
-  its invocation. See the context in which it is called to know.
-*/
-
-typedef int (*active_tranx_action)(THD *trx_thd, bool thd_valid,
-                                   const char *log_file_name,
-                                   my_off_t trx_log_file_pos);
-
-/**
    This class manages memory for active transaction list.
 
    We record each active transaction with a Tranx_node, each session
@@ -315,7 +345,7 @@ typedef int (*active_tranx_action)(THD *trx_thd, bool thd_valid,
 */
 class Active_tranx
   :public Trace {
-private:
+protected:
 
   Tranx_node_allocator m_allocator;
   /* These two record the active transaction list in sort order. */
@@ -330,35 +360,38 @@ private:
   inline void assert_lock_owner();
 
   inline unsigned int calc_hash(const unsigned char *key, size_t length);
-  unsigned int get_hash_value(const char *log_file_name, my_off_t log_file_pos);
-
-  int compare(const char *log_file_name1, my_off_t log_file_pos1,
-              const Tranx_node *node2) {
-    return compare(log_file_name1, log_file_pos1,
-                   node2->log_name, node2->log_pos);
+  virtual unsigned int get_hash_value(const Repl_semi_sync_trx_info *inf) = 0;
+  unsigned int get_hash_value(const Tranx_node *node)
+  {
+    Repl_semi_sync_trx_info inf(node->log_name, node->log_pos, &node->gtid);
+    return get_hash_value(&inf);
   }
-  int compare(const Tranx_node *node1,
-              const char *log_file_name2, my_off_t log_file_pos2) {
-    return compare(node1->log_name, node1->log_pos,
-                   log_file_name2, log_file_pos2);
+
+  int compare(const Repl_semi_sync_trx_info *inf1, const Tranx_node *node2) {
+    Repl_semi_sync_trx_info inf2(node2->log_name, node2->log_pos, &node2->gtid);
+    return compare(inf1, &inf2);
+  }
+  int compare(const Tranx_node *node1, const Repl_semi_sync_trx_info *inf2) {
+    Repl_semi_sync_trx_info inf1(node1->log_name, node1->log_pos, &node1->gtid);
+    return compare(&inf1, inf2);
   }
   int compare(const Tranx_node *node1, const Tranx_node *node2) {
-    return compare(node1->log_name, node1->log_pos,
-                   node2->log_name, node2->log_pos);
+    Repl_semi_sync_trx_info inf1(node1->log_name, node1->log_pos, &node1->gtid);
+    Repl_semi_sync_trx_info inf2(node2->log_name, node2->log_pos, &node2->gtid);
+    return compare(&inf1, &inf2);
   }
 
 public:
   Active_tranx(mysql_mutex_t *lock, mysql_cond_t *cond,
                unsigned long trace_level);
-  ~Active_tranx();
+  virtual ~Active_tranx();
 
   /* Insert an active transaction node with the specified position.
    *
    * Return:
    *  0: success;  non-zero: error
    */
-  int insert_tranx_node(THD *thd_to_wait, const char *log_file_name,
-                        my_off_t log_file_pos);
+  int insert_tranx_node(THD *thd_to_wait, const Repl_semi_sync_trx_info *inf);
 
   /* Clear the active transaction nodes until(inclusive) the specified
    * position.
@@ -370,48 +403,72 @@ public:
    * e.g. to signal their wakeup condition. Repl_semi_sync_binlog::LOCK_binlog
    * is held while this is invoked.
    */
-  void clear_active_tranx_nodes(const char *log_file_name,
-                                my_off_t log_file_pos,
-                                active_tranx_action pre_delete_hook);
+  void clear_active_tranx_nodes(const Repl_semi_sync_trx_info *inf);
 
   /* Unlinks a thread from a Tranx_node, so it will not be referenced/signalled
    * if it is separately killed. Note that this keeps the Tranx_node itself in
    * the cache so it can still be awaited by await_all_slave_replies(), e.g.
    * as is done by SHUTDOWN WAIT FOR ALL SLAVES.
    */
-  void unlink_thd_as_waiter(const char *log_file_name, my_off_t log_file_pos);
+  void unlink_thd_as_waiter(const Repl_semi_sync_trx_info *inf);
 
-  /* Uses DBUG_ASSERT statements to ensure that the argument thd_to_check
-   * matches the thread of the respective Tranx_node::thd of the passed in
-   * log_file_name and log_file_pos.
+  /* Given a position, check to see whether the position is in the hash table,
+   * and return it if so.
    */
-  Tranx_node * is_thd_waiter(THD *thd_to_check, const char *log_file_name,
-                             my_off_t log_file_pos);
+  Tranx_node * is_thd_waiter(Repl_semi_sync_trx_info *inf);
 
-  /* Given a position, check to see whether the position is an active
-   * transaction's ending position by probing the hash table.
+  /* Given two binlog positions, compare them for equality. Return true for
+   * different false for equal.
    */
-  bool is_tranx_end_pos(const char *log_file_name, my_off_t log_file_pos);
-
-  /* Given two binlog positions, compare which one is bigger based on
-   * (file_name, file_position).
-   */
-  static int compare(const char *log_file_name1, my_off_t log_file_pos1,
-                     const char *log_file_name2, my_off_t log_file_pos2);
-
+  virtual bool compare(const Repl_semi_sync_trx_info *inf1,
+                       const Repl_semi_sync_trx_info *inf2) = 0;
 
   /* Check if there are no transactions actively awaiting ACKs. Returns true
    * if the internal linked list has no entries, false otherwise.
    */
   bool is_empty() { return m_trx_front == NULL; }
 
+  /* Find the latest pending trx in a slave connecting state, if any. */
+  Tranx_node *find_latest_semi_sync_trx(slave_connection_state *state);
 };
+
+
+/*
+  Subclasses of Active_tranx, used for doing the acknowledgement with
+  old-style filename/offset respectively GTID.
+*/
+class Active_tranx_file_pos : public Active_tranx {
+public:
+  Active_tranx_file_pos(mysql_mutex_t *lock, mysql_cond_t *cond,
+                        ulong trace_level);
+  virtual ~Active_tranx_file_pos() override { }
+protected:
+  unsigned int get_hash_value(const Repl_semi_sync_trx_info *inf) override;
+  bool compare(const Repl_semi_sync_trx_info *inf1,
+               const Repl_semi_sync_trx_info *inf2) override;
+
+};
+
+
+class Active_tranx_gtid : public Active_tranx {
+public:
+  Active_tranx_gtid(mysql_mutex_t *lock, mysql_cond_t *cond, ulong trace_level);
+  virtual ~Active_tranx_gtid() override { }
+
+protected:
+  unsigned int get_hash_value(const Repl_semi_sync_trx_info *inf) override;
+  bool compare(const Repl_semi_sync_trx_info *inf1,
+               const Repl_semi_sync_trx_info *inf2) override;
+
+};
+
 
 /**
    The extension class for the master of semi-synchronous replication
 */
 class Repl_semi_sync_master
   :public Repl_semi_sync_base {
+protected:
   Active_tranx    *m_active_tranxs;  /* active transaction list: the list will
                                       be cleared when semi-sync switches off. */
 
@@ -430,43 +487,23 @@ class Repl_semi_sync_master
    */
   mysql_mutex_t LOCK_binlog;
 
-  /* This is set to true when m_reply_file_name contains meaningful data. */
-  bool            m_reply_file_name_inited;
+  /* This is set to true when m_reply_inf contains meaningful data. */
+  bool            m_reply_inf_inited;
 
-  /* The binlog name up to which we have received replies from any slaves. */
-  char            m_reply_file_name[FN_REFLEN];
-
-  /* The position in that file up to which we have the reply from any slaves. */
-  my_off_t        m_reply_file_pos;
-
-  /* This is set to true when we know the 'smallest' wait position. */
-  bool            m_wait_file_name_inited;
-
-  /* NULL, or the 'smallest' filename that a transaction is waiting for
-   * slave replies.
-   */
-  char            m_wait_file_name[FN_REFLEN];
-
-  /* The smallest position in that file that a trx is waiting for: the trx
-   * can proceed and send an 'ok' to the client when the master has got the
-   * reply from the slave indicating that it already got the binlog events.
-   */
-  my_off_t        m_wait_file_pos;
+  /* The binlog pos up to which we have received replies from any slaves. */
+  Trans_binlog_info m_reply_inf;
 
   /* This is set to true when we know the 'largest' transaction commit
    * position in the binlog file.
    * We always maintain the position no matter whether semi-sync is switched
    * on switched off.  When a transaction wait timeout occurs, semi-sync will
-   * switch off.  Binlog-dump thread can use the three fields to detect when
+   * switch off.  Binlog-dump thread can use the two fields to detect when
    * slaves catch up on replication so that semi-sync can switch on again.
    */
-  bool            m_commit_file_name_inited;
+  bool            m_commit_inf_inited;
 
   /* The 'largest' binlog filename that a commit transaction is seeing.       */
-  char            m_commit_file_name[FN_REFLEN];
-
-  /* The 'largest' position in that file that a commit transaction is seeing. */
-  my_off_t        m_commit_file_pos;
+  Trans_binlog_info m_commit_inf;
 
   /* All global variables which can be set by parameters. */
   volatile bool            m_master_enabled;      /* semi-sync is enabled on the master */
@@ -493,12 +530,11 @@ class Repl_semi_sync_master
   void switch_off();
 
   /* Switch semi-sync on when slaves catch up. */
-  int try_switch_on(int server_id,
-                    const char *log_file_name, my_off_t log_file_pos);
+  int try_switch_on(int server_id, const Repl_semi_sync_trx_info *inf);
 
  public:
   Repl_semi_sync_master();
-  ~Repl_semi_sync_master() = default;
+  virtual ~Repl_semi_sync_master() = default;
 
   void cleanup();
 
@@ -551,7 +587,13 @@ class Repl_semi_sync_master
   int init_object();
 
   /* Enable the object to enable semi-sync replication inside the master. */
-  int enable_master();
+  virtual int enable_master() = 0;
+protected:
+  int enable_master(Active_tranx * (*tranx_alloc)
+                    (mysql_mutex_t *, mysql_cond_t *, unsigned long));
+  virtual int report_reply_packet_inner(uint32 server_id, const uchar *packet,
+                                        ulong packet_len) = 0;
+public:
 
   /* Disable the object to disable semi-sync replication inside the master. */
   void disable_master();
@@ -578,9 +620,8 @@ class Repl_semi_sync_master
    * Return:
    *  0: success;  non-zero: error
    */
-  int report_reply_binlog(uint32 server_id,
-                          const char* log_file_name,
-                          my_off_t end_offset);
+  int report_reply_binlog(uint32 server_id, Repl_semi_sync_trx_info *inf,
+                          Tranx_node *tranx_entry);
 
   /* Commit a transaction in the final step.  This function is called from
    * InnoDB before returning from the low commit.  If semi-sync is switch on,
@@ -597,11 +638,11 @@ class Repl_semi_sync_master
    * Return:
    *  0: success;  non-zero: error
    */
-  int commit_trx(const char* trx_wait_binlog_name,
-                 my_off_t trx_wait_binlog_pos);
+  int commit_trx(Repl_semi_sync_trx_info *inf);
 
   /*Wait for ACK after writing/sync binlog to file*/
-  int wait_after_sync(const char* log_file, my_off_t log_pos);
+  int wait_after_sync(THD *trans_thd, const char* log_file, my_off_t log_pos,
+                      const rpl_gtid *gtid);
 
   /*Wait for ACK after committing the transaction*/
   int wait_after_commit(THD* thd, bool all);
@@ -610,6 +651,9 @@ class Repl_semi_sync_master
   int wait_after_rollback(THD *thd, bool all);
   /* Store the current binlog position in m_active_tranxs. This position should
    * be acked by slave.
+   *
+   * Nothing is stored for a transaction logged with @@skip_replication=1, see
+   * skips_ack().
    *
    * Inputs:
    *   trans_thd  Thread of the transaction which is executing the
@@ -624,11 +668,39 @@ class Repl_semi_sync_master
    *              at
    */
   int report_binlog_update(THD *trans_thd, THD *waiter_thd,
-                           const char *log_file, my_off_t log_pos);
+                           const char *log_file, my_off_t log_pos,
+                           const rpl_gtid *gtid);
+
+  /*
+    Returns true if the transaction of trans_thd does not take part in
+    semi-sync, so it must neither be registered for an ACK nor wait for one.
+
+    That is the case for a transaction logged with @@skip_replication=1: it is
+    marked on the master as not taking part in replication, so it does not
+    take part in semi-sync either, whatever each slave then does with it
+    (--replicate-events-marked-for-skip). Without this, a commit would wait
+    for an ACK which a FILTER_ON_MASTER slave never sends, until
+    rpl_semi_sync_master_timeout switches semi-sync off.
+
+    The session's OPTION_SKIP_REPLICATION is tested rather than the events'
+    LOG_EVENT_SKIP_REPLICATION_F, as the group commit path has no single event
+    to look at. Every event of the transaction takes its flag from that
+    option, which cannot change inside a transaction or a statement, so
+    registering and waiting always agree.
+  */
+  static bool skips_ack(THD *trans_thd)
+  {
+    return (trans_thd->variables.option_bits & OPTION_SKIP_REPLICATION) != 0;
+  }
 
   int dump_start(THD* thd,
-                  const char *log_file,
-                  my_off_t log_pos);
+                 const char *log_file,
+                 my_off_t log_pos,
+                 slave_connection_state *gtid_state);
+  virtual void dump_start_inner(THD* thd,
+                                const char *log_file,
+                                my_off_t log_pos,
+                                slave_connection_state *gtid_state) = 0;
 
   void dump_end(THD* thd);
 
@@ -659,10 +731,11 @@ class Repl_semi_sync_master
    * Return:
    *  0: success;  non-zero: error
    */
-  int update_sync_header(THD* thd, unsigned char *packet,
-                         const char *log_file_name,
-                         my_off_t log_file_pos,
-                         bool* need_sync);
+  virtual int update_sync_header(THD* thd, unsigned char *packet,
+                                 const char *log_file_name,
+                                 my_off_t log_file_pos,
+                                 const rpl_gtid *gtid,
+                                 bool* need_sync);
 
   /* Called when a transaction finished writing binlog events.
    *  . update the 'largest' transactions' binlog event position
@@ -681,8 +754,7 @@ class Repl_semi_sync_master
    * Return:
    *  0: success;  non-zero: error
    */
-  int write_tranx_in_binlog(THD *thd, const char *log_file_name,
-                            my_off_t log_file_pos);
+  int write_tranx_in_binlog(THD *thd, const Repl_semi_sync_trx_info *inf);
 
   /* Read the slave's reply so that we know how much progress the slave makes
    * on receive replication events.
@@ -704,12 +776,53 @@ class Repl_semi_sync_master
   mysql_mutex_t LOCK_rpl_semi_sync_master_enabled;
 };
 
+
+class Repl_semi_sync_master_file_pos : public Repl_semi_sync_master {
+public:
+  Repl_semi_sync_master_file_pos() { }
+  virtual ~Repl_semi_sync_master_file_pos() { };
+  int enable_master() override;
+protected:
+  int report_reply_binlog_file_pos(uint32 server_id, const char *log_file_name,
+                                   my_off_t log_file_pos);
+  virtual void dump_start_inner(THD* thd,
+                                const char *log_file,
+                                my_off_t log_pos,
+                                slave_connection_state *gtid_state) override;
+  int report_reply_packet_inner(uint32 server_id, const uchar *packet,
+                                ulong packet_len) override;
+};
+
+
+class Repl_semi_sync_master_gtid : public Repl_semi_sync_master {
+public:
+  Repl_semi_sync_master_gtid() { }
+  virtual ~Repl_semi_sync_master_gtid() { };
+  int enable_master() override;
+  virtual int update_sync_header(THD* thd, unsigned char *packet,
+                                 const char *log_file_name,
+                                 my_off_t log_file_pos,
+                                 const rpl_gtid *gtid,
+                                 bool* need_sync) override;
+protected:
+  int report_reply_binlog_gtid(uint32 server_id, const rpl_gtid *gtid,
+                               bool have_gtid= true);
+  virtual void dump_start_inner(THD* thd,
+                                const char *log_file,
+                                my_off_t log_pos,
+                                slave_connection_state *gtid_state) override;
+  int report_reply_packet_inner(uint32 server_id, const uchar *packet,
+                                ulong packet_len) override;
+  bool latest_gtid(slave_connection_state *gtid_state, rpl_gtid *out_gtid);
+};
+
+
 enum rpl_semi_sync_master_wait_point_t {
   SEMI_SYNC_MASTER_WAIT_POINT_AFTER_BINLOG_SYNC,
   SEMI_SYNC_MASTER_WAIT_POINT_AFTER_STORAGE_COMMIT,
 };
 
-extern Repl_semi_sync_master repl_semisync_master;
+extern Repl_semi_sync_master *repl_semisync_master;
 extern Ack_receiver ack_receiver;
 
 /* System and status variables for the master component */
@@ -743,7 +856,7 @@ extern unsigned long long rpl_semi_sync_master_get_ack;
      1 (default) : keep waiting until timeout even no available semi-sync slave.
 */
 extern char rpl_semi_sync_master_wait_no_slave;
-extern Repl_semi_sync_master repl_semisync_master;
+extern Repl_semi_sync_master *repl_semisync_master;
 
 extern PSI_stage_info stage_waiting_for_semi_sync_ack_from_slave;
 extern PSI_stage_info stage_reading_semi_sync_ack;

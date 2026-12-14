@@ -110,6 +110,7 @@ public:
     was already applied during the collection phase.
   */
   virtual bool is_in_endup_phase() const { return false; }
+  virtual Item *arg_item(uint i) = 0;
 };
 
 
@@ -382,8 +383,9 @@ public:
 
   enum Sumfunctype
   { COUNT_FUNC, COUNT_DISTINCT_FUNC, SUM_FUNC, SUM_DISTINCT_FUNC, AVG_FUNC,
-    AVG_DISTINCT_FUNC, MIN_FUNC, MAX_FUNC, STD_FUNC,
-    VARIANCE_FUNC, SUM_BIT_FUNC, UDF_SUM_FUNC, GROUP_CONCAT_FUNC,
+    AVG_DISTINCT_FUNC, ANY_VALUE_FUNC, MIN_FUNC, MAX_FUNC, STD_FUNC,
+    VARIANCE_FUNC, SUM_BIT_FUNC, UDF_SUM_FUNC, PLUGIN_SUM_FUNC,
+    GROUP_CONCAT_FUNC,
     ROW_NUMBER_FUNC, RANK_FUNC, DENSE_RANK_FUNC, PERCENT_RANK_FUNC,
     CUME_DIST_FUNC, NTILE_FUNC, FIRST_VALUE_FUNC, LAST_VALUE_FUNC,
     NTH_VALUE_FUNC, LEAD_FUNC, LAG_FUNC, PERCENTILE_CONT_FUNC,
@@ -423,7 +425,6 @@ protected:
   */
   Item **orig_args, *tmp_orig_args[2];
   
-  static size_t ram_limitation(THD *thd);
 public:
   // Methods used by ColumnStore
   Item **get_orig_args() const { return orig_args; }
@@ -455,6 +456,7 @@ public:
   bool is_aggr_sum_func()
   {
     switch (sum_func()) {
+    case ANY_VALUE_FUNC:
     case COUNT_FUNC:
     case COUNT_DISTINCT_FUNC:
     case SUM_FUNC:
@@ -467,6 +469,7 @@ public:
     case VARIANCE_FUNC:
     case SUM_BIT_FUNC:
     case UDF_SUM_FUNC:
+    case PLUGIN_SUM_FUNC:
     case GROUP_CONCAT_FUNC:
     case JSON_ARRAYAGG_FUNC:
     case GEOMETRY_COLLECT_FUNC:
@@ -558,11 +561,12 @@ public:
     aggregator_clear();
   }
   virtual void make_unique() { force_copy_fields= TRUE; }
-  virtual Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table);
+  virtual Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table,
+                                  const Tmp_field_param *param);
   Field *create_tmp_field_ex(MEM_ROOT *root, TABLE *table, Tmp_field_src *src,
                              const Tmp_field_param *param) override
   {
-    return create_tmp_field(root, param->group(), table);
+    return create_tmp_field(root, param->group(), table, param);
   }
   bool collect_outer_ref_processor(void *param) override;
   bool init_sum_func_check(THD *thd);
@@ -644,6 +648,45 @@ public:
   */
   virtual bool uses_non_standard_aggregator_for_distinct() const
   { return false; }
+};
+
+
+/**
+  Base class for native aggregate function plugins.
+
+  Derived classes implement clear(), add_row(), result accessors and copy
+  methods. aggregation_arg() must be used instead of args[] while consuming
+  rows, so DISTINCT replay can substitute values from its internal temporary
+  storage. DISTINCT replay order is unspecified; order-sensitive
+  implementations must override supports_distinct(). Implement
+  supports_removal() and remove_row() when the state is invertible.
+  FILTER (WHERE ...) is applied by add() and remove(): add_row() and
+  remove_row() are called only for rows that passed the filter.
+*/
+class Item_sum_plugin : public Item_sum
+{
+public:
+  Item_sum_plugin(THD *thd, Item *item): Item_sum(thd, item)
+  { quick_group= false; }
+  Item_sum_plugin(THD *thd, Item_sum_plugin *item): Item_sum(thd, item)
+  { quick_group= false; }
+  enum Sumfunctype sum_func() const override { return PLUGIN_SUM_FUNC; }
+  Field *create_field_for_create_select(MEM_ROOT *root, TABLE *table) override
+  { return create_table_field_from_handler(root, table); }
+  bool fix_fields(THD *thd, Item **ref) override;
+  Item *aggregation_arg(uint i) { return aggr->arg_item(i); }
+  virtual bool supports_distinct() const { return true; }
+  bool add() override final { return filter_passed() ? add_row() : false; }
+  void remove() override final
+  {
+    if (filter_passed())
+      remove_row();
+  }
+  void reset_field() override { DBUG_ASSERT(0); }
+  void update_field() override { DBUG_ASSERT(0); }
+protected:
+  virtual bool add_row()= 0;
+  virtual void remove_row() { DBUG_ASSERT(0); }
 };
 
 
@@ -732,11 +775,12 @@ class Aggregator_distinct : public Aggregator
     instead of calling the relevant val_..() method.
   */
   bool use_distinct_values;
+  Item **distinct_args;
 
 public:
   Aggregator_distinct (Item_sum *sum) :
     Aggregator(sum), table(NULL), tmp_table_param(NULL), tree(NULL),
-    always_null(false), use_distinct_values(false) {}
+    always_null(false), use_distinct_values(false), distinct_args(NULL) {}
   virtual ~Aggregator_distinct ();
   Aggregator_type Aggrtype() override { return DISTINCT_AGGREGATOR; }
 
@@ -748,6 +792,7 @@ public:
   double arg_val_real() override;
   bool arg_is_null(bool use_null_value) override;
   bool is_in_endup_phase() const override { return use_distinct_values; }
+  Item *arg_item(uint i) override;
 
   bool unique_walk_function(void *element);
   bool unique_walk_function_for_count(void *element);
@@ -775,6 +820,7 @@ public:
   my_decimal *arg_val_decimal(my_decimal * value) override;
   double arg_val_real() override;
   bool arg_is_null(bool use_null_value) override;
+  Item *arg_item(uint i) override { return item_sum->get_arg(i); }
 };
 
 
@@ -1034,7 +1080,8 @@ public:
     return has_with_distinct() ? name_distinct : name_normal;
   }
   Item *copy_or_same(THD* thd) override;
-  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table) override;
+  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table,
+                          const Tmp_field_param *param) override;
   void cleanup() override
   {
     count= 0;
@@ -1123,7 +1170,8 @@ public:
     return sample ? name_sample : name_normal;
   }
   Item *copy_or_same(THD* thd) override;
-  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table) override
+  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table,
+                          const Tmp_field_param *param) override
     final;
   void cleanup() override final
   {
@@ -1245,7 +1293,8 @@ public:
   bool any_value() { return was_values; }
   void no_rows_in_result() override;
   void restore_to_before_no_rows_in_result() override;
-  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table) override;
+  Field *create_tmp_field(MEM_ROOT *root, bool group, TABLE *table,
+                          const Tmp_field_param *param) override;
   void setup_caches(THD *thd) override
   { setup_hybrid(thd, arguments()[0], NULL); }
 };
@@ -1290,6 +1339,42 @@ public:
 protected:
   Item *shallow_copy(THD *thd) const override
   { return get_item_copy<Item_sum_max>(thd, this); }
+};
+
+
+class Item_sum_any_value final : public Item_sum_min_max
+{
+public:
+  Item_sum_any_value(THD *thd, Item *item_par)
+      : Item_sum_min_max(thd, item_par, 1), has_value(FALSE)
+  {
+  }
+  Item_sum_any_value(THD *thd, Item_sum_any_value *item)
+      : Item_sum_min_max(thd, item), has_value(item->has_value)
+  {
+  }
+
+  bool add() override;
+  void clear() override;
+  void reset_field() override;
+  void update_field() override;
+
+  enum Sumfunctype sum_func() const override { return ANY_VALUE_FUNC; }
+  LEX_CSTRING func_name_cstring() const override
+  {
+    static LEX_CSTRING sum_name= {STRING_WITH_LEN("any_value(")};
+    return sum_name;
+  }
+  Item *copy_or_same(THD* thd) override;
+
+protected:
+  Item *shallow_copy(THD *thd) const override
+  {
+    return get_item_copy<Item_sum_any_value>(thd, this);
+  }
+
+private:
+  bool has_value;
 };
 
 
@@ -1342,7 +1427,9 @@ public:
   {
     if (as_window_function)
     {
-      remove_as_window(args[0]->val_int());
+      ulonglong value= (ulonglong) args[0]->val_int();
+      if (!args[0]->null_value)
+        remove_as_window(value);
       return;
     }
     // Unless we're counting bits, we can not remove anything.
@@ -1581,7 +1668,7 @@ public:
 
 protected:
   Item *shallow_copy(THD *thd) const override
-  { return get_item_copy<Item_sum_sp>(thd, this); }
+  { return NULL; /* not supported */ }
 };
 
 /* Items to get the value of a stored sum function */
@@ -2100,7 +2187,13 @@ class Item_func_group_concat : public Item_sum_str
   String *separator;
   TREE tree_base;
   TREE *tree;
-  size_t tree_len;
+  /*
+    Max total memory we may use for 'tree', including the second tree
+    that repack_tree() needs while it is running.
+    Note that this does not cover BLOB values, as those are stored in
+    table->blob_storage, which is not freed when the tree is repacked.
+  */
+  size_t max_tree_size;
   Item **ref_pointer_array;
 
   /**
@@ -2121,6 +2214,36 @@ class Item_func_group_concat : public Item_sum_str
   uint row_count;
   bool distinct;
   bool warning_for_row;
+  /*
+    Set if the result is not what the user would have got with unlimited
+    memory and an unlimited group_concat_max_len. val_str() gives one
+    cut value warning for it.
+  */
+  bool result_cut;
+  /*
+    Set once the note about values cut on their way into blob_storage has
+    been given for this aggregate. One note per statement is enough,
+    however many groups had a value cut. cleanup() clears it, so a
+    statement that is run again gets its own note.
+  */
+  bool cut_note_given;
+  /*
+    Set by dump_leaf_key() when a row it appends carries a value that was
+    cut on its way into blob_storage. The answer is then short by what
+    was cut, which is a warning rather than the note a cut value that
+    never reached the answer gets.
+  */
+  bool value_cut_in_result;
+  /*
+    Set by dump_leaf_key() when it is the one that stops a walk, so that
+    val_str() can tell that apart from the walk itself having failed.
+  */
+  bool walk_stopped;
+  /*
+    Set when the walk of the duplicate filter failed and said nothing
+    about it. val_str() reports the group it never delivered.
+  */
+  bool walk_failed;
   bool always_null;
   bool force_copy_fields;
   /** True if entire result of GROUP_CONCAT has been written to output buffer. */
@@ -2227,6 +2350,9 @@ public:
   qsort_cmp2 get_comparator_function_for_order_by();
   uchar* get_record_pointer();
   uint get_null_bytes();
+  bool insert_to_order_tree(uchar *key);
+  static int dump_leaf_key_to_tree(void *key_arg, element_count count,
+                                   void *item_arg);
 
 protected:
   Item *shallow_copy(THD *thd) const override

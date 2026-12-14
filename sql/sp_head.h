@@ -148,6 +148,14 @@ protected:
   */
   ulong executed_counter;
 #endif
+#ifdef PROTECT_STATEMENT_MEMROOT
+  /*
+    Set when an executed instruction has LEX::dont_freeze_mem_root set.
+    Prevents freezing main_mem_root for this execution of the routine;
+    cleared at the end of sp_head::execute().
+  */
+  bool dont_freeze_mem_root= false;
+#endif
 public:
   /** Possible values of m_flags */
   enum {
@@ -415,6 +423,9 @@ public:
 
   int
   add_instr(sp_instr_cursor_copy_struct *instr);
+
+  void move_expr_items_to_free_list(THD *thd, Item **list, Item *expr);
+  void add_to_free_list(THD *thd, Item *items);
 
   bool
   add_instr_jump(THD *thd, sp_pcontext *spcont);
@@ -958,6 +969,7 @@ public:
 #ifdef PROTECT_STATEMENT_MEMROOT
   int has_all_instrs_executed();
   void reset_instrs_executed_counter();
+  void set_dont_freeze_mem_root() { dont_freeze_mem_root= true; }
 #endif
 
   /* Add tables used by routine to the table list. */
@@ -1030,6 +1042,16 @@ public:
   sp_pcontext *get_parse_context() { return m_pcont; }
 
   /*
+    Remember a parse context of this routine, so that ~sp_head frees the
+    whole tree iteratively instead of recursing down sp_pcontext's children
+  */
+  void remember_pcontext(sp_pcontext *ctx)
+  {
+    ctx->m_next_pcont= m_pcont_list;
+    m_pcont_list= ctx;
+  }
+
+  /*
     Check EXECUTE access:
     - in case of a standalone routine, for the routine itself
     - in case of a package routine, for the owner package body
@@ -1075,6 +1097,7 @@ protected:
   THD *m_thd;			///< Set if we have reset mem_root
 
   sp_pcontext *m_pcont;		///< Parse context
+  sp_pcontext *m_pcont_list;	///< Head of context list, freed by ~sp_head
   List<LEX> m_lex;		///< Temp. store for the other lex
   DYNAMIC_ARRAY m_instr;	///< The "instructions"
 
