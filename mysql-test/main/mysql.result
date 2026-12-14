@@ -470,7 +470,7 @@ a
 +------+
 *************************** 1. row ***************************
 a:  b 
-<TABLE BORDER=1><TR><TH>a</TH></TR><TR><TD> b </TD></TR></TABLE><?xml version="1.0"?>
+<TABLE BORDER=1><TR><TH>a</TH></TR><TR><TD> b </TD></TR></TABLE><?xml version="1.0" encoding="windows-1252"?>
 
 <resultset statement="select a from t1
 " xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
