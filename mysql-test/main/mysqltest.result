@@ -1043,4 +1043,12 @@ SELECT 1 /* doesn't throw error */;
 # MDEV-38696: infinite loop in my_copy() function
 #
 # caught error and exited my_copy()
+# MDEV-42328: Bind integers with --PS_bind
+CREATE TABLE t_ps_bind (n BIGINT);
+SELECT n FROM t_ps_bind ORDER BY n;
+n
+-9
+9
+4294967296
+DROP TABLE t_ps_bind;
 # End of 10.11 tests
