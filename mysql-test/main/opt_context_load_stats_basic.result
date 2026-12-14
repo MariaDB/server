@@ -658,4 +658,162 @@ Warnings:
 Warning	4269	Failed to parse saved optimizer context: rec_per_key value is out of range at offset 232.
 set optimizer_replay_context='';
 drop table t1;
+#
+# MDEV-43295: replay of one table used twice with different partitions
+#
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+# Explicit PARTITION clauses
+# Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p1) y ON x.b = y.b;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	x	ALL	NULL	NULL	NULL	NULL	999	
+1	SIMPLE	y	ALL	NULL	NULL	NULL	NULL	2001	Using where; Using join buffer (flat, BNL join)
+SET optimizer_record_context= OFF;
+DROP TABLE t1;
+# Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p1) y ON x.b = y.b;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	x	ALL	NULL	NULL	NULL	NULL	999	
+1	SIMPLE	y	ALL	NULL	NULL	NULL	NULL	2001	Using where; Using join buffer (flat, BNL join)
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+# Partition names in a different letter case
+# Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (P1) x JOIN t1 PARTITION (P0) y ON x.b = y.b;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	y	ALL	NULL	NULL	NULL	NULL	999	
+1	SIMPLE	x	ALL	NULL	NULL	NULL	NULL	2001	Using where; Using join buffer (flat, BNL join)
+SET optimizer_record_context= OFF;
+DROP TABLE t1;
+# Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (P1) x JOIN t1 PARTITION (P0) y ON x.b = y.b;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	y	ALL	NULL	NULL	NULL	NULL	999	
+1	SIMPLE	x	ALL	NULL	NULL	NULL	NULL	2001	Using where; Using join buffer (flat, BNL join)
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+# Partitions selected by pruning
+# Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 x JOIN t1 y ON x.b = y.b WHERE x.a < 100 AND y.a >= 2000;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	x	range	PRIMARY	PRIMARY	4	NULL	97	Using index condition
+1	SIMPLE	y	ALL	PRIMARY	NULL	NULL	NULL	2001	Using where; Using join buffer (flat, BNL join)
+SET optimizer_record_context= OFF;
+DROP TABLE t1;
+# Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 x JOIN t1 y ON x.b = y.b WHERE x.a < 100 AND y.a >= 2000;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	x	range	PRIMARY	PRIMARY	4	NULL	97	Using index condition
+1	SIMPLE	y	ALL	PRIMARY	NULL	NULL	NULL	2001	Using where; Using join buffer (flat, BNL join)
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+# The same partition on both sides
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+# Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p0) y ON x.b = y.b;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	x	ALL	NULL	NULL	NULL	NULL	999	
+1	SIMPLE	y	ALL	NULL	NULL	NULL	NULL	999	Using where; Using join buffer (flat, BNL join)
+SET optimizer_record_context= OFF;
+DROP TABLE t1;
+# Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p0) y ON x.b = y.b;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	x	ALL	NULL	NULL	NULL	NULL	999	
+1	SIMPLE	y	ALL	NULL	NULL	NULL	NULL	999	Using where; Using join buffer (flat, BNL join)
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+# All partitions named explicitly, and one partition
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+# Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (p0,p1) x JOIN t1 PARTITION (p0) y ON x.b = y.b;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	y	ALL	NULL	NULL	NULL	NULL	999	
+1	SIMPLE	x	ALL	NULL	NULL	NULL	NULL	3000	Using where; Using join buffer (flat, BNL join)
+SET optimizer_record_context= OFF;
+DROP TABLE t1;
+# Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (p0,p1) x JOIN t1 PARTITION (p0) y ON x.b = y.b;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	y	ALL	NULL	NULL	NULL	NULL	999	
+1	SIMPLE	x	ALL	NULL	NULL	NULL	NULL	3000	Using where; Using join buffer (flat, BNL join)
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+# A secondary index, and a range on the primary key
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a), KEY (b)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+# Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p1) y ON y.b = x.b WHERE x.a < 100;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	x	range	PRIMARY,b	PRIMARY	4	NULL	97	Using index condition
+1	SIMPLE	y	ALL	b	NULL	NULL	NULL	2001	Using where; Using join buffer (flat, BNL join)
+SET optimizer_record_context= OFF;
+DROP TABLE t1;
+# Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p1) y ON y.b = x.b WHERE x.a < 100;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	x	range	PRIMARY,b	PRIMARY	4	NULL	97	Using index condition
+1	SIMPLE	y	ALL	b	NULL	NULL	NULL	2001	Using where; Using join buffer (flat, BNL join)
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+# Subpartitions
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+SUBPARTITION BY HASH (a)
+(PARTITION p0 VALUES LESS THAN (1000) (SUBPARTITION s0, SUBPARTITION s1), PARTITION p1 VALUES LESS THAN MAXVALUE (SUBPARTITION s2, SUBPARTITION s3));
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+# Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (s0) x JOIN t1 PARTITION (s3) y ON x.b = y.b;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	x	ALL	NULL	NULL	NULL	NULL	499	
+1	SIMPLE	y	ALL	NULL	NULL	NULL	NULL	1000	Using where; Using join buffer (flat, BNL join)
+SET optimizer_record_context= OFF;
+DROP TABLE t1;
+# Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (s0) x JOIN t1 PARTITION (s3) y ON x.b = y.b;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	x	ALL	NULL	NULL	NULL	NULL	499	
+1	SIMPLE	y	ALL	NULL	NULL	NULL	NULL	1000	Using where; Using join buffer (flat, BNL join)
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
 # End of 13.1 tests
