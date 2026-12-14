@@ -97,3 +97,29 @@ INSERT INTO t VALUES (1),(2);
 SELECT * FROM t WHERE i != ANY ( SELECT 3 EXCEPT ALL SELECT 3 );
 
 drop table t;
+
+--echo # MDEV-23443 ASAN heap-use-after-free in my_ci_strnncollsp or _ma_unique_comp upon query with EXCEPT ALL
+
+CREATE TABLE t1 (f TEXT CHARACTER SET utf8mb3);
+INSERT INTO t1 VALUES ('watermelon'),('apple'),('pear'),('apple');
+--sorted_result
+SELECT f FROM t1 EXCEPT ALL SELECT 'orange';
+--sorted_result
+SELECT f FROM t1 INTERSECT ALL SELECT f FROM t1;
+DROP TABLE t1;
+
+CREATE TABLE t1 (c TEXT);
+INSERT INTO t1 VALUES (0.1111111e0),(1),(1);
+--sorted_result
+SELECT * FROM t1 q1 EXCEPT ALL
+SELECT * FROM (SELECT * FROM t1 EXCEPT ALL SELECT * FROM t1) q2;
+DROP TABLE t1;
+
+CREATE TABLE t1 (c1 BLOB, c2 INT);
+CREATE TABLE t2 (c1 INT, c2 BLOB);
+INSERT INTO t1 (c1) VALUES ('   f   f   f   f   f'),(1),(1);
+--sorted_result
+SELECT * FROM ((SELECT * FROM t1) EXCEPT ALL (SELECT * FROM t2)) AS a;
+DROP TABLE t1, t2;
+
+--echo # End of 10.11 tests
