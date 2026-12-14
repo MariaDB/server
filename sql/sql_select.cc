@@ -26003,9 +26003,11 @@ join_read_const_table(THD *thd, JOIN_TAB *tab, POSITION *pos)
     }
     /*
       The optimizer trust the engine that when stats.records is 0, there
-      was no found rows
+      was no found rows. With a replayed optimizer context, stats.records
+      is the recorded value and may differ from the actual table contents.
     */
-    DBUG_ASSERT(table->file->stats.records > 0 || error);
+    DBUG_ASSERT(table->file->stats.records > 0 || error ||
+                thd->opt_ctx_replay);
   }
   else
   {
