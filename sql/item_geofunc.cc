@@ -552,7 +552,8 @@ String *Item_func_convexhull::val_str(String *str_value)
        !(geom= Geometry::construct(&buffer, swkb->ptr(), swkb->length()))))
     DBUG_RETURN(0);
   
-  geom->get_mbr(&mbr, &c_end);
+  if ((null_value= geom->get_mbr(&mbr, &c_end)))
+    DBUG_RETURN(0);
   collector.set_extent(mbr.xmin, mbr.xmax, mbr.ymin, mbr.ymax);
   if ((null_value= geom->store_shapes(&trn)))
   {
@@ -661,7 +662,8 @@ String *Item_func_convexhull::val_str(String *str_value)
        !(geom= Geometry::construct(&buffer, swkb->ptr(), swkb->length()))))
     DBUG_RETURN(0);
   
-  geom->get_mbr(&mbr, &c_end);
+  if ((null_value= geom->get_mbr(&mbr, &c_end)))
+    DBUG_RETURN(0);
   collector.set_extent(mbr.xmin, mbr.xmax, mbr.ymin, mbr.ymax);
   if ((null_value= geom->store_shapes(&trn)))
   {
