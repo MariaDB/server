@@ -1,0 +1,73 @@
+SET @save_max_heap_table_size= @@max_heap_table_size;
+SET SESSION max_heap_table_size= 1024*1024*1024;
+#
+# MDEV-43226 MEMORY tables with blobs: reuse freed blob space of any size
+#
+# A blob that grows by 8 KB per UPDATE up to 2.4 MB.  Each UPDATE frees
+# the previous version, which is two appends too small for the next one,
+# so the rest of every version is a separate run at the end of the
+# table's memory, and that run is the top of the free list after the
+# next UPDATE.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, b LONGBLOB) ENGINE=MEMORY;
+INSERT INTO t1 VALUES (1, '');
+CREATE PROCEDURE grow(n INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+WHILE i < n DO
+UPDATE t1 SET b= CONCAT(b, REPEAT(CHAR(65 + i % 26), 8192)) WHERE id= 1;
+SET i= i + 1;
+END WHILE;
+END$$
+CALL grow(300);
+SELECT LENGTH(b), DATA_LENGTH <= 16*1024*1024 AS data_length_bounded
+FROM t1, information_schema.TABLES
+WHERE TABLE_SCHEMA= DATABASE() AND TABLE_NAME= 't1';
+LENGTH(b)	data_length_bounded
+2457600	1
+# The content is intact
+SET @save_group_concat_max_len= @@group_concat_max_len;
+SET SESSION group_concat_max_len= 4*1024*1024;
+SELECT LENGTH(b), b = (SELECT GROUP_CONCAT(REPEAT(CHAR(65 + seq % 26), 8192)
+ORDER BY seq SEPARATOR '')
+FROM seq_0_to_299) AS same
+FROM t1;
+LENGTH(b)	same
+2457600	1
+SET SESSION group_concat_max_len= @save_group_concat_max_len;
+DROP PROCEDURE grow;
+DROP TABLE t1;
+#
+# Blobs of different sizes: each round inserts a 1 MB blob and a 1 KB
+# blob, then deletes the 1 MB blob and the 1 KB blob of the previous
+# round.  The 1 KB blob freed last is the top of the free list, and the
+# 1 MB block freed before it is right under it.
+#
+CREATE TABLE t1 (id INT PRIMARY KEY, b LONGBLOB) ENGINE=MEMORY;
+INSERT INTO t1 VALUES (0, REPEAT('s', 1024));
+CREATE PROCEDURE churn(n INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+DECLARE k INT;
+WHILE i < n DO
+SELECT MAX(id) + 1 INTO k FROM t1;
+INSERT INTO t1 VALUES (k, REPEAT('l', 1024*1024));
+INSERT INTO t1 VALUES (k + 1, REPEAT('s', 1024));
+DELETE FROM t1 WHERE id= k;
+DELETE FROM t1 WHERE id= k - 1;
+SET i= i + 1;
+END WHILE;
+END$$
+CALL churn(30);
+SELECT COUNT(*), SUM(LENGTH(b)), MIN(b = REPEAT('s', 1024)) AS same FROM t1;
+COUNT(*)	SUM(LENGTH(b))	same
+1	1024	1
+SELECT DATA_LENGTH <= 8*1024*1024 AS data_length_bounded
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA= DATABASE() AND TABLE_NAME= 't1';
+data_length_bounded
+1
+DROP PROCEDURE churn;
+DROP TABLE t1;
+SET SESSION max_heap_table_size= @save_max_heap_table_size;
+# End of 13.3 tests

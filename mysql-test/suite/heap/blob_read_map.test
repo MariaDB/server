@@ -1,0 +1,161 @@
+#
+# A statement that holds a read lock on a MEMORY table materializes only
+# the blob columns in the table's read_set.  Every other blob column keeps
+# the chain pointer of the stored row in the record buffer, which the SQL
+# layer does not read.  Under a write lock, and for temporary tables,
+# every blob column is materialized.
+#
+# The checks below read the same rows through the paths that read MEMORY
+# rows: table and index scans, filesort with a second read by position,
+# joins, subqueries, GROUP BY, LOCK TABLES, HANDLER, CHECKSUM TABLE,
+# copies to other tables, ALTER TABLE and prepared statements.  The blobs
+# are built by appending, so they are stored in many runs and a read that
+# materializes one reassembles it.
+
+--source include/have_sequence.inc
+
+SET @save_max_heap_table_size= @@max_heap_table_size;
+SET SESSION max_heap_table_size= 256*1024*1024;
+
+--echo #
+--echo # MDEV-43226 Materialize only the blob columns a statement reads
+--echo #
+CREATE TABLE t1 (id INT PRIMARY KEY, a INT, b LONGBLOB, c TEXT,
+                 KEY (a) USING BTREE) ENGINE=MEMORY;
+INSERT INTO t1 SELECT seq, 10 - seq, '', '' FROM seq_1_to_8;
+DELIMITER $$;
+CREATE PROCEDURE grow(n INT)
+BEGIN
+  DECLARE i INT DEFAULT 0;
+  WHILE i < n DO
+    UPDATE t1 SET b= CONCAT(b, REPEAT(CHAR(65 + (id + i) % 26), 997 * id)),
+                  c= CONCAT(c, CHAR(97 + (id + i) % 26)) WHERE id <= 6;
+    SET i= i + 1;
+  END WHILE;
+END$$
+DELIMITER ;$$
+CALL grow(40);
+DROP PROCEDURE grow;
+
+--echo # Reference values, computed by a statement that reads every column
+CREATE TABLE ref ENGINE=Aria
+  SELECT id, a, LENGTH(b) AS lb, MD5(b) AS mb, c FROM t1;
+SELECT * FROM ref ORDER BY id;
+
+--echo #
+--echo # Table scan and index reads that read no blob, some blobs, all blobs
+--echo #
+SELECT id, a FROM t1 ORDER BY id;
+SELECT id, c FROM t1 WHERE id IN (2, 5) ORDER BY id;
+SELECT t1.id FROM t1 JOIN ref ON ref.id = t1.id
+  WHERE LENGTH(t1.b) = ref.lb AND MD5(t1.b) = ref.mb AND t1.c = ref.c
+  ORDER BY t1.id;
+SELECT id, MD5(b) = (SELECT mb FROM ref WHERE ref.id = t1.id) AS same
+  FROM t1 WHERE id = 6;
+SELECT id FROM t1 FORCE INDEX (a) WHERE a BETWEEN 3 AND 7 ORDER BY a;
+SELECT id, MD5(b) FROM t1 FORCE INDEX (a) WHERE a BETWEEN 3 AND 7
+  ORDER BY a DESC;
+
+--echo #
+--echo # Filesort: the sort reads the sort key, the result is read again by
+--echo # position with the blob columns
+--echo #
+SET @save_max_length_for_sort_data= @@max_length_for_sort_data;
+SET SESSION max_length_for_sort_data= 4;
+SELECT id, LENGTH(b), MD5(b), c FROM t1 ORDER BY a;
+SELECT id, c FROM t1 ORDER BY a DESC, id LIMIT 3;
+SET SESSION max_length_for_sort_data= @save_max_length_for_sort_data;
+
+--echo #
+--echo # Joins and subqueries over the same table
+--echo #
+SELECT x.id, y.id FROM t1 x JOIN t1 y ON x.a = y.id ORDER BY x.id;
+SELECT x.id, MD5(y.b) FROM t1 x JOIN t1 y ON x.a = y.id ORDER BY x.id;
+SELECT id FROM t1 WHERE EXISTS
+  (SELECT 1 FROM t1 y WHERE y.id = t1.a AND LENGTH(y.b) > 10000)
+  ORDER BY id;
+SELECT id, (SELECT MD5(y.b) FROM t1 y WHERE y.id = t1.a) AS m
+  FROM t1 ORDER BY id;
+SELECT COUNT(*), SUM(LENGTH(b)), COUNT(DISTINCT MD5(b)) FROM t1;
+SELECT MD5(b), COUNT(*) FROM t1 GROUP BY b ORDER BY 1;
+
+--echo #
+--echo # LOCK TABLES ... READ: every statement holds a read lock
+--echo #
+LOCK TABLES t1 READ, ref READ;
+SELECT id FROM t1 ORDER BY id;
+SELECT t1.id FROM t1 JOIN ref ON ref.id = t1.id
+  WHERE MD5(t1.b) = ref.mb AND t1.c = ref.c ORDER BY t1.id;
+UNLOCK TABLES;
+
+--echo #
+--echo # Writes read the whole row: UPDATE and DELETE of other columns keep
+--echo # the blobs, also under LOCK TABLES ... WRITE
+--echo #
+UPDATE t1 SET a= a + 100;
+UPDATE t1 SET c= CONCAT(c, '!') WHERE id = 3;
+UPDATE t1 SET a= a - 100;
+LOCK TABLES t1 WRITE, ref READ;
+SELECT id FROM t1 ORDER BY id;
+UPDATE t1 SET a= a + 100 WHERE id > 2;
+UPDATE t1 SET a= a - 100 WHERE id > 2;
+UNLOCK TABLES;
+UPDATE t1 SET c= LEFT(c, LENGTH(c) - 1) WHERE id = 3;
+SELECT t1.id FROM t1 JOIN ref ON ref.id = t1.id
+  WHERE LENGTH(t1.b) = ref.lb AND MD5(t1.b) = ref.mb AND t1.c = ref.c
+    AND t1.a = ref.a
+  ORDER BY t1.id;
+REPLACE INTO t1 SELECT id + 100, a, b, c FROM t1 WHERE id <= 2;
+INSERT INTO t1 SELECT s.id, s.a, s.b, s.c FROM t1 s WHERE s.id <= 2
+  ON DUPLICATE KEY UPDATE c= VALUES(c);
+DELETE FROM t1 WHERE id > 100;
+SELECT t1.id FROM t1 JOIN ref ON ref.id = t1.id
+  WHERE LENGTH(t1.b) = ref.lb AND MD5(t1.b) = ref.mb AND t1.c = ref.c
+    AND t1.a = ref.a
+  ORDER BY t1.id;
+
+--echo #
+--echo # HANDLER reads every column
+--echo #
+CREATE TABLE t2 (id INT PRIMARY KEY, b BLOB) ENGINE=MEMORY;
+INSERT INTO t2 VALUES (1, REPEAT('x', 100)), (2, REPEAT('y', 120));
+HANDLER t2 OPEN;
+HANDLER t2 READ FIRST;
+HANDLER t2 READ NEXT;
+HANDLER t2 READ `PRIMARY` = (2);
+HANDLER t2 CLOSE;
+DROP TABLE t2;
+
+--echo #
+--echo # CHECKSUM TABLE, copies to other tables, ALTER TABLE
+--echo #
+CREATE TABLE t2 LIKE t1;
+INSERT INTO t2 SELECT * FROM t1;
+CREATE TABLE t3 ENGINE=Aria SELECT * FROM t1;
+CHECKSUM TABLE t1, t2, t3;
+SELECT t2.id FROM t2 JOIN ref ON ref.id = t2.id
+  WHERE MD5(t2.b) = ref.mb AND t2.c = ref.c ORDER BY t2.id;
+SELECT t3.id FROM t3 JOIN ref ON ref.id = t3.id
+  WHERE MD5(t3.b) = ref.mb AND t3.c = ref.c ORDER BY t3.id;
+DROP TABLE t2, t3;
+ALTER TABLE t1 ADD COLUMN d INT DEFAULT 7, ALGORITHM=COPY;
+SELECT t1.id, t1.d FROM t1 JOIN ref ON ref.id = t1.id
+  WHERE MD5(t1.b) = ref.mb AND t1.c = ref.c ORDER BY t1.id;
+ALTER TABLE t1 DROP COLUMN d;
+
+--echo #
+--echo # Prepared statements executed with different columns
+--echo #
+PREPARE s FROM 'SELECT id FROM t1 WHERE a > ? ORDER BY id';
+EXECUTE s USING 4;
+EXECUTE s USING 6;
+DEALLOCATE PREPARE s;
+PREPARE s FROM 'SELECT id, MD5(b) FROM t1 WHERE a > ? ORDER BY id';
+EXECUTE s USING 4;
+EXECUTE s USING 6;
+DEALLOCATE PREPARE s;
+
+DROP TABLE t1, ref;
+SET SESSION max_heap_table_size= @save_max_heap_table_size;
+
+--echo # End of 13.3 tests

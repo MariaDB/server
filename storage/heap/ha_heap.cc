@@ -361,11 +361,46 @@ int ha_heap::delete_row(const uchar * buf)
   return res;
 }
 
+/*
+  Tell the heap layer which blob columns the next row read materializes.
+
+  A blob stored in more than one run is copied into a buffer on every row
+  read, so a statement that does not read a blob column should not pay for
+  it.  Every blob column outside table->read_set then keeps the chain
+  pointer of the stored row in the record buffer, which the SQL layer does
+  not read.  See hp_read_blobs().
+
+  Only a statement that holds a read lock on the table reads a subset of
+  the blob columns.  Under a write lock the SQL layer compares, copies and
+  logs whole rows (UPDATE, DELETE, REPLACE, INSERT ... ON DUPLICATE KEY
+  UPDATE), so every blob column is read, as InnoDB reads the whole row
+  for a statement that locks it.  A temporary table has F_EXTRA_LCK and
+  is read whole as well.  external_lock() puts every blob column back in
+  the map, and set_blob_read_map() narrows it only under F_RDLCK.
+
+  read_set is consulted on every row read rather than in rnd_init(),
+  index_init() and column_bitmaps_signal(): some code changes read_set
+  without signalling, and index_read_idx_map() is called without an
+  init.
+*/
+
+void ha_heap::set_blob_read_map_impl()
+{
+  const MY_BITMAP *read_set= table->read_set;
+  const uint *blob_field= table->s->blob_field;
+  my_bool *blob_read= file->blob_read;
+  uint blob_count= file->s->blob_count;
+  DBUG_ASSERT(table->s->blob_fields == blob_count);
+  for (uint i= 0; i < blob_count; i++)
+    blob_read[i]= bitmap_is_set(read_set, blob_field[i]);
+}
+
 int ha_heap::index_read_map(uchar *buf, const uchar *key,
                             key_part_map keypart_map,
                             enum ha_rkey_function find_flag)
 {
   DBUG_ASSERT(inited==INDEX);
+  set_blob_read_map();
   int error = heap_rkey(file,buf,active_index, key, keypart_map, find_flag);
   return error;
 }
@@ -374,6 +409,7 @@ int ha_heap::index_read_last_map(uchar *buf, const uchar *key,
                                  key_part_map keypart_map)
 {
   DBUG_ASSERT(inited==INDEX);
+  set_blob_read_map();
   int error= heap_rkey(file, buf, active_index, key, keypart_map,
 		       HA_READ_PREFIX_LAST);
   return error;
@@ -383,6 +419,7 @@ int ha_heap::index_read_idx_map(uchar *buf, uint index, const uchar *key,
                                 key_part_map keypart_map,
                                 enum ha_rkey_function find_flag)
 {
+  set_blob_read_map();
   int error = heap_rkey(file, buf, index, key, keypart_map, find_flag);
   return error;
 }
@@ -390,6 +427,7 @@ int ha_heap::index_read_idx_map(uchar *buf, uint index, const uchar *key,
 int ha_heap::index_next(uchar * buf)
 {
   DBUG_ASSERT(inited==INDEX);
+  set_blob_read_map();
   int error=heap_rnext(file,buf);
   return error;
 }
@@ -397,6 +435,7 @@ int ha_heap::index_next(uchar * buf)
 int ha_heap::index_prev(uchar * buf)
 {
   DBUG_ASSERT(inited==INDEX);
+  set_blob_read_map();
   int error=heap_rprev(file,buf);
   return error;
 }
@@ -404,6 +443,7 @@ int ha_heap::index_prev(uchar * buf)
 int ha_heap::index_first(uchar * buf)
 {
   DBUG_ASSERT(inited==INDEX);
+  set_blob_read_map();
   int error=heap_rfirst(file, buf, active_index);
   return error;
 }
@@ -411,6 +451,7 @@ int ha_heap::index_first(uchar * buf)
 int ha_heap::index_last(uchar * buf)
 {
   DBUG_ASSERT(inited==INDEX);
+  set_blob_read_map();
   int error=heap_rlast(file, buf, active_index);
   return error;
 }
@@ -422,6 +463,7 @@ int ha_heap::rnd_init(bool scan)
 
 int ha_heap::rnd_next(uchar *buf)
 {
+  set_blob_read_map();
   int error=heap_scan(file, buf);
   return error;
 }
@@ -431,6 +473,7 @@ int ha_heap::rnd_pos(uchar * buf, uchar *pos)
   int error;
   HEAP_PTR heap_position;
   memcpy(&heap_position, pos, sizeof(HEAP_PTR));
+  set_blob_read_map();
   error=heap_rrnd(file, buf, heap_position);
   return error;
 }
@@ -574,6 +617,8 @@ int ha_heap::external_lock(THD *thd, int lock_type)
   /* Remember last lock; a temporary table stays "always locked" */
   int new_lock_type= (table->s->tmp_table != NO_TMP_TABLE ? F_EXTRA_LCK :
                       lock_type);
+  /* Read every blob column again; see set_blob_read_map_impl() */
+  memset(file->blob_read, TRUE, file->s->blob_count * sizeof(my_bool));
 #if !defined(DBUG_OFF) && defined(EXTRA_HEAP_DEBUG)
   /* See hp_may_check_heap_on_unlock() for when this is safe to run at all */
   if (lock_type == F_UNLCK && hp_may_check_heap_on_unlock(file) &&
