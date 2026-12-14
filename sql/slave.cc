@@ -4960,7 +4960,8 @@ static bool check_io_slave_killed(Master_info *mi, const char *info)
   Unless @c suppres_warnings is TRUE, a warning is put in the server error log
   when reconnecting. The warning message and messages used to report errors
   are taken from @c messages array. In case @c master_retry_count is exceeded,
-  no messages are added to the log.
+  an error is reported (setting Last_IO_Errno/Last_IO_Error) so that the
+  stop of the IO thread is visible to monitoring.
 
   @param[in]     thd                 Thread context.
   @param[in]     mysql               MySQL connection.
@@ -4984,11 +4985,33 @@ static int try_to_reconnect(THD *thd, MYSQL *mysql, Master_info *mi,
 #ifdef SIGNAL_WITH_VIO_CLOSE  
   thd->clear_active_vio();
 #endif
+  /* Save the error that caused the reconnect before closing the connection */
+  uint last_errno= mysql_errno(mysql);
+  char last_error[MYSQL_ERRMSG_SIZE];
+  strmake_buf(last_error, last_errno ? mysql_error(mysql) : "");
   end_server(mysql);
   if ((*retry_count)++)
   {
     if (master_retry_count && *retry_count > master_retry_count)
-      return 1;                             // Don't retry forever
+    {
+      /*
+        Don't retry forever. Report an error, as any error reported before
+        was cleared by the last successful reconnect, and the IO thread
+        would otherwise stop with Last_IO_Errno= 0 (MDEV-42991).
+        No error is needed if the thread is being stopped anyway.
+      */
+      if (!io_slave_killed(mi))
+        mi->report(ERROR_LEVEL, last_errno ? last_errno : CR_SERVER_LOST, NULL,
+                   "giving up reconnecting to master '%s@%s:%d' after a "
+                   "failed %s - retry-time: %d  maximum-retries: %lu  "
+                   "message: %s",
+                   mi->user, mi->host, mi->port,
+                   messages == reconnect_messages[SLAVE_RECON_ACT_EVENT] ?
+                     "event read" : messages[SLAVE_RECON_MSG_COMMAND],
+                   mi->connect_retry, master_retry_count,
+                   last_errno ? last_error : "no error message");
+      return 1;
+    }
     slave_sleep(thd, mi->connect_retry, io_slave_killed, mi);
   }
   if (check_io_slave_killed(mi, messages[SLAVE_RECON_MSG_KILLED_WAITING]))
