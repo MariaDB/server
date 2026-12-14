@@ -1,0 +1,115 @@
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_debug_sync.inc
+--source include/galera_have_debug_sync.inc
+
+--echo #
+--echo # MDEV-42764 ALTER SEQUENCE on a Galera node gives "CACHE without
+--echo # INCREMENT BY 0 in Galera cluster" for a sequence that has
+--echo # INCREMENT BY 0
+--echo #
+
+# Another node can change the sequence after this node has checked the
+# statement and before the statement enters total order isolation. The
+# statement is checked again in total order against the changed values.
+
+--connection node_2
+CALL mtr.add_suppression("Slave SQL: Error 'This version of MariaDB doesn't yet support 'CACHE without INCREMENT BY 0 in Galera cluster'' on query");
+
+--connect node_1a, 127.0.0.1, root, , test, $NODE_MYPORT_1
+
+--echo # The merged values have both INCREMENT BY and CACHE set: refused.
+--connection node_1
+CREATE SEQUENCE s1 INCREMENT BY 0;
+
+# The statement is checked against INCREMENT BY 0, then waits before
+# total order isolation.
+SET DEBUG_SYNC='wsrep_kill_thd_before_enter_toi SIGNAL checked WAIT_FOR go';
+--send ALTER SEQUENCE s1 CACHE=20
+
+--connection node_1a
+SET DEBUG_SYNC='now WAIT_FOR checked';
+
+--connection node_2
+ALTER SEQUENCE s1 INCREMENT BY 1 NOCACHE;
+
+--connection node_1a
+--let $wait_condition = SELECT increment = 1 FROM s1
+--source include/wait_condition.inc
+SET DEBUG_SYNC='now SIGNAL go';
+
+--connection node_1
+--error ER_NOT_SUPPORTED_YET
+--reap
+SELECT increment, cache_size FROM s1;
+
+--connection node_2
+SELECT increment, cache_size FROM s1;
+
+--connection node_1
+SET DEBUG_SYNC='RESET';
+DROP SEQUENCE s1;
+
+--echo # The merged values are still valid: the statement succeeds.
+CREATE SEQUENCE s1 INCREMENT BY 0;
+
+SET DEBUG_SYNC='wsrep_kill_thd_before_enter_toi SIGNAL checked WAIT_FOR go';
+--send ALTER SEQUENCE s1 MAXVALUE=1000
+
+--connection node_1a
+SET DEBUG_SYNC='now WAIT_FOR checked';
+
+--connection node_2
+ALTER SEQUENCE s1 INCREMENT BY 1 NOCACHE;
+
+--connection node_1a
+--let $wait_condition = SELECT increment = 1 FROM s1
+--source include/wait_condition.inc
+SET DEBUG_SYNC='now SIGNAL go';
+
+--connection node_1
+--reap
+SELECT increment, cache_size, maximum_value FROM s1;
+
+--connection node_2
+SELECT increment, cache_size, maximum_value FROM s1;
+
+--connection node_1
+SET DEBUG_SYNC='RESET';
+DROP SEQUENCE s1;
+
+--echo # A replicated statement on the sequence aborts the check before
+--echo # total order isolation. The statement is not replicated.
+CREATE SEQUENCE s1 INCREMENT BY 0;
+
+# The check has opened the sequence and waits.
+SET DEBUG_SYNC='wsrep_check_alter_sequence_opened SIGNAL opened WAIT_FOR go';
+--send ALTER SEQUENCE s1 RESTART WITH 5
+
+--connection node_1a
+SET DEBUG_SYNC='now WAIT_FOR opened';
+
+--connection node_2
+ALTER SEQUENCE s1 MAXVALUE=1000;
+
+--connection node_1a
+--let $wait_condition = SELECT maximum_value = 1000 FROM s1
+--source include/wait_condition.inc
+SET DEBUG_SYNC='now SIGNAL go';
+
+--connection node_1
+--error ER_QUERY_INTERRUPTED
+--reap
+SELECT maximum_value, next_not_cached_value FROM s1;
+
+--connection node_2
+SELECT maximum_value, next_not_cached_value FROM s1;
+
+--connection node_1
+SET DEBUG_SYNC='RESET';
+DROP SEQUENCE s1;
+
+--disconnect node_1a
+
+--echo # End of 10.11 tests
+--source include/galera_end.inc
