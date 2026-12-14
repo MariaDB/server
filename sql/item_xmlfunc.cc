@@ -1288,8 +1288,9 @@ static Item *create_func_bool(MY_XPATH *xpath, Item **args, uint nargs)
 
 static Item *create_func_number(MY_XPATH *xpath, Item **args, uint nargs)
 {
-  return new (xpath->thd->mem_root)
-    Item_xpath_cast_number(xpath->thd, args[0]);
+  Item *arg= nargs ? args[0] : xpath->context;
+  return arg ? new (xpath->thd->mem_root)
+    Item_xpath_cast_number(xpath->thd, arg) : 0;
 }
 
 
@@ -2520,6 +2521,14 @@ static int my_xpath_parse_MultiplicativeExpr(MY_XPATH *xpath)
 */
 static int my_xpath_parse_UnaryExpr(MY_XPATH *xpath)
 {
+  /*
+    Check for stack overrun because each '-' recurses directly into this
+    function without going through my_xpath_parse_OrExpr(), which would
+    otherwise perform the check (MDEV-33843 follow-up).
+  */
+  if (check_stack_overrun(xpath->thd, STACK_MIN_SIZE, NULL))
+    return 0;
+
   if (!my_xpath_parse_term(xpath, MY_XPATH_LEX_MINUS))
     return my_xpath_parse_UnionExpr(xpath);
   if (!my_xpath_parse_UnaryExpr(xpath))

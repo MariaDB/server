@@ -23,4 +23,4 @@ connection node_3;
 connection node_1;
 connection node_1;
 CALL mtr.add_suppression("WSREP: sst sent called when not SST donor, state CONNECTED");
-CALL mtr.add_suppression("WSREP: .* returned an error: Not connected to Primary Component");
+CALL mtr.add_suppression("WSREP: .* returned an error: Not synced with a Primary Component");

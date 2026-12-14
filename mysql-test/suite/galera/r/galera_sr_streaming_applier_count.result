@@ -1,0 +1,56 @@
+connection node_2;
+connection node_1;
+#
+# MDEV-42776 Assertion failure on wsrep_running_applier_threads > 0
+#
+connection node_1;
+connection node_2;
+connection node_1;
+SET GLOBAL wsrep_debug=1;
+connection node_2;
+SET GLOBAL wsrep_debug=1;
+SET GLOBAL wsrep_slave_threads=3;
+connection node_1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+connection node_2;
+# Ask for one fewer applier. The reduction is only consumed the
+# next time a real applier thread's own commit()/apply_toi() runs
+# check_exit_status(); nothing drives that here, so it stays
+# pending.
+SET GLOBAL wsrep_slave_threads=2;
+connection node_1;
+SET SESSION wsrep_trx_fragment_size=1;
+START TRANSACTION;
+INSERT INTO t1 VALUES (1);
+INSERT INTO t1 VALUES (2);
+COMMIT;
+connection node_2;
+# The streaming transaction's final fragment commits through the
+# bookkeeping object wsrep_create_streaming_applier() made for
+# it, not through either real applier thread's own
+# high_priority_service. Check the real OS-thread count from the
+# process list against the status counter, not the status counter
+# alone: COUNT(*) = 2 above can turn true before
+# check_exit_status() has run, so right after that the status
+# counter can still read 3 on a buggy build too. Comparing it
+# with the real thread count is what a buggy build fails.
+connection node_1;
+DROP TABLE t1;
+connection node_2;
+# DROP TABLE replicates through TOI and is applied by a real
+# applier thread, which consumes the wsrep_slave_threads
+# reduction set above. With the fix this leaves two real applier
+# threads and a status counter of 2, matching. With the bug, the
+# earlier streaming commit already stole the reduction, so three
+# real threads remain while the status counter still reads 2:
+# this wait condition times out.
+# Confirm the node shuts down cleanly through a real cluster
+# view change, with the two real applier threads left above to
+# unwind. The wait above already proved the status counter
+# matches the real thread count, so there is nothing left for a
+# stray decrement to desync.
+connection node_1;
+SET GLOBAL wsrep_debug=DEFAULT;
+# End of 10.11 tests
+disconnect node_2;
+disconnect node_1;

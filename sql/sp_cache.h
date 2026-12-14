@@ -58,6 +58,8 @@ void sp_cache_end();
 void sp_cache_clear(sp_cache **cp);
 void sp_cache_insert(sp_cache **cp, sp_head *sp);
 sp_head *sp_cache_lookup(sp_cache **cp, const Database_qualified_name *name);
+LEX_CSTRING sp_cache_make_key(MEM_ROOT *mem_root,
+                              const Database_qualified_name *name);
 void sp_cache_invalidate();
 void sp_cache_remove(sp_cache **cp, sp_head **sp);
 ulong sp_cache_version();
