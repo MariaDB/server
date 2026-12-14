@@ -18,6 +18,8 @@
    Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1335  USA */
 
 
+#include "table.h"
+
 struct Share_free_tables
 {
   typedef I_P_List <TABLE, TABLE_share> List;
@@ -93,6 +95,101 @@ extern void tc_purge();
 extern void tc_add_table(THD *thd, TABLE *table);
 extern void tc_release_table(TABLE *table);
 extern TABLE *tc_acquire_table(THD *thd, TDC_element *element);
+
+
+bool fk_add_lock_request(THD *thd, MDL_request_list *list,
+                         const Table_name &table, enum_mdl_type type);
+
+class Share_acquire
+{
+public:
+  bool flush_unused;
+  TABLE_SHARE *share;
+  bool error= false;  // set by acquire(): non-suppressed acquisition error
+private:
+  /* The lock acquire() took with keep_lock false, released with the share */
+  MDL_context *mdl_context= NULL;
+  MDL_ticket *mdl_ticket= NULL;
+public:
+
+  /*
+    Inexistent table error suppression policy (ER_NO_SUCH_TABLE,
+    ER_NO_SUCH_TABLE_IN_ENGINE) while acquiring the share:
+
+    INEXISTENT_IGNORE  - always suppress the error and leave share NULL. Used
+                         when the caller knows the table may legally be gone
+                         (e.g. resolving a referenced table that was already
+                         dropped).
+    INEXISTENT_RESPECT - suppress the error only under foreign_key_checks=0,
+                         where the user explicitly permits dangling foreign
+                         keys; otherwise the missing table is a genuine error.
+    INEXISTENT_ALWAYS  - never suppress the error: let it propagate regardless of
+                         foreign_key_checks, so the caller's own handler sees it
+                         (e.g. DROP TABLE inspects got_error() to tell apart
+                         missing frm / wrong object / corrupt frm).
+  */
+  typedef enum inexistent_enum
+  {
+    INEXISTENT_IGNORE,
+    INEXISTENT_RESPECT,
+    INEXISTENT_ALWAYS
+  }
+  inexistent_t;
+
+  Share_acquire() : flush_unused(false), share(NULL) {}
+  template <class TABLE_NAME>
+  Share_acquire(THD *thd, TABLE_NAME &tn, uint flags= 0,
+                inexistent_t inexistent_check= INEXISTENT_RESPECT) :
+  flush_unused(false), share(NULL)
+  {
+    acquire(thd, tn, flags, inexistent_check);
+  }
+  Share_acquire(const Share_acquire &src)= delete;
+
+  // NB: noexcept is required for STL containers
+  Share_acquire(Share_acquire &&src) noexcept :
+    flush_unused(src.flush_unused), share(src.share), error(src.error),
+    mdl_context(src.mdl_context), mdl_ticket(src.mdl_ticket)
+  {
+    src.share= NULL;
+    src.mdl_ticket= NULL;
+  }
+  template <class TABLE_NAME>
+  Share_acquire(THD *thd, TABLE_NAME &tn, uint flags,
+                bool use_check_foreign) :
+  Share_acquire(thd, tn, flags, use_check_foreign ? INEXISTENT_RESPECT : INEXISTENT_IGNORE)
+  {}
+  ~Share_acquire();
+  /*
+    @param resolve    resolve the reference hints of the share
+                      (TABLE_SHARE::fk_resolve_hints()). A caller that does
+                      not read referenced_keys passes false.
+    @param keep_lock  keep the shared metadata lock acquire() takes to the
+                      end of the statement. With false it is released with
+                      the share (release()).
+  */
+  void acquire(THD *thd, TABLE_LIST &tl, uint flags= 0,
+               inexistent_t inexistent_check= INEXISTENT_RESPECT,
+               bool resolve= true, bool keep_lock= true);
+  void acquire(THD *thd, Table_name &tn, uint flags= 0,
+               inexistent_t inexistent_check= INEXISTENT_RESPECT,
+               bool resolve= true, bool keep_lock= true)
+  {
+    TABLE_LIST tl;
+    tl.init_one_table(&tn.db, &tn.name, NULL, TL_IGNORE);
+    return acquire(thd, tl, flags, inexistent_check, resolve, keep_lock);
+  }
+private:
+  void acquire_share(THD *thd, TABLE_LIST &tl, uint flags,
+                     inexistent_t inexistent_check, bool resolve);
+public:
+  void release();
+};
+
+
+struct Share_map: public mbd::map<Table_name, Share_acquire, Table_name_lt>
+{};
+
 
 /**
   Create a table cache key for non-temporary table.

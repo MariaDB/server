@@ -118,7 +118,13 @@ public:
     {
       const bool has_delete_triggers= use_triggers &&
                                 table->triggers->has_delete_triggers();
-      const bool referenced_by_fk= table->file->referenced_by_foreign_key();
+      /*
+        A row of a table that references itself may be the parent of other
+        rows of it: REPLACE must delete it, so that the referential actions
+        run
+      */
+      const bool referenced_by_fk= table->s->referenced_by_foreign_key() ||
+                                   table->s->fk_self_referenced();
       can_optimize= !referenced_by_fk && !has_delete_triggers &&
                     !table->versioned(VERS_TRX_ID);
     }

@@ -98,6 +98,7 @@ class Enable_wsrep_ctas_guard
 
 #include "sql_debug.h"
 #include "scope.h"
+#include "sql_rename.h"
 
 #ifdef _WIN32
 #include <io.h>
@@ -111,9 +112,11 @@ static const LEX_CSTRING TABLE_clex_str= { STRING_WITH_LEN("TABLE") };
 
 static int check_if_keyname_exists(const Lex_ident_column &name,
                                    const KEY *start, const KEY *end);
-static Lex_ident_column make_unique_key_name(THD *,
-                                             const Lex_ident_column &name,
-                                             const KEY *, const KEY *);
+static Lex_ident_column
+make_unique_key_name(THD* thd, LEX_CSTRING prefix,
+                     const Lex_ident_set& key_names, bool foreign);
+static void fk_reopen_locked_table(THD *thd, TABLE *table,
+                                   MDL_ticket *mdl_ticket);
 static bool make_unique_constraint_name(THD *, LEX_CSTRING *, const char *,
                                         List<Virtual_column_info> *,
                                         List<Create_field> *, uint *);
@@ -126,6 +129,7 @@ static int copy_data_between_tables(THD *, TABLE *,TABLE *,
                                     Alter_table_ctx *, bool, uint64);
 static int append_system_key_parts(THD *, HA_CREATE_INFO *, Key *);
 static int mysql_prepare_create_table(THD *, HA_CREATE_INFO *, Alter_info *,
+                                      Alter_table_ctx *,
                                       uint *, handler *, KEY **, uint *, int);
 static uint blob_length_by_type(enum_field_types type);
 static bool fix_constraints_names(THD *, List<Virtual_column_info> *,
@@ -136,6 +140,41 @@ static int process_master_state(THD *thd, int alter_result,
 static bool
 write_bin_log_start_alter_rollback(THD *thd, uint64 &start_alter_id,
                                    bool &partial_alter, bool if_exists);
+static
+bool fk_handle_drop(THD* thd, TABLE_LIST* table, TABLE_SHARE *share,
+                    mbd::vector<FK_ddl_backup>& shares, bool drop_db);
+static void fk_rollback_drop(THD *thd, mbd::vector<FK_ddl_backup> &shares);
+
+static
+bool fk_prepare_create_table(THD *thd, Alter_info *alter_info,
+                             Alter_table_ctx *alter_ctx);
+
+/*
+  Take shared metadata locks for the statement on the tables the foreign
+  keys refer to, all in one request, except the ones the statement holds a
+  lock on already
+*/
+static bool fk_lock_referenced_shared(THD *thd, const FK_list &foreign_keys)
+{
+  MDL_request_list mdl_list;
+  for (const FK_info &fk: foreign_keys)
+  {
+    if (fk.self_ref())
+      continue;
+    Table_name ref(fk.ref_db(), fk.referenced_table);
+    if (lower_case_table_names && ref.lowercase(thd->mem_root))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      return true;
+    }
+    if (fk_add_lock_request(thd, &mdl_list, ref, MDL_SHARED_HIGH_PRIO))
+      return true;
+  }
+  return !mdl_list.is_empty() &&
+         thd->mdl_context.acquire_locks(&mdl_list,
+                                        thd->variables.lock_wait_timeout);
+}
+
 
 static bool append_table_to_dir(THD *thd, const char **filename_ptr,
                                 const LEX_CSTRING *table_name)
@@ -803,22 +842,33 @@ void build_lower_case_table_filename(char *buff, size_t bufflen,
     
    @param[out] buff      buffer to receive the constructed name
    @param      bufflen   size of buff
-   @param      lpt       alter table data structure
+   @param      db
+   @param      table_name
 
    @retval     path length
 */
 
-uint build_table_shadow_filename(char *buff, size_t bufflen, 
-                                 ALTER_PARTITION_PARAM_TYPE *lpt,
+uint build_table_shadow_filename(THD *thd, char *buff, size_t bufflen,
+                                 const char *db, const char *table_name,
                                  bool backup)
 {
   char tmp_name[FN_REFLEN];
 
   my_snprintf(tmp_name, sizeof(tmp_name), "%s-%s-%lx-%s", tmp_file_prefix,
               backup ? "backup" : "shadow",
-              (ulong) lpt->thd->thread_id, lpt->alter_info->table_name.str);
-  return build_table_filename(buff, bufflen, lpt->alter_info->db.str, tmp_name,
-                              "", FN_IS_TMP);
+              (ulong) thd->thread_id, table_name);
+  return build_table_filename(buff, bufflen, db, tmp_name, "",
+                              FN_IS_TMP);
+}
+
+
+uint build_table_shadow_filename(char *buff, size_t bufflen,
+                                 ALTER_PARTITION_PARAM_TYPE *lpt,
+                                 bool backup)
+{
+  DBUG_ASSERT(lpt->table_list->inited());
+  return build_table_shadow_filename(lpt->thd, buff, bufflen, lpt->table_list->db.str,
+                                     lpt->table_list->table_name.str, backup);
 }
 
 
@@ -887,6 +937,9 @@ bool mysql_write_frm(ALTER_PARTITION_PARAM_TYPE *lpt, uint flags)
   uint syntax_len;
   partition_info *part_info= lpt->part_info;
 #endif
+  // FIXME: converge lpt->alter_ctx and alter_ctx2
+  // FIXME: test table_list is initialized
+  Alter_table_ctx alter_ctx2(&lpt->table_list->db, &lpt->table_list->table_name);
   DBUG_ENTER("mysql_write_frm");
 
   /*
@@ -905,6 +958,7 @@ bool mysql_write_frm(ALTER_PARTITION_PARAM_TYPE *lpt, uint flags)
     */
     if (!(flags & WFRM_ALTER_INFO_PREPARED) &&
         mysql_prepare_create_table(lpt->thd, lpt->create_info, lpt->alter_info,
+                                   &alter_ctx2,
                                    &lpt->db_options, lpt->table->file,
                                    &lpt->key_info_buffer, &lpt->key_count,
                                    C_ALTER_TABLE))
@@ -931,6 +985,8 @@ bool mysql_write_frm(ALTER_PARTITION_PARAM_TYPE *lpt, uint flags)
                                       lpt->create_info,
                                       lpt->alter_info->create_list,
                                       lpt->key_count, lpt->key_info_buffer,
+                                      alter_ctx2.foreign_keys,
+                                      alter_ctx2.referenced_keys, NULL,
                                       lpt->table->file);
     if (!frm.str)
     {
@@ -984,7 +1040,7 @@ bool mysql_write_frm(ALTER_PARTITION_PARAM_TYPE *lpt, uint flags)
       mysql_prepare_create_table
     */
     DBUG_ASSERT(!(flags & WFRM_ALTER_INFO_PREPARED));
-    if (mysql_prepare_create_table(thd, create_info, lpt->alter_info,
+    if (mysql_prepare_create_table(thd, create_info, lpt->alter_info, &alter_ctx2,
                                    &lpt->db_options, file,
                                    &lpt->key_info_buffer, &lpt->key_count,
                                    C_ALTER_TABLE))
@@ -994,7 +1050,8 @@ bool mysql_write_frm(ALTER_PARTITION_PARAM_TYPE *lpt, uint flags)
     LEX_CUSTRING frm= build_frm_image(thd, alter_ctx->new_name, create_info,
                                       lpt->alter_info->create_list,
                                       lpt->key_count, lpt->key_info_buffer,
-                                      file);
+                                      alter_ctx2.foreign_keys,
+                                      alter_ctx2.referenced_keys, NULL, file);
     if (unlikely(!frm.str))
       DBUG_RETURN(TRUE);
 
@@ -1354,7 +1411,7 @@ bool mysql_rm_table(THD *thd,TABLE_LIST *tables, bool if_exists,
   thd->push_internal_handler(&err_handler);
   error= mysql_rm_table_no_locks(thd, tables, &thd->db, (DDL_LOG_STATE*) 0,
                                  if_exists, drop_temporary,
-                                 false, drop_sequence, dont_log_query,
+                                 false, drop_sequence, false, dont_log_query,
                                  false);
   thd->pop_internal_handler();
 
@@ -1493,7 +1550,8 @@ int mysql_rm_table_no_locks(THD *thd, TABLE_LIST *tables,
                             const LEX_CSTRING *current_db,
                             DDL_LOG_STATE *ddl_log_state, bool if_exists,
                             bool drop_temporary, bool drop_view,
-                            bool drop_sequence, bool dont_log_query,
+                            bool drop_sequence, bool drop_db,
+                            bool dont_log_query,
                             bool dont_free_locks)
 {
   TABLE_LIST *table;
@@ -1726,7 +1784,16 @@ int mysql_rm_table_no_locks(THD *thd, TABLE_LIST *tables,
 
     Dummy_error_handler err_handler;
     thd->push_internal_handler(&err_handler);
-    if (TABLE_SHARE *share= tdc_acquire_share(thd, table, GTS_TABLE))
+    /*
+      The hints are resolved outside of the error handler (in
+      fk_handle_drop()): a lock wait on a table that references this one
+      must fail the statement, not be taken for an unreadable frm.
+    */
+    Share_acquire sa;
+    sa.acquire(thd, *table, GTS_TABLE, Share_acquire::INEXISTENT_ALWAYS,
+               false);
+    TABLE_SHARE *share= sa.share;
+    if (share)
     {
       table_type= share->table_type;
       hton= plugin_hton(plugin_lock(thd, share->db_plugin));
@@ -1735,7 +1802,6 @@ int mysql_rm_table_no_locks(THD *thd, TABLE_LIST *tables,
         partition_engine_name= thd->strmake_lex_cstring(*plugin_name(pp));
       drop_index_from= share->keys;
       drop_index_to= share->total_keys;
-      tdc_release_share(share);
     }
     else
     {
@@ -1796,6 +1862,8 @@ int mysql_rm_table_no_locks(THD *thd, TABLE_LIST *tables,
       */
       wrong_drop_sequence= drop_sequence && hton;
       error= table_type == TABLE_TYPE_UNKNOWN ? ENOENT : -1;
+      sa.release();  // drop our ref: tdc_remove_table waits for the share to be unused
+      share= NULL;
       tdc_remove_table(thd, db.str, table_name.str);
       if (wrong_drop_sequence)
         goto report_error;
@@ -1817,12 +1885,24 @@ int mysql_rm_table_no_locks(THD *thd, TABLE_LIST *tables,
       }
 #endif /* WITH_WSREP */
 
-      error= -1;
+      bool enoent_warning;
+      mbd::vector<FK_ddl_backup> shares;
+      if (share)
+      {
+        if ((error= fk_handle_drop(thd, table, share, shares, drop_db)))
+          goto fk_error;
+        sa.release();
+      }
+
       if (thd->locked_tables_mode == LTM_LOCK_TABLES ||
           thd->locked_tables_mode == LTM_PRELOCKED_UNDER_LOCK_TABLES)
       {
         if (wait_while_table_is_used(thd, table->table, HA_EXTRA_NOT_USED))
+        {
+          error= -1;
+          fk_rollback_drop(thd, shares);
           goto err;
+        }
         close_all_tables_for_name(thd, table->table->s,
                                   HA_EXTRA_PREPARE_FOR_DROP, NULL);
         table->table= 0;
@@ -1840,7 +1920,7 @@ int mysql_rm_table_no_locks(THD *thd, TABLE_LIST *tables,
       if (hton && hton->flags & HTON_TABLE_MAY_NOT_EXIST_ON_SLAVE)
         log_if_exists= 1;
 
-      bool enoent_warning= !dont_log_query && !(hton && hton->discover_table);
+      enoent_warning= !dont_log_query && !(hton && hton->discover_table);
 
       if (was_view)
         res= ddl_log_drop_view(ddl_log_state, &cpath, &db, &table_name);
@@ -1848,7 +1928,10 @@ int mysql_rm_table_no_locks(THD *thd, TABLE_LIST *tables,
         res= ddl_log_drop_table(ddl_log_state, hton, &cpath, &db, &table_name,
                                 (LEX_CSTRING*) 0, 0);
       if (res)
+      {
+        fk_rollback_drop(thd, shares);
         goto err;
+      }
 
       debug_crash_here("ddl_log_drop_before_delete_hlindex");
       if (path + sizeof(path) > path_end + HLINDEX_BUF_LEN)
@@ -1875,9 +1958,11 @@ int mysql_rm_table_no_locks(THD *thd, TABLE_LIST *tables,
         error= 0;                            // Table didn't exists
       else if (error)
       {
-        if (thd->is_killed())
+fk_error:
+        if (drop_db || thd->is_killed())
         {
           error= -1;
+          fk_rollback_drop(thd, shares);
           goto err;
         }
       }
@@ -1922,6 +2007,16 @@ int mysql_rm_table_no_locks(THD *thd, TABLE_LIST *tables,
           table_dropped= 1;
         }
       }
+      if (likely(!error))
+      {
+        for (FK_ddl_backup &bak: shares)
+        {
+          if (bak.sa.share)
+            bak.sa.share->fk_install_shadow_frm(thd);
+        }
+      }
+      else
+        fk_rollback_drop(thd, shares);
     }
 
     /*
@@ -2655,7 +2750,7 @@ static void check_duplicate_key(THD *thd, const Key *key, const KEY *key_info,
     Check is requested if the key was explicitly created or altered
     by the user (unless it's a foreign key).
   */
-  if (key->old || key->type == Key::FOREIGN_KEY || key->generated)
+  if (key->old || key->foreign || key->generated)
     return;
 
   for (const Key &k : *key_list)
@@ -3028,7 +3123,7 @@ my_bool key_check_without_overlaps(THD *thd, HA_CREATE_INFO *create_info,
   }
   for (Key &key2: alter_info->key_list)
   {
-    if (key2.type != Key::FOREIGN_KEY)
+    if (!key2.foreign)
       continue;
     DBUG_ASSERT(&key != &key2);
     const Foreign_key &fk= (Foreign_key&)key2;
@@ -3072,7 +3167,10 @@ my_bool init_key_part_spec(THD *thd, Alter_info *alter_info,
   */
   if (!column || (column->invisible > INVISIBLE_USER && !kp.generated))
   {
-    my_error(ER_KEY_COLUMN_DOES_NOT_EXIST, MYF(0), field_name.str);
+    if (key.foreign)
+      my_error(ER_WRONG_FK_DEF, MYF(0), field_name.str, "foreign field not found");
+    else
+      my_error(ER_KEY_COLUMN_DOES_NOT_EXIST, MYF(0), field_name.str);
     DBUG_RETURN(TRUE);
   }
 
@@ -3122,19 +3220,10 @@ my_bool init_key_part_spec(THD *thd, Alter_info *alter_info,
       DBUG_RETURN(TRUE);
     break;
 
-  case Key::FOREIGN_KEY:
-    if (type_handler->Key_part_spec_init_foreign(&kp, *column, file))
-      DBUG_RETURN(TRUE);
-    break;
-
   case Key::UNIQUE:
     if (type_handler->Key_part_spec_init_unique(&kp, *column, file,
                                                 is_hash_field_needed))
       DBUG_RETURN(TRUE);
-    break;
-
-  case Key::IGNORE_KEY:
-    DBUG_ASSERT(0);
     break;
   }
 
@@ -3256,9 +3345,6 @@ my_bool init_key_info(THD *thd, Alter_info *alter_info,
       Ensure we aren't re-initializing keys that were already initialized.
     */
     DBUG_ASSERT(!key.length);
-
-    if (key.type == Key::FOREIGN_KEY)
-      continue;
 
     int parts_added= append_system_key_parts(thd, create_info, &key);
     if (parts_added < 0)
@@ -3399,11 +3485,18 @@ static bool mysql_prepare_create_table_stage1(THD *thd,
 
 static int
 mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
-                                    Alter_info *alter_info, uint *db_options,
+                                    Alter_info *alter_info, Alter_table_ctx *alter_ctx,
+                                    uint *db_options,
                                     handler *file, KEY **key_info_buffer,
                                     uint *key_count, int create_table_mode)
 {
   Lex_ident_column key_name;
+  Table_name table_name=  {alter_ctx->db, alter_ctx->table_name};
+  Table_name new_name=    {alter_ctx->new_db, alter_ctx->new_name};
+  FK_list &foreign_keys=  alter_ctx->foreign_keys;
+  FK_list &referenced_keys= alter_ctx->referenced_keys;
+  Lex_ident_set key_names; /* Used for uniqueness check */
+  Lex_ident_set fkey_names;
   Create_field	*sql_field,*dup_field;
   uint		field,null_fields;
   ulong		record_offset= 0;
@@ -3413,7 +3506,7 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
   List_iterator_fast<Create_field> it(alter_info->create_list);
   List_iterator<Create_field> it2(alter_info->create_list);
   uint total_uneven_bit_length= 0;
-  bool tmp_table= create_table_mode == C_ALTER_TABLE;
+  const bool tmp_table= create_table_mode == C_ALTER_TABLE;
   const bool create_simple= thd->lex->create_simple();
   const CHARSET_INFO *scs= system_charset_info;
   DBUG_ENTER("mysql_prepare_create_table");
@@ -3603,11 +3696,43 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
   {
     DBUG_PRINT("info", ("key name: '%s'  type: %d", key->name.str ? key->name.str :
                         "(none)" , key->type));
-    if (key->type == Key::FOREIGN_KEY)
+    if (key->foreign)
     {
       Foreign_key *fk_key= (Foreign_key*) key;
-      if (fk_key->validate(alter_info->create_list))
+      if (!fk_key->ignore && fk_key->validate(alter_info->create_list))
         DBUG_RETURN(TRUE);
+      /*
+        The names go to the frm, which refuses an empty name and a name longer
+        than a name can be. The parser takes an empty constraint name for no
+        name. The constraint name and the key name are checked here as an
+        index name is: the check of the index name does not run when another
+        index covers the foreign key, and ALTER TABLE makes the constraint
+        name the key name. check_fk_parent_table_access() checks the
+        referenced table and database names. With foreign_key_checks=0 the
+        referenced table may be missing, and nothing else checks the names of
+        its columns.
+      */
+      for (const Lex_ident_column *name: {&fk_key->constraint_name,
+                                          &fk_key->name})
+      {
+        if (!name->str)
+          continue;
+        if (check_ident_length(name))
+          DBUG_RETURN(TRUE);
+        if (check_column_name(*name))
+        {
+          my_error(ER_WRONG_NAME_FOR_INDEX, MYF(0), name->str);
+          DBUG_RETURN(TRUE);
+        }
+      }
+      for (const Key_part_spec &ref_col: fk_key->ref_columns)
+      {
+        if (check_column_name(ref_col.field_name))
+        {
+          my_error(ER_WRONG_COLUMN_NAME, MYF(0), ref_col.field_name.str);
+          DBUG_RETURN(TRUE);
+        }
+      }
       if (fk_key->ref_columns.elements)
       {
         if (fk_key->ref_columns.elements != fk_key->columns.elements)
@@ -3621,7 +3746,6 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
       }
       else
         fk_key->ref_columns.append(&fk_key->columns);
-      continue;
     }
     (*key_count)++;
     tmp=file->max_key_parts();
@@ -3633,35 +3757,51 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
     if (check_ident_length(&key->name))
       DBUG_RETURN(TRUE);
     key_iterator2.rewind ();
-    if (key->type != Key::FOREIGN_KEY)
+    while ((key2 = key_iterator2++) != key)
     {
-      while ((key2 = key_iterator2++) != key)
+      /*
+        Skip generating index if it is redundant.
+
+        is_foreign_key_prefix(key, key2) returns true if key or key2, or both, is
+        'generated', and a generated key is a prefix of the other key.
+        Then we do not need the generated shorter key.
+      */
+      if (!key2->ignore && is_foreign_key_prefix(key, key2))
       {
-	/*
-          is_foreign_key_prefix(key, key2) returns true if key or key2, or
-          both, is 'generated', and a generated key is a prefix of the other
-          key. Then we do not need the generated shorter key.
-        */
-        if (key2->type != Key::FOREIGN_KEY && key2->type != Key::IGNORE_KEY &&
-            is_foreign_key_prefix(key, key2))
+        /* TODO: issue warning message */
+        /* mark that the generated key should be ignored */
+        if (!key2->generated ||
+            (key->generated && key->columns.elements < key2->columns.elements))
         {
-          /* mark that the generated key should be ignored */
-          if (!key2->generated ||
-              (key->generated && key->columns.elements <
-               key2->columns.elements))
-            key->type= Key::IGNORE_KEY;
-          else
-          {
-            key2->type= Key::IGNORE_KEY;
-            key_parts-= key2->columns.elements;
-            (*key_count)--;
-          }
-          break;
+          key->ignore= true;
+          key->ignore_reason= key2;
         }
+        else
+        {
+          key2->ignore= true;
+          key2->ignore_reason= key;
+          if (key2->name.str)
+            key_names.erase(key2->name);
+          key_parts-= key2->columns.elements;
+          (*key_count)--;
+        }
+        break;
+      }
+    } /* while (key2) */
+    if (!key->ignore)
+    {
+      key_parts+=key->columns.elements;
+      if (key->name.str && key->type != Key::PRIMARY)
+      {
+        if (key_names.find(key->name) != key_names.end())
+        {
+          my_error(ER_DUP_KEYNAME, MYF(0), key->name.str);
+          DBUG_RETURN(true);
+        }
+        if (!key_names.insert(key->name))
+          DBUG_RETURN(TRUE);
       }
     }
-    if (key->type != Key::IGNORE_KEY)
-      key_parts+=key->columns.elements;
     else
       (*key_count)--;
     if (key->name.str && !tmp_table && (key->type != Key::PRIMARY) &&
@@ -3670,7 +3810,7 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
       my_error(ER_WRONG_NAME_FOR_INDEX, MYF(0), key->name.str);
       DBUG_RETURN(TRUE);
     }
-    if (key->type == Key::PRIMARY && key->name.str &&
+    else if (key->type == Key::PRIMARY && key->name.str &&
         !key->name.streq(primary_key_name))
     {
       bool sav_abort_on_warning= thd->abort_on_warning;
@@ -3681,25 +3821,121 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
                           key->name.str);
       thd->abort_on_warning= sav_abort_on_warning;
     }
+    else if (key->foreign)
+    {
+      Foreign_key *fk_key= (Foreign_key*) key;
+      key_name= fk_key->constraint_name ? fk_key->constraint_name :
+                                              key->name;
+      if (key_name.str)
+      {
+        if (fkey_names.find(key_name) != fkey_names.end())
+        {
+          my_error(ER_DUP_CONSTRAINT_NAME, MYF(0), "FOREIGN KEY", key_name.str);
+          DBUG_RETURN(true);
+        }
+        if (!fkey_names.insert(key_name))
+          DBUG_RETURN(TRUE);
+      }
+    }
   }
 
   KEY *key_info= *key_info_buffer= thd->calloc<KEY>(*key_count);
   if (!*key_info_buffer)
     DBUG_RETURN(true);				// Out of memory
 
+  mbd::multimap<Key *, FK_info *> ignore_fixup;
   key_iterator.rewind();
   while ((key=key_iterator++))
   {
-    if (key->type == Key::IGNORE_KEY)
+    if (key->ignore)
     {
+      if (key->foreign)
+      {
+        FK_info *fk;
+        Foreign_key &fkey= static_cast<Foreign_key &>(*key);
+        /*
+          ignore_reason2 is set by mysql_prepare_alter_table() (ALTER TABLE,
+          CREATE INDEX, DROP INDEX, CREATE TABLE ... LIKE).
+        */
+        if (key->ignore_reason2)
+        {
+          fk= key->ignore_reason2;
+          /*
+            The self-reference of a renamed table must refer to the new name.
+            The FK_info belongs to the old share, so it is copied.
+          */
+          if (fk->self_ref() &&
+              (cmp_table(fk->ref_db(), new_name.db) ||
+               cmp_table(fk->referenced_table, new_name.name)))
+          {
+            if (!(fk= fk->clone(thd->mem_root)))
+            {
+              my_error(ER_OUT_OF_RESOURCES, MYF(0));
+              DBUG_RETURN(true);
+            }
+            fk->foreign_db= new_name.db;
+            fk->foreign_table= new_name.name;
+            fk->referenced_db= new_name.db;
+            fk->referenced_table= new_name.name;
+          }
+          /*
+            fk->foreign_idx points into s->key_info of the old share. ALTER
+            TABLE may drop and add indexes, so it is reset here and found in
+            the new key_info below (see find_idx()).
+          */
+          fk->foreign_idx= NULL;
+        }
+        else
+        {
+          DBUG_ASSERT(key->ignore_reason);
+          fk= new (thd->mem_root) FK_info();
+          if (!fk || fk->assign(fkey, new_name))
+          {
+            my_error(ER_OUT_OF_RESOURCES, MYF(0));
+            DBUG_RETURN(true);
+          }
+          if (!fk->name.str)
+          {
+            fk->name= make_unique_key_name(thd, new_name.name, fkey_names,
+                                                 true);
+            if (!fk->name.str)
+              DBUG_RETURN(true);                        // Out of memory
+            fkey.constraint_name= fk->name;
+          }
+          if (!ignore_fixup.insert(key->ignore_reason, fk))
+            DBUG_RETURN(true);                          // Out of memory
+        }
+        if (foreign_keys.push_back(fk))
+        {
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+          DBUG_RETURN(true);
+        }
+        if (!fkey_names.insert(fk->name))
+          DBUG_RETURN(true);                            // Out of memory
+
+        /*
+           Prepare check referenced index for CREATE TABLE.
+           NB: for ALTER TABLE it is done in mysql_prepare_alter_table().
+        */
+        if (create_table_mode >= C_ORDINARY_CREATE)
+        {
+          Table_name t;
+          if (!fk->self_ref())
+          {
+            t= {fk->ref_db(), fk->referenced_table};
+            if (lower_case_table_names)
+              t.lowercase(thd->mem_root);
+          }
+          if (alter_ctx->fk_added.push_back({t, &fkey}))
+            DBUG_RETURN(true);
+        }
+      }
       /* The key was replaced by another key */
       if (!create_info->tmp_table() &&
           alter_info->add_stat_drop_index(thd, &key->name))
         DBUG_RETURN(true);
       continue;
     }
-    if (key->type == Key::FOREIGN_KEY)
-      continue;
     /* Create the key name based on the first column (if not given) */
     if (key->type == Key::PRIMARY)
     {
@@ -3711,6 +3947,10 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
       }
       key_name= primary_key_name;
       primary_key=1;
+      if (!key->name.str)
+      {
+        key->name= key_name;
+      }
     }
     else if (!(key_name= key->name).str)
     {
@@ -3721,17 +3961,63 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
       { }
       if (sql_field)
         field_name= sql_field->field_name;
-      key_name= make_unique_key_name(thd, field_name,
-                                     *key_info_buffer, key_info);
+      key_name= make_unique_key_name(thd, field_name, key_names, false);
+      if (!key_name.str || !key_names.insert(key_name))
+        DBUG_RETURN(TRUE);
+      if (key->foreign)
+      {
+        Foreign_key &fkey= static_cast<Foreign_key &>(*key);
+        if (!fkey.constraint_name.str)
+        {
+          fkey.constraint_name= make_unique_key_name(thd, table_name.name,
+                                                     fkey_names, true);
+          if (!fkey.constraint_name.str ||
+              !fkey_names.insert(fkey.constraint_name))
+            DBUG_RETURN(TRUE);
+        }
+      }
     }
     if (check_if_keyname_exists(key_name, *key_info_buffer, key_info))
     {
       my_error(ER_DUP_KEYNAME, MYF(0), key_name.str);
       DBUG_RETURN(true);
     }
-
+    if (key->foreign)
+    {
+      Foreign_key &fkey= static_cast<Foreign_key &>(*key);
+      FK_info *fk= new (thd->mem_root) FK_info();
+      DBUG_ASSERT(fkey.constraint_name.str);
+      if (!fk || fk->assign(fkey, new_name))
+      {
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+        DBUG_RETURN(true);
+      }
+      fk->name= fkey.constraint_name;
+      fk->foreign_idx= key_info;
+      if (foreign_keys.push_back(fk))
+      {
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+        DBUG_RETURN(TRUE);
+      }
+      /*
+          Prepare check referenced index for CREATE TABLE.
+          NB: for ALTER TABLE it is done in mysql_prepare_alter_table().
+      */
+      if (create_table_mode >= C_ORDINARY_CREATE)
+      {
+        Table_name t;
+        if (!fk->self_ref())
+        {
+          t= {fk->ref_db(), fk->referenced_table};
+          if (lower_case_table_names)
+            t.lowercase(thd->mem_root);
+        }
+        if (alter_ctx->fk_added.push_back({t, &fkey}))
+          DBUG_RETURN(true);
+      }
+    }
     key_info->name= key_name;
-    key->name= key_info->name;
+    key->name= key_info->name; // FIXME: need this?
 
     key_info++;
   }
@@ -3749,22 +4035,25 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
   key_info= *key_info_buffer;
   key_iterator.rewind();
   key_number=0;
-  for (; (key=key_iterator++) ; key_number++)
+  for (; (key=key_iterator++) ;)
   {
+    if (key->ignore)
+    {
+      /* Skip generating index if it is redundant */
+      continue;
+    }
+
+    /* Update foreign_idx of all foreign keys with ignore_reason of this key */
+    auto r= ignore_fixup.equal_range(key);
+    for (auto fixup_it= r.first; fixup_it != r.second; fixup_it++)
+      fixup_it->second->foreign_idx= key_info;
+
+
     Create_field *auto_increment_key= 0;
     Key_part_spec *column;
     st_plugin_int *index_plugin= hton2plugin[create_info->db_type->slot];
     ha_create_table_option *index_options= file->partition_ht()->index_options;
 
-    if (key->type == Key::IGNORE_KEY)
-    {
-      /* ignore redundant keys */
-      do
-	key=key_iterator++;
-      while (key && key->type == Key::IGNORE_KEY);
-      if (!key)
-	break;
-    }
 
     bool is_hash_field_needed= key->key_create_info.algorithm
                                == HA_KEY_ALG_LONG_HASH;
@@ -3790,9 +4079,6 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
         if (key->key_create_info.algorithm == HA_KEY_ALG_UNDEF)
           key->key_create_info.algorithm= HA_KEY_ALG_RTREE;
         break;
-    case Key::FOREIGN_KEY:
-      key_number--;                             // Skip this key
-      continue;
     case Key::VECTOR:
         if (IF_PARTITIONING(thd->work_part_info, false))
         {
@@ -3804,9 +4090,6 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
         index_plugin= mhnsw_plugin;
         index_options= mhnsw_index_options;
         break;
-    case Key::IGNORE_KEY:
-      DBUG_ASSERT(0);
-      break;
     case Key::PRIMARY:
     case Key::UNIQUE:
       key_info->flags = HA_NOSAME;
@@ -3937,14 +4220,10 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
 
       case Key::UNIQUE:
       case Key::MULTIPLE:
-      case Key::FOREIGN_KEY:
         if (key_add_part_check_null(file, key_info, sql_field, column))
           DBUG_RETURN(TRUE);
         if (sql_field->check_vcol_for_key(thd))
           DBUG_RETURN(TRUE);
-        break;
-
-      case Key::IGNORE_KEY:
         break;
 
       case Key::SPATIAL:
@@ -3987,6 +4266,8 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
       key_part_info->offset=  (uint16) sql_field->offset;
       key_part_info->key_type=sql_field->pack_flag;
       key_part_info->key_part_flag= column->asc ? 0 : HA_REVERSE_SORT;
+      key_part_info->key_part_flag|= HA_CREATE_TABLE;
+      key_part_info->field= (Field *) sql_field;
       key_part_info->length= column->length;
       /* Use packed keys for long strings on the first column */
       if (!((*db_options) & HA_OPTION_NO_PACK_KEYS) &&
@@ -4065,8 +4346,36 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
     check_duplicate_key(thd, key, key_info, &alter_info->key_list);
 
     key_info->is_ignored= key->key_create_info.is_ignored;
-    key_info++;
+    key_info++; key_number++;
   }
+
+  for (FK_info &fk: foreign_keys)
+  {
+    if (!fk.foreign_idx)
+      if (!(fk.foreign_idx= fk.find_idx(*key_info_buffer, *key_count, true)) &&
+          thd->variables.check_foreign())
+      {
+        my_error(ER_FK_NO_INDEX_CHILD, MYF(0), fk.name.str,
+                 fk.foreign_table.str);
+        DBUG_RETURN(true);
+      }
+    if (thd->variables.check_foreign() && fk.self_ref())
+      if (!fk.find_idx(*key_info_buffer, *key_count, false))
+      {
+        my_error(ER_FK_NO_INDEX_PARENT, MYF(0), fk.foreign_table.str,
+                 fk.name.str, fk.referenced_table.str);
+        DBUG_RETURN(true);
+      }
+  }
+
+  if (thd->variables.check_foreign())
+    for (FK_info &rk: referenced_keys)
+      if (!rk.find_idx(*key_info_buffer, *key_count, false))
+      {
+        my_error(ER_FK_NO_INDEX_PARENT, MYF(0), rk.foreign_table.str,
+                rk.name.str, rk.referenced_table.str);
+        DBUG_RETURN(true);
+      }
 
   if (!unique_key && !primary_key && !create_info->sequence &&
       (file->ha_table_flags() & HA_REQUIRE_PRIMARY_KEY))
@@ -4096,6 +4405,16 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
   if (!(create_info->options & HA_SKIP_KEY_SORT))
   {
     /*
+      FK_info contains pointer to key_info. After my_qsort() we must update it.
+
+      FIXME: test when qsort() returns different order.
+    */
+    mbd::multimap<Lex_ident_column, FK_info *, Lex_ident_lt> fk_fixup;
+    for (FK_info &fk: foreign_keys)
+      if (fk.foreign_idx && !fk_fixup.insert(fk.foreign_idx->name, &fk))
+        DBUG_RETURN(true);                              // Out of memory
+
+    /*
       Sort keys in optimized order.
 
       Note: PK must be always first key, otherwise init_from_binary_frm_image()
@@ -4103,6 +4422,22 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
     */
     my_qsort((uchar*) *key_info_buffer, *key_count, sizeof(KEY),
              (qsort_cmp) sort_keys);
+
+    for (key_info= *key_info_buffer, key_number= 0;
+         key_number < *key_count; key_number++, key_info++)
+    {
+      auto r= fk_fixup.equal_range(key_info->name);
+      for (auto it= r.first; it != r.second; it++)
+      {
+        /* key didn't move */
+        if (it->second->foreign_idx == key_info)
+        {
+          DBUG_ASSERT(it == r.first);
+          break;
+        }
+        it->second->foreign_idx= key_info;
+      }
+    }
   }
   create_info->null_bits= null_fields;
 
@@ -4217,7 +4552,7 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
         while (const Key *key= key_it++)
         {
           if (key->type != Key::PRIMARY && key->type != Key::UNIQUE &&
-              key->type != Key::FOREIGN_KEY)
+              !key->foreign)
             continue;
 
           if (check->name.streq_safe(key->name))
@@ -4247,6 +4582,27 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
       if (check_expression(check, check->name, VCOL_CHECK_TABLE, alter_info))
         DBUG_RETURN(TRUE);
     }
+  }
+
+  alter_ctx->key_info= *key_info_buffer;
+  alter_ctx->keys= *key_count;
+
+  /*
+    Check foreign keys. The referenced tables are locked all at once before
+    their shares are acquired, so no share is held while the statement
+    waits for a lock (DROP TABLE of a referenced table would wait for the
+    share, unseen by the deadlock detector). The locks are released after
+    the checks with the shares: CREATE TABLE locks the referenced tables
+    exclusively later (fk_handle_create()), and a shared lock kept until
+    then would deadlock with ALTER TABLE of a referenced table.
+  */
+  {
+    MDL_savepoint mdl_sv= thd->mdl_context.mdl_savepoint();
+    bool fk_error= fk_lock_referenced_shared(thd, alter_ctx->foreign_keys) ||
+                   fk_prepare_create_table(thd, alter_info, alter_ctx);
+    thd->mdl_context.rollback_to_savepoint(mdl_sv);
+    if (fk_error)
+      DBUG_RETURN(true);
   }
 
   /* Give warnings for not supported table options */
@@ -4301,12 +4657,13 @@ mysql_prepare_create_table_finalize(THD *thd, HA_CREATE_INFO *create_info,
 
 static int
 mysql_prepare_create_table(THD *thd, HA_CREATE_INFO *create_info,
-                           Alter_info *alter_info, uint *db_options,
+                           Alter_info *alter_info, Alter_table_ctx *alter_ctx,
+                           uint *db_options,
                            handler *file, KEY **key_info_buffer,
                            uint *key_count, int create_table_mode)
 {
   return mysql_prepare_create_table_stage1(thd, create_info, alter_info) ||
-         mysql_prepare_create_table_finalize(thd, create_info, alter_info,
+         mysql_prepare_create_table_finalize(thd, create_info, alter_info, alter_ctx,
                                              db_options, file, key_info_buffer,
                                              key_count, create_table_mode);
 }
@@ -4504,10 +4861,15 @@ static int append_system_key_parts(THD *thd, HA_CREATE_INFO *create_info,
 }
 
 handler *mysql_create_frm_image(THD *thd, HA_CREATE_INFO *create_info,
-                                Alter_info *alter_info, int create_table_mode,
+                                Alter_info *alter_info, Alter_table_ctx *alter_ctx,
+                                int create_table_mode,
                                 KEY **key_info, uint *key_count,
                                 LEX_CUSTRING *frm)
 {
+  Table_name table_name=  {alter_ctx->db, alter_ctx->table_name};
+  FK_list &foreign_keys=  alter_ctx->foreign_keys;
+  FK_list &referenced_keys= alter_ctx->referenced_keys;
+
   uint		db_options;
   handler       *file;
   DBUG_ENTER("mysql_create_frm_image");
@@ -4564,6 +4926,13 @@ handler *mysql_create_frm_image(THD *thd, HA_CREATE_INFO *create_info,
     handlerton *engine_type;
     List_iterator<partition_element> part_it(part_info->partitions);
     partition_element *part_elem;
+
+    DBUG_ASSERT(foreign_keys.elements == 0);
+    if (referenced_keys.elements > 0)
+    {
+      my_error(ER_FEATURE_NOT_SUPPORTED_WITH_PARTITIONING, MYF(0), "FOREIGN KEY");
+      goto err;
+    }
 
     while ((part_elem= part_it++))
     {
@@ -4642,7 +5011,7 @@ handler *mysql_create_frm_image(THD *thd, HA_CREATE_INFO *create_info,
 
     if (part_info->vers_info && !create_info->versioned())
     {
-      my_error(ER_VERS_NOT_VERSIONED, MYF(0), alter_info->table_name.str);
+      my_error(ER_VERS_NOT_VERSIONED, MYF(0), table_name.name.str);
       goto err;
     }
 
@@ -4729,7 +5098,7 @@ handler *mysql_create_frm_image(THD *thd, HA_CREATE_INFO *create_info,
     Key *key;
     while ((key= key_iterator++))
     {
-      if (key->type == Key::FOREIGN_KEY)
+      if (key->foreign)
       {
         my_error(ER_FEATURE_NOT_SUPPORTED_WITH_PARTITIONING, MYF(0),
                  "FOREIGN KEY");
@@ -4739,15 +5108,17 @@ handler *mysql_create_frm_image(THD *thd, HA_CREATE_INFO *create_info,
   }
 #endif
 
-  if (mysql_prepare_create_table_finalize(thd, create_info,
-                                          alter_info, &db_options,
+  if (mysql_prepare_create_table_finalize(thd, create_info, alter_info,
+                                          alter_ctx, &db_options,
                                           file, key_info, key_count,
                                           create_table_mode))
     goto err;
   create_info->table_options=db_options;
 
-  *frm= build_frm_image(thd, alter_info->table_name, create_info,
-                        alter_info->create_list, *key_count, *key_info, file);
+  *frm= build_frm_image(thd, table_name.name, create_info,
+                        alter_info->create_list, *key_count, *key_info,
+                        foreign_keys, referenced_keys,
+                        alter_ctx->fk_missing_hints, file);
 
   if (frm->str)
     DBUG_RETURN(file);
@@ -4930,6 +5301,8 @@ void Table_specification_st::end_create_table(THD *thd,
 
     ddl_log_complete(ddl_log_state_create);
     debug_crash_here("ddl_log_create_after_complete");
+    if (fk_replace_backup)
+      fk_replace_backup->commit();
     ddl_log_revert(thd, ddl_log_state_rm);
     debug_crash_here("ddl_log_create_after_revert");
   }
@@ -5026,6 +5399,8 @@ bool Table_specification_st::revert_create_table(THD *thd,
   }
   ddl_log_complete(ddl_log_state_rm);
   ddl_log_revert(thd, ddl_log_state_create);
+  if (fk_replace_backup)
+    fk_replace_backup->rollback();
   return res;
 }
 
@@ -5072,14 +5447,18 @@ static
 int create_table_impl(THD *thd,
                       DDL_LOG_STATE *ddl_log_state_create,
                       DDL_LOG_STATE *ddl_log_state_rm,
-                      const Lex_ident_db &orig_db,
-                      const Lex_ident_table &orig_table_name,
-                      const LEX_CSTRING &db, const LEX_CSTRING &table_name,
-                      const LEX_CSTRING &path, const DDL_options_st options,
+                      Alter_table_ctx *alter_ctx,
+                      const DDL_options_st options,
                       HA_CREATE_INFO *create_info, Alter_info *alter_info,
                       int create_table_mode, bool *is_trans, KEY **key_info,
                       uint *key_count, LEX_CUSTRING *frm)
 {
+  const Lex_ident_db    &orig_db=         alter_ctx->db;
+  const Lex_ident_table &orig_table_name= alter_ctx->table_name;
+  const Lex_ident_db    &db=              alter_ctx->new_db;
+  const Lex_ident_table &table_name=      alter_ctx->tmp_name;
+  const LEX_CSTRING     &path=            alter_ctx->get_tmp_cstring_path();
+
   LEX_CSTRING	*alias;
   handler	*file= 0;
   int		error= 1;
@@ -5237,7 +5616,7 @@ int create_table_impl(THD *thd,
           /* Remove normal table without logging. Keep tables locked */
           if (mysql_rm_table_no_locks(thd, &table_list, &thd->db,
                                       ddl_log_state_rm,
-                                      0, 0, 0, 0, 1, 1))
+                                      0, 0, 0, 0, 0, 1, 1))
             goto err;
 
           debug_crash_here("ddl_log_create_after_drop");
@@ -5303,6 +5682,25 @@ int create_table_impl(THD *thd,
           DBUG_ASSERT(thd->mdl_context.is_lock_owner(MDL_key::TABLE, db.str,
                                                      table_name.str,
                                                      MDL_EXCLUSIVE));
+          /*
+            The ddl log drops the backup table later without fk_handle_drop(),
+            so its hints are removed from the referenced tables now.
+          */
+          DBUG_ASSERT(create_info->fk_replace_backup);
+          {
+            /* An unreadable share is left for the engine to report. */
+            Dummy_error_handler err_handler;
+            thd->push_internal_handler(&err_handler);
+            Share_acquire sa;
+            /* The hints are resolved in fk_handle_drop() */
+            sa.acquire(thd, table_list, GTS_TABLE,
+                       Share_acquire::INEXISTENT_ALWAYS, false);
+            thd->pop_internal_handler();
+            if (sa.share &&
+                fk_handle_drop(thd, &table_list, sa.share,
+                               *create_info->fk_replace_backup, false))
+              goto err;
+          }
           /*
             We have to reset partition_info from the CREATE TABLE as
             open_table() uses it to check how the table is partitioned.
@@ -5414,7 +5812,7 @@ int create_table_impl(THD *thd,
 
     alter_info->db= orig_db;
     alter_info->table_name= orig_table_name;
-    file= mysql_create_frm_image(thd, create_info, alter_info,
+    file= mysql_create_frm_image(thd, create_info, alter_info, alter_ctx,
                                  create_table_mode, key_info, key_count, frm);
     /*
       TODO: remove this check of thd->is_error() (now it intercept
@@ -5437,8 +5835,12 @@ int create_table_impl(THD *thd,
     if (!frm_only)
     {
       debug_crash_here("ddl_log_create_before_create_table");
+      /*
+        A temporary table is not known to other tables, so it leaves no
+        hint in the tables it references.
+      */
       if (ha_create_table(thd, path.str, db.str, table_name.str, create_info,
-                          frm, 0))
+                          frm, false, !create_info->tmp_table()))
       {
         file->ha_create_partitioning_metadata(path.str, NULL, CHF_DELETE_FLAG);
         deletefrm(path.str);
@@ -5523,34 +5925,30 @@ int mysql_create_table_no_lock(THD *thd, DDL_LOG_STATE *ddl_log_state_create,
   uint not_used_2;
   int res;
   uint path_length;
-  char path[FN_REFLEN + 1];
-  const Lex_ident_db *db= &table_list->db;
-  const Lex_ident_table *table_name= &table_list->table_name;
+  Alter_table_ctx alter_ctx(&table_list->db, &table_list->table_name);
+  char *path= const_cast<char *>(alter_ctx.get_tmp_path());
+  static constexpr size_t max_path= alter_ctx.max_tmp_path();
   LEX_CUSTRING frm= {0,0};
 
   DBUG_ASSERT(create_info->default_table_charset);
 
   if (create_info->tmp_table())
-    path_length= build_tmptable_filename(thd, path, sizeof(path));
+    path_length= build_tmptable_filename(thd, path, max_path);
   else
   {
-    const LEX_CSTRING *alias= table_case_name(create_info, table_name);
-    path_length= build_table_filename(path, sizeof(path) - 1, db->str,
-                                      alias->str,
-                                      "", 0);
+    const LEX_CSTRING *alias= table_case_name(create_info, &table_list->table_name);
+    path_length= build_table_filename(path, max_path, table_list->db.str, alias->str, "", 0);
     // Check if we hit FN_REFLEN bytes along with file extension.
     if (path_length+reg_ext_length > FN_REFLEN)
     {
-      my_error(ER_IDENT_CAUSES_TOO_LONG_PATH, MYF(0), (int) sizeof(path)-1,
-               path);
+      my_error(ER_IDENT_CAUSES_TOO_LONG_PATH, MYF(0), (int) max_path, path);
       return true;
     }
   }
 
-  LEX_CSTRING cpath= { path, path_length };
-  res= create_table_impl(thd, ddl_log_state_create, ddl_log_state_rm, *db,
-                         *table_name, *db, *table_name, cpath, *create_info,
-                         create_info, alter_info, create_table_mode,
+  res= create_table_impl(thd, ddl_log_state_create, ddl_log_state_rm,
+                         &alter_ctx, *create_info, create_info,
+                         alter_info, create_table_mode,
                          is_trans, &not_used_1, &not_used_2, &frm);
   my_free(const_cast<uchar*>(frm.str));
 
@@ -5849,30 +6247,83 @@ check_if_keyname_exists(const Lex_ident_column &name,
   return 0;
 }
 
-static Lex_ident_column
-make_unique_key_name(THD *thd, const Lex_ident_column &field_name,
-                     const KEY *start, const KEY *end)
-{
-  char buff[MAX_FIELD_NAME],*buff_end;
+/**
+  Generate key name or foreign constraint name.
 
-  if (!check_if_keyname_exists(field_name,start,end) &&
-      !field_name.streq(primary_key_name))
-    return field_name;                 // Use fieldname
-  buff_end= strmake(buff, field_name.str, sizeof(buff)-4);
+  For key name use prefix and '_N' suffix (2 <= N < 100). Suffix is added
+  only if needed for uniqueness.
+
+  For a foreign constraint name the prefix is not used: the name is the
+  smallest unused number N (1 <= N < 100).
+*/
+static Lex_ident_column
+make_unique_key_name(THD *thd, LEX_CSTRING prefix,
+                     const Lex_ident_set &key_names, bool foreign)
+{
+  char buf[MAX_FIELD_NAME - 1];
+  char *ptr;
+  Lex_ident_column ret;
+
+  if (foreign)
+  {
+    ptr= buf;
+    *(ptr++)= '1';
+  }
+  else
+  {
+    prefix.length= std::min(sizeof(buf) - 5, prefix.length);
+    memcpy(buf, prefix.str, prefix.length);
+    ptr= buf + prefix.length;
+    DBUG_ASSERT(prefix.length < (long int)sizeof(buf));
+  }
+
+  *ptr= 0;
+  ret= {buf, (size_t) (ptr - buf)};
+
+  if ((key_names.find(ret) == key_names.end()) &&
+      my_strcasecmp_8bit(system_charset_info, buf, primary_key_name.str))
+  {
+    if (ret.strdup(thd->mem_root, ret))
+      return {NULL, size_t(0)};
+    return ret;
+  }
+
+  if (foreign)
+  {
+    ret.length-= 1;
+    ptr-= 1;
+  }
 
   /*
     Only 3 chars + '\0' left, so need to limit to 2 digit
     This is ok as we can't have more than 100 keys anyway
   */
-  for (uint i=2 ; i< 100; i++)
+  if (ret.length > sizeof(buf) - 4)
+    ret.length= sizeof(buf) - 4;
+
+  size_t base_len= ret.length;
+  size_t n;
+
+  for (uint i= 2 ; i < 100; i++)
   {
-    *buff_end= '_';
-    const char *buff_end2= int10_to_str(i, buff_end + 1, 10);
-    const Lex_ident_column ident(buff, (size_t) (buff_end2 - buff));
-    if (!check_if_keyname_exists(ident, start, end))
-      return thd->lex_ident_copy(ident);
+    if (foreign)
+      n= int10_to_str(i, ptr, 10) - ptr;
+    else
+    {
+      *ptr= '_';
+      n= int10_to_str(i, ptr + 1, 10) - ptr;
+    }
+    ret.length= base_len + n;
+    if (key_names.find(ret) == key_names.end())
+    {
+      if (ret.strdup(thd->mem_root, ret))
+        return {NULL, size_t(0)};
+      return ret;
+    }
   }
-  return "not_specified"_Lex_ident_column;  // Should never happen
+  DBUG_ASSERT(0);
+  static Lex_ident_column not_specified("not_specified", strlen("not_specified"));
+  return not_specified;
 }
 
 /**
@@ -6143,7 +6594,7 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
 {
   Table_specification_st local_create_info;
   Alter_info local_alter_info;
-  Alter_table_ctx local_alter_ctx; // Not used 
+  Alter_table_ctx local_alter_ctx;
   DDL_LOG_STATE ddl_log_state_create, ddl_log_state_rm;
   char buf[2048];
   String query(buf, sizeof(buf), system_charset_info);
@@ -6217,6 +6668,7 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
   local_create_info.alter_info= &local_alter_info;
   local_create_info.ddl_log_state_create= &ddl_log_state_create;
   local_create_info.ddl_log_state_rm=     &ddl_log_state_rm;
+  local_create_info.fk_replace_backup=    create_info->fk_replace_backup;
 
   /*
     This statement:
@@ -6230,6 +6682,37 @@ bool mysql_create_like_table(THD* thd, TABLE_LIST* table,
                                       &local_create_info,
                                       &local_alter_info, &local_alter_ctx)))
     goto err;
+  /*
+    The foreign keys point into the source share (Key::ignore_reason2) and
+    mysql_prepare_create_table() changes them. Use copies: the source share
+    stays as it is, so its FK backup is not needed. Restoring it at the end
+    would undo what creating the table changes in the source share when it
+    is also a referenced table.
+  */
+  {
+    List_iterator_fast<Key> key_it(local_alter_info.key_list);
+    while (Key *key= key_it++)
+    {
+      if (!key->ignore_reason2)
+        continue;
+      FK_info *fk= key->ignore_reason2->clone(thd->mem_root);
+      if (!fk)
+      {
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+        res= 1;
+        goto err;
+      }
+      /* The foreign key of the new table is not the one of the source. */
+      my_uuid(fk->uuid);
+      fk->foreign_db= table->db;
+      fk->foreign_table= table->table_name;
+      key->ignore_reason2= fk;
+      /* fk_prepare_create_table() finds the FK_info of a key by this pointer. */
+      DBUG_ASSERT(key->foreign);
+      static_cast<Foreign_key *>(key)->constraint_name= fk->name;
+    }
+    local_alter_ctx.fk_table_backup.commit();
+  }
 #ifdef WITH_PARTITION_STORAGE_ENGINE
   /* Partition info is not handled by mysql_prepare_alter_table() call. */
   if (src_table->table->part_info)
@@ -6897,15 +7380,13 @@ drop_create_field:
             }
           }
         }
-        else
+        else if (!table->s->foreign_keys.is_empty())
         {
-          List <FOREIGN_KEY_INFO> fk_child_key_list;
-          FOREIGN_KEY_INFO *f_key;
-          table->file->get_foreign_key_list(thd, &fk_child_key_list);
-          List_iterator<FOREIGN_KEY_INFO> fk_key_it(fk_child_key_list);
+          FK_info *f_key;
+          List_iterator<FK_info> fk_key_it(table->s->foreign_keys);
           while ((f_key= fk_key_it++))
           {
-            if (Lex_ident_column(*f_key->foreign_id).streq(drop->name))
+            if (Lex_ident_column(f_key->name).streq(drop->name))
             {
               remove_drop= FALSE;
               break;
@@ -7040,7 +7521,7 @@ drop_create_field:
             continue;
         }
       }
-      if (key->type != Key::FOREIGN_KEY)
+      if (!key->foreign)
       {
         for (n_key=0; n_key < table->s->total_keys; n_key++)
         {
@@ -7050,16 +7531,60 @@ drop_create_field:
           }
         }
       }
-      else
+      else if (!table->s->foreign_keys.is_empty())
       {
-        List <FOREIGN_KEY_INFO> fk_child_key_list;
-        FOREIGN_KEY_INFO *f_key;
-        table->file->get_foreign_key_list(thd, &fk_child_key_list);
-        List_iterator<FOREIGN_KEY_INFO> fk_key_it(fk_child_key_list);
-        while ((f_key= fk_key_it++))
+        Foreign_key *new_fk= static_cast<Foreign_key *>(key);
+        FK_info *fk;
+        List_iterator_fast<FK_info> fk_it(table->s->foreign_keys);
+        if (new_fk->constraint_name.str)
         {
-          if (Lex_ident_column(*f_key->foreign_id).streq(keyname))
+          while ((fk= fk_it++))
+          {
+            if (Lex_ident_column(fk->name).streq(new_fk->constraint_name))
+              goto remove_key;
+          }
+        }
+        else
+        {
+          // Match by parameters in case of no constraint name.
+          List_iterator_fast<Key_part_spec> col_it;
+          while ((fk= fk_it++))
+          {
+            if (fk->update_method != new_fk->update_opt ||
+                fk->delete_method != new_fk->delete_opt ||
+                fk->foreign_fields.elements != new_fk->columns.elements)
+              continue;
+            if (cmp_table(fk->ref_db(), new_fk->ref_db.str ?
+                                          new_fk->ref_db : table->s->db) ||
+                cmp_table(fk->referenced_table, new_fk->ref_table))
+              continue;
+            bool differs= false;
+            col_it.init(new_fk->columns);
+            for (const auto &fld: fk->foreign_fields)
+            {
+              Key_part_spec *ref_col= col_it++;
+              if (!ref_col || cmp_ident(fld, ref_col->field_name))
+              {
+                differs= true;
+                break;
+              }
+            }
+            if (differs)
+              continue;
+            col_it.init(new_fk->ref_columns);
+            for (const auto &fld: fk->referenced_fields)
+            {
+              Key_part_spec *ref_col= col_it++;
+              if (!ref_col || cmp_ident(fld, ref_col->field_name))
+              {
+                differs= true;
+                break;
+              }
+            }
+            if (differs || col_it.peek())
+              continue;
             goto remove_key;
+          }  // while ((fk= fk_it++))
         }
       }
 
@@ -7093,18 +7618,13 @@ remove_key:
                             ? ER_MULTIPLE_PRI_KEY : ER_DUP_KEYNAME),
                             keyname.str);
         key_it.remove();
-        if (key->type == Key::FOREIGN_KEY)
-        {
-          /* ADD FOREIGN KEY appends two items. */
-          key_it.remove();
-        }
         if (alter_info->key_list.is_empty())
           alter_info->flags&= ~(ALTER_ADD_INDEX | ALTER_ADD_FOREIGN_KEY);
       }
       else
       {
         DBUG_ASSERT(key->or_replace());
-        Alter_drop::drop_type type= (key->type == Key::FOREIGN_KEY) ?
+        Alter_drop::drop_type type= key->foreign ?
           Alter_drop::FOREIGN_KEY : Alter_drop::KEY;
         Alter_drop *ad= new (thd->mem_root) Alter_drop(type, key->name, FALSE);
         if (ad != NULL)
@@ -8072,11 +8592,12 @@ bool mysql_compare_tables(TABLE *table, Alter_info *alter_info,
   Alter_info tmp_alter_info(*alter_info, thd->mem_root);
   uint db_options= 0; /* not used */
   KEY *key_info_buffer= NULL;
+  Alter_table_ctx alter_ctx(&table->s->db, &table->s->table_name);
 
   /* Create the prepared information. */
   int create_table_mode= table->s->tmp_table == NO_TMP_TABLE ?
                            C_ORDINARY_CREATE : C_ALTER_TABLE;
-  if (mysql_prepare_create_table(thd, create_info, &tmp_alter_info,
+  if (mysql_prepare_create_table(thd, create_info, &tmp_alter_info, &alter_ctx,
                                  &db_options, table->file, &key_info_buffer,
                                  &key_count, create_table_mode))
     DBUG_RETURN(1);
@@ -8526,6 +9047,8 @@ static bool mysql_inplace_alter_table(THD *thd,
   handlerton *db_type= table->s->db_type();
   Alter_info *alter_info= ha_alter_info->alter_info;
   bool reopen_tables= false;
+  /* fk_handle_alter() failed: nothing was changed */
+  bool fk_failed= false;
   bool res, commit_succeded_with_error= 0;
 
   const enum_alter_inplace_result inplace_supported=
@@ -8729,6 +9252,12 @@ static bool mysql_inplace_alter_table(THD *thd,
   if (wait_while_table_is_used(thd, table, HA_EXTRA_PREPARE_FOR_RENAME))
     goto rollback_no_restore_lock;
 
+  if (alter_ctx->fk_handle_alter(thd))
+  {
+    fk_failed= true;
+    goto rollback_no_restore_lock;
+  }
+
   /* Set MDL_BACKUP_DDL */
   if (backup_reset_alter_copy_lock(thd))
     goto rollback_no_restore_lock;
@@ -8812,6 +9341,8 @@ static bool mysql_inplace_alter_table(THD *thd,
   }
 
   check_auto_increment_lower_than_next(thd, ha_alter_info->create_info, table);
+  alter_ctx->fk_table_backup.commit();
+  table->s->frm_image= NULL;
 
   close_all_tables_for_name(thd, table->s,
                             alter_ctx->is_table_renamed() ?
@@ -8819,6 +9350,9 @@ static bool mysql_inplace_alter_table(THD *thd,
                             HA_EXTRA_NOT_USED,
                             NULL);
   table_list->table= table= NULL;
+
+  if (alter_ctx->fk_install_frms(thd))
+    DBUG_RETURN(true);
 
   /*
     Replace the old .FRM with the new .FRM, but keep the old name for now.
@@ -8887,11 +9421,19 @@ rollback_restore_lock:
   backup_reset_alter_copy_lock(thd);
 
 rollback_no_restore_lock:
+  alter_ctx->fk_rollback(thd);
   table->file->ha_commit_inplace_alter_table(altered_table,
                                              ha_alter_info,
                                              false);
  cleanup:
-  if (reopen_tables)
+  alter_ctx->fk_release_backups();
+  table->s->frm_image= NULL;
+  if (reopen_tables && fk_failed)
+  {
+    /* Nothing was changed: the table stays locked as it was */
+    fk_reopen_locked_table(thd, table, table->mdl_ticket);
+  }
+  else if (reopen_tables)
   {
     /* Close the only table instance which is still around. */
     close_all_tables_for_name(thd, table->s,
@@ -9014,11 +9556,20 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
 {
   /* New column definitions are added here */
   List<Create_field> new_create_list;
+  /*
+    Column definitions in new_create_list that changed from NULL to NOT NULL.
+    They are checked against the foreign keys.
+  */
+  List<Create_field> nullable_foreign;
+  /*
+    Column definitions in new_create_list that changed from NOT NULL to NULL.
+    They are checked against the referenced keys.
+  */
+  List<Create_field> nullable_referenced;
   /* System-invisible fields must be added last */
   List<Create_field> new_create_tail;
   /* New key definitions are added here */
   List<Key> new_key_list;
-  List<FOREIGN_KEY_INFO> fk_list;
   List<Alter_rename_key> rename_key_list(alter_info->alter_rename_key_list);
   MEM_ROOT *root= thd->mem_root;
 
@@ -9032,6 +9583,7 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
 
   list_copy_and_replace_each_value(alter_index_ignorability_list, root);
 
+  mbd::set<FK_table_to_lock> fk_tables_to_lock;
   List_iterator<Alter_drop> drop_it(alter_info->drop_list);
   List_iterator<Create_field> def_it(alter_info->create_list);
   List_iterator<Alter_column> alter_it(alter_info->alter_list);
@@ -9044,13 +9596,14 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
                            & ~(HA_OPTION_PACK_RECORD));
   Item::func_processor_rename column_rename_param;
   uint used_fields, dropped_sys_vers_fields= 0;
-  KEY *key_info=table->key_info;
+  KEY *key_info;
   bool rc= TRUE;
   bool vers_system_invisible= false;
   Create_field *def;
   Field **f_ptr,*field;
   MY_BITMAP *dropped_fields= NULL; // if it's NULL - no dropped fields
   bool drop_period= false;
+  const bool table_renamed= alter_ctx->is_table_renamed();
   Lex_ident_column period_start_name;
   Lex_ident_column period_end_name;
   DBUG_ENTER("mysql_prepare_alter_table");
@@ -9060,6 +9613,14 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
     period_start_name= table->s->period_start_field()->field_name;
     period_end_name= table->s->period_end_field()->field_name;
   }
+  /*
+    The FK lists of the share are changed in place below and by
+    mysql_prepare_create_table() (FK_info::foreign_idx, via
+    Key::ignore_reason2). The backup restores them unless the caller
+    commits it.
+  */
+  if (!table->s->tmp_table && alter_ctx->fk_table_backup.init(table->s))
+    goto err;
 
   /*
     Merge incompatible changes flag in case of upgrade of a table from an
@@ -9120,8 +9681,6 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
   if (merge_engine_options(table->s->option_list, create_info->option_list,
                            &create_info->option_list, root))
     DBUG_RETURN(1);
-
-  table->file->get_foreign_key_list(thd, &fk_list);
 
   /*
     First collect all fields from table which isn't in drop_list
@@ -9201,12 +9760,47 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
     if (def && field->invisible < INVISIBLE_SYSTEM)
     {						// Field is changed
       def->field=field;
+      if ((alter_info->flags & ALTER_RENAME_COLUMN) &&
+          0 != cmp_ident(def->change, def->field_name))
+      {
+        if (alter_ctx->fk_prepare_rename(thd, table, def, fk_tables_to_lock))
+          goto err;
+      }
       /*
         Add column being updated to the list of new columns.
         Note that columns with AFTER clauses are added to the end
         of the list for now. Their positions will be corrected later.
       */
       new_create_list.push_back(def, root);
+      /*
+        MDEV-34392 Don't allow the foreign key column from NULL to NOT NULL
+        when:
+
+        1. Foreign key constraint type is ON UPDATE SET NULL;
+        2. Foreign key constraint type is ON DELETE SET NULL;
+        3. Foreign key constraint type is UPDATE CASCADE and referenced
+           column declared as NULL.
+
+        Don't allow the referenced key column from NOT NULL to NULL
+        when:
+
+        4. foreign key constraint type is UPDATE CASCADE
+           and referencing key columns doesn't allow NULL values.
+      */
+      if (thd->is_strict_mode())
+      {
+        if (!table->s->foreign_keys.is_empty() &&
+            !(field->flags & NOT_NULL_FLAG) &&
+            (def->flags & NOT_NULL_FLAG))
+          nullable_foreign.push_back(def, root);
+        /* foreign_keys is checked for the self-references */
+        if ((!table->s->referenced_keys.is_empty() ||
+             !table->s->foreign_keys.is_empty()) &&
+            (field->flags & NOT_NULL_FLAG) &&
+            !(def->flags & NOT_NULL_FLAG))
+          nullable_referenced.push_back(def, root);
+      }
+
       if (field->stored_in_db() != def->stored_in_db())
       {
         my_error(ER_UNSUPPORTED_ACTION_ON_GENERATED_COLUMN, MYF(0));
@@ -9279,6 +9873,8 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
           if (vers_system_invisible)
             def->invisible= VISIBLE;
           column_rename_param.fields.push_back(def);
+          if (alter_ctx->fk_prepare_rename(thd, table, def, fk_tables_to_lock))
+            goto err;
           if (field->flags & VERS_ROW_START)
           {
             create_info->vers_info.as_row.start= Lex_ident_column(alter->new_name);
@@ -9317,7 +9913,7 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
       def= new (root) Create_field(thd, field, field);
       new_create_tail.push_back(def, root);
     }
-  }
+  } // for (f_ptr=table->field ; (field= *f_ptr) ; f_ptr++)
 
   /*
     If we are doing a rename of a column, update all references in virtual
@@ -9525,9 +10121,249 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
   }
 
   /*
+    Collect all referenced keys. Self-references are not among them, they
+    are kept in foreign_keys only.
+  */
+  for (FK_info &rk: table->s->referenced_keys)
+  {
+    DBUG_ASSERT(!rk.self_ref());
+    alter_ctx->referenced_keys.push_back(&rk);
+  }
+  /*
+    The missing tables refer to the old name of the table. Under a new name
+    their hints are useless, and the new name may be the name of one of them.
+  */
+  if (!alter_ctx->is_table_renamed())
+    alter_ctx->fk_missing_hints= &table->s->fk_missing_hints;
+
+  /*
+    Collect all foreign keys which are not in drop list.
+  */
+  for (FK_info &fk: table->s->foreign_keys)
+  {
+    Foreign_key *key;
+    Alter_drop *drop;
+    DBUG_ASSERT(fk.name.str);
+    drop_it.rewind();
+    while ((drop= drop_it++))
+    {
+      if (drop->type == Alter_drop::FOREIGN_KEY &&
+          fk.name.streq(drop->name))
+        break;
+    }
+    if (drop)
+    {
+      if (!table->s->tmp_table)
+      {
+        key_info= table->key_info;
+        for (uint i= 0 ; i < table->s->keys ; i++, key_info++)
+        {
+          if (key_info->name.streq(drop->name))
+          {
+            delete_statistics_for_index(thd, table, key_info, FALSE);
+            break;
+          }
+        }
+      }
+      if (!fk.self_ref())
+      {
+        Table_name t(fk.ref_table(thd->mem_root));
+        if (lower_case_table_names)
+          t.lowercase(thd->mem_root);
+        if (alter_ctx->fk_dropped.push_back({t, &fk}))
+          goto err;
+        if (!fk_tables_to_lock.insert(t))
+          goto err;
+      }
+      alter_info->tmp_drop_list.push_back(drop); // FIXME: remove in MDEV-21052
+      drop_it.remove();
+      /*
+        Do not silently swallow duplicate DROP FOREIGN KEY of the same name.
+        The first one was consumed above; any remaining same-name (non-IF
+        EXISTS) entry stays in drop_list and is reported as
+        ER_CANT_DROP_FIELD_OR_KEY below (MDEV-19194). IF EXISTS duplicates
+        were already removed with a note in handle_if_exists_options().
+      */
+      continue;
+    }
+    /* Create Foreign_key and add it to new_key_list */
+    key= new (thd->mem_root) Foreign_key(fk, thd->mem_root);
+    if (!key || key->failed())
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      goto err;
+    }
+    // NB: add index component from table->s->keys below
+    key->ignore= true;
+    key->ignore_reason2= const_cast<FK_info *>(&fk);
+    alter_info->tmp_old_fkeys++;
+    if (new_key_list.push_back(key, thd->mem_root))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      goto err;
+    }
+    if (table_renamed)
+    {
+      if (fk.self_ref())
+      {
+        key->ref_db= Lex_ident_names(NULL, (size_t) 0);
+        key->ref_table= alter_ctx->new_name;
+      }
+      else
+      {
+        Table_name fk_table(fk.ref_table(thd->mem_root));
+        const FK_table_to_lock *x= fk_tables_to_lock.insert(fk_table);
+        if (!x)
+          goto err;
+        const_cast<FK_table_to_lock *>(x)->fail= true;
+        // Update foreign_table of referenced_keys. FRM write required.
+        if (alter_ctx->fk_renamed_table.push_back(fk_table))
+          goto err;
+      }
+    }
+
+    /*
+      Check rule 1. and 2. of MDEV-34392 (see above). They do not depend on
+      the referenced table, so they hold for a self-reference too.
+    */
+    if (fk.update_method == FK_OPTION_SET_NULL ||
+        fk.delete_method == FK_OPTION_SET_NULL)
+    {
+      for (const Create_field &def: nullable_foreign)
+      {
+        for (const Lex_ident_column &fcol: fk.foreign_fields)
+        {
+          if (def.field_name.streq(fcol))
+          {
+            my_error(ER_FK_COLUMN_NOT_NULL, MYF(0), def.change.str,
+                     fk.name.str);
+            goto err;
+          }
+        }
+      }
+    }
+
+    /* Shortcut */
+    if (fk.update_method != FK_OPTION_CASCADE)
+      continue;
+
+    if (fk.self_ref())
+    {
+      /*
+        Rule 3. and 4. of MDEV-34392 for a self-reference. Both columns are
+        in this table, so they are checked in the new definition: the
+        foreign column must not be NOT NULL while the referenced one is NULL.
+      */
+      if (nullable_foreign.is_empty() && nullable_referenced.is_empty())
+        continue;
+      List_iterator_fast<Lex_ident_column> rf_it(fk.referenced_fields);
+      for (const Lex_ident_column &fcol: fk.foreign_fields)
+      {
+        const Lex_ident_column &rcol= *(rf_it++);
+        const Create_field *fdef= NULL, *rdef= NULL;
+        for (const Create_field &def: new_create_list)
+        {
+          if (def.field_name.streq(fcol))
+            fdef= &def;
+          if (def.field_name.streq(rcol))
+            rdef= &def;
+        }
+        if (!fdef || !rdef || !(fdef->flags & NOT_NULL_FLAG) ||
+            (rdef->flags & NOT_NULL_FLAG))
+          continue;
+        for (const Create_field &def: nullable_foreign)
+        {
+          if (&def == fdef)
+          {
+            my_error(ER_FK_COLUMN_NOT_NULL, MYF(0), def.change.str,
+                     fk.name.str);
+            goto err;
+          }
+        }
+        for (const Create_field &def: nullable_referenced)
+        {
+          if (&def == rdef)
+          {
+            char buff[NAME_LEN * 2 + 2];
+            strxnmov(buff, sizeof(buff) - 1, fk.foreign_db.str, ".",
+                     fk.foreign_table.str, NullS);
+            my_error(ER_FK_COLUMN_CANNOT_CHANGE_CHILD, MYF(0), def.change.str,
+                     fk.name.str, buff);
+            goto err;
+          }
+        }
+      }
+      continue;
+    }
+
+    for (const Create_field &def: nullable_foreign)
+    {
+      DBUG_ASSERT(thd->is_strict_mode());
+      DBUG_ASSERT(fk.foreign_fields.elements == fk.referenced_fields.elements);
+      List_iterator_fast<Lex_ident_column> rf_it(fk.referenced_fields);
+      for (const Lex_ident_column &fcol: fk.foreign_fields)
+      {
+        auto &ref_col= *(rf_it++);
+        if (!def.field_name.streq(fcol))
+          continue;
+
+        /* Start checking rule 3. of MDEV-34392, lock the table */
+        Table_name ref_table(fk.ref_table(thd->mem_root));
+        const FK_table_to_lock *x= fk_tables_to_lock.insert(ref_table);
+        if (!x)
+          goto err;
+        if (alter_ctx->fk_rule34_check.push_back({ref_table, ref_col, fcol, &fk, true}))
+          goto err;
+        break;
+      }
+    }
+  } //  for (const FK_info &fk: table->s->foreign_keys)
+  if (table_renamed || !nullable_referenced.is_empty())
+  {
+    for (FK_info &rk: table->s->referenced_keys)
+    {
+      DBUG_ASSERT(!rk.self_ref());
+      if (table_renamed)
+      {
+        Table_name rk_table(rk.for_table(thd->mem_root));
+        const FK_table_to_lock *x= fk_tables_to_lock.insert(rk_table);
+        if (!x)
+          goto err;
+        const_cast<FK_table_to_lock *>(x)->fail= true;
+        // Update referenced_table of foreign_keys. FRM write required.
+        if (alter_ctx->rk_renamed_table.push_back(rk_table))
+          goto err;
+      }
+      if (rk.update_method != FK_OPTION_CASCADE)
+        continue;
+      for (const Column_definition &def: nullable_referenced)
+      {
+        DBUG_ASSERT(thd->is_strict_mode());
+        DBUG_ASSERT(rk.foreign_fields.elements == rk.referenced_fields.elements);
+        List_iterator_fast<Lex_ident_column> ff_it(rk.foreign_fields);
+        for (const Lex_ident_column &rcol: rk.referenced_fields)
+        {
+          auto &for_col= *(ff_it++);
+          if (!def.field_name.streq(rcol))
+            continue;
+
+          Table_name for_table(rk.for_table(thd->mem_root));
+          const FK_table_to_lock *x= fk_tables_to_lock.insert(for_table);
+          if (!x)
+            goto err;
+          if (alter_ctx->fk_rule34_check.push_back({for_table, for_col, rcol, &rk, false}))
+            goto err;
+
+          break;
+        }
+      }
+    }
+  }
+  /*
     Collect all keys which isn't in drop list. Add only those
     for which some fields exists.
   */
+  key_info= table->key_info;
   for (uint i= 0; i < table->s->total_keys; i++, key_info++)
   {
     bool long_hash_key= false;
@@ -9553,7 +10389,7 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
         if (alter_info->add_stat_drop_index(key_info, FALSE, root))
           DBUG_RETURN(true);
         if (primary_key)
-	{
+        {
           KEY *tab_key_info= table->key_info;
 	  for (uint j=0; j < table->s->keys; j++, tab_key_info++)
 	  {
@@ -9830,37 +10666,53 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
     }
   }
   {
-    // add existing foreign keys
-    for (auto &fk : fk_list)
-    {
-      Alter_drop *drop;
-      for(drop_it.rewind(); (drop=drop_it++); )
-        if (drop->type == Alter_drop::FOREIGN_KEY &&
-            drop->name.streq(*fk.foreign_id))
-          break;
-      if (drop)
-        continue;
-      List<Key_part_spec> cols, ref_cols;
-      for (LEX_CSTRING &c : fk.foreign_fields)
-        cols.push_back(new (root) Key_part_spec(&c, 0));
-      for (LEX_CSTRING &c : fk.referenced_fields)
-        ref_cols.push_back(new (root) Key_part_spec(&c, 0));
-      auto key= new (root)
-        Foreign_key(fk.foreign_id, &cols, fk.foreign_id, fk.referenced_db,
-          fk.referenced_table, &ref_cols, fk.delete_method, fk.update_method,
-          Foreign_key::FK_MATCH_UNDEF, DDL_options());
-      key->old= true;
-      new_key_list.push_back(key, root);
-    }
-  }
-  {
     Key *key;
     while ((key=key_it++))			// Add new keys
     {
-      if (key->type == Key::FOREIGN_KEY &&
-          ((Foreign_key *)key)->validate(new_create_list))
-        goto err;
-      new_key_list.push_back(key, root);
+      if (key->foreign)
+      {
+        Foreign_key *fk= static_cast<Foreign_key*>(key);
+        if (fk->validate(new_create_list))
+          goto err;
+        /*
+          At least one of the referenced table and its database is given. A
+          self-reference is not marked in the key, it is detected by comparing
+          the names below.
+        */
+        DBUG_ASSERT(fk->ref_table.str || fk->ref_db.str);
+        if (fk->ref_table.str)
+        {
+          Table_name t(fk->ref_db.str ? Lex_ident_db(fk->ref_db) : table->s->db,
+                       Lex_ident_table(fk->ref_table));
+          if (lower_case_table_names)
+            t.lowercase(thd->mem_root);
+          if (0 != cmp_table(t.db, table->s->db) ||
+              0 != cmp_table(t.name, table->s->table_name))
+          {
+            if (alter_ctx->fk_added.push_back({t, fk}))
+              goto err;
+            const FK_table_to_lock *x= fk_tables_to_lock.insert(t);
+            if (!x)
+              goto err;
+            const_cast<FK_table_to_lock *>(x)->fail= true;
+          }
+          else if (alter_ctx->fk_added.push_back({Table_name(), fk}))
+            goto err;
+        }
+        if (key->name.str)
+        {
+          for (const Key &k: new_key_list)
+          {
+            if (k.foreign && k.name.str && 0 == cmp_ident(k.name, key->name))
+            {
+              my_error(ER_DUP_CONSTRAINT_NAME, MYF(0), "FOREIGN KEY",
+                       k.name.str);
+              goto err;
+            }
+          }
+        }
+      }
+      new_key_list.push_back(key, thd->mem_root);
       if (key->name.str &&
           key->name.streq(primary_key_name))
       {
@@ -9974,11 +10826,12 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
     }
   }
 
-  if (!alter_info->check_constraint_list.is_empty())
+  if (!alter_info->check_constraint_list.is_empty() &&
+      !table->s->foreign_keys.is_empty())
   {
     /* Check the table FOREIGN KEYs for name duplications. */
     FOREIGN_KEY_INFO *f_key;
-    List_iterator<FOREIGN_KEY_INFO> fk_key_it(fk_list);
+    List_iterator<FOREIGN_KEY_INFO> fk_key_it(table->s->foreign_keys);
     while ((f_key= fk_key_it++))
     {
       List_iterator_fast<Virtual_column_info>
@@ -9989,7 +10842,7 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
         if (!check->name.length || check->automatic_name)
           continue;
 
-        if (check->name.streq(*f_key->foreign_id))
+        if (check->name.streq(f_key->name))
         {
           my_error(ER_DUP_CONSTRAINT_NAME, MYF(0), "CHECK", check->name.str);
           goto err;
@@ -10003,52 +10856,51 @@ mysql_prepare_alter_table(THD *thd, TABLE *table,
 
   if (alter_info->drop_list.elements)
   {
-    Alter_drop *drop;
-    drop_it.rewind();
-    List<LEX_CSTRING> dropped_fk;
-    while ((drop=drop_it++)) {
-      switch (drop->type) {
-      case Alter_drop::KEY:
-      case Alter_drop::COLUMN:
-      case Alter_drop::CHECK_CONSTRAINT:
-      case Alter_drop::PERIOD:
-        my_error(ER_CANT_DROP_FIELD_OR_KEY, MYF(0), drop->type_name(),
-                 drop->name.str);
+    my_error(ER_CANT_DROP_FIELD_OR_KEY, MYF(0),
+             alter_info->drop_list.head()->type_name(),
+             alter_info->drop_list.head()->name.str);
+    goto err;
+  }
+
+  // FIXME: remove in MDEV-21052
+  alter_info->drop_list= alter_info->tmp_drop_list;
+
+  if (!fk_tables_to_lock.empty())
+  {
+    /*
+      The locks are upgraded to exclusive ones in fk_handle_alter(), before
+      the related tables are checked and their frm files are written. Only
+      one statement at a time may hold a lock it is going to upgrade: with a
+      weaker lock here, this ALTER TABLE and an ALTER TABLE of such a table
+      would each wait for the other one to release its lock, and one of them
+      would fail with ER_LOCK_DEADLOCK.
+    */
+    for (const FK_table_to_lock &t: fk_tables_to_lock)
+    {
+      if (fk_add_lock_request(thd, &alter_ctx->fk_mdl_reqs, t.table,
+                              MDL_SHARED_UPGRADABLE))
         goto err;
-      case Alter_drop::FOREIGN_KEY:
-        // Leave the DROP FOREIGN KEY names in the alter_info->drop_list.
-        /* If this is DROP FOREIGN KEY without IF EXIST,
-        we can now check does it exists and if not report a error. */
-        if (!drop->drop_if_exists)
-        {
-          List <FOREIGN_KEY_INFO> fk_child_key_list;
-          table->file->get_foreign_key_list(thd, &fk_child_key_list);
-          if (fk_child_key_list.is_empty())
-          {
-	fk_not_found:
-            my_error(ER_CANT_DROP_FIELD_OR_KEY, MYF(0), drop->type_name(),
-                     drop->name.str);
-            goto err;
-          }
-          List_iterator<FOREIGN_KEY_INFO> fk_key_it(fk_child_key_list);
-          while (FOREIGN_KEY_INFO *f_key= fk_key_it++)
-          {
-            if (Lex_ident_column(*f_key->foreign_id).streq(drop->name))
-            {
-              List_iterator<LEX_CSTRING> check_it(dropped_fk);
-              while (LEX_CSTRING *dropped_name = check_it++)
-                if (Lex_ident_column(*f_key->foreign_id).streq(*dropped_name))
-                  goto fk_not_found;
-              dropped_fk.push_back(f_key->foreign_id);
-              goto fk_found;
-            }
-          }
-          goto fk_not_found;
-        fk_found:
-          break;
-        }
-        break;
-      }
+    }
+    if (thd->mdl_context.acquire_locks(&alter_ctx->fk_mdl_reqs,
+                                       thd->variables.lock_wait_timeout))
+    {
+      push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE, ER_UNKNOWN_ERROR,
+                          "Could not lock referenced tables");
+      goto err;
+    }
+    /** Preacquire shares to get ER_NO_SUCH_TABLE before copy data */
+    for (const FK_table_to_lock &t: fk_tables_to_lock)
+    {
+      TABLE_LIST tl;
+      tl.init_one_table(&t.table.db, &t.table.name, NULL, TL_IGNORE);
+      Share_acquire sa(thd, tl, 0, t.fail);
+      if (sa.error)
+        goto err;
+      if (!sa.share)
+        continue; // skip non-existing referenced shares, allow ALTER
+      if (!alter_ctx->fk_shares.insert(t.table, std::move(sa)))
+        goto err;
+      DBUG_ASSERT(!sa.share);
     }
   }
 
@@ -10106,17 +10958,17 @@ err:
 
 /**
   Get Create_field object for newly created table by its name
-  in the old version of table.
+  in the new version of table.
 
   @param alter_info  Alter_info describing newly created table.
-  @param old_name    Name of field in old table.
+  @param new_name    Name of field in new table.
 
-  @returns Pointer to Create_field object, NULL - if field is
-           not present in new version of table.
+  @returns Pointer to Create_field object of a field from the old table,
+           NULL - if field is not present in new version of table.
 */
 
-static Create_field *get_field_by_old_name(Alter_info *alter_info,
-                                           const LEX_CSTRING &old_name)
+static Create_field *get_field_by_new_name(Alter_info *alter_info,
+                                           const LEX_CSTRING &new_name)
 {
   List_iterator_fast<Create_field> new_field_it(alter_info->create_list);
   Create_field *new_field;
@@ -10124,7 +10976,7 @@ static Create_field *get_field_by_old_name(Alter_info *alter_info,
   while ((new_field= new_field_it++))
   {
     if (new_field->field &&
-        new_field->field->field_name.streq(old_name))
+        new_field->field_name.streq(new_name))
       break;
   }
   return new_field;
@@ -10136,7 +10988,7 @@ static Create_field *get_field_by_old_name(Alter_info *alter_info,
 enum fk_column_change_type
 {
   FK_COLUMN_NO_CHANGE, FK_COLUMN_DATA_CHANGE,
-  FK_COLUMN_RENAMED, FK_COLUMN_DROPPED, FK_COLUMN_NOT_NULL
+  FK_COLUMN_RENAMED, FK_COLUMN_DROPPED
 };
 
 /**
@@ -10163,8 +11015,9 @@ enum fk_column_change_type
   @retval FK_COLUMN_NOT_NULL     Foreign key column cannot be null
                                  if ON...SET NULL or ON UPDATE
                                  CASCADE conflicts with NOT NULL
-*/
 
+  TODO: refactor fk_check_column_changes() into mysql_prepare_alter_table() + fk_hande_alter(),
+*/
 static enum fk_column_change_type
 fk_check_column_changes(THD *thd, const TABLE *table,
                         Alter_info *alter_info,
@@ -10172,20 +11025,19 @@ fk_check_column_changes(THD *thd, const TABLE *table,
                         const char **bad_column_name,
                         bool referenced=false)
 {
-  List<LEX_CSTRING> &fk_columns= referenced
+  List<Lex_ident_column> &fk_columns= referenced
     ? fk->referenced_fields
     : fk->foreign_fields;
-  List_iterator_fast<LEX_CSTRING> column_it(fk_columns);
-  LEX_CSTRING *column;
-  int n_col= 0;
+  List_iterator_fast<Lex_ident_column> column_it(fk_columns);
+  Lex_ident_column *column;
 
   *bad_column_name= NULL;
   enum fk_column_change_type result= FK_COLUMN_NO_CHANGE;
-  bool strict_mode= thd->is_strict_mode();
 
   while ((column= column_it++))
   {
-    Create_field *new_field= get_field_by_old_name(alter_info, *column);
+    /* The column is already renamed by fk_prepare_rename() */
+    Create_field *new_field= get_field_by_new_name(alter_info, *column);
 
     if (new_field)
     {
@@ -10213,8 +11065,6 @@ fk_check_column_changes(THD *thd, const TABLE *table,
       new_field->flags&= ~AUTO_INCREMENT_FLAG;
       const bool equal_result= old_field->is_equal(*new_field);
       new_field->flags= flags;
-      const bool old_field_not_null= old_field->flags & NOT_NULL_FLAG;
-      const bool new_field_not_null= new_field->flags & NOT_NULL_FLAG;
 
       if ((equal_result == IS_EQUAL_NO))
       {
@@ -10224,44 +11074,6 @@ fk_check_column_changes(THD *thd, const TABLE *table,
         */
         result= FK_COLUMN_DATA_CHANGE;
         goto func_exit;
-      }
-
-      if (strict_mode && old_field_not_null != new_field_not_null)
-      {
-        if (referenced && !new_field_not_null)
-        {
-          /*
-            Don't allow referenced column to change from
-            NOT NULL to NULL when foreign key relation is
-            ON UPDATE CASCADE and the referencing column
-            is declared as NOT NULL
-          */
-          if (fk->update_method == FK_OPTION_CASCADE &&
-              !fk->is_nullable(false, n_col))
-          {
-            result= FK_COLUMN_DATA_CHANGE;
-            goto func_exit;
-          }
-        }
-        else if (!referenced && new_field_not_null)
-        {
-          /*
-            Don't allow the foreign column to change
-            from NULL to NOT NULL when foreign key type is
-            1) UPDATE SET NULL
-            2) DELETE SET NULL
-            3) UPDATE CASCADE and referenced column is declared as NULL
-	  */
-          if (fk->update_method == FK_OPTION_SET_NULL ||
-              fk->delete_method == FK_OPTION_SET_NULL ||
-              (fk->update_method == FK_OPTION_CASCADE &&
-               fk->referenced_key_name &&
-               fk->is_nullable(true, n_col)))
-          {
-            result= FK_COLUMN_NOT_NULL;
-            goto func_exit;
-          }
-        }
       }
     }
     else
@@ -10278,7 +11090,6 @@ fk_check_column_changes(THD *thd, const TABLE *table,
       result= FK_COLUMN_DROPPED;
       goto func_exit;
     }
-    n_col++;
   }
   return FK_COLUMN_NO_CHANGE;
 func_exit:
@@ -10311,216 +11122,164 @@ func_exit:
                  with foreign key definitions on the table.
 */
 
+/*
+  Report the change of a referenced column that ALTER TABLE cannot do.
+
+  @return true if the change is prohibited
+*/
+static bool fk_referenced_column_error(THD *thd,
+                                       enum fk_column_change_type changes,
+                                       const FOREIGN_KEY_INFO *f_key,
+                                       const char *bad_column_name)
+{
+  switch(changes)
+  {
+  case FK_COLUMN_NO_CHANGE:
+    /* No significant changes. We can proceed with ALTER! */
+    return false;
+  case FK_COLUMN_DATA_CHANGE:
+  {
+    char buff[NAME_LEN*2+2];
+    strxnmov(buff, sizeof(buff)-1, f_key->foreign_db.str, ".",
+            f_key->foreign_table.str, NullS);
+    my_error(ER_FK_COLUMN_CANNOT_CHANGE_CHILD, MYF(0), bad_column_name,
+            f_key->name.str, buff);
+    return true;
+  }
+  case FK_COLUMN_RENAMED:
+    my_error(ER_ALTER_OPERATION_NOT_SUPPORTED_REASON, MYF(0),
+            "ALGORITHM=COPY",
+            ER_THD(thd, ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_RENAME),
+            "ALGORITHM=INPLACE");
+    return true;
+  case FK_COLUMN_DROPPED:
+  {
+    StringBuffer<NAME_LEN*2+2> buff(system_charset_info);
+    const LEX_CSTRING *db= &f_key->foreign_db, *tbl= &f_key->foreign_table;
+
+    append_identifier(thd, &buff, db);
+    buff.append('.');
+    append_identifier(thd, &buff, tbl);
+    my_error(ER_FK_COLUMN_CANNOT_DROP_CHILD, MYF(0), bad_column_name,
+            f_key->name.str, buff.c_ptr());
+    return true;
+  }
+  default:
+    DBUG_ASSERT(0);
+  }
+  return false;
+}
+
+
 static bool fk_prepare_copy_alter_table(THD *thd, TABLE *table,
                                         Alter_info *alter_info,
                                         Alter_table_ctx *alter_ctx)
 {
-  List <FOREIGN_KEY_INFO> fk_parent_key_list;
-  List <FOREIGN_KEY_INFO> fk_child_key_list;
   FOREIGN_KEY_INFO *f_key;
 
   DBUG_ENTER("fk_prepare_copy_alter_table");
 
-  table->file->get_parent_foreign_key_list(thd, &fk_parent_key_list);
+  alter_ctx->fk_backup_if_renamed= !table->s->foreign_keys.is_empty() ||
+                                   !table->s->referenced_keys.is_empty();
 
-  /* OOM when building list. */
-  if (unlikely(thd->is_error()))
-    DBUG_RETURN(true);
-
-  /*
-    Remove from the list all foreign keys in which table participates as
-    parent which are to be dropped by this ALTER TABLE. This is possible
-    when a foreign key has the same table as child and parent.
-  */
-  List_iterator<FOREIGN_KEY_INFO> fk_parent_key_it(fk_parent_key_list);
-  List<FOREIGN_KEY_INFO> keys_to_remove;
-
-  while ((f_key= fk_parent_key_it++))
+  if (!table->s->referenced_keys.is_empty())
   {
-    Alter_drop *drop;
-    List_iterator_fast<Alter_drop> drop_it(alter_info->drop_list);
+    /*
+      The keys of other tables refer to this one (a self-reference is kept
+      only in foreign_keys, and DROP FOREIGN KEY drops only keys of this
+      table): ALTER must not delete rows from the table, as it might break
+      referential integrity. OTOH it is OK to do so if foreign_key_checks
+      are disabled.
+    */
+    if (!(thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS))
+      alter_ctx->set_fk_error_if_delete_row(table->s->referenced_keys.head());
 
-    while ((drop= drop_it++))
+    List_iterator<FOREIGN_KEY_INFO> fk_parent_key_it(table->s->referenced_keys);
+    while ((f_key= fk_parent_key_it++))
     {
-      /*
-        InnoDB treats foreign key names in case-insensitive fashion.
-        So we do it here too. For database and table name type of
-        comparison used depends on lower-case-table-names setting.
-        For l_c_t_n = 0 we use case-sensitive comparison, for
-        l_c_t_n > 0 modes case-insensitive comparison is used.
-      */
-      if ((drop->type == Alter_drop::FOREIGN_KEY) &&
-          drop->name.streq(*f_key->foreign_id) &&
-          table->s->db.streq(*f_key->foreign_db) &&
-          table->s->table_name.streq(*f_key->foreign_table))
+      DBUG_ASSERT(!f_key->self_ref());
+      enum fk_column_change_type changes;
+      const char *bad_column_name;
+
+      changes= fk_check_column_changes(thd, table, alter_info,
+                                      f_key, &bad_column_name, true);
+
+      if (fk_referenced_column_error(thd, changes, f_key, bad_column_name))
+        DBUG_RETURN(true);
+    }
+  }
+
+  if (!table->s->foreign_keys.is_empty())
+  {
+    /*
+      Remove from the list all foreign keys which are to be dropped
+      by this ALTER TABLE.
+    */
+    List_iterator<FOREIGN_KEY_INFO> fk_key_it(table->s->foreign_keys);
+
+    while ((f_key= fk_key_it++))
+    {
+      Alter_drop *drop;
+      List_iterator_fast<Alter_drop> drop_it(alter_info->drop_list);
+
+      while ((drop= drop_it++))
       {
-        keys_to_remove.push_back(f_key);
-        break;
+        /* Names of foreign keys in InnoDB are case-insensitive. */
+        if ((drop->type == Alter_drop::FOREIGN_KEY) &&
+            f_key->name.streq(drop->name))
+          fk_key_it.remove();
       }
     }
-  }
 
-  IF_DBUG(uint removed= 0,);
-  /* Remove the identified keys */
-  List_iterator<FOREIGN_KEY_INFO> remove_it(keys_to_remove);
-  while ((f_key = remove_it++))
-  {
-    fk_parent_key_it.rewind();
-    while (FOREIGN_KEY_INFO *fk= fk_parent_key_it++)
-    {
-      if (fk == f_key)
-      {
-        fk_parent_key_it.remove();
-        IF_DBUG(removed++,);
-        break;
-      }
-    }
-  }
-  DBUG_ASSERT(keys_to_remove.elements == removed);
-  IF_DBUG(removed= 0,);
-  /*
-    If there are FKs in which this table is parent which were not
-    dropped we need to prevent ALTER deleting rows from the table,
-    as it might break referential integrity. OTOH it is OK to do
-    so if foreign_key_checks are disabled.
-  */
-  if (!fk_parent_key_list.is_empty() &&
-      !(thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS))
-    alter_ctx->set_fk_error_if_delete_row(fk_parent_key_list.head());
-
-  fk_parent_key_it.rewind();
-  while ((f_key= fk_parent_key_it++))
-  {
-    enum fk_column_change_type changes;
-    const char *bad_column_name;
-
-    changes= fk_check_column_changes(thd, table, alter_info, f_key,
-                                     &bad_column_name, true);
-
-    switch(changes)
-    {
-    case FK_COLUMN_NO_CHANGE:
-      /* No significant changes. We can proceed with ALTER! */
-      break;
-    case FK_COLUMN_DATA_CHANGE:
-    {
-      char buff[NAME_LEN*2+2];
-      strxnmov(buff, sizeof(buff)-1, f_key->foreign_db->str, ".",
-               f_key->foreign_table->str, NullS);
-      my_error(ER_FK_COLUMN_CANNOT_CHANGE_CHILD, MYF(0), bad_column_name,
-               f_key->foreign_id->str, buff);
-      DBUG_RETURN(true);
-    }
-    case FK_COLUMN_RENAMED:
-      my_error(ER_ALTER_OPERATION_NOT_SUPPORTED_REASON, MYF(0),
-               "ALGORITHM=COPY",
-               ER_THD(thd, ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_RENAME),
-               "ALGORITHM=INPLACE");
-      DBUG_RETURN(true);
-    case FK_COLUMN_DROPPED:
-    {
-      StringBuffer<NAME_LEN*2+2> buff(system_charset_info);
-      LEX_CSTRING *db= f_key->foreign_db, *tbl= f_key->foreign_table;
-
-      append_identifier(thd, &buff, db);
-      buff.append('.');
-      append_identifier(thd, &buff, tbl);
-      my_error(ER_FK_COLUMN_CANNOT_DROP_CHILD, MYF(0), bad_column_name,
-               f_key->foreign_id->str, buff.c_ptr_safe());
-      DBUG_RETURN(true);
-    }
-    /* FK_COLUMN_NOT_NULL error happens only when changing
-    the foreign key column from NULL to NOT NULL */
-    case FK_COLUMN_NOT_NULL:
-    default:
-      DBUG_ASSERT(0);
-    }
-  }
-
-  table->file->get_foreign_key_list(thd, &fk_child_key_list);
-
-  /* OOM when building list. */
-  if (unlikely(thd->is_error()))
-    DBUG_RETURN(true);
-
-  /*
-    Remove from the list all foreign keys which are to be dropped
-    by this ALTER TABLE.
-  */
-  List_iterator<FOREIGN_KEY_INFO> fk_key_it(fk_child_key_list);
-  keys_to_remove.empty();
-
-  while ((f_key= fk_key_it++))
-  {
-    Alter_drop *drop;
-    List_iterator_fast<Alter_drop> drop_it(alter_info->drop_list);
-
-    while ((drop= drop_it++))
-    {
-      /* Names of foreign keys in InnoDB are case-insensitive. */
-      if ((drop->type == Alter_drop::FOREIGN_KEY) &&
-          (Lex_ident_column(*f_key->foreign_id).streq(drop->name)))
-      {
-        keys_to_remove.push_back(f_key);
-        break;
-      }
-    }
-  }
-
-  /* Remove the identified keys */
-  List_iterator<FOREIGN_KEY_INFO> remove_it2(keys_to_remove);
-  while ((f_key = remove_it2++))
-  {
     fk_key_it.rewind();
-    while (FOREIGN_KEY_INFO *fk= fk_key_it++)
+    while ((f_key= fk_key_it++))
     {
-      if (fk == f_key)
+      enum fk_column_change_type changes;
+      const char *bad_column_name;
+
+      changes= fk_check_column_changes(thd, table, alter_info,
+                                      f_key,
+                                      &bad_column_name);
+
+      switch(changes)
       {
-        fk_key_it.remove();
-        IF_DBUG(removed++,);
+      case FK_COLUMN_NO_CHANGE:
+        /* No significant changes. We can proceed with ALTER! */
         break;
+      case FK_COLUMN_DATA_CHANGE:
+        my_error(ER_FK_COLUMN_CANNOT_CHANGE, MYF(0), bad_column_name,
+                f_key->name.str);
+        DBUG_RETURN(true);
+      case FK_COLUMN_RENAMED:
+        my_error(ER_ALTER_OPERATION_NOT_SUPPORTED_REASON, MYF(0),
+                "ALGORITHM=COPY",
+                ER_THD(thd, ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_RENAME),
+                "ALGORITHM=INPLACE");
+        DBUG_RETURN(true);
+      case FK_COLUMN_DROPPED:
+        my_error(ER_FK_COLUMN_CANNOT_DROP, MYF(0), bad_column_name,
+                 f_key->name.str);
+        DBUG_RETURN(true);
+      default:
+        DBUG_ASSERT(0);
       }
+
+      if (!f_key->self_ref())
+        continue;
+      /*
+        The table is also the parent of a self-reference, which is not in
+        referenced_keys: the checks done above for the referenced keys are
+        done here.
+      */
+      if (!alter_ctx->fk_error_if_delete_row &&
+          !(thd->variables.option_bits & OPTION_NO_FOREIGN_KEY_CHECKS))
+        alter_ctx->set_fk_error_if_delete_row(f_key);
+      changes= fk_check_column_changes(thd, table, alter_info,
+                                      f_key, &bad_column_name, true);
+      if (fk_referenced_column_error(thd, changes, f_key, bad_column_name))
+        DBUG_RETURN(true);
     }
-  }
-
-  DBUG_ASSERT(keys_to_remove.elements == removed);
-
-  fk_key_it.rewind();
-  while ((f_key= fk_key_it++))
-  {
-    enum fk_column_change_type changes;
-    const char *bad_column_name;
-
-    changes= fk_check_column_changes(thd, table, alter_info, f_key,
-                                     &bad_column_name);
-
-    switch(changes)
-    {
-    case FK_COLUMN_NO_CHANGE:
-      /* No significant changes. We can proceed with ALTER! */
-      break;
-    case FK_COLUMN_DATA_CHANGE:
-      my_error(ER_FK_COLUMN_CANNOT_CHANGE, MYF(0), bad_column_name,
-               f_key->foreign_id->str);
-      DBUG_RETURN(true);
-    case FK_COLUMN_RENAMED:
-      my_error(ER_ALTER_OPERATION_NOT_SUPPORTED_REASON, MYF(0),
-               "ALGORITHM=COPY",
-               ER_THD(thd, ER_ALTER_OPERATION_NOT_SUPPORTED_REASON_FK_RENAME),
-               "ALGORITHM=INPLACE");
-      DBUG_RETURN(true);
-    case FK_COLUMN_DROPPED:
-      my_error(ER_FK_COLUMN_CANNOT_DROP, MYF(0), bad_column_name,
-               f_key->foreign_id->str);
-      DBUG_RETURN(true);
-    case FK_COLUMN_NOT_NULL:
-      my_error(ER_FK_COLUMN_NOT_NULL, MYF(0), bad_column_name,
-               f_key->foreign_id->str);
-      DBUG_RETURN(true);
-    default:
-      DBUG_ASSERT(0);
-    }
-  }
+  } // if (table->s->foreign_keys)
 
   /*
     Normally, an attempt to modify an FK parent table will cause
@@ -10538,7 +11297,7 @@ static bool fk_prepare_copy_alter_table(THD *thd, TABLE *table,
 
     while (Key *key= fk_list_it++)
     {
-      if (key->type != Key::FOREIGN_KEY || key->old)
+      if (!key->foreign || key->old)
         continue;
 
       Foreign_key *fk= static_cast<Foreign_key*>(key);
@@ -10626,6 +11385,55 @@ simple_tmp_rename_or_index_change(THD *thd, TABLE_LIST *table_list,
 }
 
 
+/*
+  Under LOCK TABLES, keep the table of a failed ALTER TABLE locked.
+
+  The statement has changed nothing, but it has locked the table exclusively
+  and wait_while_table_is_used() has marked its share as flushed. The
+  failure may be a lock timeout on a related table, and the user may try
+  again: the table is reopened, or the other connections would wait for the
+  old share until UNLOCK TABLES, and its lock is downgraded.
+*/
+static void fk_reopen_locked_table(THD *thd, TABLE *table,
+                                   MDL_ticket *mdl_ticket)
+{
+  if (thd->locked_tables_mode != LTM_LOCK_TABLES &&
+      thd->locked_tables_mode != LTM_PRELOCKED_UNDER_LOCK_TABLES)
+    return;
+
+  char name[2 * NAME_LEN + 8];
+  my_snprintf(name, sizeof(name), "`%s`.`%s`", table->s->db.str,
+              table->s->table_name.str);
+  close_all_tables_for_name(thd, table->s, HA_EXTRA_NOT_USED, NULL);
+  /*
+    The reopen fails on an expression of the table when the diagnostics area
+    has the error of the statement, so it gets its own one.
+  */
+  Diagnostics_area *stmt_da= thd->get_stmt_da();
+  Diagnostics_area reopen_da(true);
+  thd->set_stmt_da(&reopen_da);
+  const bool failed= thd->locked_tables_list.reopen_tables(thd, false);
+  thd->set_stmt_da(stmt_da);
+  if (!failed)
+  {
+    mdl_ticket->downgrade_lock(MDL_SHARED_NO_READ_WRITE);
+    return;
+  }
+  /*
+    The table cannot be reopened (the statement was killed, for one): it
+    leaves the locked tables and its lock is released. The warning says why.
+  */
+  thd->locked_tables_list.unlink_all_closed_tables(thd, NULL, 0);
+  thd->mdl_context.release_all_locks_for_name(mdl_ticket);
+  push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
+                      reopen_da.is_error() ? reopen_da.sql_errno() :
+                                             ER_UNKNOWN_ERROR,
+                      "Table %s could not be reopened and is not locked "
+                      "anymore: %s", name,
+                      reopen_da.is_error() ? reopen_da.message() : "");
+}
+
+
 /**
   Rename table and/or turn indexes on/off without touching .FRM
 
@@ -10709,6 +11517,7 @@ simple_rename_or_index_change(THD *thd, TABLE_LIST *table_list,
   if (likely(!error) && alter_ctx->is_table_renamed())
   {
     THD_STAGE_INFO(thd, stage_rename);
+    FK_rename_vector fk_rename_backup;
     handlerton *old_db_type= table->s->db_type();
 
     /*
@@ -10721,6 +11530,21 @@ simple_rename_or_index_change(THD *thd, TABLE_LIST *table_list,
     */
     if (wait_while_table_is_used(thd, table, extra_func))
       DBUG_RETURN(true);
+
+    if (fk_handle_rename(thd, table_list, &alter_ctx->new_db,
+                         &alter_ctx->new_name, fk_rename_backup))
+    {
+      for (FK_rename_backup &bak: fk_rename_backup)
+        bak.rollback(thd);
+      /*
+        The records are released first: the old share must be gone when the
+        table is reopened.
+      */
+      fk_rename_backup.clear();
+      fk_reopen_locked_table(thd, table, mdl_ticket);
+      DBUG_RETURN(true);
+    }
+
     close_all_tables_for_name(thd, table->s, HA_EXTRA_PREPARE_FOR_RENAME,
                               NULL);
 
@@ -10756,10 +11580,23 @@ simple_rename_or_index_change(THD *thd, TABLE_LIST *table_list,
       a stat table.
     */
     if (error == 0)
+    {
       (void) rename_table_in_stat_tables(thd, &alter_ctx->db,
                                          &alter_ctx->table_name,
                                          &alter_ctx->new_db,
                                          &alter_ctx->new_alias);
+      for (FK_rename_backup &bak: fk_rename_backup)
+      {
+        error= bak.install(thd);
+        if (error)
+          break;
+      }
+    }
+    else
+    {
+      for (FK_rename_backup &bak: fk_rename_backup)
+        bak.rollback(thd);
+    }
     debug_crash_here("ddl_log_alter_after_rename_triggers");
   }
 
@@ -11089,9 +11926,7 @@ const char *online_alter_check_supported(THD *thd,
   if (!*online)
     return "BIGINT GENERATED ALWAYS AS ROW_START";
 
-  List<FOREIGN_KEY_INFO> fk_list;
-  table->file->get_foreign_key_list(thd, &fk_list);
-  for (auto &fk: fk_list)
+  for (const FK_info &fk: table->s->foreign_keys)
   {
     if (fk_modifies_child(fk.delete_method) ||
         fk_modifies_child(fk.update_method))
@@ -11200,7 +12035,7 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
   DDL_LOG_STATE ddl_log_state;
   Turn_errors_to_warnings_handler errors_to_warnings;
   HA_CHECK_OPT check_opt;
-
+  ulonglong option_bits_save= thd->variables.option_bits;
 #ifdef WITH_PARTITION_STORAGE_ENGINE
   bool partition_changed= false;
 #endif
@@ -11234,6 +12069,8 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
   uchar uuid_buffer[MY_UUID_SIZE];
   MDL_request target_mdl_request;
   MDL_ticket *mdl_ticket= 0;
+  /* fk_handle_alter() failed after the altered table was locked exclusively */
+  bool fk_reopen_locked= false;
   Alter_table_prelocking_strategy alter_prelocking_strategy;
 #ifdef HAVE_REPLICATION
   bool online= order == NULL && !opt_bootstrap;
@@ -11366,6 +12203,15 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
 
   table= table_list->table;
   bool is_reg_table= table->s->tmp_table == NO_TMP_TABLE;
+
+  /*
+    ALTER TABLE works with the referenced keys of the table. The tables
+    that reference it are locked while their foreign keys are read, and the
+    locks are released then; the ones the statement changes are locked
+    exclusively later.
+  */
+  if (table->s->fk_resolve_hints(thd))
+    DBUG_RETURN(true);
   
 #ifdef WITH_WSREP
   /*
@@ -11659,8 +12505,6 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
 
     List_iterator<Alter_drop> drop_it(alter_info->drop_list);
     Alter_drop *drop;
-    List <FOREIGN_KEY_INFO> fk_child_key_list;
-    table->file->get_foreign_key_list(thd, &fk_child_key_list);
 
     alter_info->flags&= ~ALTER_DROP_CHECK_CONSTRAINT;
 
@@ -11668,14 +12512,15 @@ bool mysql_alter_table(THD *thd, const LEX_CSTRING *new_db,
     {
       if (drop->type == Alter_drop::CHECK_CONSTRAINT)
       {
+        if (!table->s->foreign_keys.is_empty())
         {
           /* Test if there is a FOREIGN KEY with this name. */
           FOREIGN_KEY_INFO *f_key;
-          List_iterator<FOREIGN_KEY_INFO> fk_key_it(fk_child_key_list);
+          List_iterator<FOREIGN_KEY_INFO> fk_key_it(table->s->foreign_keys);
 
           while ((f_key= fk_key_it++))
           {
-            if (Lex_ident_column(*f_key->foreign_id).streq(drop->name))
+            if (f_key->name.streq(drop->name))
             {
               drop->type= Alter_drop::FOREIGN_KEY;
               alter_info->flags|= ALTER_DROP_FOREIGN_KEY;
@@ -11837,6 +12682,7 @@ do_continue:;
 #ifdef WITH_PARTITION_STORAGE_ENGINE
   if (alter_ctx.fast_alter_partition)
   {
+    alter_ctx.fk_release_backups();
     /*
       ALGORITHM and LOCK clauses are generally not allowed by the
       parser for operations related to partitioning.
@@ -12055,12 +12901,10 @@ do_continue:;
     Partitioning: part_info is passed via thd->work_part_info
   */
   error= create_table_impl(thd, (DDL_LOG_STATE*) 0, (DDL_LOG_STATE*) 0,
-                           alter_ctx.db, alter_ctx.table_name,
-                           alter_ctx.new_db, alter_ctx.tmp_name,
-                           alter_ctx.get_tmp_cstring_path(),
-                           thd->lex->create_info,
-                           create_info, alter_info, C_ALTER_TABLE_FRM_ONLY,
-                           NULL, &key_info, &key_count, &frm);
+                           &alter_ctx,
+                           thd->lex->create_info, create_info, alter_info,
+                           C_ALTER_TABLE_FRM_ONLY, NULL,
+                           &key_info, &key_count, &frm);
   thd->abort_on_warning= false;
   reenable_binlog(thd);
 
@@ -12077,7 +12921,7 @@ do_continue:;
 
   if (alter_info->algorithm(thd) != Alter_info::ALTER_TABLE_ALGORITHM_COPY)
   {
-    Alter_inplace_info ha_alter_info(create_info, alter_info,
+    Alter_inplace_info ha_alter_info(create_info, alter_info, &alter_ctx,
                                      key_info, key_count,
                                      IF_PARTITIONING(thd->work_part_info, NULL),
                                      ignore, alter_ctx.error_if_not_empty);
@@ -12238,6 +13082,7 @@ do_continue:;
         cleanup_table_after_inplace_alter(&altered_table);
         goto err_cleanup;
       }
+
       cleanup_table_after_inplace_alter_keep_files(&altered_table);
 
       goto end_inplace;
@@ -12302,7 +13147,7 @@ alter_copy:
 
   if (ha_create_table(thd, alter_ctx.get_tmp_path(),
                       alter_ctx.new_db.str, alter_ctx.new_name.str,
-                      create_info, &frm, frm_is_created))
+                      create_info, &frm, frm_is_created, false))
     goto err_new_table_cleanup;
 
   debug_crash_here("ddl_log_alter_after_create_table");
@@ -12590,8 +13435,20 @@ alter_copy:
   if (wait_while_table_is_used(thd, table, HA_EXTRA_PREPARE_FOR_RENAME))
     goto err_new_table_cleanup;
 
+  /* It may fail on a lock of a related table: nothing is changed before */
+  if (alter_ctx.fk_handle_alter(thd))
+  {
+    /* The error path below does not restore the related tables. */
+    alter_ctx.fk_rollback(thd);
+    alter_ctx.fk_release_backups();
+    fk_reopen_locked= true;
+    goto err_new_table_cleanup;
+  }
+
   /* Now we are the only user. Update the data in EITS tables */
   alter_info->apply_statistics_deletes_renames(thd, table);
+
+  alter_ctx.fk_table_backup.commit();
 
   close_all_tables_for_name(thd, table->s,
                             alter_ctx.is_table_renamed() ?
@@ -12608,15 +13465,18 @@ alter_copy:
   /*
     InnoDB cannot use the rename optimization when foreign key
     constraint is involved because InnoDB fails to drop the
-    parent table due to foreign key constraint
+    parent table due to foreign key constraint, and because the new table
+    inherits the foreign keys only when the old table has a backup name
+    (see Alter_table_ctx::fk_backup_if_renamed).
   */
-  if (!alter_ctx.is_table_renamed() || alter_ctx.fk_error_if_delete_row)
+  if (!alter_ctx.is_table_renamed() || alter_ctx.fk_backup_if_renamed)
   {
     /*
       Rename the old table to temporary name to have a backup in case
       anything goes wrong while renaming the new table.
 
-      We only have to do this if name of the table is not changed.
+      We only have to do this if name of the table is not changed or
+      foreign keys are involved (see above).
       If we are changing to use another table handler, we don't
       have to do the rename as the table names will not interfer.
     */
@@ -12651,18 +13511,19 @@ alter_copy:
 
   debug_crash_here("ddl_log_alter_after_rename_to_backup_log");
 
-  // Rename the new table to the correct name.
-  if (mysql_rename_table(new_db_type, &alter_ctx.new_db, &alter_ctx.tmp_name,
+  // Install the FK shadow frms and rename the new table to the correct name.
+  if (alter_ctx.fk_install_frms(thd) ||
+      mysql_rename_table(new_db_type, &alter_ctx.new_db, &alter_ctx.tmp_name,
                          &alter_ctx.new_db, &alter_ctx.new_alias,
                          &alter_ctx.tmp_id,
                          QRMT_DEFAULT | FN_FROM_IS_TMP))
   {
-    // Rename failed, delete the temporary table.
+    // Install or rename failed, delete the temporary table.
     ddl_log_update_phase(&ddl_log_state, DDL_ALTER_TABLE_PHASE_RENAME_FAILED);
     (void) quick_rm_table(thd, new_db_type, &alter_ctx.new_db,
                           &alter_ctx.tmp_name, QRMT_DEFAULT | FN_IS_TMP);
 
-    if (!alter_ctx.is_table_renamed() || alter_ctx.fk_error_if_delete_row)
+    if (!alter_ctx.is_table_renamed() || alter_ctx.fk_backup_if_renamed)
     {
       // Restore the backup of the original table to the old name.
       (void) mysql_rename_table(old_db_type, &alter_ctx.db, &backup_name,
@@ -12686,8 +13547,26 @@ alter_copy:
                                                &alter_ctx.new_alias))
     {
       // Rename succeeded, delete the new table.
-      (void) quick_rm_table(thd, new_db_type, &alter_ctx.new_db,
-                            &alter_ctx.new_alias, QRMT_DEFAULT);
+      bool new_is_renamed_back= false;
+      if (alter_ctx.fk_backup_if_renamed)
+      {
+        /*
+          The new table is renamed back first: InnoDB then gives the foreign
+          keys it keeps in its own storage back to the old table name (see
+          ha_innobase::rename_table()).
+        */
+        new_is_renamed_back=
+          !mysql_rename_table(new_db_type, &alter_ctx.new_db,
+                              &alter_ctx.new_alias, &alter_ctx.new_db,
+                              &alter_ctx.tmp_name, &alter_ctx.tmp_id,
+                              QRMT_DEFAULT | FN_TO_IS_TMP);
+      }
+      if (new_is_renamed_back)
+        (void) quick_rm_table(thd, new_db_type, &alter_ctx.new_db,
+                              &alter_ctx.tmp_name, QRMT_DEFAULT | FN_IS_TMP);
+      else
+        (void) quick_rm_table(thd, new_db_type, &alter_ctx.new_db,
+                              &alter_ctx.new_alias, QRMT_DEFAULT);
       // Restore the backup of the original table to the old name.
       (void) mysql_rename_table(old_db_type, &alter_ctx.db, &backup_name,
                                 &alter_ctx.db, &alter_ctx.alias, &alter_ctx.id,
@@ -12730,6 +13609,8 @@ alter_copy:
     binlog_commit(thd, true);
     thd->binlog_xid= 0;
   }
+
+  thd->variables.option_bits= option_bits_save;
 
 end_inplace:
   thd->variables.option_bits&= ~OPTION_BIN_COMMIT_OFF;
@@ -12865,6 +13746,7 @@ err_new_table_cleanup:
                           FN_IS_TMP | (no_ha_table ?
                                        QRMT_FRM | QRMT_PAR : QRMT_DEFAULT),
                           alter_ctx.get_tmp_path());
+
   DEBUG_SYNC(thd, "alter_table_after_temp_table_drop");
 err_cleanup:
   my_free(const_cast<uchar*>(frm.str));
@@ -12878,10 +13760,18 @@ err_cleanup:
   if (partial_alter || start_alter_id)
     write_bin_log_start_alter_rollback(thd, start_alter_id, partial_alter,
                                        if_exists);
+  if (fk_reopen_locked && thd->locked_tables_mode)
+  {
+    fk_reopen_locked_table(thd, table, mdl_ticket);
+    table_list->table= NULL;
+  }
   DBUG_RETURN(true);
 
 err_with_mdl:
   ddl_log_complete(&ddl_log_state);
+  thd->variables.option_bits= option_bits_save;
+  alter_ctx.fk_rollback(thd);
+
   /*
     An error happened while we were holding exclusive name metadata lock
     on table being altered. To be safe under LOCK TABLES we should
@@ -12891,6 +13781,8 @@ err_with_mdl:
   thd->locked_tables_list.unlink_all_closed_tables(thd, NULL, 0);
   if (!table_list->table)
     thd->mdl_context.release_all_locks_for_name(mdl_ticket);
+
+  alter_ctx.fk_release_backups();
   goto err_cleanup;
 }
 
@@ -14054,6 +14946,8 @@ bool Sql_cmd_create_table_like::execute(THD *thd)
     referenced from this structure.
   */
   Table_specification_st create_info(lex->create_info);
+  FK_replace_backup fk_replace_backup(thd);
+  create_info.fk_replace_backup= &fk_replace_backup;
   /*
     We need to copy alter_info for the same reasons of re-execution
     safety, only in case of Alter_info we have to do (almost) a deep
@@ -14406,5 +15300,1400 @@ bool HA_CREATE_INFO::
                            thd->variables.character_set_collations, ctx)))
       return true;
   }
+  return false;
+}
+
+
+/* Lock the tables exclusively until the end of the statement */
+static bool fk_lock_tables(THD *thd, const mbd::set<Table_name> &tables)
+{
+  MDL_request_list mdl_list;
+  for (const Table_name &t: tables)
+  {
+    if (fk_add_lock_request(thd, &mdl_list, t, MDL_EXCLUSIVE))
+      return true;
+  }
+  return thd->mdl_context.acquire_locks(&mdl_list,
+                                        thd->variables.lock_wait_timeout);
+}
+
+
+/* Copy the foreign key lists of the share to restore them on rollback */
+static bool fk_copy_lists(TABLE_SHARE *share, FK_list &foreign_keys,
+                          FK_list &referenced_keys)
+{
+  if (foreign_keys.copy(&share->foreign_keys, &share->mem_root) ||
+      list_copy_and_replace_each_value(foreign_keys, &share->mem_root) ||
+      referenced_keys.copy(&share->referenced_keys, &share->mem_root) ||
+      list_copy_and_replace_each_value(referenced_keys, &share->mem_root))
+  {
+    my_error(ER_OUT_OF_RESOURCES, MYF(0));
+    return true;
+  }
+  /* FK_info::clone() leaves out foreign_idx, which points into the share. */
+  List_iterator_fast<FK_info> src_it(share->foreign_keys);
+  for (FK_info &fk: foreign_keys)
+    fk.foreign_idx= (src_it++)->foreign_idx;
+  return false;
+}
+
+
+// Used in CREATE TABLE
+bool TABLE_SHARE::fk_handle_create(THD *thd, FK_create_vector &shares)
+{
+  if (foreign_keys.is_empty())
+    return false;
+
+  mbd::set<Table_name> tables;
+
+  for (FK_info &fk: foreign_keys)
+  {
+    if (!cmp_table(fk.ref_db(), db) && !cmp_table(fk.referenced_table, table_name))
+      continue; // subject table name is already prelocked by caller DDL
+    if (!tables.insert(fk.ref_table(thd->mem_root)))
+      return true;
+  }
+  if (tables.empty())
+    return false;
+  if (fk_lock_tables(thd, tables))
+    return true;
+
+  if (shares.reserve(tables.size()))
+    return true;
+
+  // update referenced_keys of ref_tables
+  for (const Table_name &ref: tables)
+  {
+    TABLE_LIST tl;
+    tl.init_one_table(&ref.db, &ref.name, NULL, TL_IGNORE);
+    Share_acquire ref_sa(thd, tl);
+    if (ref_sa.error)
+      return true;
+    if (!ref_sa.share)
+      continue; // skip non-existing referenced shares, allow CREATE
+    if (ref_sa.share->partitioned())
+    {
+      my_error(ER_FEATURE_NOT_SUPPORTED_WITH_PARTITIONING, MYF(0), "FOREIGN KEY");
+      return true;
+    }
+    if (shares.push_back(std::move(ref_sa)))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      return true;
+    }
+    DBUG_ASSERT(!ref_sa.share);
+    if (!shares.back().sa.share)
+      return true; // ctor failed, share was released
+  }
+
+  for (FK_ddl_backup &ref: shares)
+  {
+    TABLE_SHARE *ref_share= ref.sa.share;
+    for (const FK_info &fk: foreign_keys)
+    {
+      // Find keys referencing the acquired share and add them to referenced_keys
+      if (cmp_table(fk.ref_db(), ref_share->db) ||
+          cmp_table(fk.referenced_table, ref_share->table_name))
+        continue;
+
+      FK_info *dst= fk.clone(&ref_share->mem_root);
+      if (!dst ||
+          ref_share->referenced_keys.push_back(dst, &ref_share->mem_root))
+      {
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+        return true;
+      }
+    } // for (const FK_info &fk: foreign_keys)
+
+    if (ref_share->fk_write_shadow_frm(thd))
+      return true;
+  } // for (ref_tables)
+
+  return false;
+}
+
+
+/** 1. Check referenced fields existence and type compatibility.
+
+    2. Fix foreign and referenced fields case. Fields must be fixed before FRM is
+    written and thus we need to acquire referenced shares now and then later in
+    fk_handle_create() for refs X-locking (and update their FRMs). Note that
+    X-locking is done differently for ALTER so we'd better avoid it here.
+*/
+static
+bool fk_prepare_create_table(THD *thd, Alter_info *alter_info,
+                             Alter_table_ctx *alter_ctx)
+{
+  /* The referenced tables are locked by the caller */
+  List_iterator_fast<Create_field> create_list_it(alter_info->create_list);
+  FK_list &foreign_keys= alter_ctx->foreign_keys;
+  Share_map ref_shares;
+  const bool check_foreign= thd->variables.check_foreign();
+
+  /** Preacquire shares */
+  for (const FK_info &fk: foreign_keys)
+    if (fk.get_referenced_share(thd, &ref_shares))
+      return true;
+
+  for (FK_info &fk: foreign_keys)
+  {
+    DBUG_ASSERT(fk.foreign_fields.elements == fk.referenced_fields.elements);
+    List_iterator_fast<Lex_ident_column> rf_it(fk.referenced_fields);
+    TABLE_SHARE *ref_share= NULL;
+    if (!fk.self_ref())
+    {
+      Table_name ref(fk.ref_db(), fk.referenced_table);
+      auto ref_it= ref_shares.find(ref);
+      if (ref_it == ref_shares.end())
+      {
+        /*
+          On inexistent share do not interfere with ALTER unrelated action,
+          i.e. allow any action that does not touch this fk.
+
+          For CREATE TABLE inexistent ref_share is failed by fk_handle_create(),
+          for ALTER TABLE when adding/modifying fk it is failed by
+          mysql_prepare_alter_table() on building fk_tables_to_lock.
+        */
+        continue;
+      }
+      ref_share= ref_it->second.share;
+      DBUG_ASSERT(ref_share);
+    }
+    for (auto &ff: fk.foreign_fields)
+    {
+      auto &rf= *(rf_it++);
+      Create_field *cf;
+            create_list_it.rewind();
+      while ((cf= create_list_it++))
+      {
+        if (cf->field_name.streq(ff))
+          break;
+      }
+      if (!cf)
+      {
+        DBUG_ASSERT(0); // superseded by init_key_part_spec()
+        /* NB: this may or may not be masked by ER_FK_NO_INDEX_CHILD */
+        my_error(ER_WRONG_FK_DEF, MYF(0), ff.str, "foreign field not found");
+        return true;
+      }
+      // NB: two variants non-self-ref/self-ref, two types Field/Create_field
+      if (ref_share)
+      {
+        Field *ref_field= ref_share->find_field_by_name(rf);
+        if (!ref_field)
+        {
+          if (!check_foreign)
+            continue;
+          /* NB: this may or may not be masked by ER_FK_NO_INDEX_PARENT */
+          my_error(ER_WRONG_FK_DEF, MYF(0), rf.str,
+                   "referenced field not found");
+          return true;
+        }
+        /* NB: case may be different. Let's store correct case. */
+        if (rf.strdup(thd->mem_root, LEX_STRING_WITH_LEN(ref_field->field_name)))
+        {
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+          return true;
+        }
+      }
+      else
+      {
+        Create_field *ref_field;
+                create_list_it.rewind();
+        while ((ref_field= create_list_it++))
+        {
+          if (0 == cmp_ident(ref_field->field_name, rf))
+            break;
+        }
+        // NB: the following code is similar if branch above, only with Create_field type
+        if (!ref_field)
+        {
+          if (!check_foreign)
+            continue;
+          DBUG_ASSERT(0);
+          my_error(ER_WRONG_FK_DEF, MYF(0), rf.str,
+                   "referenced field not found");
+          return true;
+        }
+        /* NB: case may be different. Let's store correct case. */
+        if (rf.strdup(thd->mem_root, LEX_STRING_WITH_LEN(ref_field->field_name)))
+        {
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+          return true;
+        }
+      } /* else (!ref_share) */
+      /* NB: case may be different. Let's store correct case. */
+      if (ff.strdup(thd->mem_root, LEX_STRING_WITH_LEN(cf->field_name)))
+      {
+        my_error(ER_OUT_OF_RESOURCES, MYF(0));
+        return true;
+      }
+    } // for (fk.foreign_fields)
+    if (check_foreign)
+    {
+      for (const Alter_table_ctx::FK_add_new &new_fk: alter_ctx->fk_added)
+      {
+        if (new_fk.fk->constraint_name.str == fk.name.str)
+        {
+          /* foreign_idx was set by mysql_prepare_create_table() */
+          DBUG_ASSERT(fk.foreign_idx);
+          // FIXME: remove dict_foreign_find_index() ?
+          if (new_fk.self_ref() ?
+              !fk.find_referenced_idx(alter_ctx->key_info, alter_ctx->keys, MYF(0)) :
+              !fk.find_referenced_idx(ref_share, MYF(0)))
+          {
+            return true;
+          }
+          break;
+        }
+      }
+    }
+  } // for (foreign_keys)
+  return false;
+}
+
+
+/**
+  @brief  Used in ALTER TABLE. Prepares data for conducting update on related shares
+  foreign_keys/referenced_keys which is done by fk_handle_alter().
+
+  Updates table's share as well. This is needed for mysql_prepare_create_table() and
+  for InnoDB engine which doesn't flush foreign cache on inplace alter.
+
+
+  @param[in]    def               Rename column action
+  @param[out]   fk_tables_to_lock Referenced/foreign tables to be locked by
+                                  mysql_prepare_alter_table()
+
+  @return                         Error status
+*/
+
+bool Alter_table_ctx::fk_prepare_rename(THD *thd, TABLE *table, Create_field *def,
+                                        mbd::set<FK_table_to_lock> &fk_tables_to_lock)
+{
+  Table_name altered_table(table->s->db, table->s->table_name);
+  /*
+    A field renamed for one column of this ALTER is not renamed again for
+    another one: CHANGE a b ..., CHANGE b a ... swaps the names.
+  */
+  for (const FK_info &fk: table->s->foreign_keys)
+  {
+    if (fk.self_ref())
+      continue;
+    Table_name referenced_table(fk.ref_table(thd->mem_root));
+    for (auto &fld: fk.foreign_fields)
+    {
+      if (fld.streq(def->change) && !fk_renamed_fields.count(&fld))
+      {
+        fld= def->field_name;
+        if (!fk_renamed_fields.insert(&fld))
+          return true;
+        /*
+          Update foreign_fields of referenced tables.
+          No FRM write required.
+        */
+        if (!fk_renamed_cols.insert({
+              referenced_table, altered_table, def->change, def->field_name}))
+          return true;
+        const FK_table_to_lock *x= fk_tables_to_lock.insert(referenced_table);
+        if (!x)
+          return true;
+        const_cast<FK_table_to_lock *>(x)->fail= true;
+      }
+    }
+  }
+  // NB: mysql_prepare_create_table() requires foreign_keys updated (see validate())
+  for (FK_info &fk: table->s->foreign_keys)
+  {
+    for (auto &fld: fk.foreign_fields)
+    {
+      if (fld.streq(def->change) && !fk_renamed_fields.count(&fld))
+      {
+        if (fld.strdup(&table->s->mem_root, def->field_name) ||
+            !fk_renamed_fields.insert(&fld))
+          return true;
+      }
+    }
+    if (0 != cmp_table(fk.ref_db(), table->s->db) ||
+        0 != cmp_table(fk.referenced_table, table->s->table_name))
+      continue;
+    for (auto &fld: fk.referenced_fields)
+    {
+      if (fld.streq(def->change) && !fk_renamed_fields.count(&fld))
+      {
+        if (fld.strdup(&table->s->mem_root, def->field_name) ||
+            !fk_renamed_fields.insert(&fld))
+          return true;
+      }
+    }
+  }
+  for (const FK_info &rk: table->s->referenced_keys)
+  {
+    DBUG_ASSERT(!rk.self_ref());
+    Table_name foreign_table(rk.for_table(thd->mem_root));
+    for (auto &fld: rk.referenced_fields)
+    {
+      if (fld.streq(def->change) && !fk_renamed_fields.count(&fld))
+      {
+        fld= def->field_name;
+        if (!fk_renamed_fields.insert(&fld))
+          return true;
+        /*
+          Update referenced_fields of foreign tables.
+          FRM write is required in this case.
+        */
+        if (!rk_renamed_cols.insert({
+              foreign_table, altered_table, def->change, def->field_name}))
+          return true;
+        const FK_table_to_lock *x= fk_tables_to_lock.insert(foreign_table);
+        if (!x)
+          return true;
+        const_cast<FK_table_to_lock *>(x)->fail= true;
+      }
+    }
+  }
+  // NB: mysql_prepare_create_table() doesn't require referenced_keys updated,
+  // but we keep consistency.
+  for (FK_info &rk: table->s->referenced_keys)
+  {
+    if (0 == cmp_table(rk.foreign_db, table->s->db) &&
+        0 == cmp_table(rk.foreign_table, table->s->table_name))
+    {
+      for (auto &fld: rk.foreign_fields)
+      {
+        if (fld.streq(def->change) && !fk_renamed_fields.count(&fld))
+        {
+          if (fld.strdup(&table->s->mem_root, def->field_name) ||
+              !fk_renamed_fields.insert(&fld))
+            return true;
+        }
+      }
+    }
+    if (0 != cmp_table(rk.ref_db(), table->s->db) ||
+        0 != cmp_table(rk.referenced_table, table->s->table_name))
+      continue;
+    for (auto &fld: rk.referenced_fields)
+    {
+      if (fld.streq(def->change) && !fk_renamed_fields.count(&fld))
+      {
+        if (fld.strdup(&table->s->mem_root, def->field_name) ||
+            !fk_renamed_fields.insert(&fld))
+          return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool Alter_table_ctx::fk_handle_alter(THD *thd)
+{
+  mbd::set<TABLE_SHARE *> shares_to_write; // write FRMs to disk
+
+  DBUG_ASSERT(thd->mdl_context.is_lock_owner(MDL_key::TABLE, db.str,
+                                             table_name.str, MDL_EXCLUSIVE));
+
+
+  if (thd->mdl_context.upgrade_shared_locks(&fk_mdl_reqs, MDL_EXCLUSIVE,
+                                            thd->variables.lock_wait_timeout))
+  {
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE, ER_UNKNOWN_ERROR,
+                        "Could not lock referenced tables");
+    return true;
+  }
+
+  /*
+    Check rule 3, rule 4 (see the MDEV-34392 rules in
+    mysql_prepare_alter_table()). No FRM write required.
+  */
+  // TODO: don't upgrade to MDL_EXCLUSIVE if no FRM write is required for all ops on share
+  for (const auto &rule34: fk_rule34_check)
+  {
+    auto i= fk_shares.find(rule34.table_name);
+    if (i == fk_shares.end())
+    {
+      /* Foreign/referenced table doesn't exist, skip this check */
+      continue;
+    }
+    Share_acquire &table= i->second;
+    DBUG_ASSERT(table.share);
+    TABLE_SHARE *share= table.share;
+    for (Field **fld= share->field; *fld ; fld++)
+    {
+      if (!(*fld)->field_name.streq(rule34.col))
+        continue;
+      const bool not_null= (*fld)->flags & NOT_NULL_FLAG;
+      if (rule34.prohibit_null)
+      {
+        if (!not_null)
+        {
+          my_error(ER_FK_COLUMN_NOT_NULL, MYF(0), rule34.altered_col.str,
+                  rule34.fk->name.str);
+          return true;
+        }
+      }
+      else
+      {
+        if (not_null)
+        {
+          char buff[NAME_LEN * 2 + 2];
+          strxnmov(buff, sizeof(buff) - 1, rule34.fk->foreign_db.str, ".",
+                   rule34.fk->foreign_table.str, NullS);
+          my_error(ER_FK_COLUMN_CANNOT_CHANGE_CHILD, MYF(0), rule34.altered_col.str,
+                   rule34.fk->name.str, buff);
+          return true;
+        }
+      }
+    }
+  }
+
+  /* Update foreign_fields of referenced tables. No FRM write required. */
+  for (const FK_rename_col &ren_col: fk_renamed_cols)
+  {
+    auto i= fk_shares.find(ren_col.table);
+    if (i == fk_shares.end())
+    {
+      DBUG_ASSERT(!thd->variables.check_foreign());
+      continue;
+    }
+    Share_acquire &ref_table= i->second;
+    if (!ref_table.share)
+      return true;
+    TABLE_SHARE *ref_share= ref_table.share;
+    if (!fk_add_backup(ref_share))
+      return true;
+    for (FK_info &rk: ref_share->referenced_keys)
+    {
+      if (0 != ren_col.altered_table.cmp({rk.foreign_db, rk.foreign_table}))
+        continue;
+      for (auto &col: rk.foreign_fields)
+      {
+        /* See fk_prepare_rename() about fk_renamed_fields */
+        if (!col.streq(ren_col.col_name) || fk_renamed_fields.count(&col))
+          continue;
+        if (col.strdup(&ref_share->mem_root, ren_col.new_name))
+        {
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+          return true;
+        }
+        if (!fk_renamed_fields.insert(&col))
+          return true;
+      }
+    }
+  }
+
+  /* Update referenced_fields of foreign tables. FRM write is required. */
+  for (const FK_rename_col &ren_col: rk_renamed_cols)
+  {
+    auto i= fk_shares.find(ren_col.table);
+    if (i == fk_shares.end())
+    {
+      DBUG_ASSERT(!thd->variables.check_foreign());
+      continue;
+    }
+    Share_acquire &fk_table= i->second;
+    if (!fk_table.share)
+      return true;
+    TABLE_SHARE *fk_share= fk_table.share;
+    FK_ref_backup *ref_bak= fk_add_backup(fk_share);
+    if (!ref_bak)
+      return true;
+    bool modified= false;
+    for (FK_info &fk: fk_share->foreign_keys)
+    {
+      if (0 != ren_col.altered_table.cmp({fk.referenced_db, fk.referenced_table}))
+        continue;
+      for (auto &col: fk.referenced_fields)
+      {
+        if (!col.streq(ren_col.col_name) || fk_renamed_fields.count(&col))
+          continue;
+        if (col.strdup(&fk_share->mem_root, ren_col.new_name))
+        {
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+          return true;
+        }
+        if (!fk_renamed_fields.insert(&col))
+          return true;
+        modified= true;
+      }
+    }
+    if (!modified)
+      continue;
+    if (!shares_to_write.insert(fk_share))
+      return true;
+    ref_bak->install_shadow= true;
+  }
+
+  /* Add new referenced_keys to referenced tables. FRM write is required. */
+
+  // Remove existing keys from new_foreign_keys, keep only newly added:
+  FK_list new_foreign_keys(foreign_keys);
+  size_t old_fkeys= foreign_keys.elements - fk_added.size();
+  for (uint i= 0; i < old_fkeys; ++i)
+    new_foreign_keys.pop();
+
+  for (const FK_add_new &new_fk: fk_added)
+  {
+    if (new_fk.self_ref())
+      continue;
+    auto i= fk_shares.find(new_fk.ref);
+    if (i == fk_shares.end())
+    {
+      DBUG_ASSERT(!thd->variables.check_foreign());
+      continue;
+    }
+    Share_acquire &ref_table= i->second;
+    if (!ref_table.share)
+      return true;
+    TABLE_SHARE *ref_share= ref_table.share;
+    if (ref_share->partitioned())
+    {
+      my_error(ER_FEATURE_NOT_SUPPORTED_WITH_PARTITIONING, MYF(0), "FOREIGN KEY");
+      return true;
+    }
+    FK_ref_backup *ref_bak= fk_add_backup(ref_share);
+    if (!ref_bak)
+      return true;
+    ref_bak->install_shadow= true;
+    // Find the prepared FK_info by constraint name in new_foreign_keys
+    FK_info *fk;
+    List_iterator<FK_info> fk_it(new_foreign_keys);
+    DBUG_ASSERT(new_fk.fk->constraint_name.str);
+    while ((fk= fk_it++))
+    {
+      if (0 == cmp_ident(fk->name, new_fk.fk->constraint_name))
+      {
+        fk_it.remove();
+        break;
+      }
+    }
+    DBUG_ASSERT(fk);
+
+    // Found matched FK. Now let's add it to referenced table.
+    FK_info *dst= fk->clone(&ref_share->mem_root);
+    if (!dst ||
+        ref_share->referenced_keys.push_back(dst, &ref_share->mem_root))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      return true;
+    }
+
+    if (!shares_to_write.insert(ref_share))
+      return true;
+  } // for (const FK_add_new &new_fk: fk_added)
+
+  /* Remove dropped referenced_keys in referenced tables. FRM write is required. */
+  for (const FK_drop_old &dropped_fk: fk_dropped)
+  {
+    auto i= fk_shares.find(dropped_fk.ref);
+    if (i == fk_shares.end())
+      continue;
+    Share_acquire &ref_table= i->second;
+    if (!ref_table.share)
+      return true;
+    TABLE_SHARE *ref_share= ref_table.share;
+    FK_ref_backup *ref_bak= fk_add_backup(ref_share);
+    if (!ref_bak)
+      return true;
+    FK_info *rk;
+    List_iterator<FK_info> ref_it(ref_share->referenced_keys);
+    while ((rk= ref_it++))
+    {
+      /* Constraint names are unique only within the foreign table */
+      if (cmp_ident(rk->name, dropped_fk.fk->name) ||
+          cmp_table(rk->foreign_db, dropped_fk.fk->foreign_db) ||
+          cmp_table(rk->foreign_table, dropped_fk.fk->foreign_table))
+        continue;
+      ref_it.remove();
+      break;
+    }
+    if (!rk)
+      continue;
+    if (!shares_to_write.insert(ref_share))
+      return true;
+    ref_bak->install_shadow= true;
+  }
+
+  /* Handle table rename. FRM write is required. */
+  for (const Table_name &ref: fk_renamed_table)
+  {
+    DBUG_ASSERT(is_table_renamed());
+    auto i= fk_shares.find(ref);
+    if (i == fk_shares.end())
+    {
+      DBUG_ASSERT(!thd->variables.check_foreign());
+      continue;
+    }
+    Share_acquire &ref_table= i->second;
+    if (!ref_table.share)
+      return true;
+    TABLE_SHARE *ref_share= ref_table.share;
+    FK_ref_backup *ref_bak= fk_add_backup(ref_share);
+    if (!ref_bak)
+      return true;
+    // Update foreign_table of referenced_keys.
+    for (FK_info &rk: ref_share->referenced_keys)
+    {
+      if (0 == cmp_table(rk.foreign_db, db) &&
+          0 == cmp_table(rk.foreign_table, table_name))
+      {
+        if (is_database_changed() &&
+            rk.foreign_db.strdup(&ref_share->mem_root, new_db))
+        {
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+          return true;
+        }
+        if (new_name.str != table_name.str &&
+            rk.foreign_table.strdup(&ref_share->mem_root, new_name))
+        {
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+          return true;
+        }
+      }
+    }
+    if (!shares_to_write.insert(ref_share))
+      return true;
+    ref_bak->install_shadow= true;
+  } // for (const Table_name &ref: fk_renamed_table)
+
+  for (const Table_name &ref: rk_renamed_table)
+  {
+    DBUG_ASSERT(is_table_renamed());
+    auto i= fk_shares.find(ref);
+    if (i == fk_shares.end())
+    {
+      DBUG_ASSERT(!thd->variables.check_foreign());
+      continue;
+    }
+    Share_acquire &fk_table= i->second;
+    if (!fk_table.share)
+      return true;
+    TABLE_SHARE *fk_share= fk_table.share;
+    FK_ref_backup *ref_bak= fk_add_backup(fk_share);
+    if (!ref_bak)
+      return true;
+    // Update referenced_table of foreign_keys.
+    for (FK_info &fk: fk_share->foreign_keys)
+    {
+      if (0 == cmp_table(fk.ref_db(), db) &&
+          0 == cmp_table(fk.referenced_table, table_name))
+      {
+        if (is_database_changed() &&
+            fk.referenced_db.strdup(&fk_share->mem_root, new_db))
+        {
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+          return true;
+        }
+        if (new_name.str != table_name.str &&
+            fk.referenced_table.strdup(&fk_share->mem_root, new_name))
+        {
+          my_error(ER_OUT_OF_RESOURCES, MYF(0));
+          return true;
+        }
+      }
+    }
+    if (!shares_to_write.insert(fk_share))
+      return true;
+    ref_bak->install_shadow= true;
+  } // for (const Table_name &ref: rk_renamed_table)
+
+  /* Update EXTRA2_FOREIGN_KEY_INFO section in FRM files. */
+  for (TABLE_SHARE *s: shares_to_write)
+  {
+    if (s->fk_write_shadow_frm(thd))
+      return true;
+  }
+
+  return false;
+}
+
+
+FK_ref_backup* Alter_table_ctx::fk_add_backup(TABLE_SHARE *share)
+{
+  auto found= fk_ref_backup.find(share);
+  if (found != fk_ref_backup.end())
+    return &found->second;
+  FK_ref_backup fk_bak;
+  if (fk_bak.init(share))
+    return NULL;
+  return fk_ref_backup.insert(share, fk_bak);
+}
+
+
+void Alter_table_ctx::fk_rollback(THD *thd)
+{
+  for (auto &key_val: fk_ref_backup)
+  {
+    FK_ref_backup *ref_bak= const_cast<FK_ref_backup *>(&key_val.second);
+    if (ref_bak->install_shadow)
+      ref_bak->share->fk_drop_shadow_frm(thd);
+    ref_bak->rollback();
+  }
+}
+
+
+void Alter_table_ctx::fk_release_backups()
+{
+  fk_ref_backup.clear();
+  if (fk_table_backup.share)
+    fk_table_backup.rollback();
+
+  /*
+    The locks of fk_mdl_reqs are statement locks: they are released with the
+    statement. Under LOCK TABLES a related table may be locked by the
+    connection as well, and that lock must stay.
+  */
+}
+
+
+bool Alter_table_ctx::fk_install_frms(THD *thd)
+{
+  for (auto &key_val: fk_ref_backup)
+  {
+    FK_ref_backup *ref_bak= const_cast<FK_ref_backup *>(&key_val.second);
+    DBUG_ASSERT(ref_bak->share);
+    if (ref_bak->install_shadow && ref_bak->share->fk_install_shadow_frm(thd))
+      return true;
+  }
+  return false;
+}
+
+
+/*
+  Used in DROP TABLE, DROP DATABASE, CREATE OR REPLACE and a failed CREATE
+  TABLE ... SELECT: fail if another table references this one (with
+  foreign_key_checks on), otherwise remove this table from referenced_keys
+  of the tables it references. For DROP DATABASE only the tables outside of
+  the dropped database count.
+*/
+static
+bool fk_handle_drop(THD *thd, TABLE_LIST *table, TABLE_SHARE *share,
+                    mbd::vector<FK_ddl_backup> &shares, bool drop_db)
+{
+  DBUG_ASSERT(thd->mdl_context.is_lock_owner(MDL_key::TABLE, table->db.str,
+                                             table->table_name.str,
+                                             MDL_INTENTION_EXCLUSIVE));
+  DBUG_ASSERT(!table->view);
+  /*
+    DROP DATABASE fails only for a table outside of the dropped database.
+    When all the hints name tables inside of it, the hint tables are not
+    needed: one of them with an unreadable frm must not fail the drop.
+  */
+  bool skip_check= false;
+  if (drop_db && share->fk_is_unresolved())
+  {
+    skip_check= true;
+    for (const FK_hint &hint: share->fk_hints)
+    {
+      if (0 != cmp_table(hint.db, table->db))
+      {
+        skip_check= false;
+        break;
+      }
+    }
+  }
+  if (thd->variables.check_foreign() && !skip_check)
+  {
+    if (share->fk_resolve_hints(thd))
+      return true;
+    for (const FK_info &rk: share->referenced_keys)
+    {
+      // fail DROP TABLE if other tables reference it
+      if (0 != cmp_table(rk.foreign_db, table->db) ||
+          (!drop_db && 0 != cmp_table(rk.foreign_table, table->table_name)))
+      {
+        my_error(ER_ROW_IS_REFERENCED_2, MYF(0), rk.name.str);
+        return true;
+      }
+    }
+  }
+  if (share->foreign_keys.is_empty())
+    return false;
+  mbd::set<Table_name> tables;
+  for (const FK_info &fk: share->foreign_keys)
+  {
+    if (0 == cmp_table(fk.ref_db(), table->db) &&
+        (drop_db || 0 == cmp_table(fk.referenced_table, table->table_name)))
+      continue;
+    if (!tables.insert(fk.ref_table(thd->mem_root)))
+      return true;
+  }
+  if (tables.empty())
+    return false;
+  if (fk_lock_tables(thd, tables))
+    return true;
+
+  // NB: we don't want needless reallocs and reconstruction of objects inside the loop
+  if (shares.reserve(tables.size()))
+    return true;
+
+  for (const Table_name &ref: tables)
+  {
+    /*
+      Skip non-existing referenced tables, allow DROP. The check is done
+      beforehand: a handler ignoring the missing table would also hide it
+      from the hints resolution of the referenced share.
+    */
+    if (!ha_table_exists(thd, &ref.db, &ref.name, NULL, NULL, NULL, 0))
+      continue;
+    TABLE_LIST tl;
+    tl.init_one_table(&ref.db, &ref.name, &ref.name, TL_IGNORE);
+    Share_acquire ref_sa(thd, tl, 0, Share_acquire::INEXISTENT_ALWAYS);
+    if (!ref_sa.share)
+      return true;
+    if (shares.push_back(FK_ddl_backup(std::move(ref_sa))))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      return true;
+    }
+    DBUG_ASSERT(!ref_sa.share);
+    if (!shares.back().sa.share)
+      return true; // ctor failed, share was released
+  }
+
+  List_iterator<FK_info> ref_it;
+
+  // NB: another loop separates share acquisition which may fail
+  for (FK_ddl_backup &ref: shares)
+  {
+    ref_it.init(ref.sa.share->referenced_keys);
+    while (FK_info *rk= ref_it++)
+    {
+      if (0 == share->cmp_db_table(rk->foreign_db, rk->foreign_table))
+      {
+        // remove dropped table from referenced share
+        ref_it.remove();
+      }
+    }
+    // ignore non-existent frm (main.drop_table_force, Test6)
+    if (!ref.sa.share->frm_image)
+    {
+      char path[FN_REFLEN + 1];
+      strxnmov(path, sizeof(path) - 1, ref.sa.share->normalized_path.str,
+               reg_ext, NullS);
+      if (access(path, F_OK) && errno == ENOENT)
+      {
+        ref.sa.release();
+        continue;
+      }
+    }
+    if (ref.sa.share->fk_write_shadow_frm(thd))
+      return true;
+  }
+
+  return false;
+}
+
+
+/* Restore the referenced shares changed by fk_handle_drop() */
+static void fk_rollback_drop(THD *thd, mbd::vector<FK_ddl_backup> &shares)
+{
+  for (FK_ddl_backup &bak: shares)
+    if (bak.sa.share)
+      bak.rollback(thd);
+}
+
+
+/*
+  CREATE TABLE ... SELECT failed and drops the table it has created. Remove
+  the table from the tables it references, like DROP TABLE does.
+*/
+void fk_drop_created_table(THD *thd, TABLE_LIST *table, TABLE_SHARE *share)
+{
+  mbd::vector<FK_ddl_backup> shares;
+  if (share->foreign_keys.is_empty())
+    return;
+  if (fk_handle_drop(thd, table, share, shares, false))
+  {
+    fk_rollback_drop(thd, shares);
+    return;
+  }
+  for (FK_ddl_backup &bak: shares)
+  {
+    if (bak.sa.share)
+      bak.sa.share->fk_install_shadow_frm(thd);
+  }
+}
+
+
+/*
+  Find the record of the table in the backup of RENAME TABLE by the name the
+  table has now.
+
+  @return  the record, or NULL when the table has none. The pointer is
+           valid until a record is added to the backup.
+*/
+static FK_rename_backup *
+fk_find_rename_backup(FK_rename_vector &fk_rename_backup,
+                      const Lex_ident_db &db, const Lex_ident_table &name)
+{
+  for (FK_rename_backup &bak: fk_rename_backup)
+  {
+    if (!bak.dead && 0 == cmp_table(bak.new_name.db, db) &&
+        0 == cmp_table(bak.new_name.name, name))
+      return &bak;
+  }
+  return NULL;
+}
+
+
+/*
+  RENAME TABLE is about to rename the table. When an earlier pair of the
+  statement holds its share, the share cannot be removed from the table
+  cache now: it has the changes of that pair. It is marked as flushed, so it
+  leaves the table cache when the record releases it, and its unused TABLE
+  instances are closed.
+
+  @return  true when the share is held
+*/
+bool fk_flush_held_share(THD *thd, const TABLE_LIST *table,
+                         FK_rename_vector &fk_rename_backup)
+{
+  for (FK_rename_backup &bak: fk_rename_backup)
+  {
+    if (bak.sa.share && 0 == cmp_table(bak.new_name.db, table->db) &&
+        0 == cmp_table(bak.new_name.name, table->table_name))
+    {
+      bak.sa.share->tdc->flush_unused(true);
+      return true;
+    }
+  }
+  return false;
+}
+
+
+/*
+  Used in RENAME TABLE and in ALTER TABLE ... RENAME
+  Rename the table in foreign_keys of this table and of the tables
+  referencing it, and in referenced_keys of this table and of the tables it
+  references, and write their shadow frms. The share of the renamed table is
+  released at the end and its shadow frm is moved to the new name. If the
+  operation fails the caller reverts everything through fk_rename_backup.
+*/
+bool fk_handle_rename(THD *thd, TABLE_LIST *old_table, const Lex_ident_db *new_db,
+                      const Lex_ident_table *new_table_name,
+                      FK_rename_vector &fk_rename_backup)
+{
+  DBUG_ASSERT(thd->mdl_context.is_lock_owner(MDL_key::TABLE, old_table->db.str,
+                                             old_table->table_name.str,
+                                             MDL_INTENTION_EXCLUSIVE));
+  DBUG_ASSERT(!old_table->view);
+  /*
+    An earlier pair of this RENAME TABLE may have a record of the table. It
+    holds the share when the table references the table renamed there or is
+    referenced by it: the share has the changes of the earlier pairs, which
+    are not in the frm yet. It holds no share when the table itself was
+    renamed there.
+  */
+  FK_rename_backup *self= fk_find_rename_backup(fk_rename_backup,
+                                                old_table->db,
+                                                old_table->table_name);
+  TABLE_SHARE *share;
+  if (self && self->sa.share)
+    share= self->sa.share;
+  else
+  {
+    /*
+      NB: we have to acquire share before rename because it must read
+      referenced keys from foreign table by its old name.
+    */
+    Share_acquire sa(thd, *old_table);
+    if (sa.error)
+      return true;
+    share= sa.share;
+    if (!share)
+      return false;
+    if (self)
+    {
+      /* The share gets the changes of the earlier pairs: it is not reused */
+      sa.flush_unused= true;
+      if (self->restore(thd, share))
+        return true;
+      self->supersede(thd);
+    }
+    else if (share->foreign_keys.is_empty() &&
+             share->referenced_keys.is_empty() &&
+             share->fk_missing_hints.is_empty())
+    {
+      sa.flush_unused= true;
+      return false;
+    }
+    if (fk_rename_backup.push_back(std::move(sa)))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      return true;
+    }
+    self= &fk_rename_backup.back();
+    if (!self->sa.share)
+      return true; // ctor failed, share was released
+  }
+  /* The share is not used after the rename */
+  self->sa.flush_unused= true;
+  mbd::set<Table_name> tables;
+  for (FK_info &fk: share->foreign_keys)
+  {
+    // NB: we don't have to lock self-references but we have to update share
+    if (0 == cmp_table(fk.ref_db(), old_table->db) &&
+        0 == cmp_table(fk.referenced_table, old_table->table_name))
+      continue;
+    if (0 == cmp_table(fk.ref_db(), *new_db) &&
+        0 == cmp_table(fk.referenced_table, *new_table_name))
+    {
+      /*
+        This FK was added (or referenced_table was dropped) under FOREIGN_KEY_CHECKS=0.
+        Now this FK becomes self-ref. Note that any tables that already reference
+        (new_db, new_table_name) don't need to be locked as we don't change reference
+        in them.
+      */
+      continue;
+    }
+    if (!tables.insert(fk.ref_table(thd->mem_root)))
+      goto mem_error;
+  }
+  for (FK_info &rk: share->referenced_keys)
+  {
+    DBUG_ASSERT(!rk.self_ref());
+    if (!tables.insert(rk.for_table(thd->mem_root)))
+      goto mem_error;
+  }
+
+  /*
+    The related tables are acquired before the foreign keys of this share
+    are changed. A share that is loaded now takes its referenced keys from
+    the foreign keys of this share, and its record must have them as they
+    were, or the rollback would leave the new name in it.
+  */
+  if (!tables.empty())
+  {
+    /*
+      Under LOCK TABLES the table is opened from the list of locked tables
+      and its request has no ticket: the ticket is in the TABLE.
+    */
+    MDL_ticket *ticket= old_table->mdl_request.ticket;
+    if (!ticket && old_table->table)
+      ticket= old_table->table->mdl_ticket;
+    DBUG_ASSERT(ticket);
+    if (thd->mdl_context.upgrade_shared_lock(
+               ticket, MDL_EXCLUSIVE, thd->variables.lock_wait_timeout))
+      return true;
+
+    if (fk_lock_tables(thd, tables))
+      return true;
+
+    if (fk_rename_backup.reserve(fk_rename_backup.size() + tables.size()))
+      return true;
+  }
+
+  for (const Table_name &ref: tables)
+  {
+    FK_rename_backup *rel= fk_find_rename_backup(fk_rename_backup, ref.db,
+                                                 ref.name);
+    /* An earlier pair of this RENAME TABLE already holds the share */
+    if (rel && rel->sa.share)
+      continue;
+    /*
+      Skip non-existing tables, allow RENAME. A missing table stores nothing
+      about the renamed one, so there is nothing to update.
+    */
+    if (!rel && !ha_table_exists(thd, &ref.db, &ref.name, NULL, NULL, NULL, 0))
+      continue;
+    TABLE_LIST tl;
+    tl.init_one_table(&ref.db, &ref.name, &ref.name, TL_IGNORE);
+    Share_acquire ref_sa(thd, tl);
+    if (ref_sa.error)
+      return true;
+    else if (ref_sa.share)
+    {
+      if (rel)
+      {
+        /* An earlier pair renamed the table to this name */
+        ref_sa.flush_unused= true;
+        if (rel->restore(thd, ref_sa.share))
+          return true;
+        rel->supersede(thd);
+      }
+      if (fk_rename_backup.push_back(std::move(ref_sa)))
+        goto mem_error;
+      DBUG_ASSERT(!ref_sa.share);
+      if (!fk_rename_backup.back().sa.share)
+        return true; // ctor failed, share was released
+    }
+  }
+
+  /*
+    The missing tables refer to the old name of the table. Under the new name
+    their hints are useless, and the new name may be the name of one of them.
+    The frm is written without them.
+  */
+  share->fk_missing_hints.empty();
+  for (FK_info &fk: share->foreign_keys)
+  {
+    const bool self_ref=
+      0 == cmp_table(fk.ref_db(), old_table->db) &&
+      0 == cmp_table(fk.referenced_table, old_table->table_name);
+    if (fk.foreign_db.strdup(&share->mem_root, *new_db) ||
+        fk.foreign_table.strdup(&share->mem_root, *new_table_name))
+      goto mem_error;
+    if (!self_ref)
+      continue;
+    if (0 != cmp_table(old_table->db, *new_db) &&
+        fk.referenced_db.strdup(&share->mem_root, *new_db))
+      goto mem_error;
+    if (fk.referenced_table.strdup(&share->mem_root, *new_table_name))
+      goto mem_error;
+  }
+  for (FK_info &rk: share->referenced_keys)
+  {
+    if (0 != cmp_table(old_table->db, *new_db) &&
+        rk.referenced_db.strdup(&share->mem_root, *new_db))
+      goto mem_error;
+    if (rk.referenced_table.strdup(&share->mem_root, *new_table_name))
+      goto mem_error;
+  }
+
+  if (share->fk_write_shadow_frm(thd))
+    return true;
+
+  for (FK_rename_backup &ref: fk_rename_backup)
+  {
+    TABLE_SHARE *ref_share= ref.sa.share;
+    if (!ref_share || ref_share == share)
+      continue;
+    for (FK_info &fk: ref_share->foreign_keys)
+    {
+      if (cmp_table(fk.ref_db(), old_table->db) ||
+          cmp_table(fk.referenced_table, old_table->table_name))
+        continue;
+      if (0 != cmp_table(old_table->db, *new_db) &&
+          fk.referenced_db.strdup(&ref_share->mem_root, *new_db))
+        goto mem_error;
+      if (fk.referenced_table.strdup(&ref_share->mem_root, *new_table_name))
+        goto mem_error;
+    }
+    for (FK_info &rk: ref_share->referenced_keys)
+    {
+      if (cmp_table(rk.foreign_db, old_table->db) ||
+          cmp_table(rk.foreign_table, old_table->table_name))
+        continue;
+      if (rk.foreign_db.strdup(&ref_share->mem_root, *new_db) ||
+          rk.foreign_table.strdup(&ref_share->mem_root, *new_table_name))
+        goto mem_error;
+    }
+    if (ref_share->fk_write_shadow_frm(thd))
+      return true;
+  }
+
+  /* Adding the records of the related tables may have moved this one */
+  self= fk_find_rename_backup(fk_rename_backup, old_table->db,
+                              old_table->table_name);
+  DBUG_ASSERT(self && self->sa.share == share);
+  /*
+    The share must leave the table cache before the table is renamed: the
+    old name may be given to another table by this statement. The shadow frm
+    is moved to the new name for the same reason.
+  */
+  if (self->save(thd))
+    return true;
+  {
+    Table_name new_name(*new_db, *new_table_name);
+    if (fk_rename_shadow_frm(thd, self->new_name, new_name))
+      return true;
+    self->new_name= new_name;
+  }
+  self->sa.release();
+  return false;
+
+mem_error:
+  my_error(ER_OUT_OF_RESOURCES, MYF(0));
+  return true;
+}
+
+
+FK_ddl_backup::FK_ddl_backup(Share_acquire&& _sa) :
+  sa(std::move(_sa))
+{
+  if (fk_copy_lists(sa.share, foreign_keys, referenced_keys))
+    sa.release();
+}
+
+
+void
+FK_ddl_backup::rollback(THD *thd)
+{
+  DBUG_ASSERT(sa.share);
+  sa.share->foreign_keys= foreign_keys;
+  sa.share->referenced_keys= referenced_keys;
+  sa.share->fk_drop_shadow_frm(thd);
+}
+
+
+/*
+  Write the referenced shares to their frms. CREATE TABLE may have already
+  installed a shadow of a share it also references, so it is written again.
+*/
+void
+FK_replace_backup::commit()
+{
+  for (FK_ddl_backup &bak: *this)
+  {
+    if (bak.sa.share &&
+        (bak.sa.share->fk_write_shadow_frm(thd) ||
+         bak.sa.share->fk_install_shadow_frm(thd)))
+    {
+      /* TODO: (MDEV-21053) The new table is already in place */
+      thd->clear_error();
+    }
+  }
+  clear();
+}
+
+
+/*
+  Restore the referenced shares and their frms. CREATE TABLE may have already
+  installed a shadow of a share it also references, so it is written again.
+*/
+void
+FK_replace_backup::rollback()
+{
+  Dummy_error_handler error_handler;
+  thd->push_internal_handler(&error_handler);
+  for (FK_ddl_backup &bak: *this)
+  {
+    if (!bak.sa.share)
+      continue;
+    bak.rollback(thd);
+    if (!bak.sa.share->fk_write_shadow_frm(thd))
+      bak.sa.share->fk_install_shadow_frm(thd);
+  }
+  thd->pop_internal_handler();
+  clear();
+}
+
+
+/*
+  Install the shadow frm written by fk_handle_rename(). The frm of a related
+  table is installed through its share, which also updates fk_missing_hints.
+*/
+bool
+FK_rename_backup::install(THD *thd)
+{
+  if (dead)
+    return false;
+  if (sa.share)
+    return sa.share->fk_install_shadow_frm(thd);
+  return fk_install_shadow_frm(thd, new_name);
+}
+
+
+/*
+  Remember what the share of the renamed table has now, before the share is
+  released.
+*/
+bool
+FK_rename_backup::save(THD *thd)
+{
+  for (const FK_info &fk: sa.share->foreign_keys)
+  {
+    FK_info *dst= fk.clone(thd->mem_root);
+    if (!dst || saved_foreign_keys.push_back(dst, thd->mem_root))
+      goto mem_error;
+  }
+  for (const FK_info &rk: sa.share->referenced_keys)
+  {
+    FK_info *dst= new (thd->mem_root) FK_info;
+    if (!dst ||
+        dst->foreign_db.strdup(thd->mem_root, rk.foreign_db) ||
+        dst->foreign_table.strdup(thd->mem_root, rk.foreign_table) ||
+        saved_referenced_keys.push_back(dst, thd->mem_root))
+      goto mem_error;
+    dst->update_method= rk.update_method;
+    dst->delete_method= rk.delete_method;
+  }
+  return false;
+
+mem_error:
+  my_error(ER_OUT_OF_RESOURCES, MYF(0));
+  return true;
+}
+
+
+/*
+  Put what save() remembered into the share that was acquired again from
+  the frm. The referenced keys get only the names of the foreign tables
+  and the referential actions: the frm of a foreign table that this
+  statement renamed still has the old names, so the keys cannot be found
+  there.
+*/
+bool
+FK_rename_backup::restore(THD *thd, TABLE_SHARE *share)
+{
+  for (FK_info &fk: share->foreign_keys)
+  {
+    for (const FK_info &saved: saved_foreign_keys)
+    {
+      if (0 != cmp_ident(fk.name, saved.name))
+        continue;
+      if (fk.referenced_db.strdup(&share->mem_root, saved.referenced_db) ||
+          fk.referenced_table.strdup(&share->mem_root, saved.referenced_table))
+        goto mem_error;
+      break;
+    }
+  }
+  share->referenced_keys.empty();
+  share->fk_missing_hints.empty();
+  for (const FK_info &saved: saved_referenced_keys)
+  {
+    FK_info *rk= new (&share->mem_root) FK_info;
+    if (!rk ||
+        rk->foreign_db.strdup(&share->mem_root, saved.foreign_db) ||
+        rk->foreign_table.strdup(&share->mem_root, saved.foreign_table) ||
+        share->referenced_keys.push_back(rk, &share->mem_root))
+      goto mem_error;
+    rk->referenced_db= share->db;
+    rk->referenced_table= share->table_name;
+    rk->update_method= saved.update_method;
+    rk->delete_method= saved.delete_method;
+  }
+  return false;
+
+mem_error:
+  my_error(ER_OUT_OF_RESOURCES, MYF(0));
+  return true;
+}
+
+
+/*
+  The table was acquired again under the name of this record and gets a new
+  record, which writes the shadow frm again from the restored share. The
+  shadow frm of this record is dropped here, so that it is gone also when
+  the statement fails before the new record writes it. This record has
+  nothing to install or to roll back anymore.
+*/
+void
+FK_rename_backup::supersede(THD *thd)
+{
+  fk_drop_shadow_frm(thd, new_name);
+  dead= true;
+}
+
+
+void
+FK_rename_backup::rollback(THD *thd)
+{
+  if (dead)
+    return;
+  if (sa.share)
+    FK_ddl_backup::rollback(thd);
+  else
+    fk_drop_shadow_frm(thd, new_name);
+}
+
+
+bool
+FK_table_backup::init(TABLE_SHARE *_share)
+{
+  DBUG_ASSERT(_share);
+  if (fk_copy_lists(_share, foreign_keys, referenced_keys))
+    return true;
+  share= _share;
   return false;
 }

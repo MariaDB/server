@@ -139,6 +139,7 @@ SET FOREIGN_KEY_CHECKS=0;
 ALTER TABLE `t#2` DROP INDEX f1;
 SET FOREIGN_KEY_CHECKS=1;
 ALTER TABLE `t#1` MODIFY COLUMN f2 INT;
+ERROR HY000: Cannot change column 'f2': used in a foreign key constraint '1' of table 'test.t#2'
 DROP TABLE `t#2`, `t#1`;
 # Drop referenced index and modify column
 CREATE TABLE `t#1`(f1 INT, f2 INT, PRIMARY KEY(f1), KEY(f2))ENGINE=InnoDB;
@@ -147,6 +148,7 @@ SET FOREIGN_KEY_CHECKS=0;
 ALTER TABLE `t#1` DROP INDEX f2;
 SET FOREIGN_KEY_CHECKS=1;
 ALTER TABLE `t#2` MODIFY COLUMN f1 INT NOT NULL;
+ERROR HY000: Column 'f1' cannot be NOT NULL: needed in a foreign key constraint '1' SET NULL
 DROP TABLE `t#2`, `t#1`;
 # Self referential modifying column
 CREATE TABLE t1(f1 INT, f2 INT, index(f2), foreign key(f1) references t1(f2) ON UPDATE CASCADE)engine=innodb;
@@ -154,3 +156,32 @@ ALTER TABLE t1 MODIFY COLUMN f2 INT NOT NULL;
 ALTER TABLE t1 MODIFY COLUMN f1 INT NOT NULL;
 ALTER TABLE t1 MODIFY COLUMN f1 INT;
 DROP TABLE t1;
+# Self referential SET NULL column cannot be NOT NULL
+CREATE TABLE t1(f1 INT, f2 INT, KEY(f2), FOREIGN KEY(f1) REFERENCES t1(f2) ON DELETE SET NULL)ENGINE=InnoDB;
+ALTER TABLE t1 MODIFY COLUMN f1 INT NOT NULL;
+ERROR HY000: Column 'f1' cannot be NOT NULL: needed in a foreign key constraint '1' SET NULL
+DROP TABLE t1;
+# Self referential UPDATE CASCADE column cannot be NOT NULL
+# while the referenced column is NULL
+CREATE TABLE t1(f1 INT, f2 INT, KEY(f2), FOREIGN KEY(f1) REFERENCES t1(f2) ON UPDATE CASCADE)ENGINE=InnoDB;
+ALTER TABLE t1 MODIFY COLUMN f1 INT NOT NULL;
+ERROR HY000: Column 'f1' cannot be NOT NULL: needed in a foreign key constraint '1' SET NULL
+DROP TABLE t1;
+# Self referential UPDATE CASCADE referenced column cannot be NULL
+# while the foreign column is NOT NULL
+CREATE TABLE t1(f1 INT NOT NULL, f2 INT NOT NULL, KEY(f2), FOREIGN KEY(f1) REFERENCES t1(f2) ON UPDATE CASCADE)ENGINE=InnoDB;
+ALTER TABLE t1 MODIFY COLUMN f2 INT;
+ERROR HY000: Cannot change column 'f2': used in a foreign key constraint '1' of table 'test.t1'
+DROP TABLE t1;
+# Self referential UPDATE CASCADE, both columns are changed
+CREATE TABLE t1(f1 INT, f2 INT NOT NULL, KEY(f2), FOREIGN KEY(f1) REFERENCES t1(f2) ON UPDATE CASCADE)ENGINE=InnoDB;
+ALTER TABLE t1 MODIFY COLUMN f1 INT NOT NULL, MODIFY COLUMN f2 INT;
+ERROR HY000: Column 'f1' cannot be NOT NULL: needed in a foreign key constraint '1' SET NULL
+ALTER TABLE t1 MODIFY COLUMN f1 INT NOT NULL, MODIFY COLUMN f2 INT NOT NULL;
+DROP TABLE t1;
+# The column name is compared case-insensitively
+CREATE TABLE t1(f1 INT PRIMARY KEY)ENGINE=InnoDB;
+CREATE TABLE t2(f1 INT, FOREIGN KEY(f1) REFERENCES t1(f1) ON DELETE SET NULL)ENGINE=InnoDB;
+ALTER TABLE t2 MODIFY COLUMN F1 INT NOT NULL;
+ERROR HY000: Column 'F1' cannot be NOT NULL: needed in a foreign key constraint '1' SET NULL
+DROP TABLE t2, t1;
