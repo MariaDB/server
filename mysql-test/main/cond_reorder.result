@@ -17,18 +17,6 @@ CREATE TABLE t_one (a INT);
 INSERT INTO t_one VALUES (1);
 SET @save_optimizer_switch= @@optimizer_switch;
 SET optimizer_switch='subquery_cache=off';
-SET @save_new_mode= @@new_mode;
-# Without REORDER_EXPENSIVE_CONDS in @@new_mode the order is kept:
-# f() is called for all 10 rows
-SET new_mode= '';
-SET @calls= 0;
-SELECT COUNT(*) FROM t1 WHERE f(a) > 0 AND b > 3;
-COUNT(*)
-2
-SELECT @calls;
-@calls
-10
-SET new_mode= 'REORDER_EXPENSIVE_CONDS';
 # AND: f() is called only for the 2 rows with b > 3
 SET @calls= 0;
 SELECT COUNT(*) FROM t1 WHERE f(a) > 0 AND b > 3;
@@ -169,24 +157,6 @@ COUNT(*)
 SELECT @calls;
 @calls
 2
-# Prepared statement: the order of the previous execution is not
-# kept when @@new_mode changes, f() is called for all 10 rows
-SET new_mode= '';
-SET @calls= 0;
-EXECUTE st;
-COUNT(*)
-2
-SELECT @calls;
-@calls
-10
-SET new_mode= 'REORDER_EXPENSIVE_CONDS';
-SET @calls= 0;
-EXECUTE st;
-COUNT(*)
-2
-SELECT @calls;
-@calls
-2
 DEALLOCATE PREPARE st;
 CREATE TABLE t4 AS SELECT * FROM t1;
 # Single-table UPDATE: f() is called only for the 2 rows with b > 3
@@ -195,21 +165,19 @@ UPDATE t4 SET a= a + 0 WHERE f(a) > 0 AND b > 3;
 SELECT @calls;
 @calls
 2
-# Prepared single-table UPDATE, executed with and without
-# REORDER_EXPENSIVE_CONDS: f() is called for 2 rows, then for 10
+# Prepared single-table UPDATE: f() is called only for the 2 rows
+# with b > 3 in every execution
 PREPARE st FROM 'UPDATE t4 SET a= a + 0 WHERE f(a) > 0 AND b > 3';
 SET @calls= 0;
 EXECUTE st;
 SELECT @calls;
 @calls
 2
-SET new_mode= '';
 SET @calls= 0;
 EXECUTE st;
 SELECT @calls;
 @calls
-10
-SET new_mode= 'REORDER_EXPENSIVE_CONDS';
+2
 DEALLOCATE PREPARE st;
 # Single-table DELETE: f() is called only for the 2 rows where
 # b <> 1 is false
@@ -363,7 +331,6 @@ EXPLAIN
   }
 }
 SET optimizer_switch= @save_optimizer_switch;
-SET new_mode= @save_new_mode;
 DROP FUNCTION f;
 DROP TABLE t1, t2, t3, t4, t_one;
 # End of 11.8 tests
