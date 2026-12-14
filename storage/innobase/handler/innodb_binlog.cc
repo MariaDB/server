@@ -4818,10 +4818,13 @@ innodb_reset_binlogs()
 
 
 /*
-  Given a limit_file_no that is still needed by a slave (dump thread).
-  The dump thread will need to read any oob records references from event
-  groups in that file_no, so it will then also need to read from any earlier
-  file_no referenced from limit_file_no.
+  If a binlog file (identified by purge_info->limit_file_no) may still be
+  needed to read events from, then any OOB data referenced from the file may
+  also need to be read, and thus older binlog files containing such OOB
+  references need to be blocked from being purged as well. Binlog events may
+  be read by active binlog dump threads (connected slaves); also, the
+  currently active file may need to be read in case of server restart (to
+  recover the @@gtid_slave_pos).
 
   This function handles this dependency, by reading the header page (or
   getting from the ibb_file_hash if available) to get any earlier file_no
@@ -5057,9 +5060,8 @@ innodb_binlog_purge(handler_binlog_purge_info *purge_info)
     return 0;
 
   mysql_mutex_lock(&active_binlog_mutex);
-  uint64_t limit_file_no=
-    std::min(active_binlog_file_no.load(std::memory_order_relaxed),
-             first_open_binlog_file_no);
+  uint64_t active= active_binlog_file_no.load(std::memory_order_relaxed);
+  uint64_t first_open= first_open_binlog_file_no;
   uint64_t last_created= last_created_binlog_file_no;
   mysql_mutex_unlock(&active_binlog_mutex);
 
@@ -5071,6 +5073,14 @@ innodb_binlog_purge(handler_binlog_purge_info *purge_info)
       return LOG_INFO_EOF;
   }
 
+  uint64_t orig_limit_file_no= purge_info->limit_file_no;
+  /*
+    We may need to read events from file purge_info->limit_file_no (to send to
+    slaves), or at least from the active file (to recover GTID state after
+    server restart). So look up which files could contain OOB data needed by
+    this, and prevent purge of those as well.
+  */
+  purge_info->limit_file_no= std::min(orig_limit_file_no, active);
   LF_PINS *lf_pins= lf_hash_get_pins(&ibb_file_hash.hash);
   ut_a(lf_pins);
   if (purge_adjust_limit_file_no(purge_info, lf_pins))
@@ -5078,9 +5088,8 @@ innodb_binlog_purge(handler_binlog_purge_info *purge_info)
     lf_hash_put_pins(lf_pins);
     return LOG_INFO_IO;
   }
-
-  uint64_t orig_limit_file_no= purge_info->limit_file_no;
-  purge_info->limit_file_no= std::min(orig_limit_file_no, limit_file_no);
+  /* Also make sure we don't try to purge still open file. */
+  purge_info->limit_file_no= std::min(purge_info->limit_file_no, first_open);
 
   mysql_mutex_lock(&purge_binlog_mutex);
   uint64_t file_no;
@@ -5096,7 +5105,7 @@ innodb_binlog_purge(handler_binlog_purge_info *purge_info)
                            sizeof purge_info->nonpurge_filename, file_no);
     if (!purge_info->nonpurge_reason)
     {
-      if (limit_file_no == file_no)
+      if (active == file_no || first_open == file_no)
         purge_info->nonpurge_reason= "the binlog file is in active use";
       else if (orig_limit_file_no == file_no)
         purge_info->nonpurge_reason= "it is in use by a binlog dump thread "

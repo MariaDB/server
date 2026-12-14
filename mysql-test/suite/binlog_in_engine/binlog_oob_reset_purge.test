@@ -35,6 +35,11 @@ COMMIT;
 --disconnect con1
 
 --connection default
+# Rotate binlog so purge is not blocked by OOB references in the active binlog file.
+FLUSH BINARY LOGS;
+--let $binlog_name= binlog-000005.ibb
+--let $binlog_size= 262144
+--source include/wait_for_engine_binlog.inc
 PURGE BINARY LOGS TO 'binlog-000001.ibb';
 RESET MASTER;
 

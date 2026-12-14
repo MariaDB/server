@@ -88,15 +88,16 @@ PURGE BINARY LOGS TO 'binlog-000026.ibb';
 ERROR HY000: A purgeable log is in use, will not purge
 SHOW WARNINGS;
 Level	Code	Message
-Note	1375	Binary log 'binlog-000025.ibb' is not purged because the binlog file is in active use
 Error	1378	A purgeable log is in use, will not purge
 SHOW BINARY LOGS;
 Log_name	File_size
+binlog-000024.ibb	262144
 binlog-000025.ibb	262144
 binlog-000026.ibb	262144
 *** Do 436 inserts ...
 SHOW BINARY LOGS;
 Log_name	File_size
+binlog-000024.ibb	262144
 binlog-000025.ibb	262144
 binlog-000026.ibb	262144
 binlog-000027.ibb	262144
@@ -104,13 +105,17 @@ binlog-000028.ibb	262144
 binlog-000029.ibb	262144
 binlog-000030.ibb	262144
 PURGE BINARY LOGS TO 'binlog-000026.ibb';
+ERROR HY000: A purgeable log is in use, will not purge
+FLUSH BINARY LOGS;
+PURGE BINARY LOGS TO 'binlog-000026.ibb';
 SHOW BINARY LOGS;
 Log_name	File_size
 binlog-000026.ibb	262144
 binlog-000027.ibb	262144
 binlog-000028.ibb	262144
-binlog-000029.ibb	262144
+binlog-000029.ibb	212992
 binlog-000030.ibb	262144
+binlog-000031.ibb	262144
 PURGE BINARY LOGS TO 'binlog-999999.ibb';
 ERROR HY000: Target log not found in binlog index
 SHOW WARNINGS;
@@ -119,11 +124,11 @@ Error	1373	Target log not found in binlog index
 *** Test purging logs when setting the maximum size.
 SET GLOBAL max_binlog_total_size= ceil(1.5*@@GLOBAL.max_binlog_size);
 Warnings:
-Note	1375	Binary log 'binlog-000029.ibb' is not purged because the binlog file is in active use
+Note	1375	Binary log 'binlog-000030.ibb' is not purged because the binlog file is in active use
 SHOW BINARY LOGS;
 Log_name	File_size
-binlog-000029.ibb	262144
 binlog-000030.ibb	262144
+binlog-000031.ibb	262144
 SET SESSION binlog_format= MIXED;
 DROP TABLE t1;
 SET GLOBAL max_binlog_total_size= @old_max_total;
@@ -151,7 +156,7 @@ SELECT @@GLOBAL.gtid_binlog_state;
 @@GLOBAL.gtid_binlog_state
 0-1-2508,1-1-1003,2-1-100
 FLUSH BINARY LOGS;
-PURGE BINARY LOGS TO 'binlog-000031.ibb';
+PURGE BINARY LOGS TO 'binlog-000032.ibb';
 FLUSH BINARY LOGS DELETE_DOMAIN_ID=(101, 2);
 Warnings:
 Warning	1076	The gtid domain being deleted ('101') is not in the current binlog state
@@ -167,9 +172,9 @@ SET GLOBAL max_binlog_size= 1048576;
 FLUSH BINARY LOGS;
 SHOW BINARY LOGS;
 Log_name	File_size
-binlog-000031.ibb	32768
 binlog-000032.ibb	32768
-binlog-000033.ibb	262144
-binlog-000034.ibb	1048576
+binlog-000033.ibb	32768
+binlog-000034.ibb	262144
+binlog-000035.ibb	1048576
 SET GLOBAL max_binlog_size= @old_max_size;
 DROP TABLE t1;

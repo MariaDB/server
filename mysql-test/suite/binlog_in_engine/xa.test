@@ -165,6 +165,13 @@ XA END 'e';
 XA PREPARE 'e';
 
 --connection default
+# Rotate the binlogs (so that purge will not fail just because we
+# have OOB data referenced from the active binlog), and check that
+# purge is still prevented from discarding the XA data.
+FLUSH BINARY LOGS;
+--let $binlog_name= binlog-000006.ibb
+--let $binlog_size= 262144
+--source include/wait_for_engine_binlog.inc
 --error ER_LOG_IN_USE
 eval PURGE BINARY LOGS TO '$binlog_file';
 
@@ -175,8 +182,14 @@ XA COMMIT 'd';
 XA ROLLBACK 'e';
 
 --connection default
-eval PURGE BINARY LOGS TO '$binlog_file';
+# Now rotate (so the active binlog file doesn't contain OOB references to
+# the file we want to purge) and test that after XA COMMIT/ROLLBACK, purge
+# is now allowed.
 FLUSH BINARY LOGS;
+--let $binlog_name= binlog-000006.ibb
+--let $binlog_size= 262144
+--source include/wait_for_engine_binlog.inc
+eval PURGE BINARY LOGS TO '$binlog_file';
 UPDATE t1 SET b=17 WHERE a=1;
 FLUSH BINARY LOGS;
 UPDATE t1 SET b=18 WHERE a=1;

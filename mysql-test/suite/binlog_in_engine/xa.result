@@ -163,6 +163,7 @@ connection con3;
 XA END 'e';
 XA PREPARE 'e';
 connection default;
+FLUSH BINARY LOGS;
 PURGE BINARY LOGS TO 'binlog-000001.ibb';
 ERROR HY000: A purgeable log is in use, will not purge
 connection con2;
@@ -170,8 +171,8 @@ XA COMMIT 'd';
 connection con3;
 XA ROLLBACK 'e';
 connection default;
-PURGE BINARY LOGS TO 'binlog-000001.ibb';
 FLUSH BINARY LOGS;
+PURGE BINARY LOGS TO 'binlog-000001.ibb';
 UPDATE t1 SET b=17 WHERE a=1;
 FLUSH BINARY LOGS;
 UPDATE t1 SET b=18 WHERE a=1;

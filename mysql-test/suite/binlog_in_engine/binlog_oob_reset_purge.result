@@ -21,6 +21,7 @@ connection con1;
 COMMIT;
 disconnect con1;
 connection default;
+FLUSH BINARY LOGS;
 PURGE BINARY LOGS TO 'binlog-000001.ibb';
 RESET MASTER;
 connection default;
