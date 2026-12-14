@@ -41,6 +41,13 @@
 
 static uint hook_calls= 0;
 
+/*
+  The error_handler_hook of the test: count the calls in hook_calls.
+
+  @param error  Not used
+  @param str    Not used
+  @param flags  Not used
+*/
 static void count_error(uint error __attribute__((unused)),
                         const char *str __attribute__((unused)),
                         myf flags __attribute__((unused)))
@@ -49,7 +56,13 @@ static void count_error(uint error __attribute__((unused)),
 }
 
 
-/* Write to a device where every write fails with ENOSPC */
+/*
+  Write to a device where every write fails with ENOSPC. logger_write()
+  gives an error, and error_handler_hook is not called.
+
+  @param buffer_size  The buffer size for logger_open() in bytes, 0 for
+                      no buffer
+*/
 static void test_write_error(size_t buffer_size)
 {
   char data[2048];
@@ -81,8 +94,13 @@ static void test_write_error(size_t buffer_size)
 
 
 /*
-  Make the name of a log file in the temporary directory: TMPDIR, else the
-  temporary directory of Windows, else /tmp.
+  Make the name of a log file in the temporary directory: TMPDIR, else
+  the temporary directory of Windows, else /tmp. The name has the process
+  id in it.
+
+  @param buf     The buffer that the function sets to the name
+  @param size    The size of buf in bytes
+  @param suffix  The text after ".log", for example "" or ".1"
 */
 static void tmp_log_name(char *buf, size_t size, const char *suffix)
 {
@@ -104,6 +122,11 @@ static void tmp_log_name(char *buf, size_t size, const char *suffix)
 }
 
 
+/*
+  Remove the log files of the tests: the names that tmp_log_name() makes
+  with the suffixes "", ".1", ".2", ".target", ".target.1" and
+  ".target.2". A name that is a directory is removed with rmdir().
+*/
 static void remove_logs()
 {
   char name[FN_REFLEN];
@@ -120,7 +143,17 @@ static void remove_logs()
 }
 
 
-/* Write the lines and count the failed writes and the rotation errors */
+/*
+  Write the lines and count the failed writes and the rotation errors.
+  logger_rotate_error() is called after each write.
+
+  @param log            The log handle
+  @param lines          The number of lines to write
+  @param errors         The function adds 1 for each failed write
+  @param rotate_errors  The function adds 1 for each rotation error
+  @param step           The function sets it to the step of the last
+                        rotation error
+*/
 static void write_lines(LOGGER_HANDLE *log, int lines, int *errors,
                         int *rotate_errors, int *step)
 {
@@ -141,7 +174,14 @@ static void write_lines(LOGGER_HANDLE *log, int lines, int *errors,
 }
 
 
-/* The size of a file, or -1 when it is not a regular file */
+/*
+  Give the size of a log file.
+
+  @param suffix  The suffix of the name, see tmp_log_name()
+
+  @return the size in bytes, or -1 when the file does not exist or is not
+  a regular file
+*/
 static long long file_size(const char *suffix)
 {
   char name[FN_REFLEN];
@@ -324,7 +364,8 @@ static void test_rotate_error_default()
   Two rotations fail before logger_rotate_error() is called: the first
   because the name of the second rotated file is a directory, the second
   because the directory of the log cannot be written. The step and the
-  errno of the first failure are given.
+  errno of the first failure are given. Skipped for root, who can write
+  to a read-only directory.
 */
 static void test_rotate_error_first()
 {
@@ -381,7 +422,15 @@ static void test_rotate_error_first()
 #endif
 
 
-/* 1 when a file of that name exists, also when it is not a regular file */
+/*
+  Check whether a log file exists. A symbolic link is not followed.
+
+  @param suffix  The suffix of the name, see tmp_log_name()
+
+  @retval 1  A file of that name exists, also when it is not a regular
+             file
+  @retval 0  No file of that name exists
+*/
 static int log_exists(const char *suffix)
 {
   char name[FN_REFLEN];
@@ -405,7 +454,11 @@ static int log_exists(const char *suffix)
   Make a symbolic link. On Windows it needs a privilege, or the developer
   mode.
 
-  @return 0 on success
+  @param target  The name that the link points to
+  @param link    The name of the link
+
+  @retval 0      Success
+  @retval other  The link was not made
 */
 static int make_symlink(const char *target, const char *link)
 {
@@ -466,6 +519,9 @@ static void test_rotate_symlink()
   it is open. The rotation cannot rename it, and it opens the log by name
   again, which creates the file, so the next lines are in it. The link
   stays.
+
+  @param link  TRUE: the log is a symbolic link, and the file that it
+               points to is removed. FALSE: the log file is removed.
 */
 static void test_rotate_deleted(my_bool link)
 {
@@ -570,6 +626,13 @@ static void test_rotate_fifo()
   whole, and the lines logger_write() refused are not in the file. A line
   of 3000 bytes is longer than the buffer of 1024 bytes, and with a limit
   of 19000 bytes the write of the seventh line stops after 1000 bytes.
+  After the limit is removed, RETRY_AFTER more lines are written.
+
+  @param line_len  The length of a line in bytes, line end included. At
+                   least 11 and at most 3000.
+  @param lines     The number of lines written with the limit. At most
+                   RETRY_LINES_MAX.
+  @param fsize     The file size limit (RLIMIT_FSIZE) in bytes
 */
 static void test_write_retry(size_t line_len, int lines, rlim_t fsize)
 {
@@ -642,6 +705,9 @@ static void test_write_retry(size_t line_len, int lines, rlim_t fsize)
   A write fails, and the file cannot be opened again: the buffered line
   stays in the buffer while the file is not open. logger_close() writes
   it when the file can be opened, and gives an error when it cannot.
+
+  @param can_open  TRUE: the directory in place of the file is removed
+                   before logger_close(). FALSE: it stays.
 */
 static void test_close_unwritten(my_bool can_open)
 {
@@ -697,7 +763,13 @@ static void test_close_unwritten(my_bool can_open)
 extern void (*logger_crash_write_hook)(LOGGER_HANDLE *log);
 static int grow_result;
 
-/* Grow the buffer while its data cannot be written, as another thread */
+/*
+  Grow the buffer to 65536 bytes while its data cannot be written, as
+  another thread. The logger_crash_write_hook of test_crash_write_grow().
+  It sets grow_result to the result of logger_resize_buffer().
+
+  @param log  The log handle
+*/
 static void grow_buffer(LOGGER_HANDLE *log)
 {
   DBUG_PUSH("d,simulate_file_write_error");
@@ -811,12 +883,26 @@ static int pipe_fds[2], pipe_log_fd;
 static pthread_t pipe_writer;
 static size_t pipe_read;
 
+/*
+  The SIGUSR2 handler of test_crash_write_partial(). It does nothing: the
+  signal only ends the write() that waits.
+
+  @param sig  Not used
+*/
 static void pipe_interrupt(int sig __attribute__((unused)))
 {
 }
 
 
-/* The descriptor of the open file with the given name */
+/*
+  Find the descriptor of the open file with the given name. Descriptors
+  3 to 1023 are checked.
+
+  @param path  The name of the file
+
+  @return the descriptor, or -1 when the file is not open or does not
+  exist
+*/
 static int open_fd(const char *path)
 {
   struct stat st, fst;
@@ -833,6 +919,13 @@ static int open_fd(const char *path)
 /*
   When the pipe is full, the crash write waits in write(). A signal then
   ends the write() after a part of the data. Read the pipe to its end.
+
+  The function waits until the pipe is full, sends SIGUSR2 to
+  pipe_writer, and adds the bytes that it reads to pipe_read.
+
+  @param arg  Not used
+
+  @return NULL
 */
 static void *pipe_reader(void *arg __attribute__((unused)))
 {
@@ -848,7 +941,12 @@ static void *pipe_reader(void *arg __attribute__((unused)))
 }
 
 
-/* As the crash write takes the descriptor of the log, make it the pipe */
+/*
+  As the crash write takes the descriptor of the log, make it the pipe.
+  The logger_crash_write_hook of test_crash_write_partial().
+
+  @param log  Not used
+*/
 static void use_pipe(LOGGER_HANDLE *log __attribute__((unused)))
 {
   (void) dup2(pipe_fds[1], pipe_log_fd);
@@ -911,6 +1009,16 @@ static void test_crash_write_partial()
 #endif
 
 
+/*
+  Run the tests. A test that the platform or the build does not support
+  is skipped.
+
+  @param argc  Not used
+  @param argv  The arguments. argv[0] goes to MY_INIT().
+
+  @return the exit status of the tests: 0 when all planned tests ran and
+  passed
+*/
 int main(int argc __attribute__((unused)), char *argv[])
 {
   MY_INIT(argv[0]);

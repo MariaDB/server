@@ -142,15 +142,23 @@ static inline void output_core_info()
 #ifndef _WIN32
 /**
   Handler for a signal that ends the process by default and that the
-  server does not handle, for example SIGUSR1. It writes the buffered error
-  log messages, then ends the process by the same signal: the handler is
-  installed with SA_RESETHAND, so the signal raised again has its default
-  action. It makes the same calls as handle_fatal_signal(). They are
-  async-signal-safe, apart from pthread_self() in
-  logger_write_buffer_on_crash(), which POSIX does not list but which is
-  safe in the GNU C library.
+  server does not handle, for example SIGUSR1. init_signals() installs it
+  only for a signal that has the default action. Without
+  handle_fatal_signal() it is also the handler of the signals of a crash,
+  such as SIGSEGV and SIGABRT.
 
-  @param sig Signal number
+  It writes the buffered error log messages and sets error_logger to NULL,
+  but does not free the handle. It points stdout and stderr at the error
+  log file again, and writes one line that names the signal. Then it ends
+  the process by the same signal: the handler is installed with
+  SA_RESETHAND, so the signal raised again has its default action.
+
+  handle_fatal_signal() makes the same calls. POSIX does not list
+  localtime_r() as async-signal-safe, and does not list pthread_self(),
+  which logger_write_buffer_on_crash() calls. pthread_self() is safe in
+  the GNU C library.
+
+  @param sig  The number of the signal
 */
 extern "C" sig_handler handle_terminating_signal(int sig)
 {
