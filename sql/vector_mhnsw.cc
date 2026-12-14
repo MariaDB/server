@@ -966,13 +966,14 @@ FVectorNode::FVectorNode(MHNSW_Share *ctx_, const void *tref_, uint8_t layer,
   alloc_neighborhood(layer);
 }
 
-float FVectorNode::distance_to(const FVector *other) const
+inline float FVectorNode::distance_to(const FVector *other) const
 {
   return vec->distance_to(other, ctx->vec_len);
 }
 
-float FVectorNode::distance_greater_than(const FVector *other, float than,
-                                         dgt_mode mode, Stats *stats) const
+inline float FVectorNode::distance_greater_than(const FVector *other,
+                                                float than, dgt_mode mode,
+                                                Stats *stats) const
 {
   static constexpr float mul[3]= {0, 10, subdist_margin };
   if (mode == NOSTAT_NOSUBDIST)
@@ -993,7 +994,7 @@ int FVectorNode::alloc_neighborhood(uint8_t layer)
   return 0;
 }
 
-int FVectorNode::load(TABLE *graph)
+inline int FVectorNode::load(TABLE *graph)
 {
   if (likely(vec))
     return 0;
@@ -1071,16 +1072,16 @@ int FVectorNode::load_from_record(TABLE *graph)
   return 0;
 }
 
-void FVectorNode::push_neighbor(size_t layer, FVectorNode *other)
+inline void FVectorNode::push_neighbor(size_t layer, FVectorNode *other)
 {
   DBUG_ASSERT(neighbors[layer].num < ctx->max_neighbors(layer));
   neighbors[layer].links[neighbors[layer].num++]= other;
 }
 
-size_t FVectorNode::tref_len() const { return ctx->tref_len; }
-size_t FVectorNode::gref_len() const { return ctx->gref_len; }
-uchar *FVectorNode::gref() const { return (uchar*)(this+1); }
-uchar *FVectorNode::tref() const { return gref() + gref_len(); }
+inline size_t FVectorNode::tref_len() const { return ctx->tref_len; }
+inline size_t FVectorNode::gref_len() const { return ctx->gref_len; }
+inline uchar *FVectorNode::gref() const { return (uchar*)(this+1); }
+inline uchar *FVectorNode::tref() const { return gref() + gref_len(); }
 
 const uchar *FVectorNode::get_key(const void *elem, size_t *key_len, my_bool)
 {
