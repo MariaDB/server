@@ -640,7 +640,7 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 # === Tables
 # Tables in the context
 table_name	file_stat_records	index_name	rec_per_key
-test.t1	4991	NULL	NULL
+test.t1 PARTITION (p1)	4991	NULL	NULL
 # === Range accesses
 index_name	ranges	num_rows	max_index_blocks	max_row_blocks
 a	["(10) <= (a) <= (10)"]	49	1	11

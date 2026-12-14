@@ -1,5 +1,6 @@
 --source include/not_embedded.inc
 --source include/have_sequence.inc
+--source include/have_partition.inc
 --echo #enable optimizer_record_context
 
 --disable_replay testfile Don't replay a replay test
@@ -435,7 +436,6 @@ set @opt_context_rpk= json_replace(@opt_context,
 select count(*) from t1 where a=3;
 set optimizer_replay_context='';
 drop table t1;
-
 --echo #
 --echo # MDEV-42303: assertion in const table, after rows are added, but an older context was replayed
 --echo #
@@ -453,3 +453,191 @@ SET optimizer_replay_context='';
 DROP TABLE t1;
 
 --echo # End of 13.1 tests
+
+--echo #
+--echo # MDEV-43295: replay of one table used twice with different partitions
+--echo #
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+
+--echo # Explicit PARTITION clauses
+--echo # Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p1) y ON x.b = y.b;
+SET optimizer_record_context= OFF;
+--disable_query_log
+--eval SELECT context INTO DUMPFILE '$MYSQLTEST_VARDIR/tmp/ctx.sql' FROM information_schema.optimizer_context
+--enable_query_log
+DROP TABLE t1;
+--disable_query_log
+--disable_result_log
+--source $MYSQLTEST_VARDIR/tmp/ctx.sql
+--enable_result_log
+--enable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/ctx.sql
+--echo # Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p1) y ON x.b = y.b;
+SET optimizer_replay_context= '';
+# The context script has set the session timestamp
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+--echo # Partition names in a different letter case
+--echo # Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (P1) x JOIN t1 PARTITION (P0) y ON x.b = y.b;
+SET optimizer_record_context= OFF;
+--disable_query_log
+--eval SELECT context INTO DUMPFILE '$MYSQLTEST_VARDIR/tmp/ctx.sql' FROM information_schema.optimizer_context
+--enable_query_log
+DROP TABLE t1;
+--disable_query_log
+--disable_result_log
+--source $MYSQLTEST_VARDIR/tmp/ctx.sql
+--enable_result_log
+--enable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/ctx.sql
+--echo # Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (P1) x JOIN t1 PARTITION (P0) y ON x.b = y.b;
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+--echo # Partitions selected by pruning
+--echo # Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 x JOIN t1 y ON x.b = y.b WHERE x.a < 100 AND y.a >= 2000;
+SET optimizer_record_context= OFF;
+--disable_query_log
+--eval SELECT context INTO DUMPFILE '$MYSQLTEST_VARDIR/tmp/ctx.sql' FROM information_schema.optimizer_context
+--enable_query_log
+DROP TABLE t1;
+--disable_query_log
+--disable_result_log
+--source $MYSQLTEST_VARDIR/tmp/ctx.sql
+--enable_result_log
+--enable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/ctx.sql
+--echo # Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 x JOIN t1 y ON x.b = y.b WHERE x.a < 100 AND y.a >= 2000;
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+
+--echo # The same partition on both sides
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+--echo # Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p0) y ON x.b = y.b;
+SET optimizer_record_context= OFF;
+--disable_query_log
+--eval SELECT context INTO DUMPFILE '$MYSQLTEST_VARDIR/tmp/ctx.sql' FROM information_schema.optimizer_context
+--enable_query_log
+DROP TABLE t1;
+--disable_query_log
+--disable_result_log
+--source $MYSQLTEST_VARDIR/tmp/ctx.sql
+--enable_result_log
+--enable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/ctx.sql
+--echo # Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p0) y ON x.b = y.b;
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+
+--echo # All partitions named explicitly, and one partition
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+--echo # Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (p0,p1) x JOIN t1 PARTITION (p0) y ON x.b = y.b;
+SET optimizer_record_context= OFF;
+--disable_query_log
+--eval SELECT context INTO DUMPFILE '$MYSQLTEST_VARDIR/tmp/ctx.sql' FROM information_schema.optimizer_context
+--enable_query_log
+DROP TABLE t1;
+--disable_query_log
+--disable_result_log
+--source $MYSQLTEST_VARDIR/tmp/ctx.sql
+--enable_result_log
+--enable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/ctx.sql
+--echo # Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (p0,p1) x JOIN t1 PARTITION (p0) y ON x.b = y.b;
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+
+--echo # A secondary index, and a range on the primary key
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a), KEY (b)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+(PARTITION p0 VALUES LESS THAN (1000), PARTITION p1 VALUES LESS THAN MAXVALUE);
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+--echo # Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p1) y ON y.b = x.b WHERE x.a < 100;
+SET optimizer_record_context= OFF;
+--disable_query_log
+--eval SELECT context INTO DUMPFILE '$MYSQLTEST_VARDIR/tmp/ctx.sql' FROM information_schema.optimizer_context
+--enable_query_log
+DROP TABLE t1;
+--disable_query_log
+--disable_result_log
+--source $MYSQLTEST_VARDIR/tmp/ctx.sql
+--enable_result_log
+--enable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/ctx.sql
+--echo # Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (p0) x JOIN t1 PARTITION (p1) y ON y.b = x.b WHERE x.a < 100;
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+
+--echo # Subpartitions
+CREATE TABLE t1 (a INT NOT NULL, b INT, PRIMARY KEY (a)) ENGINE=MyISAM
+PARTITION BY RANGE (a)
+SUBPARTITION BY HASH (a)
+(PARTITION p0 VALUES LESS THAN (1000) (SUBPARTITION s0, SUBPARTITION s1), PARTITION p1 VALUES LESS THAN MAXVALUE (SUBPARTITION s2, SUBPARTITION s3));
+INSERT INTO t1 SELECT seq, seq MOD 7 FROM seq_1_to_3000;
+--echo # Recorded plan
+SET optimizer_record_context= ON;
+EXPLAIN SELECT * FROM t1 PARTITION (s0) x JOIN t1 PARTITION (s3) y ON x.b = y.b;
+SET optimizer_record_context= OFF;
+--disable_query_log
+--eval SELECT context INTO DUMPFILE '$MYSQLTEST_VARDIR/tmp/ctx.sql' FROM information_schema.optimizer_context
+--enable_query_log
+DROP TABLE t1;
+--disable_query_log
+--disable_result_log
+--source $MYSQLTEST_VARDIR/tmp/ctx.sql
+--enable_result_log
+--enable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/ctx.sql
+--echo # Replayed plan, must be the same, with no warnings
+SET optimizer_replay_context= 'opt_context';
+EXPLAIN SELECT * FROM t1 PARTITION (s0) x JOIN t1 PARTITION (s3) y ON x.b = y.b;
+SET optimizer_replay_context= '';
+SET timestamp= DEFAULT;
+DROP TABLE t1;
+
+--echo # End of 13.2 tests
