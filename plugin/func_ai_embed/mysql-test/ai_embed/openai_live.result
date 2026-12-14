@@ -1,0 +1,9 @@
+select ai_embed('test', 'openai') is null as is_null;
+is_null
+0
+select ai_embed(convert(_utf8mb4 'Με τον όρο βάση δεδομένων εννοείται μια συλλογή από συστηματικά μορφοποιημένα δεδομένα στα οποία είναι δυνατή η ανάκτηση δεδομένων μέσω αναζήτησης κατ απαίτηση.' using greek), 'openai') is null as is_null;
+is_null
+0
+alter server openai options (api_key 'wrong-api-key');
+select ai_embed('test', 'openai');
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 401) - <service diagnostic>

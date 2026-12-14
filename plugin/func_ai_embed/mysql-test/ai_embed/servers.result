@@ -1,0 +1,235 @@
+# Server selection
+select ai_embed('abc', NULL);
+ERROR HY000: AI_EMBED: No default server is configured
+select ai_embed('abc');
+ERROR HY000: AI_EMBED: No default server is configured
+select ai_embed('abc', 'missing');
+ERROR HY000: AI_EMBED: Unknown server 'missing'
+select ai_embed('abc', '');
+ERROR HY000: AI_EMBED: Unknown server ''
+select ai_embed('a', concat('mock/ada', char(0), 'suffix'));
+ERROR HY000: AI_EMBED: Server name must not contain NUL bytes
+set @saved_character_set_results=@@character_set_results;
+set character_set_results=ascii;
+select ai_embed('a', convert(_utf8mb4 0xc3a9737566666978 using utf16));
+ERROR HY000: AI_EMBED: Unknown server '\00E9suffix'
+select ai_embed('a', convert(_utf8mb4 0xc3a9f09f9880737566666978 using utf16));
+ERROR HY000: AI_EMBED: Failed to convert server name from utf16 to UTF-8
+set character_set_results=@saved_character_set_results;
+set session ai_embed_default_server='mock/ada';
+select ai_embed('a');
+ERROR HY000: AI_EMBED: Unknown server 'mock/ada'
+select hex(ai_embed('a'));
+hex(ai_embed('a'))
+0000803F0000803F
+create table t1 (id int primary key, doc varchar(20) character set utf8mb4,
+server_name varchar(20) character set utf8mb4);
+insert t1 values (1, 'a', 'mock/ada'), (2, 'a', 'MOCK/ADA'),
+(3, 'a', NULL), (4, NULL, 'mock/ada');
+select id, hex(ai_embed(doc, server_name)) from t1 order by id;
+id	hex(ai_embed(doc, server_name))
+1	0000803F0000803F
+2	0000803F0000803F
+3	0000803F0000803F
+4	NULL
+drop table t1;
+select hex(ai_embed('a'));
+hex(ai_embed('a'))
+0000803F0000803F
+select hex(ai_embed('a', NULL));
+hex(ai_embed('a', NULL))
+0000803F0000803F
+select ai_embed('a', (select 'mock/ada' union all select 'mock/ada'));
+ERROR 21000: Subquery returns more than 1 row
+select ai_embed((select 'a' union all select 'a'), NULL);
+ERROR 21000: Subquery returns more than 1 row
+CREATE SERVER s1 FOREIGN DATA WRAPPER OpenAI OPTIONS
+(model 'text-embedding-ada-002',
+url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+select hex(ai_embed('a', 's1'));
+hex(ai_embed('a', 's1'))
+0000803F0000803F
+DROP SERVER s1;
+# Authorization and response limits
+ALTER SERVER `mock/small` OPTIONS
+(api_key 'Az09-._~+/==', max_response_size '29');
+create table t1 (id int primary key, source varchar(20),
+server_name varchar(20));
+insert t1 values (1, 'abc', 'mock/small'), (2, 'a', 'mock/ada'),
+(3, 'abc', 'mock/small');
+select id, hex(ai_embed(source, server_name)) from t1 order by id;
+id	hex(ai_embed(source, server_name))
+1	00000040
+2	0000803F0000803F
+3	00000040
+drop table t1;
+# Server limits
+ALTER SERVER `mock/ada` OPTIONS
+(model '$model_name', max_source_size '1');
+select hex(ai_embed(_latin1 0xe9, 'mock/ada'));
+hex(ai_embed(_latin1 0xe9, 'mock/ada'))
+000080400000803F
+select hex(ai_embed(_utf8mb4 0xc3a9, 'mock/ada'));
+ERROR HY000: AI_EMBED: Source data exceeds the size limit of 1 bytes
+ALTER SERVER `mock/ada` OPTIONS
+(model 'text-embedding-ada-002', max_source_size '2', max_response_size '33');
+select ai_embed('abc', 'mock/ada');
+ERROR HY000: AI_EMBED: Source data exceeds the size limit of 2 bytes
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service response reached the size limit of 33 bytes
+ALTER SERVER `mock/ada` OPTIONS
+(max_source_size '0', max_response_size '0', request_timeout '0');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Source data exceeds the size limit of 0 bytes
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '1');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Embedding service response reached the size limit of 0 bytes
+ALTER SERVER `mock/ada` OPTIONS
+(max_source_size '4294967295', max_response_size '2147483647',
+request_timeout '2147482');
+select hex(ai_embed('a', 'mock/ada'));
+hex(ai_embed('a', 'mock/ada'))
+0000803F0000803F
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '1.5');
+select hex(ai_embed('a', 'mock/ada'));
+hex(ai_embed('a', 'mock/ada'))
+0000803F0000803F
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '1e0');
+select hex(ai_embed('a', 'mock/ada'));
+hex(ai_embed('a', 'mock/ada'))
+0000803F0000803F
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Source data exceeds the size limit of 0 bytes
+ALTER SERVER `mock/ada` OPTIONS
+(model 'wrong-model-name', MODEL 'text-embedding-ada-002',
+max_source_size '-1', MAX_SOURCE_SIZE '1');
+select hex(ai_embed('a', 'mock/ada'));
+hex(ai_embed('a', 'mock/ada'))
+0000803F0000803F
+# Prepared statements
+ALTER SERVER `mock/ada` OPTIONS
+(max_source_size '1', max_response_size '34');
+prepare stmt from 'select hex(ai_embed(?, ?))';
+execute stmt using 'a', NULL;
+hex(ai_embed(?, ?))
+0000803F0000803F
+execute stmt using 'a', 'mock/small';
+hex(ai_embed(?, ?))
+00000040
+execute stmt using 'ab', 'mock/ada';
+ERROR HY000: AI_EMBED: Source data exceeds the size limit of 1 bytes
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '2');
+execute stmt using 'ab', 'mock/ada';
+hex(ai_embed(?, ?))
+0000803F00000040
+deallocate prepare stmt;
+ALTER SERVER `mock/ada` OPTIONS (max_response_size '33');
+prepare stmt from 'select hex(ai_embed(?))';
+set session ai_embed_default_server='mock/small';
+execute stmt using 'a';
+hex(ai_embed(?))
+00000040
+set session ai_embed_default_server='mock/ada';
+execute stmt using 'a';
+ERROR HY000: AI_EMBED: Embedding service response reached the size limit of 33 bytes
+set session ai_embed_default_server='missing';
+execute stmt using 'a';
+ERROR HY000: AI_EMBED: Unknown server 'missing'
+deallocate prepare stmt;
+ALTER SERVER `mock/ada` OPTIONS (max_response_size '34');
+prepare stmt from 'select hex(ai_embed(''a'', ''mock/ada''))';
+ALTER SERVER `mock/ada` OPTIONS (max_response_size '33');
+execute stmt;
+ERROR HY000: AI_EMBED: Embedding service response reached the size limit of 33 bytes
+ALTER SERVER `mock/ada` OPTIONS (max_response_size '34');
+execute stmt;
+hex(ai_embed('a', 'mock/ada'))
+0000803F0000803F
+ALTER SERVER `mock/ada` OPTIONS
+(max_response_size '1024', model 'wrong-model-name');
+execute stmt;
+ERROR HY000: AI_EMBED: Embedding service returned an error (HTTP status 404) - The model `wrong-model-name` does not exist or you do not have access to it.
+ALTER SERVER `mock/ada` OPTIONS (model 'text-embedding-ada-002');
+execute stmt;
+hex(ai_embed('a', 'mock/ada'))
+0000803F0000803F
+DROP SERVER `mock/ada`;
+execute stmt;
+ERROR HY000: AI_EMBED: Unknown server 'mock/ada'
+CREATE SERVER `mock/ada` FOREIGN DATA WRAPPER openai OPTIONS
+(model 'text-embedding-ada-002',
+url 'http://127.0.0.1:$AI_EMBED_MOCK_PORT/openai');
+execute stmt;
+hex(ai_embed('a', 'mock/ada'))
+0000803F0000803F
+deallocate prepare stmt;
+# Invalid server configuration
+CREATE SERVER s1 FOREIGN DATA WRAPPER mysql OPTIONS
+(HOST 'localhost');
+select ai_embed('a', 's1');
+ERROR HY000: AI_EMBED: Unknown API 'mysql' for server 's1'
+DROP SERVER s1;
+CREATE SERVER s1 FOREIGN DATA WRAPPER openai OPTIONS
+(max_source_size '0');
+select ai_embed('a', 's1');
+ERROR HY000: AI_EMBED: Server 's1' requires setting 'model'
+DROP SERVER s1;
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '-1');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: Incorrect value '-1' for option 'max_source_size'
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '4294967296');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: Incorrect value '4294967296' for option 'max_source_size'
+ALTER SERVER `mock/ada` OPTIONS (max_source_size '18446744073709551616');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: Incorrect value '18446744073709551616' for option 'max_source_size'
+ALTER SERVER `mock/ada` OPTIONS
+(max_source_size '0', max_response_size '2147483648');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: Incorrect value '2147483648' for option 'max_response_size'
+ALTER SERVER `mock/ada` OPTIONS (max_response_size '4294967296');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: Incorrect value '4294967296' for option 'max_response_size'
+ALTER SERVER `mock/ada` OPTIONS
+(max_response_size '31', request_timeout '-1');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: Incorrect value '-1' for option 'request_timeout'
+ALTER SERVER `mock/ada` OPTIONS (request_timeout '2147483');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: Incorrect value '2147483' for option 'request_timeout'
+ALTER SERVER `mock/ada` OPTIONS (request_timeout '4294967296');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: Incorrect value '4294967296' for option 'request_timeout'
+ALTER SERVER `mock/ada` OPTIONS
+(request_timeout '0', api_key 'key value');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Setting 'api_key' for server 'mock/ada' must be a valid Bearer token
+ALTER SERVER `mock/ada` OPTIONS (api_key 'key\tvalue');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Setting 'api_key' for server 'mock/ada' must be a valid Bearer token
+ALTER SERVER `mock/ada` OPTIONS (api_key '');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Setting 'api_key' for server 'mock/ada' must be a valid Bearer token
+ALTER SERVER `mock/ada` OPTIONS (api_key 'key\rInjected');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Setting 'api_key' for server 'mock/ada' must be a valid Bearer token
+ALTER SERVER `mock/ada` OPTIONS (api_key 'key\nInjected');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Setting 'api_key' for server 'mock/ada' must be a valid Bearer token
+ALTER SERVER `mock/ada` OPTIONS (api_key 'é');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Setting 'api_key' for server 'mock/ada' must be a valid Bearer token
+ALTER SERVER `mock/ada` OPTIONS (api_key 'key=tail');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Setting 'api_key' for server 'mock/ada' must be a valid Bearer token
+ALTER SERVER `mock/ada` OPTIONS (api_key '=');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: AI_EMBED: Setting 'api_key' for server 'mock/ada' must be a valid Bearer token
+ALTER SERVER `mock/ada` OPTIONS
+(api_key 'Az09-._~+/==', unknown_option '1');
+select ai_embed('a', 'mock/ada');
+ERROR HY000: Unknown option 'unknown_option'
+select hex(ai_embed('a', 'mock/small'));
+hex(ai_embed('a', 'mock/small'))
+00000040

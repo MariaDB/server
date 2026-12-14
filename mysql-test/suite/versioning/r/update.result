@@ -736,3 +736,33 @@ id	a	v1	n	s	st_astext(g)	v2
 2	two	v1-two	3	s-two	POINT(3 3)	v2-two
 drop table t1, log;
 # End of 10.11 tests
+#
+# Recompute STORED columns when system fields change
+#
+create table t1 (
+a int,
+row_start timestamp(6) as row start,
+row_end timestamp(6) as row end,
+b timestamp(6) as (row_start) stored,
+c timestamp(6) as (row_end) stored,
+period for system_time (row_start, row_end)
+) with system versioning;
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+insert into t1 (a) values (1);
+set timestamp= unix_timestamp('2000-01-02 00:00:00');
+update t1 set a=2;
+select a,b=row_start as start_matches,c=row_end as end_matches
+from t1 for system_time all order by a;
+a	start_matches	end_matches
+1	1	1
+2	1	1
+set timestamp= unix_timestamp('2000-01-03 00:00:00');
+delete from t1 where a=2;
+select a,row_end,
+b=row_start as start_matches,c=row_end as end_matches
+from t1 for system_time all order by a;
+a	row_end	start_matches	end_matches
+1	2000-01-02 00:00:00.000000	1	1
+2	2000-01-03 00:00:00.000000	1	1
+drop table t1;
+set timestamp=default;

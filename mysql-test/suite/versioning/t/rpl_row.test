@@ -164,6 +164,51 @@ drop table t;
 --sync_slave_with_master
 --connection master
 
+--echo #
+--echo # STORED columns depending on row_end on a versioned replica
+--echo #
+--connection slave
+# FULL would mark all columns for reading and hide missing dependencies.
+set @old_slave_row_image= @@global.binlog_row_image;
+set global binlog_row_image= minimal;
+--source include/restart_slave_sql.inc
+
+--connection master
+set @old_row_image= @@binlog_row_image;
+set binlog_row_image= minimal;
+set statement sql_log_bin=0 for
+create table t1 (id int primary key, a int) engine=innodb;
+
+--connection slave
+set statement sql_log_bin=0 for
+create table t1 (
+  id int primary key,
+  a int,
+  row_start timestamp(6) as row start,
+  row_end timestamp(6) as row end,
+  end_copy timestamp(6) as (row_end) stored,
+  period for system_time (row_start, row_end)
+) engine=innodb with system versioning;
+
+--connection master
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+insert into t1 values (1, 10), (2, 20);
+set timestamp= unix_timestamp('2000-01-02 00:00:00');
+update t1 set a= a + 1;
+set timestamp= default;
+set binlog_row_image= @old_row_image;
+
+--sync_slave_with_master
+select id, a, end_copy = row_end as end_matches
+from t1 for system_time all where a in (10, 20) order by id;
+set global binlog_row_image= @old_slave_row_image;
+--source include/restart_slave_sql.inc
+
+--connection master
+drop table t1;
+--sync_slave_with_master
+--connection master
+
 --echo # End of 10.11 tests
 
 --source rpl_common.inc

@@ -1,0 +1,64 @@
+source include/have_debug_sync.inc;
+
+let $connection_id= `select connection_id()`;
+connect con1, localhost, root;
+source mock_servers.inc;
+create table t1 (id int primary key, doc varchar(10),
+                 embedding vector(2) as (ai_embed(doc, 'mock/ada')) stored);
+insert t1 (id, doc) values (1, 'a');
+let $creator_id= `select connection_id()`;
+disconnect con1;
+
+connection default;
+let $wait_condition= select count(*)=0 from information_schema.processlist where id=$creator_id;
+source include/wait_condition.inc;
+
+--echo # Reuse the context after its previous connection has disconnected.
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+set @vectors_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_vectors_generated');
+set @opened_tables=(select variable_value from information_schema.session_status where variable_name='Opened_tables');
+insert t1 (id, doc) values (2, 'a');
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+
+# An unknown source reaches the service and fails on the same context.
+--error ER_UNKNOWN_ERROR
+update t1 set doc='b' where id=2;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+select doc, hex(embedding) from t1 where id=2;
+
+# A failed request must not prevent the next computation.
+update t1 set doc='ab' where id=2;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+select doc, hex(embedding) from t1 where id=2;
+
+--echo # KILL uses the current connection after reusing a cached context.
+set @calls_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_calls');
+set @vectors_before=(select variable_value from information_schema.session_status where variable_name='Ai_embed_vectors_generated');
+set debug_sync='ai_embed_check_killed SIGNAL callback WAIT_FOR killed';
+send update t1 set doc='abc' where id=2;
+
+connect con1, localhost, root;
+set debug_sync='now WAIT_FOR callback';
+evalp kill query $connection_id;
+set debug_sync='now SIGNAL killed';
+disconnect con1;
+
+connection default;
+--error ER_QUERY_INTERRUPTED
+reap;
+set debug_sync='RESET';
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+select doc, hex(embedding) from t1 where id=2;
+
+update t1 set doc='abc' where id=2;
+select variable_value-@calls_before as calls from information_schema.session_status where variable_name='Ai_embed_calls';
+select variable_value-@vectors_before as vectors_generated from information_schema.session_status where variable_name='Ai_embed_vectors_generated';
+select id, doc, hex(embedding) from t1 order by id;
+select variable_value-@opened_tables as opened_tables from information_schema.session_status where variable_name='Opened_tables';
+drop table t1;
+
+source drop_servers.inc;
