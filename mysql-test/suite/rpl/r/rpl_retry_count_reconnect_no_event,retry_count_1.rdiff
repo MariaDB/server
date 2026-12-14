@@ -1,0 +1,13 @@
+--- suite/rpl/r/rpl_retry_count_reconnect_no_event.result
++++ suite/rpl/r/rpl_retry_count_reconnect_no_event,retry_count_1.reject
+@@ -14,6 +14,9 @@
+ CHANGE MASTER TO MASTER_CONNECT_RETRY= 1;
+ SET @saved_dbug= @@GLOBAL.debug_dbug;
+ SET @@GLOBAL.debug_dbug= '+d,simulate_slave_heartbeat_network_error';
+-include/start_slave.inc
++START SLAVE;
++include/wait_for_slave_io_error.inc [errno=2013]
+ SET @@GLOBAL.debug_dbug= @saved_dbug;
++START SLAVE IO_THREAD;
++include/wait_for_slave_io_to_start.inc
+ include/rpl_end.inc
