@@ -51,8 +51,6 @@ FUNCTION(INSTALL_MYSQL_TEST from to)
   ENDIF()
 ENDFUNCTION()
 
-INCLUDE(CMakeParseArguments)
-
 # MARIADB_ADD_PLUGIN(plugin_name source1...sourceN
 # [STORAGE_ENGINE]
 # [STATIC_ONLY|MODULE_ONLY]

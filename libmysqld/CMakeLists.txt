@@ -34,13 +34,15 @@ ${CMAKE_BINARY_DIR}/sql/lex_hash.h
 
 SET_SOURCE_FILES_PROPERTIES(${GEN_SOURCES} PROPERTIES GENERATED TRUE)
 
-IF(CMAKE_C_COMPILER_ID MATCHES "Clang" AND
-   NOT CMAKE_C_COMPILER_VERSION VERSION_LESS "13.0.0")
- ADD_COMPILE_FLAGS(
-   ${CMAKE_BINARY_DIR}/sql/yy_mariadb.cc
-   ${CMAKE_BINARY_DIR}/sql/yy_oracle.cc
-   COMPILE_FLAGS "-Wno-unused-but-set-variable")
+IF(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64"
+   AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+   AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "9.0")
+  # Avoid excessive compile time on RHEL8 aarch64
+  SET(ARM_OLD_GCC_FLAGS -fno-strict-aliasing)
 ENDIF()
+ADD_COMPILE_FLAGS(${CMAKE_CURRENT_BINARY_DIR}/yy_mariadb.cc
+  ${CMAKE_CURRENT_BINARY_DIR}/yy_oracle.cc
+  COMPILE_FLAGS ${ARM_OLD_GCC_FLAGS} -Wno-unused-but-set-variable)
 
 SET(SQL_EMBEDDED_SOURCES emb_qcache.cc libmysqld.c lib_sql.cc 
            libmysql.c ../sql-common/errmsg.c
