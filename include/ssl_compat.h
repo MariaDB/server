@@ -60,6 +60,14 @@
 #endif /* HAVE_OPENSSL11 */
 #endif
 
+/*
+  EVP_PKEY_get_base_id() appeared in OpenSSL 3.0,
+  older versions and WolfSSL use EVP_PKEY_base_id()
+*/
+#ifndef EVP_PKEY_get_base_id
+#define EVP_PKEY_get_base_id EVP_PKEY_base_id
+#endif
+
 #ifndef HAVE_OPENSSL11
 #ifndef ASN1_STRING_get0_data
 #define ASN1_STRING_get0_data(X)        ASN1_STRING_data(X)
