@@ -18,7 +18,14 @@
 #include "mysys_priv.h"
 #include <my_stacktrace.h>
 
-/* The file descriptor of stderr, see my_stderr_fd_stream */
+/*
+  Give the file descriptor that my_write_stderr(), my_safe_printf_stderr()
+  and the stack trace write to: the descriptor of my_stderr_fd_stream
+  when it is set, else the descriptor of stderr. The signal handlers call
+  it through these functions.
+
+  @return the file descriptor, or -1 when the stream has none
+*/
 static int my_stderr_fd(void)
 {
   FILE *stream= my_stderr_fd_stream;

@@ -11945,7 +11945,13 @@ bool reopen_fstreams(const char *filename, FILE *outstream, FILE *errstream)
 static FILE *error_log_stdout= NULL, *error_log_stderr= NULL;
 #endif
 
-/* The stream that writes to the error log file directly */
+/**
+  Give the stream that writes to the error log file directly, and not
+  through the buffered error log writer: the original stderr after
+  redirect_std_streams_to_error_logger(), else stderr.
+
+  @return the stream
+*/
 static FILE *direct_stderr()
 {
 #ifndef EMBEDDED_LIBRARY
@@ -11955,6 +11961,13 @@ static FILE *direct_stderr()
   return stderr;
 }
 
+/**
+  Give the stream for stdout that writes to the error log file directly,
+  and not through the buffered error log writer: the original stdout
+  after redirect_std_streams_to_error_logger(), else stdout.
+
+  @return the stream
+*/
 static FILE *direct_stdout()
 {
 #ifndef EMBEDDED_LIBRARY
@@ -11995,6 +12008,9 @@ static void report_error_log_problems(const Error_log_problems &problems);
   redirect_std_streams_to_error_logger(). Text that waits in the
   redirected streams is not written. Async-signal-safe, for the signal
   handlers; close_error_logger() flushes the streams first.
+
+  Does nothing before redirect_std_streams_to_error_logger(), and without
+  the GNU C library.
 */
 void error_log_direct_std_streams()
 {
@@ -12018,8 +12034,15 @@ void error_log_direct_std_streams()
   reader: freopen() waits until a reader opens the pipe, and the server
   would hang with LOCK_error_log held.
 
-  @return false on success, true after my_error() when the pipe has no
-  reader (ENXIO) or cannot be opened
+  The function flushes direct_stdout() and direct_stderr(), and points
+  their file descriptors at the pipe with dup2(). The caller holds
+  LOCK_error_log.
+
+  @param file  The name of the named pipe
+
+  @retval false  Success
+  @retval true   The pipe has no reader (ENXIO), cannot be opened, or
+                 dup2() failed. The error is reported with my_error().
 */
 static bool redirect_std_streams_to_pipe(const char *file)
 {
@@ -12074,12 +12097,18 @@ static bool redirect_std_streams(const char *file)
 */
 static thread_local bool error_log_locked= false;
 
+/**
+  Take LOCK_error_log and set error_log_locked for this thread.
+*/
 static void lock_error_log()
 {
   mysql_mutex_lock(&LOCK_error_log);
   error_log_locked= true;
 }
 
+/**
+  Clear error_log_locked for this thread and release LOCK_error_log.
+*/
 static void unlock_error_log()
 {
   error_log_locked= false;
@@ -12087,13 +12116,14 @@ static void unlock_error_log()
 }
 
 
-/*
-  Close and reopen the error log file.
-
-  @return true on error. The error is reported with my_error().
-*/
 #ifndef DBUG_OFF
-/* For a test: a message from a thread that has no mysys thread data */
+/**
+  For a test: a message from a thread that has no mysys thread data. The
+  thread function of the debug keyword error_log_library_thread in
+  flush_error_log(). Its argument, which has no name, is not used.
+
+  @return NULL
+*/
 static void *error_log_library_thread(void *)
 {
   sql_print_information("MDEV-43146 message from a library thread");
@@ -12102,6 +12132,11 @@ static void *error_log_library_thread(void *)
 #endif
 
 
+/*
+  Close and reopen the error log file.
+
+  @return true on error. The error is reported with my_error().
+*/
 bool flush_error_log()
 {
   bool result= 0, logger_failed= 0;
@@ -12288,12 +12323,22 @@ public:
   Error_log_thread_var_guard(const Error_log_thread_var_guard &)= delete;
   Error_log_thread_var_guard &
   operator=(const Error_log_thread_var_guard &)= delete;
+  /**
+    Lend error_log_thread_var to this thread when it has no mysys thread
+    data. The caller holds LOCK_error_log. When error_log_thread_var is
+    NULL, the thread has no mysys thread data after the call either.
+  */
   Error_log_thread_var_guard() : borrow(!my_thread_var)
   {
     mysql_mutex_assert_owner(&LOCK_error_log);
     if (borrow)
       set_mysys_var(error_log_thread_var);
   }
+  /**
+    End the loan: when the constructor lent error_log_thread_var, the
+    thread has no mysys thread data again. The caller ends the guard
+    before it releases LOCK_error_log.
+  */
   ~Error_log_thread_var_guard()
   {
     if (borrow)
@@ -12310,7 +12355,11 @@ public:
   my_global_flags, and with MY_WME an allocation error would log again
   while LOCK_error_log is held.
 
-  @return false on success, true on error
+  On error the function logs the error with sql_print_error(), which
+  writes to stderr.
+
+  @retval false  Success
+  @retval true   The buffer or the thread data could not be created
 */
 bool init_error_log_buffer()
 {
@@ -12341,7 +12390,9 @@ bool init_error_log_buffer()
 
 /**
   Free the message buffer and error_log_thread_var.
-  Called at shutdown, in the main thread.
+  Called at shutdown, in the main thread, before LOCK_error_log is
+  destroyed. Takes LOCK_error_log. After it, print_msg_to_log() writes
+  with print_msg_to_stderr().
 */
 void free_error_log_buffer()
 {
@@ -12377,6 +12428,13 @@ void free_error_log_buffer()
   Called at shutdown, and by exit() for a process that ends without
   shutdown, for example at a start-up error. A thread without mysys
   thread data uses error_log_thread_var while it holds the lock.
+
+  Does nothing when error_logger is NULL. The function flushes stdout and
+  stderr, points them at the error log file with
+  error_log_direct_std_streams(), and writes the text that waits in the
+  redirected streams. It takes LOCK_error_log, and sets error_logger to
+  NULL. After it releases the lock, it logs a failed write of the
+  buffered messages, and the count of lost messages, to stderr.
 */
 void close_error_logger()
 {
@@ -12420,8 +12478,14 @@ void close_error_logger()
 
 /**
   Grow the message buffer to size bytes and keep its content.
+  The caller holds LOCK_error_log. my_realloc() does not log a failure.
 
-  @return false on success, true when the buffer could not grow
+  @param size  The new size of error_log_buf in bytes
+
+  @retval false  Success
+  @retval true   The buffer could not grow: there is no buffer, this
+                 thread has no mysys thread data, or my_realloc() failed.
+                 The buffer is not changed.
 */
 static bool grow_error_log_buf(size_t size)
 {
@@ -12453,6 +12517,13 @@ struct Error_log_prefix
   char tag[NAME_LEN];
   size_t tag_length= 0;
 
+  /**
+    Take the current time. After the server is initialized, also take the
+    THD of this thread, and for a replica connection the tag with its
+    connection name.
+
+    @param level  The level of the message
+  */
   Error_log_prefix(enum loglevel level) : level(level), time(my_time(0))
   {
     if (mysqld_server_initialized && (thd= current_thd))
@@ -12472,8 +12543,15 @@ struct Error_log_prefix
   }
 
   /**
-    Format the prefix into buf.
-    @return the length of the prefix, 0 on error
+    Format the prefix into buf: the date and time, the thread id, the
+    level and the tag. buf ends in a NUL byte after the prefix.
+
+    @param buf   The buffer that the function sets to the prefix
+    @param size  The size of buf in bytes
+
+    @return the length of the prefix, 0 on error: snprintf() failed, or
+    the prefix does not fit in size bytes. The caller then writes the
+    message without the prefix.
   */
   size_t format(char *buf, size_t size) const
   {
@@ -12503,6 +12581,13 @@ struct Error_log_prefix
   Used when error_log_buf cannot be used: before init_error_log_buffer(),
   after free_error_log_buffer(), and for a message logged while this
   thread holds LOCK_error_log.
+
+  The function writes to direct_stderr() and, on Windows, to the event
+  log. It takes no lock.
+
+  @param level   The level of the message
+  @param format  Printf style format of the message
+  @param args    The arguments for the message
 */
 static void print_msg_to_stderr(enum loglevel level, const char *format,
                                 va_list args)
@@ -12535,9 +12620,16 @@ static void print_rotate_error(logger_rotate_step step, int error);
   error_log_stream_write() and write_error_log_stream_rest() write
   separately. The caller holds LOCK_error_log.
 
-  @param buf       the text
-  @param len       its length
-  @param problems  what is to be logged after the text
+  The text also goes to the file directly when this thread has no mysys
+  thread data. When the writer refuses the text and the log file is not
+  open, the data in the writer's buffer goes to stderr first. A text that
+  cannot be written is counted in error_log_lost.
+
+  @param buf       The text
+  @param len       The length of the text in bytes
+  @param problems  What is to be logged after the text. When the writer
+                   takes the text, the function moves error_log_lost into
+                   it. It also sets the failed rotation step, if any.
 */
 static void write_error_log(const char *buf, size_t len,
                             Error_log_problems *problems)
@@ -12599,8 +12691,13 @@ static void write_error_log(const char *buf, size_t len,
 
 /**
   Log what write_error_log() found. A call does not report the same
-  again: logger_rotate_error() gives an error once, and error_log_lost was
-  cleared. The caller holds LOCK_error_log.
+  again: logger_rotate_error() gives an error once, and write_error_log()
+  clears error_log_lost. The caller holds LOCK_error_log.
+
+  The messages are formatted in error_log_buf, so the caller must not use
+  the text in it after the call.
+
+  @param problems  What write_error_log() found
 */
 static void report_error_log_problems(const Error_log_problems &problems)
 {
@@ -12626,7 +12723,11 @@ static void report_error_log_problems(const Error_log_problems &problems)
 
 /**
   Write the text that waits in the Error_log_streams, with a line end.
-  Called by close_error_logger(), which holds LOCK_error_log.
+  Called by close_error_logger(), which holds LOCK_error_log. The text of
+  stdout is written first, then the text of stderr.
+
+  @param problems  What the writes find, for report_error_log_problems().
+                   The function adds to it.
 */
 static void write_error_log_stream_rest(Error_log_problems *problems)
 {
@@ -12643,13 +12744,18 @@ static void write_error_log_stream_rest(Error_log_problems *problems)
 
 /**
   Write a line to the error log, to the wsrep status file and, on Windows,
-  to the event log. The caller holds LOCK_error_log.
+  to the event log. The caller holds LOCK_error_log. The line can be in
+  error_log_buf: the function reports the problems that write_error_log()
+  finds last, because that report formats into error_log_buf.
 
-  @param p         the prefix of the line
-  @param line      the prefix, the message and a line end
-  @param prefix    the length of the prefix
-  @param length    the length of the message
-  @param msg_size  the size of the buffer after the prefix
+  @param level     The level of the message
+  @param p         The prefix of the line. Used with WITH_WSREP only.
+  @param line      The prefix, the message and a line end
+  @param prefix    The length of the prefix in bytes
+  @param length    The length of the message in bytes, without the line
+                   end
+  @param msg_size  The size of the buffer after the prefix in bytes. Used
+                   on Windows only.
 */
 static void write_msg_to_log(enum loglevel level, const Error_log_prefix &p,
                              char *line, size_t prefix, size_t length,
@@ -12691,6 +12797,14 @@ static void write_msg_to_log(enum loglevel level, const Error_log_prefix &p,
   Format the message with its line prefix into error_log_buf, which grows
   for a long message, and write it with write_msg_to_log().
   The caller holds LOCK_error_log.
+
+  The message part has at most MAX_LOG_MESSAGE_SIZE bytes. A message that
+  is cut ends in "...". Without error_log_buf, the message goes to
+  print_msg_to_stderr().
+
+  @param level   The level of the message
+  @param format  Printf style format of the message
+  @param args    The arguments for the message
 */
 static void print_msg_to_log(enum loglevel level, const char *format,
                              va_list args)
@@ -12746,6 +12860,14 @@ static void print_msg_to_log(enum loglevel level, const char *format,
 }
 
 
+/**
+  Format a message and write it with print_msg_to_log(). The caller holds
+  LOCK_error_log.
+
+  @param level   The level of the message
+  @param format  Printf style format of the message
+  @param ...     The arguments for the message
+*/
 static void print_msg_to_log_fmt(enum loglevel level, const char *format, ...)
 {
   va_list args;
@@ -12758,6 +12880,10 @@ static void print_msg_to_log_fmt(enum loglevel level, const char *format, ...)
 /**
   Log a failed rotation of the error log, with what it means for the
   messages. The caller holds LOCK_error_log.
+
+  @param step   The step of the rotation that failed. Not
+                LOGGER_ROTATE_NONE: a debug build asserts on it.
+  @param error  The errno of the step
 */
 static void print_rotate_error(logger_rotate_step step, int error)
 {
@@ -12888,6 +13014,17 @@ int vprint_msg_to_log(enum loglevel level, const char *format, va_list args)
   Error_log_stream until its line end comes, so that no message is put
   into the middle of the line. A thread that holds LOCK_error_log, and
   every thread once error_logger is NULL, write to the file directly.
+
+  Other threads take LOCK_error_log. A line longer than the space in
+  Error_log_stream::rest is written in parts.
+
+  @param cookie  The Error_log_stream of the stream
+  @param buf     The text
+  @param size    The length of the text in bytes
+
+  @return size, also when the text could not be written. A failed write is
+  counted in error_log_lost, except in a thread that does not hold
+  LOCK_error_log while error_logger is NULL.
 */
 static ssize_t error_log_stream_write(void *cookie, const char *buf,
                                       size_t size)
@@ -12952,6 +13089,12 @@ static ssize_t error_log_stream_write(void *cookie, const char *buf,
   still go to the file directly. Only with the GNU C library: elsewhere
   stdout and stderr cannot be replaced. The streams are never closed:
   another thread can still use them after close_error_logger().
+
+  Called at startup after error_logger is set. The function saves the
+  original streams for direct_stdout() and direct_stderr(), and sets
+  my_stderr_fd_stream to the original stderr. When the new streams cannot
+  be created or set up, it logs a warning, and stdout and stderr stay as
+  they are.
 */
 void redirect_std_streams_to_error_logger()
 {

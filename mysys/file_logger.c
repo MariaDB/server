@@ -116,16 +116,28 @@ typedef struct logger_handle_st {
 
 
 /*
+  Begin a change of the fields that logger_write_buffer_on_crash() reads:
+  make change_count odd.
+
   begin_change() and end_change() enclose a change of the fields that
   logger_write_buffer_on_crash() reads, so that it reads them again when
   they changed while it read them. The atomic increments order the
-  changes after the first one and before the second one.
+  changes after the first one and before the second one. The caller holds
+  log->lock, or is logger_open() or logger_close(), where no other thread
+  changes the handle.
+
+  @param log  The log handle
 */
 static void begin_change(LOGGER_HANDLE *log)
 {
   my_atomic_add32(&log->change_count, 1);
 }
 
+/*
+  End a change that begin_change() began: make change_count even again.
+
+  @param log  The log handle
+*/
 static void end_change(LOGGER_HANDLE *log)
 {
   my_atomic_add32(&log->change_count, 1);
@@ -137,7 +149,15 @@ static unsigned int n_dig(unsigned int i)
 }
 
 
-/* Copy the name of the log file, without a rotation suffix, to buf */
+/*
+  Copy the name of the log file, without a rotation suffix, to buf.
+
+  @param log  The log handle
+  @param buf  The buffer that the function sets to the name. FN_REFLEN
+              bytes are enough: logger_open() checks the length.
+
+  @return buf
+*/
 static char *log_base_name(LOGGER_HANDLE *log, char *buf)
 {
   memcpy(buf, log->path, log->path_len);
@@ -147,9 +167,14 @@ static char *log_base_name(LOGGER_HANDLE *log, char *buf)
 
 
 /*
-  0 when the open file is not a regular file, such as a named pipe or a
-  device. 1 when it is, or when its type is unknown: a rotation then
-  reports its own error.
+  Check whether an open file is a regular file.
+
+  @param file  The open file
+
+  @retval 0  The file is not a regular file, such as a named pipe or a
+             device
+  @retval 1  The file is a regular file, or my_fstat() failed and its type
+             is unknown: a rotation then reports its own error
 */
 static my_bool is_regular_file(File file)
 {
@@ -164,7 +189,16 @@ static my_bool is_regular_file(File file)
   with no reader is not opened: the open fails with ENXIO, rather than
   wait for a reader while the lock is held.
 
-  @return 0 on success, -1 on error. On error the file is not open.
+  On success the function sets log->file, log->regular_file and
+  log->filesize. The size counts the data that waits in the buffer. The
+  caller holds log->lock, or is logger_open() or logger_close(). The
+  debug keyword logger_open_file_fail makes the open fail with EACCES.
+
+  @param log  The log handle. Its file must not be open: the function
+              does not close it.
+
+  @retval 0   Success
+  @retval -1  Error, with my_errno set. The file is not open.
 */
 static int open_file(LOGGER_HANDLE *log)
 {
@@ -189,7 +223,15 @@ static int open_file(LOGGER_HANDLE *log)
 }
 
 
-/* The size of the open file, or MY_FILEPOS_ERROR. Async-signal-safe */
+/*
+  Give the size of an open file. Async-signal-safe: outside Windows it
+  calls fstat() only.
+
+  @param file  The open file
+
+  @return the size in bytes, or MY_FILEPOS_ERROR when the size cannot be
+  read
+*/
 static my_off_t file_size(File file)
 {
 #ifdef _WIN32
@@ -203,17 +245,17 @@ static my_off_t file_size(File file)
 }
 
 
-/*
-  Write the data in the buffer to file, as much as possible. Not
-  my_write(): it does not return the number of bytes written when a write
-  fails after a part of the data. buffer_start moves after each write(),
-  so that the data that was written is not written again.
-
-  @return 0 on success, -1 on error with my_errno set
-*/
 #if !defined(DBUG_OFF) && !defined(_WIN32)
 #include <signal.h>
-/* For a test: a crash in a thread that does not write the log */
+/*
+  For a test: a crash in a thread that does not write the log. The thread
+  function of the debug keyword logger_crash_in_other_thread_after_write
+  in write_buffer(). It raises SIGSEGV.
+
+  @param arg  Not used
+
+  @return NULL, when the signal does not end the process
+*/
 static void *crash_thread(void *arg __attribute__((unused)))
 {
   raise(SIGSEGV);
@@ -222,6 +264,26 @@ static void *crash_thread(void *arg __attribute__((unused)))
 #endif
 
 
+/*
+  Write the data in the buffer to file, as much as possible. Not
+  my_write(): it does not return the number of bytes written when a write
+  fails after a part of the data. buffer_start moves after each write(),
+  so that the data that was written is not written again.
+
+  Before each write() the function records it in write_start, write_base,
+  write_thread and write_size, for logger_write_buffer_on_crash(). A
+  write() that a signal interrupts (EINTR) is tried again, except on
+  Windows. A write() that writes 0 bytes is an error with ENOSPC. The
+  caller holds log->lock, or is logger_close().
+
+  @param log   The log handle
+  @param file  The file to write to: the log file, or the file of the
+               registered stderr stream
+
+  @retval 0   All the data is written: buffer_start is buffer_used
+  @retval -1  Error, with my_errno and errno set. The data that is not
+              written stays in the buffer.
+*/
 static int write_buffer(LOGGER_HANDLE *log, File file)
 {
   /* Same keyword and errno as the simulated error in my_write() */
@@ -291,7 +353,10 @@ static int write_buffer(LOGGER_HANDLE *log, File file)
 
 /*
   Move the data to the start of the buffer, so that buffer_used is the
-  size of the data
+  size of the data and buffer_start is 0. Does nothing when buffer_start
+  is 0. The caller holds log->lock.
+
+  @param log  The log handle
 */
 static void compact_buffer(LOGGER_HANDLE *log)
 {
@@ -314,12 +379,24 @@ typedef struct buffer_header_st {
   uchar *next_kept;
 } BUFFER_HEADER;
 
+/*
+  Give the header in front of a buffer, see alloc_buffer().
+
+  @param buffer  A buffer that alloc_buffer() allocated. Not NULL.
+
+  @return the header of the buffer
+*/
 static BUFFER_HEADER *buffer_header(const uchar *buffer)
 {
   return (BUFFER_HEADER *) (buffer - sizeof(BUFFER_HEADER));
 }
 
 
+/*
+  Free a buffer that alloc_buffer() allocated, with its header.
+
+  @param buffer  The buffer, or NULL. NULL does nothing.
+*/
 static void release_buffer(uchar *buffer)
 {
   if (buffer)
@@ -336,9 +413,18 @@ static void release_buffer(uchar *buffer)
   the old buffer or the new one. When the crash write began, the old
   buffer is kept until logger_close(): the crash write can still use it.
 
-  @return 0 on success, -1 with my_errno ENOMEM when the allocation
-  fails, or when the size with the header is more than SIZE_T_MAX. The
-  buffer is not changed on error.
+  The function does nothing when the buffer has size bytes already. The
+  caller holds log->lock, or is logger_open() or logger_close().
+
+  @param log   The log handle. buffer_start must be 0, see
+               compact_buffer().
+  @param size  The new size of the buffer in bytes, at least buffer_used.
+               0 frees the buffer.
+
+  @retval 0   Success
+  @retval -1  The allocation failed, or the size with the header of the
+              buffer is more than SIZE_T_MAX. my_errno is ENOMEM. The
+              buffer is not changed.
 */
 static int alloc_buffer(LOGGER_HANDLE *log, size_t size)
 {
@@ -383,9 +469,15 @@ static int alloc_buffer(LOGGER_HANDLE *log, size_t size)
   Write the data in the buffer to the file. The data that was written is
   removed from the buffer, also when the write fails after a part of it,
   so no data is written twice. A buffer that grew for a large write gets
-  buffer_size bytes again when it is empty.
+  buffer_size bytes again when it is empty. The caller holds log->lock,
+  or is logger_close().
 
-  @return 0 on success, -1 on error with my_errno set
+  @param log  The log handle
+
+  @retval 0   Success, also when the buffer is empty
+  @retval -1  Error, with my_errno set: EBADF when the file is not open,
+              else the error of the write. The data that is not written
+              stays in the buffer.
 */
 static int flush_buffer(LOGGER_HANDLE *log)
 {
@@ -414,10 +506,16 @@ static int flush_buffer(LOGGER_HANDLE *log)
 
 
 /*
-  Write the buffer to the log file and close the file.
+  Write the buffer to the log file and close the file. Does nothing when
+  the file is not open. log->file is -1 before the file is closed. The
+  caller holds log->lock, or is logger_close().
 
-  @return 0 on success, -1 on error. The file is closed also on error. The
-  data that could not be written stays in the buffer.
+  @param log  The log handle
+
+  @retval 0   Success, also when the file is not open
+  @retval -1  The write or the close failed, with my_errno set. The file
+              is closed also on error. The data that could not be written
+              stays in the buffer.
 */
 static int close_file(LOGGER_HANDLE *log)
 {
@@ -445,9 +543,14 @@ static int close_file(LOGGER_HANDLE *log)
 /*
   When the file is not open, write the data in the buffer to the
   registered stderr stream, which can still be on the file where it
-  belongs. The data that was written is removed from the buffer.
+  belongs. The data that was written is removed from the buffer. When the
+  file is open, or no stderr stream is registered, nothing is written.
+  The caller holds log->lock, or is logger_close().
 
-  @return 0 when the buffer is empty after it, -1 else
+  @param log  The log handle
+
+  @retval 0   The buffer is empty after the call
+  @retval -1  Data is still in the buffer
 */
 static int write_buffer_to_err_stream(LOGGER_HANDLE *log)
 {
@@ -470,7 +573,14 @@ static int write_buffer_to_err_stream(LOGGER_HANDLE *log)
 }
 
 
-/* Forget a failed rotation: the next one is tried, and reported if it fails */
+/*
+  Forget a failed rotation: the next one is tried, and reported if it
+  fails. The function clears rotate_error, rotate_error_step,
+  rotate_error_new and rotate_retry_size. The caller holds log->lock, or
+  is logger_open().
+
+  @param log  The log handle
+*/
 static void clear_rotate_error(LOGGER_HANDLE *log)
 {
   log->rotate_error= 0;
@@ -481,10 +591,15 @@ static void clear_rotate_error(LOGGER_HANDLE *log)
 
 
 /*
-  Point the registered streams at the log file.
+  Point the registered streams at the log file, by its name, for
+  appending. The stderr stream is unbuffered after it. A stream that is
+  not registered is skipped. The caller holds log->lock.
 
-  @return 0 on success, -1 with my_errno set when a stream could not be
-  pointed at the file. freopen() closes a stream that it could not open.
+  @param log  The log handle
+
+  @retval 0   Success, also when no stream is registered
+  @retval -1  A stream could not be pointed at the file, with my_errno
+              set. freopen() closes a stream that it could not open.
 */
 static int reopen_std_streams(LOGGER_HANDLE *log)
 {
@@ -625,11 +740,17 @@ static char *logname(LOGGER_HANDLE *log, char *buf, size_t buf_size,
 
 #ifdef _WIN32
 /*
-  my_realpath() of Windows does not resolve symbolic links. Put the name
-  of the file that name points to in buf, of FN_REFLEN bytes.
+  Resolve the symbolic links in a file name, which my_realpath() does not
+  do on Windows. The result is the final name that Windows gives for the
+  file, without the \\?\ prefix.
 
-  @return 0 on success, -1 with my_errno set when the file does not exist
-  or the name is too long
+  @param buf   The buffer of FN_REFLEN bytes that the function sets to the
+               name
+  @param name  The name to resolve
+
+  @retval 0   Success
+  @retval -1  Error, with my_errno set: the file does not exist, or the
+              name is too long (ENAMETOOLONG)
 */
 static int win_realpath(char *buf, const char *name)
 {
@@ -673,11 +794,17 @@ static int win_realpath(char *buf, const char *name)
 /*
   Put the name of the file that the log file name points to in buf, of
   FN_REFLEN bytes, and its length in *name_len. The symbolic links are
-  resolved.
+  resolved. The name has room for the rotation suffix.
 
-  @return 0 on success, -1 with my_errno set when the name cannot be
-  resolved, for example when the file was removed, or when the name of a
-  rotated file is too long
+  @param log       The log handle
+  @param buf       The buffer of FN_REFLEN bytes that the function sets to
+                   the name
+  @param name_len  The function sets it to the length of the name
+
+  @retval 0   Success
+  @retval -1  Error, with my_errno set: the name cannot be resolved, for
+              example when the file does not exist, or the name of a rotated
+              file is too long (ENAMETOOLONG)
 */
 static int real_log_name(LOGGER_HANDLE *log, char *buf, size_t *name_len)
 {
@@ -705,7 +832,14 @@ static int real_log_name(LOGGER_HANDLE *log, char *buf, size_t *name_len)
 
 /*
   Record a failed step of a rotation, with the error in my_errno, for
-  logger_rotate_error()
+  logger_rotate_error(). Does nothing before logger_report_rotate_errors().
+  Only the first failure is kept until a rotation works or
+  logger_reopen() is called. Every call sets rotate_retry_size, so that the
+  rotation is tried again when the file has grown by buffer_size bytes.
+  The caller holds log->lock.
+
+  @param log   The log handle
+  @param step  The step that failed, not LOGGER_ROTATE_NONE
 */
 static void set_rotate_error(LOGGER_HANDLE *log, enum logger_rotate_step step)
 {
@@ -992,10 +1126,16 @@ int logger_set_rotations(LOGGER_HANDLE *log, unsigned int new_rotations)
 }
 
 /*
-  Reopen the registered streams on the log file after each rotation.
-  logger_close() writes the data that it could not write to the file to
-  err. Used for the server error log, which is also written through
-  stdout and stderr.
+  Register the streams that are reopened on the log file after each
+  rotation, and after logger_write() opens the file again after an error.
+  logger_close() and logger_write_buffer_to_err_stream() write the data
+  that they could not write to the file to err. Used for the server error
+  log, which is also written through stdout and stderr. Takes log->lock.
+
+  @param log  The log handle
+  @param out  The stdout stream, or NULL for none
+  @param err  The stderr stream, or NULL for none. It is unbuffered after
+              each reopen.
 */
 void logger_set_std_streams(LOGGER_HANDLE *log, FILE *out, FILE *err)
 {
@@ -1007,11 +1147,20 @@ void logger_set_std_streams(LOGGER_HANDLE *log, FILE *out, FILE *err)
 
 
 /*
-  Close the log file and open it again by name, for example after the file
-  was renamed by an external log rotation tool. The data in the buffer is
+  Close the log file and open it again by name, for example after an
+  external log rotation tool renames the file. The data in the buffer is
   written to the old file. The data that could not be written there is
   written to the new file, so a line can begin in the old file and end in
-  the new one.
+  the new one. The registered streams are not reopened. A failed rotation
+  is forgotten, see clear_rotate_error(). Takes log->lock.
+
+  @param log  The log handle
+
+  @retval 0   Success
+  @retval -1  The write or the close of the old file, or the open of the
+              new file, failed, with my_errno set. When the open fails,
+              the file is not open, and the next logger_write() tries to
+              open it again.
 */
 int logger_reopen(LOGGER_HANDLE *log)
 {
@@ -1053,6 +1202,15 @@ void (*logger_crash_write_hook)(LOGGER_HANDLE *log)= NULL;
   taken from the size of the file, and the rest is written here. The
   buffer that is written is not released by a growth of the buffer in
   another thread, see alloc_buffer().
+
+  The data stays in the buffer: the function does not move buffer_start.
+  Outside Windows it calls write(), fstat(), pthread_self() and
+  pthread_equal() only. POSIX does not list the last two as
+  async-signal-safe. On Windows the log file, a file of mysys, is written
+  with my_write(), and stderr, a file of the C library, with write().
+
+  @param log  The log handle. The caller does not free it after the call:
+              another thread can still use it.
 */
 void logger_write_buffer_on_crash(LOGGER_HANDLE *log)
 {
@@ -1103,10 +1261,7 @@ void logger_write_buffer_on_crash(LOGGER_HANDLE *log)
   if (start >= used)
     return;
 #ifdef _WIN32
-  /*
-    The log file is a file of mysys, which my_write() takes. stderr is a
-    file of the C library, which my_write() does not take.
-  */
+  /* my_write() takes the files of mysys only, not stderr */
   if (file >= 0)
   {
     (void) my_write(file, buffer + start, used - start, MYF(0));
@@ -1130,7 +1285,14 @@ void logger_write_buffer_on_crash(LOGGER_HANDLE *log)
 
 /*
   When the file is not open after an error, write the data in the buffer
-  to the registered stderr stream. See write_buffer_to_err_stream().
+  to the registered stderr stream. See write_buffer_to_err_stream(). Takes
+  log->lock.
+
+  @param log  The log handle
+
+  @retval 0   The buffer is empty after the call
+  @retval -1  Data is still in the buffer: the file is open, no stderr
+              stream is registered, or the write failed
 */
 int logger_write_buffer_to_err_stream(LOGGER_HANDLE *log)
 {
@@ -1143,8 +1305,13 @@ int logger_write_buffer_to_err_stream(LOGGER_HANDLE *log)
 
 
 /*
-  The size of the buffer in use: logger_open() and logger_resize_buffer()
-  change a size below 1024, and with rotation a size above the size limit
+  Give the size of the buffer in use: logger_open() and
+  logger_resize_buffer() change a size below 1024, and with rotation a
+  size above the size limit. Takes log->lock.
+
+  @param log  The log handle
+
+  @return the buffer size in bytes, 0 when the log is not buffered
 */
 size_t logger_buffer_size(LOGGER_HANDLE *log)
 {
@@ -1157,8 +1324,15 @@ size_t logger_buffer_size(LOGGER_HANDLE *log)
 
 
 /*
-  1 when the open log file is a regular file. A named pipe or a device is
-  not rotated.
+  Check whether the log file is a regular file. A named pipe or a device
+  is not rotated. The value is from the last open of the file. Takes
+  log->lock.
+
+  @param log  The log handle
+
+  @retval 1  The file is a regular file, or its type is unknown, see
+             is_regular_file()
+  @retval 0  The file is not a regular file
 */
 my_bool logger_is_regular_file(LOGGER_HANDLE *log)
 {
@@ -1184,7 +1358,10 @@ void logger_init_mutexes(void)
   data is written to the current file, the rotation is tried again later,
   and logger_rotate_error() gives the error. Used for the server error
   log. The plugins of the logger service keep the default: logger_write()
-  gives an error and writes nothing while the rotation fails.
+  gives an error and writes nothing while the rotation fails. Takes
+  log->lock.
+
+  @param log  The log handle
 */
 void logger_report_rotate_errors(LOGGER_HANDLE *log)
 {
@@ -1198,7 +1375,16 @@ void logger_report_rotate_errors(LOGGER_HANDLE *log)
   Return the step of a failed rotation that failed first, once: the first
   call after the failure gives it, and later calls give LOGGER_ROTATE_NONE
   until a rotation works or logger_reopen() is called, and a rotation
-  fails again. *error is set to the errno of that step.
+  fails again. *error is set to the errno of that step. Takes log->lock.
+  Without logger_report_rotate_errors() no failure is recorded.
+
+  @param log    The log handle
+  @param error  The function sets it to the errno of the failed step. It
+                is not changed when the function returns
+                LOGGER_ROTATE_NONE.
+
+  @return the step that failed, or LOGGER_ROTATE_NONE when there is no
+  failure to report
 */
 enum logger_rotate_step logger_rotate_error(LOGGER_HANDLE *log, int *error)
 {
