@@ -52,11 +52,6 @@ bool buf_pool_t::page_hash_contains(const page_id_t page_id, hash_chain &chain)
   return page_hash.get(page_id, chain);
 }
 
-/** If there are buf_pool.curr_size() per the number below pending reads, then
-read-ahead is not done: this is to prevent flooding the buffer pool with
-i/o-fixed buffer blocks */
-#define BUF_READ_AHEAD_PEND_LIMIT	2
-
 /** Initialize a page for read to the buffer buf_pool. If the page is
 (1) already in buf_pool, or
 (2) if the tablespace has been or is being deleted,
@@ -366,10 +361,6 @@ buf_read_page_low(
       if (*err)
         bpage= nullptr;
       space->release();
-
-      /* FIXME: Remove this, and accumulate stats->pages_read_count to
-      global statistics somewhere! */
-      buf_LRU_stat_inc_io();
       return bpage;
     }
   }
@@ -404,6 +395,8 @@ static void buf_read_release(buf_block_t *block) noexcept
 
 ATTRIBUTE_NOINLINE
 /** Free a buffer block if needed, and update the read-ahead count.
+These are done in one critical section of buf_pool.mutex, because
+that is a known contention point.
 @param block  block to be freed
 @param count  number of blocks that were read ahead
 @return count*/
@@ -432,104 +425,62 @@ static size_t buf_read_release_count(buf_block_t *block, size_t count) noexcept
   return count;
 }
 
-/** Applies a random read-ahead in buf_pool if there are at least a threshold
-value of accessed pages from the random read-ahead area. Does not read any
-page, not even the one at the position (space, offset), if the read-ahead
-mechanism is not activated. NOTE: the calling thread may own latches on
-pages: to avoid deadlocks this function must be written such that it cannot
-end up waiting for these latches!
-@param[in]	page_id		page id of a page which the current thread
-wants to access
-@return number of page read requests issued */
-TRANSACTIONAL_TARGET
-ulint buf_read_ahead_random(const page_id_t page_id) noexcept
+/** Apply a random read-ahead of pages.
+@param space    tablespace
+@param low      first page to attempt to read
+@param high     last page to attempt to read */
+void buf_read_ahead_random(fil_space_t *space, page_id_t low,
+                           page_id_t high) noexcept
 {
-  if (!srv_random_read_ahead || page_id.space() >= SRV_TMP_SPACE_ID)
-    /* Disable the read-ahead for temporary tablespace */
-    return 0;
+  const size_t space_zip_size{space->zip_size()};
+  size_t count{0};
 
-  if (srv_startup_is_before_trx_rollback_phase)
-    /* No read-ahead to avoid thread deadlocks */
-    return 0;
-
-  if (os_aio_pending_reads_approx() >
-      buf_pool.curr_size() / BUF_READ_AHEAD_PEND_LIMIT)
-    return 0;
-
-  fil_space_t* space= fil_space_t::get(page_id.space());
-  if (!space)
-    return 0;
-
-  const uint32_t buf_read_ahead_area= buf_pool.read_ahead_area;
-  ulint count= 5 + buf_read_ahead_area / 8;
-  const page_id_t low= page_id - (page_id.page_no() % buf_read_ahead_area);
-  page_id_t high= low + buf_read_ahead_area;
-  high.set_page_no(std::min(high.page_no(), space->last_page_number()));
-
-  /* Count how many blocks in the area have been recently accessed,
-  that is, reside near the start of the LRU list. */
-
-  for (page_id_t i= low; i < high; ++i)
-  {
-    buf_pool_t::hash_chain &chain= buf_pool.page_hash.cell_get(i.fold());
-    transactional_shared_lock_guard<page_hash_latch> g
-      {buf_pool.page_hash.lock_get(chain)};
-    if (const buf_page_t *bpage= buf_pool.page_hash.get(i, chain))
-    {
-      const auto state= bpage->zip.get_state();
-      /* A page qualifies if it was accessed by touch() or promoted, and
-      if it is not in buf_pool.LRU_old or is flagged for promotion. */
-      if (bpage->accessed_at() &&
-          (bpage->zip.is_promote(state) || !bpage->zip.old(state)) &&
-          !--count)
-        goto read_ahead;
-    }
-  }
-
-no_read_ahead:
-  space->release();
-  return 0;
-
-read_ahead:
-  if (space->is_stopping())
-    goto no_read_ahead;
-
-  /* Read all the suitable blocks within the area */
-  buf_block_t *block= nullptr;
-  unsigned zip_size{space->zip_size()};
-  if (UNIV_LIKELY(!zip_size))
-  {
-  allocate_block:
-    if (UNIV_UNLIKELY(!(block= buf_read_acquire())))
-      goto no_read_ahead;
-  }
-  else if (recv_recovery_is_on())
-  {
-    zip_size|= 1;
-    goto allocate_block;
-  }
-
-  /* Read all the suitable blocks within the area */
   for (page_id_t i= low; i < high; ++i)
   {
     if (space->is_stopping())
       break;
     buf_pool_t::hash_chain &chain= buf_pool.page_hash.cell_get(i.fold());
-    space->reacquire();
-    if (reinterpret_cast<buf_page_t*>(-1) ==
-        buf_read_page_low(i, zip_size, nullptr, chain, space, block, nullptr))
+    if (buf_pool.page_hash_contains(i, chain))
+      continue;
+
+    size_t zip_size{space_zip_size};
+    buf_block_t *block= nullptr;
+    if (UNIV_LIKELY(!zip_size) || recv_recovery_is_on())
     {
-      count++;
-      ut_ad(!block);
-      if ((UNIV_LIKELY(!zip_size) || (zip_size & 1)) &&
-          UNIV_UNLIKELY(!(block= buf_read_acquire())))
+      if (zip_size)
+        zip_size|= 1;
+      if (UNIV_UNLIKELY(!(block= buf_read_acquire())))
+        /* No free block */
         break;
     }
+
+    space->reacquire();
+    if (reinterpret_cast<buf_page_t*>(-1) ==
+        buf_read_page_low(i, zip_size, nullptr, chain, space, block))
+    {
+      ut_ad(!block);
+      count++;
+    }
+    else
+      buf_read_release(block);
   }
 
-  space->release();
+  if (count)
+  {
+    DBUG_PRINT("ib_buf", ("random read-ahead %zu pages from %s: %u",
+               count, space->chain.start->name, low.page_no()));
+    buf_read_release_count(nullptr, count);
+  }
+}
 
-  return buf_read_release_count(block, count);
+/** Read ahead a page if it is not yet in the buffer pool.
+@param space    tablespace
+@param page     page to read ahead */
+void buf_read_ahead_one(fil_space_t *space, uint32_t page) noexcept
+{
+  if (srv_startup_is_before_trx_rollback_phase)
+    return;
+  buf_read_ahead_pages(space, st_::span<const uint32_t>(&page, 1));
 }
 
 buf_block_t *buf_read_page(const page_id_t page_id, dberr_t *err,
@@ -611,203 +562,82 @@ void buf_read_page_background(const page_id_t page_id, fil_space_t *space,
   }
 }
 
-/** Applies linear read-ahead if in the buf_pool the page is a border page of
-a linear read-ahead area and all the pages in the area have been accessed.
-Does not read any page if the read-ahead mechanism is not activated. Note
-that the algorithm looks at the 'natural' adjacent successor and
-predecessor of the page, which on the leaf level of a B-tree are the next
-and previous page in the chain of leaves. To know these, the page specified
-in (space, offset) must already be present in the buf_pool. Thus, the
-natural way to use this function is to call it when a page in the buf_pool
-is accessed the first time, calling this function just after it has been
-bufferfixed.
-NOTE 1: as this function looks at the natural predecessor and successor
-fields on the page, what happens, if these are not initialized to any
-sensible value? No problem, before applying read-ahead we check that the
-area to read is within the span of the space, if not, read-ahead is not
-applied. An uninitialized value may result in a useless read operation, but
-only very improbably.
-NOTE 2: the calling thread may own latches on pages: to avoid deadlocks this
-function must be written such that it cannot end up waiting for these
-latches!
-@param[in]	page_id		page id; see NOTE 3 above
-@return number of page read requests issued */
-ulint buf_read_ahead_linear(const page_id_t page_id) noexcept
+/** Read ahead a number of pages.
+@tparam compressed  whether the tablespace is ROW_FORMAT=COMPRESSED
+@param space        tablespace
+@param pages        pages to read ahead
+@return number of read requests posted */
+template<bool compressed>
+static size_t buf_read_ahead_pages_low(fil_space_t *space,
+                                       st_::span<const uint32_t> pages)
+  noexcept
 {
-  /* check if readahead is disabled.
-  Disable the read ahead logic for temporary tablespace */
-  if (!srv_read_ahead_threshold || page_id.space() >= SRV_TMP_SPACE_ID)
-    return 0;
-
-  if (srv_startup_is_before_trx_rollback_phase)
-    /* No read-ahead to avoid thread deadlocks */
-    return 0;
-
-  if (os_aio_pending_reads_approx() >
-      buf_pool.curr_size() / BUF_READ_AHEAD_PEND_LIMIT)
-    return 0;
-
-  const uint32_t buf_read_ahead_area= buf_pool.read_ahead_area;
-  const page_id_t low= page_id - (page_id.page_no() % buf_read_ahead_area);
-  const page_id_t high_1= low + (buf_read_ahead_area - 1);
-
-  /* We will check that almost all pages in the area have been accessed
-  in the desired order. */
-  const bool descending= page_id != low;
-
-  if (!descending && page_id != high_1)
-    /* This is not a border page of the area */
-    return 0;
-
-  fil_space_t *space= fil_space_t::get(page_id.space());
-  if (!space)
-    return 0;
-
-  if (high_1.page_no() > space->last_page_number())
-  {
-    /* The area is not whole. */
-fail:
-    space->release();
-    return 0;
-  }
-
-  if (trx_sys_hdr_page(page_id))
-    /* If it is an ibuf bitmap page or trx sys hdr, we do no
-    read-ahead, as that could break the ibuf page access order */
-    goto fail;
-
-  /* How many out of order accessed pages can we ignore
-  when working out the access pattern for linear readahead */
-  ulint count= std::min<ulint>(buf_pool_t::READ_AHEAD_PAGES -
-                               srv_read_ahead_threshold,
-                               uint32_t{buf_pool.read_ahead_area});
-  page_id_t new_low= low, new_high_1= high_1;
-  unsigned prev_accessed= 0;
-  for (page_id_t i= low; i <= high_1; ++i)
-  {
-    buf_pool_t::hash_chain &chain= buf_pool.page_hash.cell_get(i.fold());
-    page_hash_latch &hash_lock= buf_pool.page_hash.lock_get(chain);
-    /* It does not make sense to use transactional_lock_guard here,
-    because we would have many complex conditions inside the memory
-    transaction. */
-    hash_lock.lock_shared();
-
-    const buf_page_t* bpage= buf_pool.page_hash.get(i, chain);
-    if (!bpage)
-    {
-      hash_lock.unlock_shared();
-      if (i == page_id)
-        goto fail;
-failed:
-      if (--count)
-        continue;
-      goto fail;
-    }
-    const unsigned accessed= bpage->accessed_at();
-    if (i == page_id)
-    {
-      /* Read the natural predecessor and successor page addresses from
-      the page; NOTE that because the calling thread may have an x-latch
-      on the page, we do not acquire an s-latch on the page, this is to
-      prevent deadlocks. The hash_lock is only protecting the
-      buf_pool.page_hash for page i, not the bpage contents itself. */
-      const byte *f= bpage->frame ? bpage->frame : bpage->zip.data;
-      uint32_t prev= mach_read_from_4(my_assume_aligned<4>(f + FIL_PAGE_PREV));
-      uint32_t next= mach_read_from_4(my_assume_aligned<4>(f + FIL_PAGE_NEXT));
-      hash_lock.unlock_shared();
-      /* The underlying file page of this buffer pool page could actually
-      be marked as freed, or a read of the page into the buffer pool might
-      be in progress. We may read uninitialized data here.
-      Suppress warnings of comparing uninitialized values. */
-      MEM_MAKE_DEFINED(&prev, sizeof prev);
-      MEM_MAKE_DEFINED(&next, sizeof next);
-      if (prev == FIL_NULL || next == FIL_NULL)
-        goto fail;
-      page_id_t id= page_id;
-      if (descending)
-      {
-        if (id == high_1)
-          ++id;
-        else if (next - 1 != page_id.page_no())
-          goto fail;
-        else
-          id.set_page_no(prev);
-      }
-      else
-      {
-        if (prev + 1 != page_id.page_no())
-          goto fail;
-        id.set_page_no(next);
-      }
-
-      new_low= id - (id.page_no() % buf_read_ahead_area);
-      new_high_1= new_low + (buf_read_ahead_area - 1);
-
-      if (id != new_low && id != new_high_1)
-        /* This is not a border page of the area: return */
-        goto fail;
-      if (new_high_1.page_no() > space->last_page_number())
-        /* The area is not whole */
-        goto fail;
-    }
-    else
-      hash_lock.unlock_shared();
-
-    if (!accessed)
-      goto failed;
-    /* Note that buf_page_t::accessed_at() returns the time of the
-    first access or of the last promotion in buf_pool.LRU. If some
-    blocks of the extent existed in the buffer pool at the time of a
-    linear access pattern, these times may be nonmonotonic, even
-    though the latest access times were linear. The threshold
-    (srv_read_ahead_factor) should help a little against this.
-
-    access_time wraps around every 65536 seconds, so the comparison is
-    done on the signed difference, not on the raw stamps, to stay
-    correct across that wrap (compare buf_page_t::touch_no_stamp()). */
-    const int16_t delta= int16_t(uint16_t(accessed) - uint16_t(prev_accessed));
-    bool fail= prev_accessed && (descending ? delta < 0 : delta > 0);
-    prev_accessed= accessed;
-    if (fail)
-      goto failed;
-  }
-
-  /* If we got this far, read-ahead can be sensible: do it */
+  const size_t zip_size{compressed ? space->zip_size() : 0};
+  ut_ad(!compressed == !space->zip_size());
+  page_id_t id{space->id, 0};
+  size_t count{0};
+  /* A ROW_FORMAT=COMPRESSED page is allocated from the buddy system
+  without a buffer block. Otherwise, keep one spare block that was
+  allocated before the loop, and allocate another one only after the
+  spare was consumed by a posted read. This avoids acquiring and
+  releasing buf_pool.mutex for every page. */
   buf_block_t *block= nullptr;
-  unsigned zip_size{space->zip_size()};
-  if (UNIV_LIKELY(!zip_size))
-  {
-  allocate_block:
-    if (UNIV_UNLIKELY(!(block= buf_read_acquire())))
-      goto fail;
-  }
-  else if (recv_recovery_is_on())
-  {
-    zip_size|= 1;
-    goto allocate_block;
-  }
+  if (!compressed && !(block= buf_read_acquire()))
+    return 0;
 
-  count= 0;
-  for (; new_low <= new_high_1; ++new_low)
+  for (const uint32_t page : pages)
   {
-    if (space->is_stopping())
+    if (space->last_page_number() < page)
       break;
-    buf_pool_t::hash_chain &chain= buf_pool.page_hash.cell_get(new_low.fold());
-    space->reacquire();
-    if (reinterpret_cast<buf_page_t*>(-1) ==
-        buf_read_page_low(new_low, zip_size, nullptr,
-                          chain, space, block, nullptr))
+    id.set_page_no(page);
+    buf_pool_t::hash_chain &chain= buf_pool.page_hash.cell_get(id.fold());
     {
-      count++;
-      ut_ad(!block);
-      if ((UNIV_LIKELY(!zip_size) || (zip_size & 1)) &&
-          UNIV_UNLIKELY(!(block= buf_read_acquire())))
-        break;
+      /* Skip a page that is already in the buffer pool */
+      page_hash_latch &hash_lock= buf_pool.page_hash.lock_get(chain);
+      hash_lock.lock_shared();
+      const bool exist= buf_pool.page_hash.get(id, chain) != nullptr;
+      hash_lock.unlock_shared();
+      if (exist)
+        continue;
     }
+    if (!space->acquire())
+      break;
+
+    /* buf_read_page_low() will release the tablespace reference.
+    It returns -1 if a read request was posted. Any other value
+    terminates the loop: nullptr on an error, or -2 if the page was
+    concurrently added to the buffer pool by someone else (we then
+    assume that the rest of the batch is being read by that thread
+    as well, and the unused block is kept for release below). */
+    if (reinterpret_cast<buf_page_t*>(-1) !=
+        buf_read_page_low(id, zip_size, nullptr, chain, space, block))
+      break;
+    ut_ad(!block);
+    count++;
+    if (!compressed && !(block= buf_read_acquire()))
+      break;
   }
 
-  space->release();
   return buf_read_release_count(block, count);
+}
+
+/** Read ahead a number of pages. Never waits for a free block,
+and reads at most buf_pool_t::READ_AHEAD_PAGES pages.
+@param space    tablespace
+@param pages    pages to read ahead */
+void buf_read_ahead_pages(fil_space_t *space,
+                          st_::span<const uint32_t> pages) noexcept
+{
+  ut_ad(!recv_recovery_is_on());
+  if (space->id >= SRV_TMP_SPACE_ID)
+    return;
+  if (pages.size() > buf_pool_t::READ_AHEAD_PAGES)
+    pages= st_::span<const uint32_t>(pages.data(),
+                                     buf_pool_t::READ_AHEAD_PAGES);
+  if (space->zip_size())
+    buf_read_ahead_pages_low<true>(space, pages);
+  else
+    buf_read_ahead_pages_low<false>(space, pages);
 }
 
 /** Schedule a page for recovery.

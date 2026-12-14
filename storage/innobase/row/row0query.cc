@@ -397,8 +397,8 @@ dberr_t QueryExecutor::select_for_update(dict_table_t *table,
     err= row_search_mvcc_callback_dml(
            callback, PAGE_CUR_GE, m_prebuilt, 0, 0);
   else
-    err= row_search_mvcc<InnoDBDMLPolicy>(nullptr, PAGE_CUR_GE,
-                                          m_prebuilt, 1, 0);
+    err= row_search_mvcc<InnoDBDMLPolicy>(m_prebuilt, nullptr,
+                                          PAGE_CUR_GE, 1, 0);
   ut_ad(err != DB_LOCK_WAIT);
 
   if (err == DB_END_OF_INDEX || err == DB_RECORD_NOT_FOUND)
