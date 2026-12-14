@@ -1,0 +1,351 @@
+--source include/not_embedded.inc
+--source include/no_protocol.inc
+--source include/have_innodb.inc
+--source include/have_query_cache.inc
+--source have_lazy_discovery.inc
+
+# t1 keeps the test_sql_lazy_discovery_statement it was discovered with. While
+# the session's value differs, a scan of t1 fails, and the engine asks to
+# restart once a statement that failed on t1's definition; that rediscovers t1
+SET @old_log_output= @@global.log_output;
+SET @old_general_log= @@global.general_log;
+SET GLOBAL log_output= 'TABLE';
+SET GLOBAL general_log= ON;
+
+--echo # a column the new definition adds: restarted
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+SELECT b FROM t1;
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+DROP TABLE t1;
+
+--echo # the scan fails after the header is buffered: restarted, only the new
+--echo # header is sent
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (b int)';
+TRUNCATE TABLE mysql.general_log;
+SELECT * FROM t1;
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+DROP TABLE t1;
+
+--echo # two statements of a packet restart, each from itself
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+delimiter |;
+SELECT b FROM t1; SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int, c int)'; SELECT c FROM t1|
+delimiter ;|
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+DROP TABLE t1;
+
+--echo # the new definition lacks the column too: the restart fails again
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+--error ER_BAD_FIELD_ERROR
+SELECT c FROM t1;
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+DROP TABLE t1;
+
+--echo # an InnoDB row is written before t1 is read: rolled back, restarted
+CREATE TABLE t2 (a int PRIMARY KEY) ENGINE=InnoDB;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+INSERT INTO t2 VALUES (1), ((SELECT COUNT(*) FROM t1) + 2);
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+SELECT * FROM t2;
+DROP TABLE t2, t1;
+
+--echo # SET STATEMENT: restored before the restart, applied again in it
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+SET STATEMENT div_precision_increment= 10 FOR SELECT 1/3 AS d, (SELECT b FROM t1) AS sb;
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+SELECT @@div_precision_increment;
+DROP TABLE t1;
+
+--echo # the query cache stores the result of the restart: the same query is
+--echo # then served from it
+# The cache keys a result by the packet number its reply starts with, so the
+# restart has to reuse the numbers of the dropped header
+SET @old_query_cache_size= @@global.query_cache_size;
+SET @old_query_cache_type= @@global.query_cache_type;
+SET GLOBAL query_cache_size= 1355776;
+SET GLOBAL query_cache_type= ON;
+SET query_cache_type= ON;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT SQL_NO_CACHE * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+SELECT VARIABLE_VALUE INTO @hits FROM INFORMATION_SCHEMA.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'QCACHE_HITS';
+TRUNCATE TABLE mysql.general_log;
+SELECT * FROM t1;
+SELECT * FROM t1;
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+SELECT VARIABLE_VALUE - @hits AS hits FROM INFORMATION_SCHEMA.GLOBAL_STATUS
+  WHERE VARIABLE_NAME = 'QCACHE_HITS';
+DROP TABLE t1;
+SET GLOBAL query_cache_type= @old_query_cache_type;
+SET GLOBAL query_cache_size= @old_query_cache_size;
+SET query_cache_type= DEFAULT;
+
+--echo # a prepare in the binary protocol: restarted
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--PS_prepare SELECT b FROM t1
+--PS_execute
+--PS_close
+DROP TABLE t1;
+
+--echo # an execute in the binary protocol: restarted with its parameter
+CREATE TABLE t2 (a int) ENGINE=MyISAM;
+INSERT INTO t2 VALUES (1);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--PS_prepare SELECT t2.a, ? AS p FROM t2 LEFT JOIN t1 ON 1
+--PS_bind 42
+--PS_execute
+--PS_close
+DROP TABLE t1;
+
+--echo # an execute with long data: restarted with it
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--PS_prepare SELECT t2.a, ? AS p FROM t2 LEFT JOIN t1 ON 1
+--PS_bind_long x
+--PS_execute
+--PS_close
+DROP TABLE t2, t1;
+
+--echo # array binding, the INSERT runs once for both parameter sets and fails
+--echo # on the second: restarted, one unit result per set
+CREATE TABLE t2 (id int PRIMARY KEY, c int) ENGINE=InnoDB;
+connect (bulk,localhost,root,,test,,,BULK_UNIT_RESULTS);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--PS_prepare INSERT INTO t2 VALUES (?, IF(? < 4, 0, (SELECT COUNT(*) FROM t1)))
+--PS_bind_array 3,4 3,4
+--PS_execute
+--PS_close
+SELECT * FROM t2;
+DROP TABLE t2, t1;
+disconnect bulk;
+connection default;
+
+--echo # the header overflows a 1024-byte buffer and is sent: refused
+SET @old_net_buffer_length= @@global.net_buffer_length;
+SET GLOBAL net_buffer_length= 1024;
+connect (small,localhost,root,,test);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+--error ER_TABLE_DEF_CHANGED
+SELECT a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a FROM t1;
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+DROP TABLE t1;
+disconnect small;
+connection default;
+SET GLOBAL net_buffer_length= @old_net_buffer_length;
+
+--echo # SHOW STATUS: refused
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+--error ER_BAD_FIELD_ERROR
+SHOW STATUS WHERE Value = (SELECT b FROM t1);
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+DROP TABLE t1;
+
+--echo # two statements of a stored procedure restart, each alone and the
+--echo # second after its header is buffered; the INSERT before them runs once
+CREATE TABLE t2 (a int) ENGINE=InnoDB;
+delimiter |;
+CREATE PROCEDURE p1()
+BEGIN
+  INSERT INTO t2 VALUES (1);
+  SELECT b FROM t1;
+  SET @@test_sql_lazy_discovery_statement='t1:create table t1 (c int)';
+  SELECT * FROM t1;
+END|
+delimiter ;|
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+CALL p1();
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+SELECT * FROM t2;
+DROP PROCEDURE p1;
+DROP TABLE t2, t1;
+
+--echo # a statement of a stored procedure restarts after its header is
+--echo # buffered and fails before the new one: its handler ends no result set
+delimiter |;
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'handled';
+  SELECT a FROM t1;
+END|
+delimiter ;|
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (b int)';
+CALL p1();
+DROP PROCEDURE p1;
+DROP TABLE t1;
+
+--echo # an expression of a stored procedure: refused, its failed assignment
+--echo # has set the variable to NULL
+CREATE PROCEDURE p1(x int) SET x= x + (SELECT count(b) FROM t1);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--error ER_BAD_FIELD_ERROR
+CALL p1(5);
+DROP PROCEDURE p1;
+DROP TABLE t1;
+
+--echo # a statement of a stored function: the statement that invoked it is
+--echo # restarted, the function's INSERT is rolled back and runs again
+CREATE TABLE t2 (a int) ENGINE=InnoDB;
+delimiter |;
+CREATE FUNCTION f1() RETURNS int
+BEGIN
+  DECLARE v int;
+  INSERT INTO t2 VALUES (1);
+  SELECT count(b) INTO v FROM t1;
+  RETURN v;
+END|
+delimiter ;|
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+SELECT f1();
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+SELECT * FROM t2;
+DROP FUNCTION f1;
+DROP TABLE t2, t1;
+
+--echo # an expression of a trigger: the statement that fired it is restarted
+CREATE TABLE t2 (a int) ENGINE=InnoDB;
+CREATE TRIGGER tr1 BEFORE INSERT ON t2 FOR EACH ROW SET NEW.a= (SELECT count(b) FROM t1);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+INSERT INTO t2 VALUES (7);
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+SELECT * FROM t2;
+DROP TABLE t2, t1;
+
+--echo # a stored function fails on a new definition in every call: its
+--echo # restarts are counted for the statement that invoked it
+# The definition stops changing after five calls: a lost count shows as six
+delimiter |;
+CREATE FUNCTION f1() RETURNS int
+BEGIN
+  SET @n= @n + 1;
+  SET @@test_sql_lazy_discovery_statement= concat('t1:create table t1 (a', least(@n, 5), ' int)');
+  RETURN (SELECT count(b) FROM t1);
+END|
+delimiter ;|
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @n= 0;
+--error ER_BAD_FIELD_ERROR
+SELECT f1();
+SELECT @n;
+DROP FUNCTION f1;
+DROP TABLE t1;
+
+--echo # a MyISAM row is written before t1 is read: refused
+CREATE TABLE t2 (a int PRIMARY KEY) ENGINE=MyISAM;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+--error ER_TABLE_DEF_CHANGED
+INSERT INTO t2 VALUES (1), ((SELECT COUNT(*) FROM t1) + 2);
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+SELECT * FROM t2;
+DROP TABLE t2, t1;
+
+--echo # the field list of a view over the stale t1: refused, a SELECT from the
+--echo # view: restarted
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+CREATE VIEW v1 AS SELECT b FROM t1;
+DROP TABLE t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+SELECT * FROM v1;
+SELECT argument FROM mysql.general_log WHERE command_type = 'Query' AND argument NOT LIKE '%general_log%';
+DROP TABLE t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+# mariadb-show asks for the field list in a session of its own
+SET GLOBAL test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+--exec $MYSQL_SHOW -v test "v1%" 2>&1
+SELECT command_type, RTRIM(argument) AS argument FROM mysql.general_log WHERE command_type = 'Field List';
+SET GLOBAL test_sql_lazy_discovery_statement= DEFAULT;
+DROP VIEW v1;
+DROP TABLE t1;
+
+--echo # long data that is converted to the connection character set, swe7 [
+--echo # is U+00C4: restarted, converted once, each attempt logs the same query
+CREATE TABLE t2 (a int) ENGINE=MyISAM;
+INSERT INTO t2 VALUES (1);
+connect (conversion,localhost,root,,test);
+SET character_set_client= swe7, character_set_connection= utf8mb4;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+TRUNCATE TABLE mysql.general_log;
+--PS_prepare SELECT t2.a, HEX(?) AS p FROM t2 LEFT JOIN t1 ON 1
+--PS_bind_long [
+--PS_execute
+--PS_close
+SELECT COUNT(*), COUNT(DISTINCT argument) FROM mysql.general_log WHERE command_type = 'Execute';
+DROP TABLE t2, t1;
+disconnect conversion;
+connection default;
+
+--echo # array binding, the UPDATE runs once per parameter set and fails in its
+--echo # second run: refused
+CREATE TABLE t2 (id int PRIMARY KEY, c int) ENGINE=InnoDB;
+INSERT INTO t2 VALUES (1, 0), (2, 0);
+connect (bulk,localhost,root,,test,,,BULK_UNIT_RESULTS);
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int)';
+SELECT * FROM t1;
+SET @@test_sql_lazy_discovery_statement='t1:create table t1 (a int, b int)';
+--PS_prepare UPDATE t2 SET c= c + 1 WHERE id = ? AND (id < 2 OR (SELECT COUNT(*) FROM t1) >= 0)
+--PS_bind_array 1,2
+--error ER_TABLE_DEF_CHANGED
+--PS_execute
+--PS_close
+SELECT * FROM t2;
+DROP TABLE t2, t1;
+disconnect bulk;
+connection default;
+
+SET GLOBAL general_log= @old_general_log;
+SET GLOBAL log_output= @old_log_output;
+TRUNCATE TABLE mysql.general_log;

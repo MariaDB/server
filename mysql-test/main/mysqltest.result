@@ -1083,3 +1083,42 @@ a	b
 # long data packets: 0
 PS_close;
 # End of 11.4 tests
+#
+# PS_bind_array binds every parameter to an array of values, and
+# PS_execute runs the statement for each of them in one command
+#
+create table t1 (a varchar(10), b varchar(10), c varchar(10), d varchar(10));
+PS_prepare insert into t1 values (?, ?, ?, ?);
+# The values of a parameter are typed together, as PS_bind types one:
+# integers, numbers, strings. An empty value is a string
+PS_bind_array 010,2 010,2.50 010, 010,x;
+PS_execute;
+# A later PS_bind executes one parameter set
+PS_bind 3 3 3 3;
+PS_execute;
+PS_close;
+select * from t1;
+a	b	c	d
+10	10	010	010
+2	2.5		x
+3	3	3	3
+# BULK_UNIT_RESULTS: PS_execute returns a result per parameter set
+connect  unit_results,localhost,root,,,,,BULK_UNIT_RESULTS;
+PS_prepare update t1 set b= 0 where a < ?;
+PS_bind_array 3,100;
+PS_execute;
+Id	Affected_rows
+0	1
+0	2
+PS_close;
+disconnect unit_results;
+connection default;
+drop table t1;
+# Every parameter takes an array, all of the same size
+PS_prepare select ?, ?;
+PS_bind_array 1,2;
+mysqltest: At line 1: PS_bind_array needs an array for each of the 2 parameters
+PS_prepare select ?, ?;
+PS_bind_array 1,2 3;
+mysqltest: At line 1: PS_bind_array: the array of parameter 2 has size 1, not 2
+# End of 13.2 tests

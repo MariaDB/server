@@ -513,6 +513,12 @@ void init_update_queries(void)
   server_command_flags[COM_STMT_SEND_LONG_DATA]= CF_SKIP_WSREP_CHECK;
   server_command_flags[COM_REGISTER_SLAVE]= CF_SKIP_WSREP_CHECK;
 
+  /* The commands that run an SQL statement */
+  server_command_flags[COM_QUERY]|=             CF_ALLOWS_BACKOFF;
+  server_command_flags[COM_STMT_PREPARE]|=      CF_ALLOWS_BACKOFF;
+  server_command_flags[COM_STMT_EXECUTE]|=      CF_ALLOWS_BACKOFF;
+  server_command_flags[COM_STMT_BULK_EXECUTE]|= CF_ALLOWS_BACKOFF;
+
   /* Initialize the sql command flags array. */
   memset(sql_command_flags, 0, sizeof(sql_command_flags));
 
@@ -840,6 +846,22 @@ void init_update_queries(void)
   sql_command_flags[SQLCOM_DROP_INDEX]|=      CF_HA_CLOSE;
   sql_command_flags[SQLCOM_PRELOAD_KEYS]|=    CF_HA_CLOSE;
   sql_command_flags[SQLCOM_ASSIGN_TO_KEYCACHE]|=  CF_HA_CLOSE;
+
+  /*
+    No backoff re-execution: they absorb errors into their reply (sql_do.cc,
+    mysql_admin_table(), mysql_checksum_table()), commit mid-statement
+    (rows_event_stmt_cleanup()) or set bytes_sent back (execute_show_status()).
+  */
+  sql_command_flags[SQLCOM_DO]|=                  CF_FORBIDS_BACKOFF;
+  sql_command_flags[SQLCOM_ANALYZE]|=             CF_FORBIDS_BACKOFF;
+  sql_command_flags[SQLCOM_CHECK]|=               CF_FORBIDS_BACKOFF;
+  sql_command_flags[SQLCOM_REPAIR]|=              CF_FORBIDS_BACKOFF;
+  sql_command_flags[SQLCOM_OPTIMIZE]|=            CF_FORBIDS_BACKOFF;
+  sql_command_flags[SQLCOM_ASSIGN_TO_KEYCACHE]|=  CF_FORBIDS_BACKOFF;
+  sql_command_flags[SQLCOM_PRELOAD_KEYS]|=        CF_FORBIDS_BACKOFF;
+  sql_command_flags[SQLCOM_CHECKSUM]|=            CF_FORBIDS_BACKOFF;
+  sql_command_flags[SQLCOM_BINLOG_BASE64_EVENT]|= CF_FORBIDS_BACKOFF;
+  sql_command_flags[SQLCOM_SHOW_STATUS]|=         CF_FORBIDS_BACKOFF;
 
   /*
     Mark statements that always are disallowed in read-only
@@ -1629,6 +1651,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
     goto resume;
   }
 
+  thd->retry_count= 0;
+
   /* keep it withing 1 byte */
   compile_time_assert(COM_END == 255);
 
@@ -1647,6 +1671,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
   thd->m_statement_psi= MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
                                                com_statement_info[command].
                                                m_key);
+  thd->reset_kill_query();
+  retry:
   /*
     We should always call reset_for_next_command() before a query.
     mysql_parse() will do this for queries. Ensure it's also done
@@ -1659,7 +1685,6 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
   thd->enable_slow_log= true;
   thd->query_plan_flags= QPLAN_INIT;
   thd->lex->sql_command= SQLCOM_END; /* to avoid confusing VIEW detectors */
-  thd->reset_kill_query();
 
   DEBUG_SYNC(thd,"dispatch_command_before_set_time");
 
@@ -1813,6 +1838,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
   }
   case COM_STMT_BULK_EXECUTE:
   {
+    if (unlikely(!(packet= thd->strmake(packet, packet_length))))
+      break;
     mysqld_stmt_bulk_execute(thd, packet, packet_length);
     log_slow_done= true;
 #ifdef WITH_WSREP
@@ -1825,6 +1852,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
   }
   case COM_STMT_EXECUTE:
   {
+    if (unlikely(!(packet= thd->strmake(packet, packet_length))))
+      break;
     mysqld_stmt_execute(thd, packet, packet_length);
     log_slow_done= true;
 #ifdef WITH_WSREP
@@ -1847,6 +1876,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
   }
   case COM_STMT_PREPARE:
   {
+    if (unlikely(!(packet= thd->strmake(packet, packet_length))))
+      break;
     mysqld_stmt_prepare(thd, packet, packet_length);
     break;
   }
@@ -1868,6 +1899,8 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
 
     if (unlikely(alloc_query(thd, packet, packet_length)))
       break;					// fatal error is set
+    packet= thd->query();
+    packet_length= thd->query_length();
     MYSQL_QUERY_START(thd->query(), thd->thread_id,
                       thd->get_db(),
                       &thd->security_ctx->priv_user[0],
@@ -1972,6 +2005,9 @@ dispatch_command_return dispatch_command(enum enum_server_command command,
 
       thd->set_query_and_id(beginning_of_next_stmt, length,
                             thd->charset(), next_query_id());
+      packet= beginning_of_next_stmt;
+      packet_length= (uint) length;
+      thd->retry_count= 0;
 
       /*
         Count each statement from the client.
@@ -2441,7 +2477,9 @@ resume:
     thd->reset_sp_cache= false;
   }
 
-  if (do_end_of_statement)
+  thd->backoff_requested&= thd->is_error();
+
+  if (do_end_of_statement && likely(!thd->backoff_requested))
   {
     DBUG_ASSERT(thd->derived_tables == NULL &&
                (thd->open_tables == NULL ||
@@ -2478,6 +2516,26 @@ resume:
 
   THD_STAGE_INFO(thd, stage_cleaning_up);
   thd->reset_query();
+
+  if (unlikely(thd->backoff_requested))
+  {
+    net_discard_buffer(net);
+    thd->m_digest= NULL;
+    DBUG_ASSERT(packet_length < net->max_packet);
+    /*
+      packet points to thd->mem_root here, it'll be freed; NET payload could
+      be rewritten with the reply, so the statement is not preserved in buffer.
+    */
+    packet= (char*) memcpy(net->buff, packet, packet_length + 1);
+    thd->lex->m_sql_cmd= NULL;
+    free_root(thd->mem_root, MYF(MY_KEEP_PREALLOC));
+    thd->lex->restore_set_statement_var();
+    thd->lex->limit_rows_examined_cnt= ULONGLONG_MAX;
+    thd->clear_error(1);
+    THD_STAGE_INFO(thd, stage_starting);
+    thd->retry_count++;
+    goto retry;
+  }
 
   /* Performance Schema Interface instrumentation, end */
   MYSQL_END_STATEMENT(thd->m_statement_psi, thd->get_stmt_da());
@@ -6001,6 +6059,7 @@ finish:
       !thd->lex->requires_prelocking())
     thd->locked_tables_list.reopen_tables(thd, true);
 
+  bool killed= false;
   if (!thd->in_sub_stmt_ps_unsafe())
   {
     if (thd->killed != NOT_KILLED)
@@ -6013,6 +6072,7 @@ finish:
           thd->send_kill_message();
       }
       thd->reset_kill_query();
+      killed= true;
     }
 
     /*
@@ -6056,6 +6116,8 @@ finish:
 
   /* Free tables. Set stage 'closing tables' */
   close_thread_tables_for_query(thd);
+  if (unlikely(thd->backoff_requested))
+    thd->backoff_requested= !killed && thd->backoff_dispatch_safe();
 
 #ifndef DBUG_OFF
   if (lex->sql_command != SQLCOM_SET_OPTION && ! thd->in_sub_stmt)
@@ -7980,10 +8042,11 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
 
     if (likely(!err))
     {
-      thd->m_statement_psi=
-        MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
-                               sql_statement_info[thd->lex->sql_command].
-                               m_key);
+      if (likely(thd->retry_count == 0))
+        thd->m_statement_psi=
+          MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
+                                 sql_statement_info[thd->lex->sql_command].
+                                 m_key);
 #ifndef NO_EMBEDDED_ACCESS_CHECKS
       if (mqh_used && thd->user_connect &&
 	  check_mqh(thd, lex->sql_command))
@@ -8032,9 +8095,10 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
     else
     {
       /* Instrument this broken statement as "statement/sql/error" */
-      thd->m_statement_psi=
-        MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
-                               sql_statement_info[SQLCOM_END].m_key);
+      if (likely(thd->retry_count == 0))
+        thd->m_statement_psi=
+          MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
+                                 sql_statement_info[SQLCOM_END].m_key);
       DBUG_ASSERT(thd->is_error());
       DBUG_PRINT("info",("Command aborted. Fatal_error: %d",
 			 thd->is_fatal_error));
@@ -8054,9 +8118,10 @@ void mysql_parse(THD *thd, char *rawbuf, uint length,
   {
     /* Update statistics for getting the query from the cache */
     thd->lex->sql_command= SQLCOM_SELECT;
-    thd->m_statement_psi=
-      MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
-                             sql_statement_info[SQLCOM_SELECT].m_key);
+    if (likely(thd->retry_count == 0))
+      thd->m_statement_psi=
+        MYSQL_REFINE_STATEMENT(thd->m_statement_psi,
+                               sql_statement_info[SQLCOM_SELECT].m_key);
     status_var_increment(thd->status_var.com_stat[SQLCOM_SELECT]);
     thd->update_stats();
 #ifdef WITH_WSREP

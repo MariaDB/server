@@ -395,6 +395,18 @@ my_bool net_flush(NET *net)
 }
 
 
+void net_discard_buffer(NET *net)
+{
+  uchar *pos;
+  /* The client still expects correct number of packets. */
+  for (pos= net->buff; pos < net->write_pos;
+       pos+= NET_HEADER_SIZE + uint3korr(pos))
+    net->pkt_nr--;
+  DBUG_ASSERT(pos == net->write_pos);
+  net->write_pos= net->buff;
+}
+
+
 /*****************************************************************************
 ** Write something to server/client buffer
 *****************************************************************************/

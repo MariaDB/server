@@ -430,6 +430,7 @@ enum enum_commands {
   Q_PS_PREPARE,
   Q_PS_BIND,
   Q_PS_BIND_LONG,
+  Q_PS_BIND_ARRAY,
   Q_PS_EXECUTE,
   Q_PS_CLOSE,
   Q_DISABLE_REPLAY,
@@ -559,6 +560,7 @@ const char *command_names[]=
   "PS_prepare",
   "PS_bind",
   "PS_bind_long",
+  "PS_bind_array",
   "PS_execute",
   "PS_close",
   "disable_replay",
@@ -9112,6 +9114,8 @@ do_handle_error:
    * SSL - use SSL if available
    * COMPRESS - use compression if available
    * PIPE - use named pipe if available
+   * BULK_UNIT_RESULTS - PS_execute after PS_bind_array returns a result
+     per parameter set
 
 */
 
@@ -9130,6 +9134,7 @@ void do_connect(struct st_command *command)
   char *ssl_cipher __attribute__((unused))= 0;
   enum use_ssl con_ssl __attribute__((unused))= USE_SSL_IF_POSSIBLE;
   my_bool con_compress= 0;
+  my_bool con_unit_results __attribute__((unused))= 0;
   int read_timeout= 0;
   int write_timeout= 0;
   int connect_timeout= 0;
@@ -9222,6 +9227,9 @@ void do_connect(struct st_command *command)
     }
     else if (length == 8 && !strncmp(con_options, STRING_WITH_LEN("COMPRESS")))
       con_compress= 1;
+    else if (length == 17 &&
+             !strncmp(con_options, STRING_WITH_LEN("BULK_UNIT_RESULTS")))
+      con_unit_results= 1;
     else if (length == 3 && !strncmp(con_options, STRING_WITH_LEN("TCP")))
       protocol= MYSQL_PROTOCOL_TCP;
     else if (length == 7 && !strncmp(con_options, STRING_WITH_LEN("DEFAULT")))
@@ -9305,6 +9313,8 @@ void do_connect(struct st_command *command)
 #ifndef EMBEDDED_LIBRARY
   if (rauth)
     mysql_options(con_slot->mysql, MARIADB_OPT_RESTRICTED_AUTH, rauth);
+  mysql_options(con_slot->mysql, MARIADB_OPT_BULK_UNIT_RESULTS,
+                &con_unit_results);
 
   set_ssl_opts(con_slot->mysql, con_ssl == USE_SSL_FORBIDDEN ? 0 :
                                 con_ssl == USE_SSL_REQUIRED ? 1 : opt_use_ssl,
@@ -11468,6 +11478,7 @@ void run_query_normal(struct st_connection *cn, struct st_command *command,
     break;
   case Q_PS_BIND:
   case Q_PS_BIND_LONG:
+  case Q_PS_BIND_ARRAY:
     run_bind_stmt(cn, command, query, query_len, ds, ds_warnings,
                   command->type == Q_PS_BIND_LONG);
     flags &= ~QUERY_SEND_FLAG;
@@ -12262,6 +12273,54 @@ void run_prepare_stmt(struct st_connection *cn, struct st_command *command,
   DBUG_VOID_RETURN;
 }
 
+static unsigned int bind_array(MYSQL_BIND *param, char *p)
+{
+#ifdef EMBEDDED_LIBRARY
+  die("PS_bind_array is not supported by the embedded server");
+#else
+  unsigned int size= 1, i= 0;
+  my_bool ints= 1, numbers= 1;
+  char *c, *end;
+  for (c= p; (c= strchr(c, ',')); c++)
+    size++;
+  /*
+    Strings are bound as pointers with an indicator each. One block holds
+    them and the values, as a parameter's buffer is freed with one my_free()
+  */
+  char **value= (char**) my_malloc(PSI_NOT_INSTRUMENTED,
+                                   size * (sizeof(char*) + 1) + strlen(p) + 1,
+                                   MYF(MY_WME|MY_FAE));
+  char *indicator= (char*) memset(value + size, STMT_INDICATOR_NTS, size);
+  for (p= strcpy(indicator + size, p); p; p= end)
+  {
+    if ((end= strchr(p, ',')))
+      *end++= 0;
+    value[i++]= p;
+    (void) strtoll(p, &c, 10);
+    ints&= *p && !*c;
+    (void) strtod(p, &c);
+    numbers&= *p && !*c;
+  }
+  if (!numbers)
+  {
+    param->buffer_type= MYSQL_TYPE_STRING;
+    param->buffer= value;
+    param->u.indicator= indicator;
+    return size;
+  }
+  param->buffer_type= ints ? MYSQL_TYPE_LONGLONG : MYSQL_TYPE_DOUBLE;
+  param->buffer= my_malloc(PSI_NOT_INSTRUMENTED, size * sizeof(longlong),
+                           MYF(MY_WME|MY_FAE));
+  for (i= 0; i < size; i++)
+    if (ints)
+      ((longlong*) param->buffer)[i]= strtoll(value[i], NULL, 10);
+    else
+      ((double*) param->buffer)[i]= strtod(value[i], NULL);
+  my_free(value);
+  return size;
+#endif
+}
+
 /*
  bind parameters for a prepared statement C API
 
@@ -12310,12 +12369,21 @@ void run_bind_stmt(struct st_connection *cn, struct st_command *command,
   char *c;
   longlong *l;
   double *d;
+  unsigned int array_size= 0;
 
   char *p= strtok((char*)command->first_argument, " ");
   while (p != nullptr)
   {
     (void)strtol(p, &c, 10);
-    if (!long_data && !*c)
+    if (command->type == Q_PS_BIND_ARRAY)
+    {
+      unsigned int size= bind_array(&ps_params[i], p);
+      if (i && size != array_size)
+        die("PS_bind_array: the array of parameter %d has size %u, not %u",
+            i + 1, size, array_size);
+      array_size= size;
+    }
+    else if (!long_data && !*c)
     {
       ps_params[i].buffer_type= MYSQL_TYPE_LONGLONG;
       l= (longlong*)my_malloc(PSI_NOT_INSTRUMENTED, sizeof(longlong),
@@ -12348,6 +12416,14 @@ void run_bind_stmt(struct st_connection *cn, struct st_command *command,
     p= strtok(nullptr, " ");
     i++;
   }
+
+  if (array_size && i != (int) stmt->param_count)
+    die("PS_bind_array needs an array for each of the %u parameters",
+        stmt->param_count);
+#ifndef EMBEDDED_LIBRARY
+  /* Zero after PS_bind and PS_bind_long: PS_execute sends one set again */
+  mysql_stmt_attr_set(stmt, STMT_ATTR_ARRAY_SIZE, &array_size);
+#endif
 
   int rc= mysql_stmt_bind_param(stmt, ps_params);
   if (rc)
@@ -13689,6 +13765,7 @@ int main(int argc, char **argv)
       case Q_PS_PREPARE:
       case Q_PS_BIND:
       case Q_PS_BIND_LONG:
+      case Q_PS_BIND_ARRAY:
       case Q_PS_EXECUTE:
       case Q_PS_CLOSE:
       {
