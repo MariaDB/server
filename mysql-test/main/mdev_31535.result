@@ -1,0 +1,478 @@
+#
+# MDEV-31535: Optimize directory listing for SHOW DATABASES /
+# INFORMATION_SCHEMA.SCHEMATA by using a privilege-based lookup
+# (get_acl_databases_for_user) instead of a full filesystem scan,
+# for users without global database-listing privileges.
+#
+drop database if exists mdev31535a;
+drop database if exists mdev31535b;
+drop database if exists mdev31535pub;
+drop database if exists mdev31535roledb;
+drop database if exists mdev31535_wild_a;
+drop database if exists mdev31535_wild_b;
+create database mdev31535a;
+create database mdev31535b;
+create table mdev31535b.t1 (a int);
+create database mdev31535_wild_a;
+create database mdev31535_wild_b;
+#
+# Case 1: user with an explicit mysql.db grant on exactly one database
+# (no wildcard metacharacter in the name) is resolved by the fast path
+# and sees only that database plus information_schema.
+#
+create user mdev31535_u1@localhost;
+grant select on mdev31535a.* to mdev31535_u1@localhost;
+connect  con1,localhost,mdev31535_u1,,;
+connection con1;
+show databases;
+Database
+information_schema
+mdev31535a
+select schema_name from information_schema.schemata order by schema_name;
+schema_name
+information_schema
+mdev31535a
+# EXPLAIN FORMAT=JSON should report acl_database_list for the fast path
+EXPLAIN FORMAT=JSON SELECT schema_name FROM information_schema.schemata ORDER BY schema_name;
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": "COST_REPLACED",
+    "nested_loop": [
+      {
+        "read_sorted_file": {
+          "filesort": {
+            "sort_key": "information_schema.schemata.`SCHEMA_NAME`",
+            "table": {
+              "table_name": "schemata",
+              "access_type": "ALL",
+              "loops": 1,
+              "cost": "COST_REPLACED",
+              "acl_database_list": true
+            }
+          }
+        }
+      }
+    ]
+  }
+}
+# A second statement builds its own list
+select schema_name from information_schema.schemata order by schema_name;
+schema_name
+information_schema
+mdev31535a
+connection default;
+disconnect con1;
+#
+# Case 2: user with only a table-level grant (no mysql.db row) still
+# sees that database, via the column_priv_hash pass of the fast path.
+#
+create user mdev31535_u2@localhost;
+grant select on mdev31535b.t1 to mdev31535_u2@localhost;
+connect  con2,localhost,mdev31535_u2,,;
+connection con2;
+show databases;
+Database
+information_schema
+mdev31535b
+select schema_name from information_schema.schemata order by schema_name;
+schema_name
+information_schema
+mdev31535b
+EXPLAIN FORMAT=JSON SELECT schema_name FROM information_schema.schemata ORDER BY schema_name;
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": "COST_REPLACED",
+    "nested_loop": [
+      {
+        "read_sorted_file": {
+          "filesort": {
+            "sort_key": "information_schema.schemata.`SCHEMA_NAME`",
+            "table": {
+              "table_name": "schemata",
+              "access_type": "ALL",
+              "loops": 1,
+              "cost": "COST_REPLACED",
+              "acl_database_list": true
+            }
+          }
+        }
+      }
+    ]
+  }
+}
+connection default;
+disconnect con2;
+#
+# Case 3: user whose db grant contains an SQL wildcard ('_' or '%') can
+# match an unknown set of on-disk databases, so the fast path declines
+# and falls back to the legacy find_files() scan.
+#
+create user mdev31535_u3@localhost;
+grant select on `mdev31535\_wild_%`.* to mdev31535_u3@localhost;
+connect  con3,localhost,mdev31535_u3,,;
+connection con3;
+show databases;
+Database
+information_schema
+mdev31535_wild_a
+mdev31535_wild_b
+EXPLAIN FORMAT=JSON SELECT schema_name FROM information_schema.schemata ORDER BY schema_name;
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": "COST_REPLACED",
+    "nested_loop": [
+      {
+        "read_sorted_file": {
+          "filesort": {
+            "sort_key": "information_schema.schemata.`SCHEMA_NAME`",
+            "table": {
+              "table_name": "schemata",
+              "access_type": "ALL",
+              "loops": 1,
+              "cost": "COST_REPLACED",
+              "scanned_databases": "all"
+            }
+          }
+        }
+      }
+    ]
+  }
+}
+connection default;
+disconnect con3;
+#
+# Case 4: a database granted to a role that is the user's default role
+# must be visible, alongside the user's own database.
+#
+create role mdev31535role;
+create database mdev31535roledb;
+grant select on mdev31535roledb.* to mdev31535role;
+create user mdev31535_u4@localhost;
+grant select on mdev31535a.* to mdev31535_u4@localhost;
+grant mdev31535role to mdev31535_u4@localhost;
+set default role mdev31535role for mdev31535_u4@localhost;
+connect  con4,localhost,mdev31535_u4,,;
+connection con4;
+select current_role;
+current_role
+mdev31535role
+show databases;
+Database
+information_schema
+mdev31535a
+mdev31535roledb
+select schema_name from information_schema.schemata order by schema_name;
+schema_name
+information_schema
+mdev31535a
+mdev31535roledb
+EXPLAIN FORMAT=JSON SELECT schema_name FROM information_schema.schemata ORDER BY schema_name;
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": "COST_REPLACED",
+    "nested_loop": [
+      {
+        "read_sorted_file": {
+          "filesort": {
+            "sort_key": "information_schema.schemata.`SCHEMA_NAME`",
+            "table": {
+              "table_name": "schemata",
+              "access_type": "ALL",
+              "loops": 1,
+              "cost": "COST_REPLACED",
+              "acl_database_list": true
+            }
+          }
+        }
+      }
+    ]
+  }
+}
+connection default;
+disconnect con4;
+#
+# Case 5: a database granted to PUBLIC is visible to every user.
+#
+create user mdev31535_u5@localhost;
+create database mdev31535pub;
+grant select on mdev31535a.* to mdev31535_u5@localhost;
+grant select on mdev31535pub.* to public;
+connect  con5,localhost,mdev31535_u5,,;
+connection con5;
+show databases;
+Database
+information_schema
+mdev31535a
+mdev31535pub
+select schema_name from information_schema.schemata order by schema_name;
+schema_name
+information_schema
+mdev31535a
+mdev31535pub
+EXPLAIN FORMAT=JSON SELECT schema_name FROM information_schema.schemata ORDER BY schema_name;
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": "COST_REPLACED",
+    "nested_loop": [
+      {
+        "read_sorted_file": {
+          "filesort": {
+            "sort_key": "information_schema.schemata.`SCHEMA_NAME`",
+            "table": {
+              "table_name": "schemata",
+              "access_type": "ALL",
+              "loops": 1,
+              "cost": "COST_REPLACED",
+              "acl_database_list": true
+            }
+          }
+        }
+      }
+    ]
+  }
+}
+connection default;
+disconnect con5;
+revoke select on mdev31535pub.* from public;
+#
+# Case 6: a database granted to the anonymous user ''@localhost is
+# visible to a named user connecting from localhost.
+#
+create database mdev31535anon;
+create user ''@localhost;
+grant select on mdev31535anon.* to ''@localhost;
+create user mdev31535_u6@localhost;
+grant select on mdev31535a.* to mdev31535_u6@localhost;
+connect  con6,localhost,mdev31535_u6,,;
+show databases;
+Database
+information_schema
+mdev31535a
+mdev31535anon
+connection default;
+disconnect con6;
+drop user ''@localhost;
+#
+# Case 7: a database reachable only through a routine grant is visible,
+# and stops being listed when it is dropped.
+#
+create database mdev31535r;
+create procedure mdev31535r.p() select 1;
+create user mdev31535_u7@localhost;
+grant execute on procedure mdev31535r.p to mdev31535_u7@localhost;
+connect  con7,localhost,mdev31535_u7,,;
+show databases;
+Database
+information_schema
+mdev31535r
+connection default;
+disconnect con7;
+drop database mdev31535r;
+connect  con7,localhost,mdev31535_u7,,;
+show databases;
+Database
+information_schema
+connection default;
+disconnect con7;
+#
+# Case 8: db and table grants on dropped databases, and a grant on one
+# never created, do not list them.
+#
+create database mdev31535gone;
+create database mdev31535tgone;
+create table mdev31535tgone.t (a int);
+create user mdev31535_u8@localhost;
+grant select on mdev31535gone.* to mdev31535_u8@localhost;
+grant select on mdev31535never.* to mdev31535_u8@localhost;
+grant select on mdev31535tgone.t to mdev31535_u8@localhost;
+drop database mdev31535tgone;
+drop database mdev31535gone;
+# ibdata1 is a file in the data directory, not a database
+grant select on ibdata1.* to mdev31535_u8@localhost;
+connect  con8,localhost,mdev31535_u8,,;
+show databases;
+Database
+information_schema
+select schema_name from information_schema.schemata;
+schema_name
+information_schema
+connection default;
+disconnect con8;
+#
+# Case 9: an escaped underscore names one database, so the grant
+# list is used.
+#
+create user mdev31535_u9@localhost;
+grant select on `mdev31535\_wild\_a`.* to mdev31535_u9@localhost;
+connect  con9,localhost,mdev31535_u9,,;
+show databases;
+Database
+information_schema
+mdev31535_wild_a
+explain select schema_name from information_schema.schemata;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	schemata	ALL	NULL	NULL	NULL	NULL	NULL	Acl database list
+# A lookup by name reads one database and shows no tag
+explain select schema_name from information_schema.schemata where schema_name='mdev31535_wild_a';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	schemata	ALL	NULL	NULL	NULL	NULL	NULL	Using where
+connection default;
+disconnect con9;
+#
+# Case 10: more grants than the list holds make the server scan the
+# data directory; the result is the same.
+#
+create user mdev31535_u10@localhost;
+connect  con10,localhost,mdev31535_u10,,;
+select count(*) from information_schema.schemata where schema_name like 'mdev31535c%';
+count(*)
+11
+explain select schema_name from information_schema.schemata;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	schemata	ALL	NULL	NULL	NULL	NULL	NULL	Scanned all databases
+connection default;
+disconnect con10;
+#
+# Case 11: I_S.TABLES and I_S.COLUMNS use the same list. It holds
+# the PUBLIC table grant and performance_schema, which shows some
+# tables to every user.
+#
+create database mdev31535pt;
+create table mdev31535pt.t (a int);
+create table mdev31535pt.hidden (a int);
+grant select on mdev31535pt.t to public;
+create user mdev31535_u11@localhost;
+grant select on mdev31535b.t1 to mdev31535_u11@localhost;
+connect  con11,localhost,mdev31535_u11,,;
+select table_schema, table_name from information_schema.tables
+where table_schema <> 'information_schema' order by 1,2;
+table_schema	table_name
+mdev31535b	t1
+mdev31535pt	t
+performance_schema	global_status
+performance_schema	session_account_connect_attrs
+performance_schema	session_status
+select table_schema, table_name, column_name from information_schema.columns
+where table_schema like 'mdev31535%' order by 1,2,3;
+table_schema	table_name	column_name
+mdev31535b	t1	a
+mdev31535pt	t	a
+explain select table_name from information_schema.tables;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	tables	ALL	NULL	NULL	NULL	NULL	NULL	Skip_open_table; Acl database list; I_S fast path
+explain select table_name from information_schema.tables where table_name='t1';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	tables	ALL	NULL	TABLE_NAME	NULL	NULL	NULL	Using where; Skip_open_table; Acl database list; I_S fast path
+explain select table_name from information_schema.tables where table_schema='mdev31535b';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	tables	ALL	NULL	TABLE_SCHEMA	NULL	NULL	NULL	Using where; Skip_open_table; Scanned 1 database; I_S fast path
+connection default;
+disconnect con11;
+revoke select on mdev31535pt.t from public;
+drop user mdev31535_u11@localhost;
+drop database mdev31535pt;
+#
+# Case 12: a global privilege with a DENY below it still shows every
+# database. The DENY makes the global SELECT uncertain, not absent,
+# so the server scans the data directory.
+#
+create table mdev31535a.t2 (a int);
+create user mdev31535_u12@localhost;
+grant select on *.* to mdev31535_u12@localhost;
+deny select on mdev31535b.t1 to mdev31535_u12@localhost;
+connect  con12,localhost,mdev31535_u12,,;
+select schema_name from information_schema.schemata
+where left(schema_name, 9) = 'mdev31535' order by schema_name;
+schema_name
+mdev31535a
+mdev31535anon
+mdev31535b
+mdev31535pub
+mdev31535roledb
+mdev31535_wild_a
+mdev31535_wild_b
+explain select schema_name from information_schema.schemata;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	schemata	ALL	NULL	NULL	NULL	NULL	NULL	Scanned all databases
+select table_schema, table_name from information_schema.tables
+where left(table_schema, 9) = 'mdev31535' order by 1,2;
+table_schema	table_name
+mdev31535a	t2
+explain select table_name from information_schema.tables;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	tables	ALL	NULL	NULL	NULL	NULL	NULL	Skip_open_table; Scanned all databases; I_S fast path
+connection default;
+disconnect con12;
+drop user mdev31535_u12@localhost;
+drop table mdev31535a.t2;
+#
+# Case 13: a global GRANT OPTION alone does not show a database in
+# SCHEMATA, so SCHEMATA uses the grant list. I_S.TABLES opens every
+# database for such a user, so it scans the data directory.
+#
+create user mdev31535_u13@localhost;
+grant usage on *.* to mdev31535_u13@localhost with grant option;
+grant select on mdev31535b.* to mdev31535_u13@localhost;
+connect  con13,localhost,mdev31535_u13,,;
+show databases;
+Database
+information_schema
+mdev31535b
+explain select schema_name from information_schema.schemata;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	schemata	ALL	NULL	NULL	NULL	NULL	NULL	Acl database list
+explain select table_name from information_schema.tables;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	tables	ALL	NULL	NULL	NULL	NULL	NULL	Skip_open_table; Scanned all databases; I_S fast path
+connection default;
+disconnect con13;
+drop user mdev31535_u13@localhost;
+#
+# Case 14: a user with global privileges scans the data directory,
+# unless the condition names one database.
+#
+explain select schema_name from information_schema.schemata;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	schemata	ALL	NULL	NULL	NULL	NULL	NULL	Scanned all databases
+explain select schema_name from information_schema.schemata
+where schema_name like 'mdev31535%';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	schemata	ALL	NULL	NULL	NULL	NULL	NULL	Using where; Scanned all databases
+explain select schema_name from information_schema.schemata
+where schema_name = 'mdev31535a';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	schemata	ALL	NULL	NULL	NULL	NULL	NULL	Using where
+drop role mdev31535role;
+drop user mdev31535_u1@localhost;
+drop user mdev31535_u2@localhost;
+drop user mdev31535_u3@localhost;
+drop user mdev31535_u4@localhost;
+drop user mdev31535_u5@localhost;
+drop user mdev31535_u6@localhost;
+drop user mdev31535_u7@localhost;
+drop user mdev31535_u8@localhost;
+drop user mdev31535_u9@localhost;
+drop user mdev31535_u10@localhost;
+drop database mdev31535a;
+drop database mdev31535b;
+drop database mdev31535pub;
+drop database mdev31535anon;
+drop database mdev31535roledb;
+drop database mdev31535_wild_a;
+drop database mdev31535_wild_b;
+# Granting to PUBLIC auto-creates the PUBLIC role row in mysql.global_priv
+# on the minimal test datadir; DROP ROLE PUBLIC is not permitted, so
+# remove the leftover role directly to keep server state unchanged.
+delete from mysql.global_priv where User='PUBLIC' and Host='';
+flush privileges;
+# End of 13.1 tests
