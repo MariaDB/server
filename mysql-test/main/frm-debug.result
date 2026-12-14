@@ -22,3 +22,33 @@ FLUSH TABLES;
 SHOW CREATE TABLE t1;
 ERROR HY000: Unknown data type: 'xchar'
 DROP TABLE t1;
+#
+# MDEV-20865 Extra2_info::write() writes back every extra2 value
+#
+set @save_sql_mode= @@sql_mode;
+set sql_mode= 'ignore_bad_table_options';
+create table t1 (id int, s date, e date, g geometry not null, ip inet6,
+h int invisible, key (id) ignored, period for p(s, e),
+unique (id, p without overlaps))
+with system versioning foo='bar';
+Warnings:
+Warning	1911	Unknown option 'foo'
+set sql_mode= @save_sql_mode;
+create table t5 (a int);
+flush tables;
+set @save_dbug= @@debug_dbug;
+set debug_dbug= '+d,extra2_rewrite';
+select count(*) from t1;
+count(*)
+0
+select count(*) from t3;
+count(*)
+0
+select count(*) from t4;
+count(*)
+0
+select count(*) from t5;
+count(*)
+0
+set debug_dbug= @save_dbug;
+drop table t1, t3, t4, t5;
