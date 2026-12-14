@@ -1,0 +1,19 @@
+--source include/load_sysvars.inc
+
+SET @start_value = @@global.query_cache_use_rw_lock;
+SELECT @start_value;
+
+SET @@global.query_cache_use_rw_lock = ON;
+SELECT @@global.query_cache_use_rw_lock;
+
+SET @@global.query_cache_use_rw_lock = OFF;
+SELECT @@global.query_cache_use_rw_lock;
+
+--error ER_GLOBAL_VARIABLE
+SET @@session.query_cache_use_rw_lock = ON;
+
+SELECT @@global.query_cache_use_rw_lock = VARIABLE_VALUE
+FROM INFORMATION_SCHEMA.GLOBAL_VARIABLES
+WHERE VARIABLE_NAME = 'query_cache_use_rw_lock';
+
+SET @@global.query_cache_use_rw_lock = @start_value;
