@@ -1276,6 +1276,8 @@ void LEX_Parser_state::reset_parser_state()
   fk_match_option= Foreign_key::FK_MATCH_UNDEF;
   fk_update_opt= FK_OPTION_UNDEF;
   fk_delete_opt= FK_OPTION_UNDEF;
+  insert_values_alias= Lex_ident_table();
+  insert_values_alias_pos= NULL;
 }
 
 
@@ -9698,6 +9700,27 @@ Item *LEX::create_item_ident(THD *thd,
       return create_item_func_lastval(thd, &null_clex_str, &a);
   }
 
+  /*
+    INSERT ... VALUES (...) AS alias ON DUPLICATE KEY UPDATE:
+    alias.col in a value of the update list means VALUES(col).
+    Cases handled above take precedence: an SP ROW variable named like
+    the alias wins, as it does over a table alias (MDEV-13273), and so do
+    alias.NEXTVAL and alias.CURRVAL in Oracle mode. db.alias.col goes
+    through the 3-part create_item_ident() and is never the row alias.
+    The assignment targets are parsed by create_item_ident_nospvar(),
+    and a subquery has its own parsing_place, so neither is affected.
+  */
+  if (insert_values_alias.str &&
+      current_select->parsing_place == IN_UPDATE_ON_DUP_KEY &&
+      insert_values_alias.streq(a))
+  {
+    Item *field= create_item_ident_nosp(thd, &b);
+    if (!field)
+      return NULL;
+    return new (thd->mem_root) Item_insert_value(thd, current_context(),
+                                                 field);
+  }
+
   return create_item_ident_nospvar(thd, &a, &b);
 }
 
@@ -12291,6 +12314,65 @@ SELECT_LEX *LEX::parsed_subselect(SELECT_LEX_UNIT *unit)
 
 
 /**
+  Set the row alias of INSERT ... VALUES (...) AS alias
+
+  The alias is valid only if the VALUES clause is the direct value source
+  of an INSERT: the select of the VALUES table value constructor, on top
+  of the parse stack, must have builtin_select, the INSERT's own select,
+  directly under it. This excludes a VALUES clause used as a derived
+  table, e.g. INSERT ... SELECT * FROM (VALUES (...) AS x), and one in a
+  subquery of the VALUES list or of the ON DUPLICATE KEY UPDATE clause.
+  A VALUES clause in the body of a CTE also has builtin_select under it,
+  so it is excluded by checking curr_with_clause. INSERT ... SET has no
+  VALUES clause, and its select stays builtin_select also in the ON
+  DUPLICATE KEY UPDATE clause, so a VALUES clause in a subquery there or
+  in the SET list can have builtin_select under it too; it is excluded
+  by builtin_select.save_insert_list, where parsed_TVC_start() saved the
+  row of the SET list (for INSERT ... VALUES, insert_list is NULL there).
+  parsed_insert_select() makes the final check, when it is known if a
+  lone VALUES clause is the value source, and not e.g. a UNION.
+
+  The alias cannot be the name of the INSERT table, nor NEW or OLD in a
+  trigger body, where these name the rows of the trigger
+  (ER_NONUNIQ_TABLE).
+
+  @param alias  the alias, with its position for the error message
+  @retval false OK
+  @retval true  error, it was reported
+*/
+
+bool LEX::set_insert_values_alias(const Lex_ident_cli_st &alias)
+{
+  const Lex_ident_sys name(thd, &alias);
+  if (name.is_null())
+    return true; // EOM
+  SELECT_LEX *parent= select_stack_top >= 2 ?
+                      select_stack[select_stack_top - 2] : nullptr;
+  if (sql_command != SQLCOM_INSERT || curr_with_clause ||
+      parent != &builtin_select || builtin_select.save_insert_list)
+  {
+    thd->parse_error(ER_SYNTAX_ERROR, alias.pos());
+    return true;
+  }
+  /*
+    Otherwise t1.col in ON DUPLICATE KEY UPDATE would silently mean the
+    inserted value; rejected also without ON DUPLICATE KEY UPDATE, for
+    consistency. In a trigger body NEW and OLD name the trigger rows.
+  */
+  const TABLE_LIST *table= builtin_select.table_list.first;
+  if ((table && table->table_name.streq(name)) ||
+      is_trigger_new_or_old_reference(&name))
+  {
+    my_error(ER_NONUNIQ_TABLE, MYF(0), name.str);
+    return true;
+  }
+  insert_values_alias= Lex_ident_table(name);
+  insert_values_alias_pos= alias.pos();
+  return false;
+}
+
+
+/**
   Process INSERT-like select
 */
 
@@ -12305,6 +12387,17 @@ bool LEX::parsed_insert_select(SELECT_LEX *first_select)
       sql_command= SQLCOM_REPLACE_SELECT;
   }
   insert_select_hack(first_select);
+  /*
+    INSERT ... VALUES (...) AS alias: insert_select_hack() sets the command
+    back to SQLCOM_INSERT only if a lone VALUES clause is the value source.
+    Otherwise, e.g. for VALUES (...) AS alias UNION VALUES (...), the row
+    alias is not valid.
+  */
+  if (insert_values_alias.str && sql_command != SQLCOM_INSERT)
+  {
+    thd->parse_error(ER_SYNTAX_ERROR, insert_values_alias_pos);
+    return true;
+  }
   if (check_main_unit_semantics())
     return true;
 

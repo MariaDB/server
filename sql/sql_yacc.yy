@@ -9309,12 +9309,40 @@ table_value_constructor:
             if (Lex->parsed_TVC_start())
               MYSQL_YYABORT;
 	  }
-	  values_list
+	  values_list opt_values_row_alias
 	  {
             if (!($$= Lex->parsed_TVC_end()))
 	      MYSQL_YYABORT;
 	  }
 	;
+
+/*
+  Optional alias for the row(s) being inserted.
+  Syntax: INSERT ... VALUES (...) AS alias
+  Used to reference new values in ON DUPLICATE KEY UPDATE clause.
+  The AS keyword is required.
+
+  The rule is a part of every table value constructor:
+  LEX::set_insert_values_alias() and LEX::parsed_insert_select() reject
+  the alias with a syntax error if the VALUES clause is not the value
+  source of a plain INSERT ... VALUES. set_insert_values_alias() also
+  rejects the name of the INSERT table, and NEW and OLD in a trigger
+  body (ER_NONUNIQ_TABLE).
+
+  The empty alternative must not touch insert_values_alias: a VALUES
+  table value constructor without an alias may appear in a subquery of
+  the same INSERT, and clearing the alias here would clobber the row
+  alias set earlier. insert_values_alias is reset for every statement
+  in LEX_Parser_state::reset_parser_state().
+*/
+opt_values_row_alias:
+          /* empty */
+        | AS ident_cli
+          {
+            if (Lex->set_insert_values_alias($2))
+              MYSQL_YYABORT;
+          }
+        ;
 
 opt_hint_comment:
           /*empty */   { $$.init(); }
