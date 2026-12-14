@@ -2375,6 +2375,14 @@ bool binlog_chunk_reader::data_available()
   uint64_t active= active_binlog_file_no.load(std::memory_order_acquire);
   if (UNIV_UNLIKELY(active == ~(uint64_t)0))
     return false;
+  if (UNIV_UNLIKELY(s.file_no > active))
+  {
+    /* This can happen when reader stopped exactly at the end of a file. */
+    ut_ad(s.file_no == active + 1);
+    ut_ad(s.page_no == 1);
+    ut_ad(s.in_page_offset == 0);
+    return false;
+  }
   uint64_t end_offset;
   for (;;)
   {

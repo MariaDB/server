@@ -1,0 +1,42 @@
+include/master-slave.inc
+[connection master]
+#
+# MDEV-42918: dump thread fails an assertion in
+# binlog_chunk_reader::data_available() when the slave has read a
+# binlog file to its very end, and that file is still the active one.
+#
+connection slave;
+include/stop_slave_io.inc
+connection master;
+# Small binlog files: the fill below ends exactly at the end of a 64K file.
+SET @old_max_binlog_size= @@GLOBAL.max_binlog_size;
+SET GLOBAL max_binlog_size= 65536;
+include/reset_master.inc
+CREATE TABLE t1 (a INT AUTO_INCREMENT PRIMARY KEY, b LONGBLOB) ENGINE=InnoDB;
+FLUSH BINARY LOGS;
+# Fill the binlog file (--max-binlog-size=64K) so that the last
+# transaction ends exactly at the end of the file.
+SET @k= 100;
+INSERT INTO t1 (b) VALUES (REPEAT('x', @k));
+SET @o= $p1 - $p0 - @k;
+SET @k= 32764 - $p1 - @o;
+INSERT INTO t1 (b) VALUES (REPEAT('x', @k));
+SET @k= 16380 - @o;
+INSERT INTO t1 (b) VALUES (REPEAT('x', @k));
+INSERT INTO t1 (b) VALUES (REPEAT('x', @k));
+# Position is 65536, the end of the file
+# Wait for the last page to be written to the file and dropped from
+# the page FIFO, then let the slave read to the end of the file.
+connection slave;
+START SLAVE IO_THREAD;
+connection master;
+include/save_master_gtid.inc
+connection slave;
+include/sync_with_master_gtid.inc
+SELECT COUNT(*) FROM t1;
+COUNT(*)
+4
+connection master;
+DROP TABLE t1;
+SET GLOBAL max_binlog_size= @old_max_binlog_size;
+include/rpl_end.inc
