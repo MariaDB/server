@@ -1055,10 +1055,22 @@ static Sys_var_dbug Sys_dbug(
        CMD_LINE(OPT_ARG, '#'), DEFAULT(""), NO_MUTEX_GUARD, NOT_IN_BINLOG,
        ON_CHECK(check_has_super));
 
+/*
+  Fault injection for sysvars_readonly_debug.test: write to read-only sysvars.
+  Done only when debug_dbug is SET, so that a keyword enabled at server
+  startup does not crash unrelated SET statements.
+*/
+static bool debug_dbug_on_update(sys_var *, THD *, enum_var_type)
+{
+  DBUG_EXECUTE_IF("set_skip_name_resolve", opt_skip_name_resolve= 0;);
+  DBUG_EXECUTE_IF("set_version_buf", server_version_ptr[0]= '2';);
+  return false;
+}
+
 static Sys_var_dbug Sys_debug_dbug(
        "debug_dbug", "Built-in DBUG debugger. Alias for --debug", sys_var::SESSION,
        CMD_LINE(OPT_ARG, '#'), DEFAULT(""), NO_MUTEX_GUARD, NOT_IN_BINLOG,
-       ON_CHECK(check_has_super));
+       ON_CHECK(check_has_super), ON_UPDATE(debug_dbug_on_update));
 #endif
 
 /**

@@ -783,9 +783,6 @@ int sql_set_variables(THD *thd, List<set_var_base> *var_list, bool free)
       error|= var->update(thd);         // Returns 0, -1 or 1
   }
 
-  DBUG_EXECUTE_IF("set_skip_name_resolve", opt_skip_name_resolve= 0;);
-  DBUG_EXECUTE_IF("set_version_buf", server_version_ptr[0]= '2';);
-
 err:
   if (free)
     free_underlaid_joins(thd, thd->lex->first_select_lex());
