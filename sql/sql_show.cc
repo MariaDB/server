@@ -3024,8 +3024,9 @@ static my_bool list_callback(THD *tmp, list_callback_arg *arg)
 
       if (tmp->query())
       {
-        uint length= MY_MIN(arg->max_query_length, tmp->query_length());
-        char *q= arg->thd->strmake(tmp->query(),length);
+        LEX_CSTRING query= tmp->query_for_log();
+        uint length= (uint) MY_MIN(arg->max_query_length, query.length);
+        char *q= arg->thd->strmake(query.str, length);
         /* Safety: in case strmake failed, we set length to 0. */
         thd_info->query_string=
           CSET_STRING(q, q ? length : 0, tmp->query_charset());
@@ -3551,15 +3552,16 @@ static my_bool processlist_callback(THD *tmp, processlist_callback_arg *arg)
   {
     if (tmp->query())
     {
-      arg->table->field[7]->store(tmp->query(),
+      LEX_CSTRING query= tmp->query_for_log();
+      arg->table->field[7]->store(query.str,
                                   MY_MIN(PROCESS_LIST_INFO_WIDTH,
-                                  tmp->query_length()), cs);
+                                  query.length), cs);
       arg->table->field[7]->set_notnull();
 
       /* INFO_BINARY */
-      arg->table->field[17]->store(tmp->query(),
+      arg->table->field[17]->store(query.str,
                                    MY_MIN(PROCESS_LIST_INFO_WIDTH,
-                                          tmp->query_length()),
+                                          query.length),
                                    &my_charset_bin);
       arg->table->field[17]->set_notnull();
     }

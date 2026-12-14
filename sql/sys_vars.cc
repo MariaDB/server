@@ -5768,6 +5768,13 @@ static Sys_var_mybool Sys_general_log(
        DEFAULT(FALSE), NO_MUTEX_GUARD, NOT_IN_BINLOG, ON_CHECK(0),
        ON_UPDATE(fix_log_state));
 
+static Sys_var_mybool Sys_log_raw(
+       "log_raw", "Write text protocol queries to the general log and to "
+       "audit plugins as received, before passwords are masked. For use in "
+       "debugging, not in production, as passwords may be logged. Prepared "
+       "statement and stored routine rows, and the other logs, stay masked",
+       GLOBAL_VAR(opt_log_raw), CMD_LINE(OPT_ARG), DEFAULT(FALSE));
+
 static Sys_var_mybool Sys_slow_query_log(
        "slow_query_log",
        "Alias for log_slow_query. "
