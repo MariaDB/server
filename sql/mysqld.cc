@@ -4894,10 +4894,6 @@ static void openssl_lock(int mode, openssl_lock_t *lock, const char *file,
 #endif /* HAVE_OPENSSL10 */
 
 
-#ifndef EVP_PKEY_get_base_id
-#define EVP_PKEY_get_base_id EVP_PKEY_base_id
-#endif
-
 static const char *evp_pkey_type_name(int type)
 {
   switch (type) {
