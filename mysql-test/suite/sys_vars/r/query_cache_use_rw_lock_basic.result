@@ -1,0 +1,89 @@
+SET @start_value = @@global.query_cache_use_rw_lock;
+SELECT @start_value;
+@start_value
+0
+'#--------------------BS_DYNVARS_001_01------------------------#'
+SET @@global.query_cache_use_rw_lock = 1;
+SET @@global.query_cache_use_rw_lock = DEFAULT;
+SELECT @@global.query_cache_use_rw_lock;
+@@global.query_cache_use_rw_lock
+0
+'#--------------------BS_DYNVARS_001_02------------------------#'
+SET @@global.query_cache_use_rw_lock = @start_value;
+SELECT @@global.query_cache_use_rw_lock = FALSE;
+@@global.query_cache_use_rw_lock = FALSE
+1
+'#--------------------BS_DYNVARS_001_03------------------------#'
+SET @@global.query_cache_use_rw_lock = 0;
+SELECT @@global.query_cache_use_rw_lock;
+@@global.query_cache_use_rw_lock
+0
+SET @@global.query_cache_use_rw_lock = 1;
+SELECT @@global.query_cache_use_rw_lock;
+@@global.query_cache_use_rw_lock
+1
+'#--------------------BS_DYNVARS_001_04------------------------#'
+SET @@global.query_cache_use_rw_lock = 2;
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of '2'
+SET @@global.query_cache_use_rw_lock = -1;
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of '-1'
+SET @@global.query_cache_use_rw_lock = TRUEF;
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of 'TRUEF'
+SET @@global.query_cache_use_rw_lock = TRUE_F;
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of 'TRUE_F'
+SET @@global.query_cache_use_rw_lock = FALSE0;
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of 'FALSE0'
+SET @@global.query_cache_use_rw_lock = OON;
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of 'OON'
+SET @@global.query_cache_use_rw_lock = ONN;
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of 'ONN'
+SET @@global.query_cache_use_rw_lock = OOFF;
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of 'OOFF'
+SET @@global.query_cache_use_rw_lock = 0FF;
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of '0FF'
+SET @@global.query_cache_use_rw_lock = ' ';
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of ' '
+SET @@global.query_cache_use_rw_lock = " ";
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of ' '
+SET @@global.query_cache_use_rw_lock = '';
+ERROR 42000: Variable 'query_cache_use_rw_lock' can't be set to the value of ''
+'#--------------------BS_DYNVARS_001_05------------------------#'
+SET @@session.query_cache_use_rw_lock = 1;
+ERROR HY000: Variable 'query_cache_use_rw_lock' is a GLOBAL variable and should be set with SET GLOBAL
+SELECT @@session.query_cache_use_rw_lock;
+ERROR HY000: Variable 'query_cache_use_rw_lock' is a GLOBAL variable
+'#--------------------BS_DYNVARS_001_06------------------------#'
+SELECT IF(@@global.query_cache_use_rw_lock, "ON", "OFF") = VARIABLE_VALUE 
+FROM INFORMATION_SCHEMA.GLOBAL_VARIABLES 
+WHERE VARIABLE_NAME='query_cache_use_rw_lock';
+IF(@@global.query_cache_use_rw_lock, "ON", "OFF") = VARIABLE_VALUE
+1
+'#--------------------BS_DYNVARS_001_07------------------------#'
+SET @@global.query_cache_use_rw_lock = OFF;
+SELECT @@global.query_cache_use_rw_lock;
+@@global.query_cache_use_rw_lock
+0
+SET @@global.query_cache_use_rw_lock = ON;
+SELECT @@global.query_cache_use_rw_lock;
+@@global.query_cache_use_rw_lock
+1
+'#--------------------BS_DYNVARS_001_08------------------------#'
+SET @@global.query_cache_use_rw_lock = TRUE;
+SELECT @@global.query_cache_use_rw_lock;
+@@global.query_cache_use_rw_lock
+1
+SET @@global.query_cache_use_rw_lock = FALSE;
+SELECT @@global.query_cache_use_rw_lock;
+@@global.query_cache_use_rw_lock
+0
+'#--------------------BS_DYNVARS_001_09------------------------#'
+SET query_cache_use_rw_lock = 1;
+ERROR HY000: Variable 'query_cache_use_rw_lock' is a GLOBAL variable and should be set with SET GLOBAL
+SELECT global.query_cache_use_rw_lock;
+ERROR 42S02: Unknown table 'global' in SELECT
+SELECT query_cache_use_rw_lock = @@global.query_cache_use_rw_lock;
+ERROR 42S22: Unknown column 'query_cache_use_rw_lock' in 'SELECT'
+SET @@global.query_cache_use_rw_lock = @start_value;
+SELECT @@global.query_cache_use_rw_lock;
+@@global.query_cache_use_rw_lock
+0

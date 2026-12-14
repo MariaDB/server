@@ -1,0 +1,159 @@
+############## mysql-test\t\query_cache_use_rw_lock_basic.test ################
+#                                                                             #
+# Variable Name: query_cache_use_rw_lock                                      #
+# Scope: GLOBAL                                                               #
+# Access Type: Dynamic                                                        #
+# Data Type: Boolean                                                          #
+# Default Value: FALSE                                                        #
+# Range: TRUE, FALSE                                                          #
+#                                                                             #
+#                                                                             #
+# Creation Date: 2026-12-15                                                   #
+#                                                                             #
+# Description: Test Cases of Dynamic System Variable query_cache_use_rw_lock  #
+#              that checks behavior of this variable in the following ways    #
+#              * Default Value                                                #
+#              * Valid & Invalid values                                       #
+#              * Scope & Access method                                        #
+#              * Data Integrity                                               #
+#                                                                             #
+###############################################################################
+
+--source include/load_sysvars.inc
+
+#######################################################################
+#           START OF query_cache_use_rw_lock TESTS                    #
+#######################################################################
+
+
+###########################################################################
+# Saving initial value of query_cache_use_rw_lock in a temporary variable #
+###########################################################################
+
+SET @start_value = @@global.query_cache_use_rw_lock;
+SELECT @start_value;
+
+--echo '#--------------------BS_DYNVARS_001_01------------------------#'
+#######################################################################
+#        Display the DEFAULT value of query_cache_use_rw_lock         #
+#######################################################################
+
+SET @@global.query_cache_use_rw_lock = 1;
+SET @@global.query_cache_use_rw_lock = DEFAULT;
+SELECT @@global.query_cache_use_rw_lock;
+
+
+--echo '#--------------------BS_DYNVARS_001_02------------------------#'
+############################################### 
+#     Verify default value of variable        #
+############################################### 
+
+SET @@global.query_cache_use_rw_lock = @start_value;
+SELECT @@global.query_cache_use_rw_lock = FALSE;
+
+
+--echo '#--------------------BS_DYNVARS_001_03------------------------#'
+#######################################################################
+#    Change the value of query_cache_use_rw_lock to a valid value     #
+#######################################################################
+
+SET @@global.query_cache_use_rw_lock = 0;
+SELECT @@global.query_cache_use_rw_lock;
+SET @@global.query_cache_use_rw_lock = 1;
+SELECT @@global.query_cache_use_rw_lock;
+
+--echo '#--------------------BS_DYNVARS_001_04------------------------#'
+####################################################################### 
+#    Change the value of query_cache_use_rw_lock to invalid value     #
+####################################################################### 
+
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = 2;
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = -1;
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = TRUEF;
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = TRUE_F;
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = FALSE0;
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = OON;
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = ONN;
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = OOFF;
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = 0FF;
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = ' ';
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = " ";
+--error ER_WRONG_VALUE_FOR_VAR
+SET @@global.query_cache_use_rw_lock = '';
+
+
+--echo '#--------------------BS_DYNVARS_001_05------------------------#'
+####################################################################### 
+#     Test if accessing session query_cache_use_rw_lock gives error   #
+####################################################################### 
+
+--error ER_GLOBAL_VARIABLE
+SET @@session.query_cache_use_rw_lock = 1;
+--error ER_INCORRECT_GLOBAL_LOCAL_VAR
+SELECT @@session.query_cache_use_rw_lock;
+
+
+--echo '#--------------------BS_DYNVARS_001_06------------------------#'
+####################################################################### 
+# Check if the value in GLOBAL table matches values in variable       #
+#######################################################################
+
+SELECT IF(@@global.query_cache_use_rw_lock, "ON", "OFF") = VARIABLE_VALUE 
+FROM INFORMATION_SCHEMA.GLOBAL_VARIABLES 
+WHERE VARIABLE_NAME='query_cache_use_rw_lock';
+
+--echo '#--------------------BS_DYNVARS_001_07------------------------#'
+####################################################################### 
+#        Check if ON and OFF values can be used on variable           #
+####################################################################### 
+
+SET @@global.query_cache_use_rw_lock = OFF;
+SELECT @@global.query_cache_use_rw_lock;
+SET @@global.query_cache_use_rw_lock = ON;
+SELECT @@global.query_cache_use_rw_lock;
+
+--echo '#--------------------BS_DYNVARS_001_08------------------------#'
+####################################################################### 
+#      Check if TRUE and FALSE values can be used on variable         #
+####################################################################### 
+
+SET @@global.query_cache_use_rw_lock = TRUE;
+SELECT @@global.query_cache_use_rw_lock;
+SET @@global.query_cache_use_rw_lock = FALSE;
+SELECT @@global.query_cache_use_rw_lock;
+
+--echo '#--------------------BS_DYNVARS_001_09------------------------#'
+#######################################################################
+# Check if query_cache_use_rw_lock can be accessed with and without   #
+# @@ sign                                                             #
+#######################################################################
+--error ER_GLOBAL_VARIABLE
+SET query_cache_use_rw_lock = 1;
+--error ER_UNKNOWN_TABLE
+SELECT global.query_cache_use_rw_lock;
+--error ER_BAD_FIELD_ERROR
+SELECT query_cache_use_rw_lock = @@global.query_cache_use_rw_lock;
+
+
+##############################  
+#   Restore initial value    #
+##############################
+
+SET @@global.query_cache_use_rw_lock = @start_value;
+SELECT @@global.query_cache_use_rw_lock;
+
+
+#############################################################
+#       END OF query_cache_use_rw_lock TESTS                #
+#############################################################
