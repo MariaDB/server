@@ -358,7 +358,7 @@ INSERT INTO t VALUES (0);
 
 --error ER_PARSE_ERROR
 CREATE TABLE t1 (c VARCHAR) ENGINE=InnoDB;
---error ER_NOT_SUPPORTED_YET
+--error ER_NOT_SEQUENCE
 ALTER SEQUENCE IF EXISTS t MINVALUE=1;
 
 DROP TABLE t;
@@ -376,3 +376,55 @@ DROP TABLE t1;
 
 --echo
 --echo End of 10.5 tests
+
+--echo
+--echo MDEV-42764: ALTER SEQUENCE checks the values the sequence will have
+--echo
+
+--connection node_1
+# The options that ALTER SEQUENCE does not name keep their stored values.
+CREATE SEQUENCE s1 INCREMENT BY 0;
+ALTER SEQUENCE s1 RESTART;
+ALTER SEQUENCE s1 RESTART WITH 5;
+ALTER SEQUENCE s1 MAXVALUE=100;
+ALTER SEQUENCE s1 CYCLE;
+ALTER SEQUENCE s1 CACHE=10;
+--error ER_NOT_SUPPORTED_YET
+ALTER SEQUENCE s1 INCREMENT BY 1;
+SET SESSION wsrep_OSU_method=RSU;
+ALTER SEQUENCE s1 RESTART;
+SET SESSION wsrep_OSU_method=TOI;
+SELECT increment, cache_size, maximum_value, cycle_option FROM s1;
+
+CREATE SEQUENCE s2 INCREMENT BY 1 NOCACHE;
+ALTER SEQUENCE s2 RESTART;
+ALTER SEQUENCE s2 INCREMENT BY 2;
+--error ER_NOT_SUPPORTED_YET
+ALTER SEQUENCE s2 CACHE=10;
+SELECT increment, cache_size FROM s2;
+
+# A view, a table and a missing sequence without IF EXISTS are refused
+# before replication.
+CREATE VIEW v1 AS SELECT 1 AS a;
+CREATE TABLE t1 (a INT) ENGINE=InnoDB;
+--error ER_NOT_SEQUENCE
+ALTER SEQUENCE v1 CACHE=10;
+--error ER_NOT_SEQUENCE
+ALTER SEQUENCE v1 RESTART;
+--error ER_NOT_SEQUENCE
+ALTER SEQUENCE t1 CACHE=10;
+--error ER_UNKNOWN_SEQUENCES
+ALTER SEQUENCE s3 CACHE=10;
+ALTER SEQUENCE IF EXISTS s3 CACHE=10;
+
+--connection node_2
+SELECT increment, cache_size, maximum_value, cycle_option FROM s1;
+SELECT increment, cache_size FROM s2;
+
+--connection node_1
+DROP SEQUENCE s1, s2;
+DROP VIEW v1;
+DROP TABLE t1;
+
+--echo
+--echo End of 10.11 tests

@@ -948,6 +948,96 @@ public:
 };
 #endif
 
+/**
+  Copy from a sequence the values of the options that ALTER SEQUENCE
+  does not name.
+
+  @param to    the definition from the parser
+  @param from  the stored sequence
+*/
+static void copy_unused_fields(sequence_definition *to,
+                               const sequence_definition *from)
+{
+  if (!(to->used_fields & seq_field_used_increment))
+    to->increment= from->increment;
+  if (!(to->used_fields & seq_field_used_min_value))
+    to->min_value= from->min_value;
+  if (!(to->used_fields & seq_field_used_max_value))
+    to->max_value= from->max_value;
+  if (!(to->used_fields & seq_field_used_start))
+    to->start= from->start;
+  if (!(to->used_fields & seq_field_used_cache))
+    to->cache= from->cache;
+  if (!(to->used_fields & seq_field_used_cycle))
+    to->cycle= from->cycle;
+}
+
+#ifdef WITH_WSREP
+/**
+  Check ALTER SEQUENCE before Galera replicates it.
+
+  INCREMENT BY and CACHE are checked for the values that the sequence will
+  have: the parser sets an option that the statement does not name to its
+  default value, so the stored value is read here. A statement that the
+  check refuses is not replicated. While the sequence is open here, a
+  replicated statement on it aborts this statement, as for
+  wsrep_append_fk_parent_table(). The client then gets
+  ER_QUERY_INTERRUPTED, and the statement is not replicated.
+
+  Another node can change the sequence after this check and before total
+  order isolation. Sql_cmd_alter_sequence::execute() therefore checks
+  again, in total order, on every node.
+
+  @param thd          thread
+  @param table_list   the sequence
+  @param new_seq      the definition from the parser
+  @param used_engine  the statement names ENGINE=
+  @param if_exists    the statement has IF EXISTS
+
+  @retval false  no objection
+  @retval true   error, the error is set
+*/
+static bool wsrep_check_alter_sequence(THD *thd, TABLE_LIST *table_list,
+                                       const sequence_definition *new_seq,
+                                       bool used_engine, bool if_exists)
+{
+  TABLE_LIST table;
+  table.init_one_table(&table_list->db, &table_list->table_name, nullptr,
+                       TL_READ);
+  /* A view or a table that is not a sequence gives ER_NOT_SEQUENCE. */
+  table.sequence= true;
+  TABLE_LIST *tables= &table;
+  uint counter;
+  const MDL_savepoint mdl_savepoint= thd->mdl_context.mdl_savepoint();
+
+  /* With IF EXISTS, a missing sequence is reported after replication. */
+  No_such_table_error_handler no_such_table;
+  if (if_exists)
+    thd->push_internal_handler(&no_such_table);
+  bool error= open_tables(thd, &tables, &counter, 0);
+  if (if_exists)
+    thd->pop_internal_handler();
+
+  if (error)
+    error= !no_such_table.safely_trapped_errors();
+  else
+  {
+    DEBUG_SYNC(thd, "wsrep_check_alter_sequence_opened");
+    /* Opening the sequence read the stored values. */
+    SEQUENCE *stored= table.table->s->sequence;
+    sequence_definition seq(*new_seq);
+    stored->read_lock(table.table);
+    copy_unused_fields(&seq, stored);
+    stored->read_unlock(table.table);
+    error= wsrep_check_sequence(thd, &seq, used_engine);
+  }
+
+  close_thread_tables(thd);
+  thd->mdl_context.rollback_to_savepoint(mdl_savepoint);
+  return error;
+}
+#endif /* WITH_WSREP */
+
 bool Sql_cmd_alter_sequence::execute(THD *thd)
 {
   int error= 0;
@@ -979,7 +1069,8 @@ bool Sql_cmd_alter_sequence::execute(THD *thd)
     if (WSREP(thd) && wsrep_thd_is_local(thd))
     {
       const bool used_engine= lex->create_info.used_fields & HA_CREATE_USED_ENGINE;
-      if (wsrep_check_sequence(thd, new_seq, used_engine))
+      if (wsrep_check_alter_sequence(thd, first_table, new_seq, used_engine,
+                                     if_exists()))
         DBUG_RETURN(TRUE);
 
       if (wsrep_to_isolation_begin(thd, first_table->db.str,
@@ -1024,18 +1115,32 @@ bool Sql_cmd_alter_sequence::execute(THD *thd)
     new_seq->reserved_until= seq->reserved_until;
 
     /* Copy from old sequence those fields that the user didn't specified */
-    if (!(new_seq->used_fields & seq_field_used_increment))
-      new_seq->increment= seq->increment;
-    if (!(new_seq->used_fields & seq_field_used_min_value))
-      new_seq->min_value= seq->min_value;
-    if (!(new_seq->used_fields & seq_field_used_max_value))
-      new_seq->max_value= seq->max_value;
-    if (!(new_seq->used_fields & seq_field_used_start))
-      new_seq->start=          seq->start;
-    if (!(new_seq->used_fields & seq_field_used_cache))
-      new_seq->cache= seq->cache;
-    if (!(new_seq->used_fields & seq_field_used_cycle))
-      new_seq->cycle= seq->cycle;
+    copy_unused_fields(new_seq, seq);
+
+#ifdef WITH_WSREP
+    /*
+      Check again in total order, on every node, so that a change that
+      another node made after the check before replication is seen.
+      Every node that runs this check refuses the same statements. A node
+      of a version without the Galera sequence check (before MDEV-30388)
+      applies them, and by default an applier ignores a DDL error
+      (wsrep_ignore_apply_errors), so a cluster with such a node can
+      diverge.
+
+      used_engine is false because ALTER SEQUENCE cannot change the
+      engine. wsrep_check_sequence() checks the engine only for CREATE
+      TABLE, ALTER TABLE and CREATE SEQUENCE, so for ALTER SEQUENCE it
+      checks only INCREMENT BY and CACHE. If it ever checks the engine
+      for ALTER SEQUENCE, it reads the default engine here, not the
+      engine of the sequence.
+    */
+    if (WSREP(thd) && wsrep_check_sequence(thd, new_seq, false))
+    {
+      error= 1;
+      seq->write_unlock(table);
+      goto end;
+    }
+#endif /* WITH_WSREP */
 
     /* If we should restart from a new value */
     if (new_seq->used_fields & seq_field_used_restart)
