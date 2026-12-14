@@ -5475,6 +5475,10 @@ static int init_server_components()
                             log_error_file_buffer_size, size);
           log_error_file_buffer_size= size;
         }
+        if (log_error_file_rotations && !logger_is_regular_file(log))
+          sql_print_warning("log_error_file_rotations is ignored: the error "
+                            "log '%s' is not a regular file",
+                            log_error_file);
         logger_set_std_streams(log, stdout, stderr);
         logger_report_rotate_errors(log);
         error_logger= log;

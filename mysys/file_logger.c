@@ -17,6 +17,7 @@
 #ifndef FLOGGER_SKIP_INCLUDES
 #include "my_global.h"
 #include <my_sys.h>
+#include <my_dir.h>
 #include <m_string.h>
 #include <mysql/service_logger.h>
 #include <my_pthread.h>
@@ -86,6 +87,11 @@ typedef struct logger_handle_st {
   size_t path_len, buffer_size;
   mysql_mutex_t lock;
   my_off_t filesize;
+  /*
+    The open file is a regular file. Only a regular file is rotated: a
+    named pipe or a device keeps its name, and the data goes on to it.
+  */
+  my_bool regular_file;
   /* Streams that are reopened on the new log file after a rotation */
   FILE *out_stream, *err_stream;
   /*
@@ -141,7 +147,22 @@ static char *log_base_name(LOGGER_HANDLE *log, char *buf)
 
 
 /*
-  Open the log file.
+  0 when the open file is not a regular file, such as a named pipe or a
+  device. 1 when it is, or when its type is unknown: a rotation then
+  reports its own error.
+*/
+static my_bool is_regular_file(File file)
+{
+  MY_STAT stat;
+  return my_fstat(file, &stat, MYF(0)) || MY_S_ISREG(stat.st_mode);
+}
+
+
+/*
+  Open the log file. When the name is a symbolic link, the file that it
+  points to is opened, and created when it does not exist. A named pipe
+  with no reader is not opened: the open fails with ENXIO, rather than
+  wait for a reader while the lock is held.
 
   @return 0 on success, -1 on error. On error the file is not open.
 */
@@ -152,11 +173,13 @@ static int open_file(LOGGER_HANDLE *log)
 
   DBUG_EXECUTE_IF("logger_open_file_fail",
                   { my_errno= errno= EACCES; return -1; });
-  if ((file= my_open(log_base_name(log, name), LOG_FLAGS, MYF(0))) < 0)
+  if ((file= my_open_nowait(log_base_name(log, name), LOG_FLAGS,
+                            MYF(0))) < 0)
     return -1;
   begin_change(log);
   log->file= file;
   end_change(log);
+  log->regular_file= is_regular_file(file);
   log->filesize= my_seek(log->file, 0L, MY_SEEK_END, MYF(0));
   if (log->filesize == MY_FILEPOS_ERROR)
     log->filesize= 0;
@@ -535,6 +558,7 @@ LOGGER_HANDLE *logger_open(const char *path,
   new_log.kept_buffers= NULL;
   new_log.out_stream= new_log.err_stream= NULL;
   new_log.report_rotate_errors= FALSE;
+  new_log.regular_file= FALSE;
   clear_rotate_error(&new_log);
 
   if (!(l_perm= (LOGGER_HANDLE *) my_malloc(PSI_INSTRUMENT_ME,
@@ -586,12 +610,96 @@ int logger_close(LOGGER_HANDLE *log)
 }
 
 
+/*
+  Put the name of rotated file n_log in buf, of buf_size bytes, which
+  holds the name of the log file in its first name_len bytes
+*/
 static char *logname(LOGGER_HANDLE *log, char *buf, size_t buf_size,
-                     unsigned int n_log)
+                     size_t name_len, unsigned int n_log)
 {
-  snprintf(buf + log->path_len, buf_size - log->path_len,
+  snprintf(buf + name_len, buf_size - name_len,
            ".%0*u", n_dig(log->rotations), n_log);
   return buf;
+}
+
+
+#ifdef _WIN32
+/*
+  my_realpath() of Windows does not resolve symbolic links. Put the name
+  of the file that name points to in buf, of FN_REFLEN bytes.
+
+  @return 0 on success, -1 with my_errno set when the file does not exist
+  or the name is too long
+*/
+static int win_realpath(char *buf, const char *name)
+{
+  HANDLE handle;
+  DWORD len;
+
+  handle= CreateFileA(name, 0,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (handle == INVALID_HANDLE_VALUE)
+  {
+    my_osmaperr(GetLastError());
+    my_errno= errno;
+    return -1;
+  }
+  len= GetFinalPathNameByHandleA(handle, buf, FN_REFLEN,
+                                 FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (!len)
+  {
+    my_osmaperr(GetLastError());
+    my_errno= errno;
+  }
+  CloseHandle(handle);
+  if (!len)
+    return -1;
+  if (len >= FN_REFLEN)
+  {
+    my_errno= ENAMETOOLONG;
+    return -1;
+  }
+  /* The name begins with \\?\, or with \\?\UNC\ for a network share */
+  if (!strncmp(buf, "\\\\?\\UNC\\", 8))
+    memmove(buf + 2, buf + 8, len - 8 + 1);
+  else if (!strncmp(buf, "\\\\?\\", 4))
+    memmove(buf, buf + 4, len - 4 + 1);
+  return 0;
+}
+#endif
+
+
+/*
+  Put the name of the file that the log file name points to in buf, of
+  FN_REFLEN bytes, and its length in *name_len. The symbolic links are
+  resolved.
+
+  @return 0 on success, -1 with my_errno set when the name cannot be
+  resolved, for example when the file was removed, or when the name of a
+  rotated file is too long
+*/
+static int real_log_name(LOGGER_HANDLE *log, char *buf, size_t *name_len)
+{
+  char name[FN_REFLEN];
+
+#ifdef _WIN32
+  if (win_realpath(buf, log_base_name(log, name)))
+#else
+  if (my_realpath(buf, log_base_name(log, name), MYF(0)))
+#endif
+    return -1;
+  *name_len= strlen(buf);
+  /*
+    Room for the suffix. A name that my_realpath() cut has FN_REFLEN - 1
+    bytes, so this also catches it.
+  */
+  if (*name_len + n_dig(log->rotations) + 1 >= FN_REFLEN)
+  {
+    my_errno= ENAMETOOLONG;
+    return -1;
+  }
+  return 0;
 }
 
 
@@ -620,42 +728,62 @@ static void set_rotate_error(LOGGER_HANDLE *log, enum logger_rotate_step step)
 }
 
 
+/*
+  Rotate the log file. Only a regular file is rotated. When the name of
+  the log file is a symbolic link, the file that it points to is renamed,
+  and the rotated files are beside it. The link stays, and open_file()
+  creates the new file through it. When the name cannot be resolved, for
+  example because the file was removed, nothing is renamed, and the log
+  file is opened by name again, which creates it.
+*/
 static int do_rotate(LOGGER_HANDLE *log)
 {
-  char namebuf[FN_REFLEN];
+  char name1[FN_REFLEN], name2[FN_REFLEN];
+  size_t name_len;
   int result;
   enum logger_rotate_step step= LOGGER_ROTATE_RENAME;
   unsigned int i;
   char *buf_old, *buf_new, *tmp;
 
-  if (log->rotations == 0)
+  if (log->rotations == 0 || !log->regular_file)
     return 0;
 
-  memcpy(namebuf, log->path, log->path_len);
-
-  buf_new= logname(log, namebuf, sizeof(namebuf), log->rotations);
-  buf_old= log->path;
-  for (i=log->rotations-1; i>0; i--)
+  result= real_log_name(log, name1, &name_len);
+  if (!result)
   {
-    logname(log, buf_old, FN_REFLEN, i);
-    if (!access(buf_old, F_OK) &&
-        (result= my_rename(buf_old, buf_new, MYF(0))))
-      goto exit;
-    tmp= buf_old;
-    buf_old= buf_new;
-    buf_new= tmp;
+    memcpy(name2, name1, name_len);
+    buf_new= logname(log, name2, sizeof(name2), name_len, log->rotations);
+    buf_old= name1;
+    for (i=log->rotations-1; i>0; i--)
+    {
+      logname(log, buf_old, FN_REFLEN, name_len, i);
+      if (!access(buf_old, F_OK) &&
+          (result= my_rename(buf_old, buf_new, MYF(0))))
+        goto exit;
+      tmp= buf_old;
+      buf_old= buf_new;
+      buf_new= tmp;
+    }
   }
 
-  if ((result= close_file(log)))
-    step= LOGGER_ROTATE_WRITE;
-  else
+  if (close_file(log))
   {
-    namebuf[log->path_len]= 0;
-    result= my_rename(namebuf, logname(log, log->path, FN_REFLEN, 1),
-                      MYF(0));
+    if (!result)
+      step= LOGGER_ROTATE_WRITE;
+    result= -1;
+  }
+  else if (!result)
+  {
+    /* buf_old and buf_new are name1 and name2, in some order */
+    buf_old[name_len]= 0;
+    result= my_rename(buf_old,
+                      logname(log, buf_new, FN_REFLEN, name_len, 1), MYF(0));
   }
 
-  /* Open the log file also when the rename failed, to go on writing */
+  /*
+    Open the log file also when the name could not be resolved or the
+    rename failed, to go on writing
+  */
   if (open_file(log))
   {
     if (!result)
@@ -683,7 +811,8 @@ exit:
 
 static my_bool logger_time_to_rotate(LOGGER_HANDLE *log)
 {
-  return log->rotations > 0 && log->filesize >= log->size_limit &&
+  return log->rotations > 0 && log->regular_file &&
+         log->filesize >= log->size_limit &&
          log->filesize >= log->rotate_retry_size;
 }
 
@@ -1022,6 +1151,20 @@ size_t logger_buffer_size(LOGGER_HANDLE *log)
   size_t result;
   mysql_mutex_lock(&log->lock);
   result= log->buffer_size;
+  mysql_mutex_unlock(&log->lock);
+  return result;
+}
+
+
+/*
+  1 when the open log file is a regular file. A named pipe or a device is
+  not rotated.
+*/
+my_bool logger_is_regular_file(LOGGER_HANDLE *log)
+{
+  my_bool result;
+  mysql_mutex_lock(&log->lock);
+  result= log->regular_file;
   mysql_mutex_unlock(&log->lock);
   return result;
 }

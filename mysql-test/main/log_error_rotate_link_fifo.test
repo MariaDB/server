@@ -1,0 +1,70 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-43307 Buffered error log: rotation breaks a symlinked error log,
+--echo # and hangs the server when the log is a named pipe
+--echo #
+
+--echo # The error log is a symbolic link: the rotation renames the file that
+--echo # it points to, and the link stays
+--let $link_dir= $MYSQLTEST_VARDIR/tmp/sl_link
+--let $real_dir= $MYSQLTEST_VARDIR/tmp/sl_real
+--mkdir $link_dir
+--mkdir $real_dir
+--exec ln -s $real_dir/real.log $link_dir/err.log
+--let $error_log_name= $link_dir/err.log
+--source log_error_rotate_link_fifo.inc
+--exec test -L $link_dir/err.log && echo err.log is a symbolic link || echo err.log is NOT a symbolic link
+--exec ls $link_dir
+--exec ls $real_dir
+
+--echo # The error log is a named pipe: it is not rotated
+--let $fifo= $MYSQLTEST_VARDIR/tmp/err_fifo.log
+--let $fifo_out= $MYSQLTEST_VARDIR/tmp/err_fifo.out
+--exec mkfifo $fifo
+--exec (cat $fifo > $fifo_out) > /dev/null 2>&1 &
+--let $error_log_name= $fifo
+--source log_error_rotate_link_fifo.inc
+--exec test -p $fifo && echo err_fifo.log is a named pipe || echo err_fifo.log is NOT a named pipe
+--exec ls $MYSQLTEST_VARDIR/tmp | grep err_fifo.log
+
+--echo # Shutdown closes the pipe: check what the reader copied
+--let $restart_parameters=
+--source include/restart_mysqld.inc
+--let PIPE_READER_OUT= $fifo_out
+--let PIPE_LOG_FILE= $fifo
+--perl
+use Fcntl;
+my $file= $ENV{PIPE_READER_OUT};
+my ($warning, $count, $shutdown)= (0, 0, 0);
+# cat can still be copying the pipe to the file after the restart: read
+# the file again until it has the shutdown message
+for (my $try= 0; $try < 300 && !$shutdown; $try++) {
+  ($warning, $count)= (0, 0);
+  if (open(my $fh, '<', $file)) {
+    while (<$fh>) {
+      $warning= 1 if /log_error_file_rotations is ignored: the error log '.*' is not a regular file/;
+      $count++ if /Access denied for user 'no_such_user_\d+'/;
+      $shutdown= 1 if /Shutdown complete/;
+    }
+    close($fh);
+  }
+  select(undef, undef, undef, 0.1) unless $shutdown;
+}
+print "the pipe has the warning: $warning\n";
+print "the pipe has every message: ", ($count == 60 ? 1 : 0), "\n";
+print "the pipe has the shutdown message: $shutdown\n";
+# A reader that still waits for a writer ends: it reads end of file
+if (sysopen(my $w, $ENV{PIPE_LOG_FILE}, O_WRONLY | O_NONBLOCK)) {
+  close($w);
+}
+EOF
+
+--remove_files_wildcard $link_dir *
+--remove_files_wildcard $real_dir *
+--rmdir $link_dir
+--rmdir $real_dir
+--remove_files_wildcard $MYSQLTEST_VARDIR/tmp err_fifo.*
+
+--echo # End of 13.3 tests

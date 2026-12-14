@@ -107,7 +107,9 @@ static void tmp_log_name(char *buf, size_t size, const char *suffix)
 static void remove_logs()
 {
   char name[FN_REFLEN];
-  static const char *const suffix[]= { "", ".1", ".2", ".stderr" };
+  static const char *const suffix[]= { "", ".1", ".2", ".target",
+                                       ".target.1", ".target.2",
+                                       ".stderr" };
   uint i;
   for (i= 0; i < array_elements(suffix); i++)
   {
@@ -375,6 +377,184 @@ static void test_rotate_error_first()
   if (my_delete(name, MYF(0)))
     rmdir(name);
   rmdir(dir);
+}
+#endif
+
+
+/* 1 when a file of that name exists, also when it is not a regular file */
+static int log_exists(const char *suffix)
+{
+  char name[FN_REFLEN];
+  tmp_log_name(name, sizeof(name), suffix);
+#ifdef _WIN32
+  return GetFileAttributesA(name) != INVALID_FILE_ATTRIBUTES;
+#else
+  {
+    struct stat st;
+    return !lstat(name, &st);
+  }
+#endif
+}
+
+
+#if defined(_WIN32) && !defined(SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)
+#define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
+#endif
+
+/*
+  Make a symbolic link. On Windows it needs a privilege, or the developer
+  mode.
+
+  @return 0 on success
+*/
+static int make_symlink(const char *target, const char *link)
+{
+#ifdef _WIN32
+  return !CreateSymbolicLinkA(link, target,
+                              SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
+#else
+  return symlink(target, link);
+#endif
+}
+
+
+/*
+  The log is a symbolic link. The rotation renames the file that the link
+  points to, and the link then points to the new file.
+*/
+static void test_rotate_symlink()
+{
+  char path[FN_REFLEN], target[FN_REFLEN];
+  LOGGER_HANDLE *log;
+  int errors= 0, rotate_errors= 0, step= 0;
+  int is_link;
+
+  remove_logs();
+  tmp_log_name(path, sizeof(path), "");
+  tmp_log_name(target, sizeof(target), ".target");
+  if (make_symlink(target, path))
+  {
+    skip(2, "no symbolic link");
+    return;
+  }
+
+  log= logger_open(path, 1, 2, 1024);
+  ok(log != NULL, "symlink: logger_open() of %s", path);
+  if (!log)
+  {
+    skip(1, "no logger");
+    remove_logs();
+    return;
+  }
+  logger_report_rotate_errors(log);
+  write_lines(log, 6, &errors, &rotate_errors, &step);
+  logger_close(log);
+  is_link= my_is_symlink(path);
+  ok(errors == 0 && rotate_errors == 0 && is_link && file_size("") > 0 &&
+     file_size(".target.1") > 0 && file_size(".target.2") > 0 &&
+     !log_exists(".1") && !log_exists(".2"),
+     "symlink: the link stays, and the rotated files are beside the file "
+     "it points to (errors: %d, rotate errors: %d, link: %d, .target.1: "
+     "%lld, .1: %d)", errors, rotate_errors, is_link,
+     file_size(".target.1"), log_exists(".1"));
+  remove_logs();
+}
+
+
+/*
+  The log file, or the file a symbolic link points to, is removed while
+  it is open. The rotation cannot rename it, and it opens the log by name
+  again, which creates the file, so the next lines are in it. The link
+  stays.
+*/
+static void test_rotate_deleted(my_bool link)
+{
+  char path[FN_REFLEN], target[FN_REFLEN];
+  const int len= (int) sizeof(LINE) - 1;
+  LOGGER_HANDLE *log;
+  int errors= 0, rotate_errors= 0, step= 0, is_link;
+  const char *what= link ? "deleted link target" : "deleted file";
+
+  remove_logs();
+  tmp_log_name(path, sizeof(path), "");
+  tmp_log_name(target, sizeof(target), ".target");
+  if (link && make_symlink(target, path))
+  {
+    skip(2, "no symbolic link");
+    return;
+  }
+
+  log= logger_open(path, 1, 2, 1024);
+  ok(log != NULL, "%s: logger_open() of %s", what, path);
+  if (!log)
+  {
+    skip(1, "no logger");
+    remove_logs();
+    return;
+  }
+  logger_report_rotate_errors(log);
+  if (logger_write(log, LINE, len) != len)
+    errors++;
+  (void) my_delete(link ? target : path, MYF(0));
+  write_lines(log, 4, &errors, &rotate_errors, &step);
+  logger_close(log);
+  is_link= my_is_symlink(path);
+  ok(errors == 0 && file_size("") > 0 && is_link == link,
+     "%s: the rotation creates the file again (errors: %d, size: %lld, "
+     "link: %d)", what, errors, file_size(""), is_link);
+  remove_logs();
+}
+
+
+#ifndef _WIN32
+/*
+  The log is a named pipe. It is not rotated: the data goes on to the
+  pipe, and the pipe is not renamed.
+*/
+static void test_rotate_fifo()
+{
+  char path[FN_REFLEN], buf[1024];
+  const int lines= 6, len= (int) sizeof(LINE) - 1;
+  struct stat st;
+  LOGGER_HANDLE *log;
+  int errors= 0, rotate_errors= 0, step= 0;
+  int is_fifo, reader;
+  ssize_t n, total= 0;
+
+  remove_logs();
+  tmp_log_name(path, sizeof(path), "");
+  if (mkfifo(path, 0600) ||
+      (reader= open(path, O_RDONLY | O_NONBLOCK)) < 0)
+  {
+    skip(2, "no named pipe");
+    remove_logs();
+    return;
+  }
+
+  log= logger_open(path, 1, 2, 1024);
+  ok(log != NULL, "fifo: logger_open() of %s", path);
+  if (!log)
+  {
+    skip(1, "no logger");
+    close(reader);
+    remove_logs();
+    return;
+  }
+  logger_report_rotate_errors(log);
+  write_lines(log, lines, &errors, &rotate_errors, &step);
+  if (logger_rotate(log))
+    errors++;
+  logger_close(log);
+  while ((n= read(reader, buf, sizeof(buf))) > 0)
+    total+= n;
+  close(reader);
+  is_fifo= !lstat(path, &st) && S_ISFIFO(st.st_mode);
+  ok(errors == 0 && rotate_errors == 0 && is_fifo && !log_exists(".1") &&
+     total == (ssize_t) lines * len,
+     "fifo: the pipe is not rotated, and has every line (errors: %d, "
+     "rotate errors: %d, fifo: %d, .1: %d, bytes: %zd)", errors,
+     rotate_errors, is_fifo, log_exists(".1"), total);
+  remove_logs();
 }
 #endif
 
@@ -735,7 +915,7 @@ int main(int argc __attribute__((unused)), char *argv[])
 {
   MY_INIT(argv[0]);
 
-  plan(47);
+  plan(55);
   error_handler_hook= count_error;
 
   if (access(FULL_DEVICE, W_OK))
@@ -753,6 +933,14 @@ int main(int argc __attribute__((unused)), char *argv[])
   skip(2, "no read-only directory");
 #else
   test_rotate_error_first();
+#endif
+  test_rotate_symlink();
+  test_rotate_deleted(FALSE);
+  test_rotate_deleted(TRUE);
+#ifdef _WIN32
+  skip(2, "no named pipe");
+#else
+  test_rotate_fifo();
 #endif
 #ifdef _WIN32
   skip(16, "no file size limit");

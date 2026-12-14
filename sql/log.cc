@@ -12012,8 +12012,50 @@ void error_log_direct_std_streams()
   Unfortunately, there seems to be no good way
   to restore the original streams upon failure.
 */
+#ifndef _WIN32
+/*
+  Point stdout and stderr at the named pipe file, without waiting for a
+  reader: freopen() waits until a reader opens the pipe, and the server
+  would hang with LOCK_error_log held.
+
+  @return false on success, true after my_error() when the pipe has no
+  reader (ENXIO) or cannot be opened
+*/
+static bool redirect_std_streams_to_pipe(const char *file)
+{
+  FILE *out= direct_stdout(), *err= direct_stderr();
+  File fd= my_open_nowait(file, O_WRONLY | O_APPEND, MYF(0));
+  int error= 0;
+
+  if (fd < 0)
+    error= my_errno;
+  else
+  {
+    fflush(out);
+    fflush(err);
+    if (dup2(fd, fileno(out)) < 0 || dup2(fd, fileno(err)) < 0)
+      error= errno;
+    (void) my_close(fd, MYF(0));
+    clearerr(out);
+    clearerr(err);
+  }
+  if (error)
+  {
+    my_error(ER_CANT_CREATE_FILE, MYF(0), file, error);
+    return TRUE;
+  }
+  return FALSE;
+}
+#endif
+
+
 static bool redirect_std_streams(const char *file)
 {
+#ifndef _WIN32
+  MY_STAT stat;
+  if (my_stat(file, &stat, MYF(0)) && MY_S_ISFIFO(stat.st_mode))
+    return redirect_std_streams_to_pipe(file);
+#endif
   if (reopen_fstreams(file, direct_stdout(), direct_stderr()))
     return TRUE;
 
