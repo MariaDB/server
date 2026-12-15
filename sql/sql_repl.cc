@@ -370,84 +370,6 @@ inline bool is_semi_sync_slave()
   return val;
 }
 
-static int send_file(THD *thd)
-{
-  NET* net = &thd->net;
-  int fd = -1, error = 1;
-  size_t bytes;
-  char fname[FN_REFLEN+1];
-  const char *errmsg = 0;
-  int old_timeout;
-  unsigned long packet_len;
-  uchar buf[IO_SIZE];				// It's safe to alloc this
-  DBUG_ENTER("send_file");
-
-  /*
-    The client might be slow loading the data, give him wait_timeout to do
-    the job
-  */
-  old_timeout= net->read_timeout;
-  my_net_set_read_timeout(net, thd->variables.net_wait_timeout);
-
-  /*
-    We need net_flush here because the client will not know it needs to send
-    us the file name until it has processed the load event entry
-  */
-  if (unlikely(net_flush(net)))
-  {
-  read_error:
-    errmsg = "while reading file name";
-    goto err;
-  }
-  packet_len= my_net_read(net);
-  if (unlikely(packet_len == packet_error))
-    goto read_error;
-
-  // terminate with \0 for fn_format
-  *((char*)net->read_pos +  packet_len) = 0;
-  fn_format(fname, (char*) net->read_pos + 1, "", "", 4);
-  // this is needed to make replicate-ignore-db
-  if (!strcmp(fname,"/dev/null"))
-    goto end;
-
-  if ((fd= mysql_file_open(key_file_send_file,
-                           fname, O_RDONLY, MYF(0))) < 0)
-  {
-    errmsg = "on open of file";
-    goto err;
-  }
-
-  while ((long) (bytes= mysql_file_read(fd, buf, IO_SIZE, MYF(0))) > 0)
-  {
-    if (my_net_write(net, buf, bytes))
-    {
-      errmsg = "while writing data to client";
-      goto err;
-    }
-  }
-
- end:
-  if (my_net_write(net, (uchar*) "", 0) || net_flush(net) ||
-      (my_net_read(net) == packet_error))
-  {
-    errmsg = "while negotiating file transfer close";
-    goto err;
-  }
-  error = 0;
-
- err:
-  my_net_set_read_timeout(net, old_timeout);
-  if (fd >= 0)
-    mysql_file_close(fd, MYF(0));
-  if (errmsg)
-  {
-    sql_print_error("Failed in send_file() %s", errmsg);
-    DBUG_PRINT("error", ("%s", errmsg));
-  }
-  DBUG_RETURN(error);
-}
-
-
 /**
    Internal to mysql_binlog_send() routine that recalculates checksum for
    1. FD event (asserted) that needs additional arrangement prior sending to slave.
@@ -2231,15 +2153,6 @@ send_event_to_slave(binlog_send_info *info, Log_event_type event_type,
   }
 
   DBUG_PRINT("info", ("log event code %d", (*packet)[LOG_EVENT_OFFSET+1] ));
-  if (event_type == LOAD_EVENT)
-  {
-    if (send_file(info->thd))
-    {
-      info->error= ER_UNKNOWN_ERROR;
-      return "failed in send_file()";
-    }
-  }
-
   if (need_sync && repl_semisync_master.flush_net(info->thd,
                                                   packet->c_ptr()))
   {
