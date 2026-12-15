@@ -1,0 +1,47 @@
+--source include/have_innodb.inc
+--source include/have_sequence.inc
+
+--echo #
+--echo # MDEV-41016 Assertion `!block->n_pointers' failed
+--echo #
+
+SET @save_ahi=@@GLOBAL.innodb_adaptive_hash_index;
+
+--echo # Delete from a page that was hashed before the switch
+SET GLOBAL innodb_adaptive_hash_index=ON;
+CREATE TABLE t (a INT PRIMARY KEY) ENGINE=InnoDB;
+BEGIN;
+INSERT INTO t SELECT seq FROM seq_1_to_200;
+SELECT COUNT(*) FROM t AS t1 JOIN t AS t2 ON t1.a=t2.a;
+SELECT COUNT(*) > 0 AS hashed FROM information_schema.innodb_buffer_page
+WHERE table_name='`test`.`t`' AND is_hashed;
+SET GLOBAL innodb_adaptive_hash_index=IF_SPECIFIED;
+ROLLBACK;
+DROP TABLE t;
+
+--echo # Split a page that was hashed before the switch
+SET GLOBAL innodb_adaptive_hash_index=ON;
+CREATE TABLE t (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t SELECT 2*seq FROM seq_1_to_5000;
+SELECT COUNT(*) FROM t AS t1 JOIN t AS t2 ON t1.a=t2.a;
+SELECT COUNT(*) > 0 AS hashed FROM information_schema.innodb_buffer_page
+WHERE table_name='`test`.`t`' AND is_hashed;
+SET GLOBAL innodb_adaptive_hash_index=IF_SPECIFIED;
+INSERT INTO t SELECT 2*seq-1 FROM seq_1_to_5000;
+DELETE FROM t WHERE a%2=0;
+SET GLOBAL innodb_max_purge_lag_wait=0;
+DROP TABLE t;
+
+--echo # Disable the adaptive hash index for the table of a hashed page
+SET GLOBAL innodb_adaptive_hash_index=ON;
+CREATE TABLE t (a INT PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t SELECT seq FROM seq_1_to_200;
+SELECT COUNT(*) FROM t AS t1 JOIN t AS t2 ON t1.a=t2.a;
+SELECT COUNT(*) > 0 AS hashed FROM information_schema.innodb_buffer_page
+WHERE table_name='`test`.`t`' AND is_hashed;
+ALTER TABLE t adaptive_hash_index=OFF, ALGORITHM=INSTANT, LOCK=NONE;
+DELETE FROM t;
+SET GLOBAL innodb_max_purge_lag_wait=0;
+DROP TABLE t;
+
+SET GLOBAL innodb_adaptive_hash_index=@save_ahi;
