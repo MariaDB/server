@@ -2372,8 +2372,7 @@ public:
       {
         uint64_t cp_buf[8]{};
         write_checkpoint_buf(cp_buf, c);
-        err= sink.write(cp_buf, sizeof cp_buf) ||
-          sink.write(field_ref_zero, cp_size - sizeof cp_buf);
+        err= sink.write(cp_buf, sizeof cp_buf, 0);
       }
       if (!err)
       {
@@ -2738,6 +2737,13 @@ loop:
       if (page == 0)
         /* The tablespace was dropped before we started streaming. */
         return 0;
+      if (sink.thd)
+        /*
+          We are streaming to the client connection. The client should
+          ignore file names that are not followed by any data.
+        */
+        return 0;
+
       /* We must stream the expected amount of dummy data. */
       constexpr size_t sz{1U << 20};
       if (void *zerofill= calloc(sz, 1))
@@ -2746,7 +2752,7 @@ loop:
         do
         {
           const size_t s= size < uint64_t{sz} ? size_t(size) : sz;
-          err= sink.write(zerofill, s);
+          err= sink.write(sink.stream, zerofill, s);
           size-= s;
         }
         while (!err && size);

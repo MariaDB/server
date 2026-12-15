@@ -95,13 +95,28 @@ struct backup_chunk
 struct backup_sink
 {
   /** worker identifier: 0 to CONCURRENT-1 (the connection thread) */
-  int id;
+  const int id;
   /** A value indicating an invalid stream */
   static constexpr my_native_file NO_STREAM{IF_WIN(INVALID_HANDLE_VALUE,-1)};
   /** Target pipe, or NO_STREAM when not streaming */
-  my_native_file stream;
+  const my_native_file stream{NO_STREAM};
+  /** client connection that is being streamed to */
+  THD* const thd{nullptr};
   /** storage engine context returned by handlerton::backup_start() */
-  void *ha_data;
+  void *ha_data{nullptr};
+
+  /**
+     Constructor
+     @param id     worker identifier
+     @param stream target pipe
+  */
+  backup_sink(int id, my_native_file stream) : id(id), stream(stream) {}
+  /**
+     Constructor
+     @param id     worker identifier
+     @param thd    client connection being streamed to
+  */
+  backup_sink(int id, THD *thd) : id(id), stream(0), thd(thd) {}
 
   /**
      Append to the configuration file.
@@ -123,7 +138,18 @@ struct backup_sink
      @retval 0   on success
   */
   int create_file(const char *name, mode_t mode, uint64_t size,
-                  const backup_chunk *chunks, size_t n_chunks) const noexcept;
+                  const backup_chunk *chunks, size_t n_chunks)
+    const noexcept;
+
+  /**
+     Write data to the stream.
+     @param buf     source buffer
+     @param size    length of the buffer
+     @param start   start offset of the underlying file
+     @return error code (non-positive)
+     @retval 0 on success
+  */
+  int write(const void *buf, size_t size, uint64_t start) const noexcept;
 
   /**
      Write data to a stream or a file.
@@ -134,16 +160,6 @@ struct backup_sink
      @retval 0 on success
   */
   static int write(my_native_file dst, const void *buf, size_t size) noexcept;
-
-  /**
-     Write data to a stream.
-     @param buf     source buffer
-     @param size    length of the buffer (usually an integer multiple of 512)
-     @return error code (non-positive)
-     @retval 0 on success
-  */
-  int write(const void *buf, size_t size) const noexcept
-  { return write(stream, buf, size); }
 
   /**
      Zero-pad a the stream to a multiple of 512 bytes.
