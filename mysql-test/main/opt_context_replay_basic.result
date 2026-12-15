@@ -669,5 +669,35 @@ SELECT a, b, v FROM t1;
 a	b	v
 1	10	101
 drop table t1;
+#
+# MDEV-42166: Optimizer trace and context escape a double quote twice, in the first range of a long range list.
+#
+CREATE TABLE t1 (c VARCHAR(20), KEY (c));
+INSERT INTO t1 VALUES ('a"1'),('b"2'),('c"3'),('x'),('y');
+SET optimizer_record_context=ON;
+SELECT c FROM t1 WHERE c IN ('a"1', 'b"2', 'c"3');
+c
+a"1
+b"2
+c"3
+SET optimizer_record_context=OFF;
+SELECT context INTO DUMPFILE '../../tmp/dump_42166.sql' FROM information_schema.OPTIMIZER_CONTEXT;
+SELECT JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.ranges')) AS ranges;
+ranges
+[
+    [
+        "(a\"1) <= (c) <= (a\"1)",
+        "(b\"2) <= (c) <= (b\"2)",
+        "(c\"3) <= (c) <= (c\"3)"
+    ]
+]
+SET optimizer_replay_context='opt_context';
+SELECT c FROM t1 WHERE c IN ('a"1', 'b"2', 'c"3');
+c
+a"1
+b"2
+c"3
+SET optimizer_replay_context='';
+DROP TABLE t1;
 # End of 13.1 tests
 drop database db1;

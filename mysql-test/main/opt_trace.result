@@ -13904,6 +13904,34 @@ select json_valid(@trace);
 json_valid(@trace)
 1
 drop table t1;
+#
+# MDEV-42166: Optimizer trace and context escape a double quote twice, in the first range of a long range list.
+#
+CREATE TABLE t1 (c VARCHAR(10), KEY (c));
+INSERT INTO t1 VALUES ('a"1'),('b"2'),('c"3'),('x'),('y');
+SET optimizer_trace='enabled=on';
+SELECT c FROM t1 WHERE c IN ('a"1', 'b"2', 'c"3');
+c
+a"1
+b"2
+c"3
+SELECT JSON_DETAILED(JSON_EXTRACT(trace, '$**.ranges')) AS ranges FROM information_schema.OPTIMIZER_TRACE;
+ranges
+[
+    [
+        "(a\"1) <= (c) <= (a\"1)",
+        "(b\"2) <= (c) <= (b\"2)",
+        "(c\"3) <= (c) <= (c\"3)"
+    ],
+    [
+        "(a\"1) <= (c) <= (a\"1)",
+        "(b\"2) <= (c) <= (b\"2)",
+        "(c\"3) <= (c) <= (c\"3)"
+    ]
+]
+SET optimizer_trace=DEFAULT;
+DROP TABLE t1;
+# End of 13.1 tests
 set  @@optimizer_switch= @save_optimizer_switch;
 set  @@use_stat_tables= @save_use_stat_tables;
 set  @@histogram_size= @save_histogram_size;
