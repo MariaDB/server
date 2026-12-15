@@ -3977,6 +3977,28 @@ show status like "subquery_cache%";
 Variable_name	Value
 Subquery_cache_hit	2
 Subquery_cache_miss	1
+# Hits and the miss print the value at the declared scale 4
+flush status;
+SELECT (SELECT AVG(t2.v) FROM t1 t2 WHERE t2.p = t1.p) AS r FROM t1;
+r
+0.3333
+0.3333
+0.3333
+show status like "subquery_cache%";
+Variable_name	Value
+Subquery_cache_hit	2
+Subquery_cache_miss	1
+# Hits and the miss print NULL for an empty subquery
+flush status;
+SELECT (SELECT AVG(t2.v) FROM t1 t2 WHERE t2.p = t1.p + 1) AS r FROM t1;
+r
+NULL
+NULL
+NULL
+show status like "subquery_cache%";
+Variable_name	Value
+Subquery_cache_hit	2
+Subquery_cache_miss	1
 # Division by 1.000001 declares scale 4 and returns 18 fraction digits
 flush status;
 SELECT ROUND((SELECT SUM(t2.v)/1.000001 FROM t1 t2 WHERE t2.p = t1.p), 30) AS r
