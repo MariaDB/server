@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2011, 2022, MariaDB
+   Copyright (c) 2011, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1293,7 +1293,7 @@ update_end:
   */
   if (updated)
   {
-    query_cache_invalidate3(thd, table_list, 1);
+    query_cache_invalidate2(thd, table_list);
   }
   
   if (thd->transaction->stmt.modified_non_trans_table)
@@ -2619,7 +2619,7 @@ void multi_update::abort_result_set()
 
   /* Something already updated so we have to invalidate cache */
   if (updated)
-    query_cache_invalidate3(thd, update_tables, 1);
+    query_cache_invalidate2(thd, update_tables);
   /*
     If all tables that has been updated are trans safe then just do rollback.
     If not attempt to do remaining updates.
@@ -3026,7 +3026,7 @@ bool multi_update::send_eof()
 
   if (updated)
   {
-    query_cache_invalidate3(thd, update_tables, 1);
+    query_cache_invalidate2(thd, update_tables);
   }
   /*
     Write the SQL statement to the binlog if we updated

@@ -1,4 +1,5 @@
 /* Copyright (c) 2001, 2010, Oracle and/or its affiliates. All rights reserved.
+   Copyright (c) 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -157,7 +158,6 @@ struct Query_cache_query
   Query_cache_tls *wri;
   size_t len;
   unsigned int last_pkt_nr;
-  uint8 tbls_type;
   uint8 ready;
   ulonglong hit_count;
 
@@ -170,8 +170,6 @@ struct Query_cache_query
   inline void result(Query_cache_block *p) { res= p; }
   inline Query_cache_tls *writer()	   { return wri; }
   inline void writer(Query_cache_tls *p)   { wri= p; }
-  inline uint8 tables_type()               { return tbls_type; }
-  inline void tables_type(uint8 type)      { tbls_type= type; }
   inline size_t length()			   { return len; }
   inline size_t add(size_t packet_len)	   { return(len+= packet_len); }
   inline void length(size_t length_arg)	   { len= length_arg; }
@@ -438,11 +436,9 @@ protected:
     (query without tables not cached)
   */
   TABLE_COUNTER_TYPE is_cacheable(THD *thd,
-                                  LEX *lex, TABLE_LIST *tables_used,
-                                  uint8 *tables_type);
+                                  LEX *lex, TABLE_LIST *tables_used);
   TABLE_COUNTER_TYPE process_and_count_tables(THD *thd,
-                                              TABLE_LIST *tables_used,
-                                              uint8 *tables_type);
+                                              TABLE_LIST *tables_used);
 
   static my_bool ask_handler_allowance(THD *thd, TABLE_LIST *tables_used);
  public:
@@ -476,11 +472,10 @@ protected:
   int send_result_to_client(THD *thd, char *query, uint query_length);
 
   /* Remove all queries that uses any of the listed following tables */
-  void invalidate(THD *thd, TABLE_LIST *tables_used,
-		  my_bool using_transactions);
+  void invalidate(THD *thd, TABLE_LIST *tables_used);
   void invalidate(THD *thd, CHANGED_TABLE_LIST *tables_used);
   void invalidate_locked_for_write(THD *thd, TABLE_LIST *tables_used);
-  void invalidate(THD *thd, TABLE *table, my_bool using_transactions);
+  void invalidate(THD *thd, TABLE *table);
   void invalidate(THD *thd, const char *key, size_t key_length,
 		  my_bool using_transactions);
 
@@ -577,7 +572,7 @@ struct Query_cache_query_flags
 #define query_cache_init() query_cache.init()
 #define query_cache_resize(A) query_cache.resize(A)
 #define query_cache_set_min_res_unit(A) query_cache.set_min_res_unit(A)
-#define query_cache_invalidate3(A, B, C) query_cache.invalidate(A, B, C)
+#define query_cache_invalidate2(A, B) query_cache.invalidate(A, B)
 #define query_cache_invalidate1(A, B) query_cache.invalidate(A, B)
 #define query_cache_send_result_to_client(A, B, C) \
   query_cache.send_result_to_client(A, B, C)

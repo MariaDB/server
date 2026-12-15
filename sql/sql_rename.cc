@@ -1,6 +1,7 @@
 /*
    Copyright (c) 2000, 2013, Oracle and/or its affiliates.
    Copyright (c) 2011, 2021, Monty Program Ab.
+   Copyright (c) 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -217,7 +218,7 @@ bool mysql_rename_tables(THD *thd, TABLE_LIST *table_list, bool silent,
   thd->pop_internal_handler();
   if (likely(!error))
   {
-    query_cache_invalidate3(thd, table_list, 0);
+    query_cache_invalidate2(thd, table_list);
     ddl_log_complete(&ddl_log_state);
     DBUG_ASSERT(!postponed_handler.has_errors());
   }

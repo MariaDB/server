@@ -2091,7 +2091,7 @@ err:
   error= thd->is_error();
 
   if (non_temp_tables_count)
-    query_cache_invalidate3(thd, tables, 0);
+    query_cache_invalidate2(thd, tables);
 
   if (non_trans_tmp_table_deleted ||
       trans_tmp_table_deleted || non_tmp_table_deleted)
@@ -6621,11 +6621,7 @@ int mysql_discard_or_import_tablespace(THD *thd,
   if (discard)
     table->s->tdc->flush(thd, true);
 
-  /*
-    The 0 in the call below means 'not in a transaction', which means
-    immediate invalidation; that is probably what we wish here
-  */
-  query_cache_invalidate3(thd, table_list, 0);
+  query_cache_invalidate2(thd, table_list);
 
   /* The ALTER TABLE is always in its own transaction */
   error= trans_commit_stmt(thd);
@@ -10774,7 +10770,7 @@ simple_rename_or_index_change(THD *thd, TABLE_LIST *table_list,
   }
   ddl_log_complete(&ddl_log_state);
   table_list->table= NULL;                    // For query cache
-  query_cache_invalidate3(thd, table_list, 0);
+  query_cache_invalidate2(thd, table_list);
 
   if ((thd->locked_tables_mode == LTM_LOCK_TABLES ||
        thd->locked_tables_mode == LTM_PRELOCKED_UNDER_LOCK_TABLES))
@@ -12810,7 +12806,7 @@ end_inplace:
            sizeof(recreate_info->tabledef_version));
 
   table_list->table= NULL;			// For query cache
-  query_cache_invalidate3(thd, table_list, false);
+  query_cache_invalidate2(thd, table_list);
 
   if (thd->locked_tables_mode == LTM_LOCK_TABLES ||
       thd->locked_tables_mode == LTM_PRELOCKED_UNDER_LOCK_TABLES)

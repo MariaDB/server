@@ -821,7 +821,7 @@ bool mysql_create_view(THD *thd, TABLE_LIST *views,
   }
 
   if (mode != VIEW_CREATE_NEW)
-    query_cache_invalidate3(thd, view, 0);
+    query_cache_invalidate2(thd, view);
   if (res)
     goto err;
 
@@ -2067,7 +2067,7 @@ bool mysql_drop_view(THD *thd, TABLE_LIST *views, enum_drop_mode drop_mode)
       Remove it from the table definition cache, in case the view was cached.
     */
     tdc_remove_table(thd, view->db.str, view->table_name.str);
-    query_cache_invalidate3(thd, view, 0);
+    query_cache_invalidate2(thd, view);
     sp_cache_invalidate();
 
     backup_log_info ddl_log;

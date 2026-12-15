@@ -1,5 +1,5 @@
 /* Copyright (c) 2010, 2015, Oracle and/or its affiliates.
-   Copyright (c) 2011, 2021, MariaDB
+   Copyright (c) 2011, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -258,12 +258,7 @@ static int prepare_for_repair(THD *thd, TABLE_LIST *table_list,
   if (dd_recreate_table(thd, table_list->db.str, table_list->table_name.str))
     create_error= send_check_errmsg(thd, table_list, &msg_repair,
                                     "Failed generating table from .frm file");
-  /*
-    'FALSE' for 'using_transactions' means don't postpone
-    invalidation till the end of a transaction, but do it
-    immediately.
-  */
-  query_cache_invalidate3(thd, table_list, FALSE);
+  query_cache_invalidate2(thd, table_list);
   if (mysql_file_rename(key_file_misc, tmp, from, MYF(MY_WME)))
   {
     error= send_check_errmsg(thd, table_list, &msg_repair,
@@ -860,7 +855,7 @@ static bool mysql_admin_table(THD* thd, TABLE_LIST* tables,
           goto err;
         DEBUG_SYNC(thd, "after_admin_flush");
         /* Flush entries in the query cache involving this table. */
-        query_cache_invalidate3(thd, table->table, 0);
+        query_cache_invalidate2(thd, table->table);
         /*
           XXX: hack: switch off open_for_modify to skip the
           flush that is made later in the execution flow.
@@ -1448,7 +1443,7 @@ send_result_message:
           invalidate the query cache.
         */
         table->table= 0;                        // For query cache
-        query_cache_invalidate3(thd, table, 0);
+        query_cache_invalidate2(thd, table);
       }
       else if (collect_eis && skip_flush && compl_result_code == HA_ADMIN_OK)
       {

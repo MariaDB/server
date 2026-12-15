@@ -1,5 +1,5 @@
 /* Copyright (c) 2005, 2017, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2022, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -52,7 +52,7 @@
 #include "sql_partition.h"
 #include "key.h"                            // key_restore
 #include "sql_parse.h"                      // parse_sql
-#include "sql_cache.h"                      // query_cache_invalidate3
+#include "sql_cache.h"                      // query_cache_invalidate2
 #include "lock.h"                           // mysql_lock_remove
 #include "sql_show.h"                       // append_identifier
 #include <m_ctype.h>
@@ -7600,7 +7600,7 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
   lpt->pack_frm_data= NULL;
   lpt->pack_frm_len= 0;
 
-  query_cache_invalidate3(thd, table_list, 0);
+  query_cache_invalidate2(thd, table_list);
 
   /* Add IF EXISTS to binlog if shared table */
   if (table->file->partition_ht()->flags & HTON_TABLE_MAY_NOT_EXIST_ON_SLAVE)

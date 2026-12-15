@@ -2,7 +2,7 @@
 #define HANDLER_INCLUDED
 /*
    Copyright (c) 2000, 2019, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2023, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or
    modify it under the terms of the GNU General Public License
@@ -543,7 +543,6 @@ enum chf_create_flags {
 #define HA_CACHE_TBL_NONTRANSACT 0
 #define HA_CACHE_TBL_NOCACHE     1U
 #define HA_CACHE_TBL_ASKTRANSACT 2U
-#define HA_CACHE_TBL_TRANSACT    4U
 
 /**
   Options for the START TRANSACTION statement.
@@ -4260,7 +4259,7 @@ public:
     This is used to decide:
     - If the table is stored in the transaction or non transactional binary
       log
-    - How things are tracked in trx and in add_changed_table().
+    - How things are tracked in trx.
     - If we can combine several statements under one commit in the binary log.
   */
   bool has_transactions() const
@@ -4927,15 +4926,12 @@ public:
 
   /*
     Count tables invisible from all tables list on which current one built
-    (like myisammrg and partitioned tables)
-
-    tables_type          mask for the tables should be added here
+    (like partitioned tables)
 
     returns number of such tables
   */
 
-  virtual uint count_query_cache_dependant_tables(uint8 *tables_type
-                                                  __attribute__((unused)))
+  virtual uint count_query_cache_dependant_tables()
   {
     return 0;
   }

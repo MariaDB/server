@@ -2999,18 +2999,6 @@ inline static void list_include(CHANGED_TABLE_LIST** prev,
 
 /* add table to list of changed in transaction tables */
 
-void THD::add_changed_table(TABLE *table)
-{
-  DBUG_ENTER("THD::add_changed_table(table)");
-
-  DBUG_ASSERT(in_multi_stmt_transaction_mode() &&
-              table->file->has_transactions());
-  add_changed_table(table->s->table_cache_key.str,
-                    (long) table->s->table_cache_key.length);
-  DBUG_VOID_RETURN;
-}
-
-
 void THD::add_changed_table(const char *key, size_t key_length)
 {
   DBUG_ENTER("THD::add_changed_table(key)");

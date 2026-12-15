@@ -3,7 +3,7 @@
 
 /*
    Copyright (c) 2005, 2012, Oracle and/or its affiliates.
-   Copyright (c) 2009, 2022, MariaDB Corporation.
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1000,7 +1000,7 @@ public:
   int extra(enum ha_extra_function operation) override;
   int extra_opt(enum ha_extra_function operation, ulong arg) override;
   int reset() override;
-  uint count_query_cache_dependant_tables(uint8 *tables_type) override;
+  uint count_query_cache_dependant_tables() override;
   my_bool register_query_cache_dependant_tables(THD *thd,
                                                 Query_cache *cache,
                                                 Query_cache_block_table **block,

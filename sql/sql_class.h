@@ -5241,7 +5241,6 @@ public:
     return convert_string(to, variables.character_set_filesystem,
                           from, charset(), charset_is_character_set_filesystem);
   }
-  void add_changed_table(TABLE *table);
   void add_changed_table(const char *key, size_t key_length);
   CHANGED_TABLE_LIST * changed_table_dup(const char *key, size_t key_length);
   int prepare_explain_fields(select_result *result, List<Item> *field_list,

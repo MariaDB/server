@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2013, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2017, MariaDB Corporation
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1366,7 +1366,6 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
   size_t tot_length;
   const char *query;
   size_t query_length;
-  uint8 tables_type;
   DBUG_ENTER("Query_cache::store_query");
   /*
     Testing 'query_cache_size' without a lock here is safe: the thing
@@ -1406,9 +1405,7 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
   DBUG_ASSERT(thd->base_query.is_alloced() ||
               thd->base_query.ptr() == thd->query());
 
-  tables_type= 0;
-  if ((local_tables= is_cacheable(thd, thd->lex, tables_used,
-				  &tables_type)))
+  if ((local_tables= is_cacheable(thd, thd->lex, tables_used)))
   {
     NET *net= &thd->net;
     Query_cache_query_flags flags;
@@ -1568,7 +1565,6 @@ def_week_frmt: %zu, in_trans: %d, autocommit: %d",
 	queries_in_cache++;
 	thd->query_cache_tls.first_query_block= query_block;
 	header->writer(&thd->query_cache_tls);
-	header->tables_type(tables_type);
 
         unlock();
 
@@ -2029,15 +2025,6 @@ lookup:
   }
   DBUG_PRINT("qcache", ("Query have result %p", query));
 
-  if (thd->in_multi_stmt_transaction_mode() &&
-      (query->tables_type() & HA_CACHE_TBL_TRANSACT))
-  {
-    DBUG_PRINT("qcache",
-	       ("we are in transaction and have transaction tables in query"));
-    BLOCK_UNLOCK_RD(query_block);
-    goto err_unlock;
-  }
-      
   // Check access;
   THD_STAGE_INFO(thd, stage_checking_privileges_on_cached_query);
   block_table= query_block->table(0);
@@ -2229,30 +2216,17 @@ err:
   Remove all cached queries that uses any of the tables in the list
 */
 
-void Query_cache::invalidate(THD *thd, TABLE_LIST *tables_used,
-			     my_bool using_transactions)
+void Query_cache::invalidate(THD *thd, TABLE_LIST *tables_used)
 {
   DBUG_ENTER("Query_cache::invalidate (table list)");
   if (is_disabled())
     DBUG_VOID_RETURN;
 
-  using_transactions= using_transactions && thd->in_multi_stmt_transaction_mode();
   for (; tables_used; tables_used= tables_used->next_local)
   {
-    DBUG_ASSERT(!using_transactions || tables_used->table!=0);
     if (tables_used->derived)
       continue;
-    if (using_transactions &&
-        (tables_used->table->file->table_cache_type() ==
-        HA_CACHE_TBL_TRANSACT))
-      /*
-        tables_used->table can't be 0 in transaction.
-        Only 'drop' invalidate not opened table, but 'drop'
-        force transaction finish.
-      */
-      thd->add_changed_table(tables_used->table);
-    else
-      invalidate_table(thd, tables_used);
+    invalidate_table(thd, tables_used);
   }
 
   DEBUG_SYNC(thd, "wait_after_query_cache_invalidate");
@@ -2311,20 +2285,13 @@ void Query_cache::invalidate_locked_for_write(THD *thd,
   Remove all cached queries that uses the given table
 */
 
-void Query_cache::invalidate(THD *thd, TABLE *table, 
-			     my_bool using_transactions)
+void Query_cache::invalidate(THD *thd, TABLE *table)
 {
   DBUG_ENTER("Query_cache::invalidate (table)");
   if (is_disabled())
     DBUG_VOID_RETURN;
 
-  using_transactions= using_transactions && thd->in_multi_stmt_transaction_mode();
-  if (using_transactions && 
-      (table->file->table_cache_type() == HA_CACHE_TBL_TRANSACT))
-    thd->add_changed_table(table);
-  else
-    invalidate_table(thd, table);
-
+  invalidate_table(thd, table);
 
   DBUG_VOID_RETURN;
 }
@@ -4039,13 +4006,11 @@ void Query_cache::double_linked_list_join(Query_cache_block *head_tail,
 *****************************************************************************/
 
 /*
-  Collect information about table types, check that tables are cachable and
-  count them
+  Check that tables are cachable and count them
 
   SYNOPSIS
     process_and_count_tables()
     tables_used     table list for processing
-    tables_type     pointer to variable for table types collection
 
   RETURN
     0   error
@@ -4053,8 +4018,7 @@ void Query_cache::double_linked_list_join(Query_cache_block *head_tail,
 */
 
 TABLE_COUNTER_TYPE
-Query_cache::process_and_count_tables(THD *thd, TABLE_LIST *tables_used,
-                                      uint8 *tables_type)
+Query_cache::process_and_count_tables(THD *thd, TABLE_LIST *tables_used)
 {
   DBUG_ENTER("process_and_count_tables");
   TABLE_COUNTER_TYPE table_count = 0;
@@ -4094,7 +4058,6 @@ Query_cache::process_and_count_tables(THD *thd, TABLE_LIST *tables_used,
       DBUG_PRINT("qcache", ("view: %s  db: %s",
                             tables_used->view_name.str,
                             tables_used->view_db.str));
-      *tables_type|= HA_CACHE_TBL_NONTRANSACT;
       continue;
     }
     if (tables_used->derived || tables_used->table_function)
@@ -4111,14 +4074,9 @@ Query_cache::process_and_count_tables(THD *thd, TABLE_LIST *tables_used,
                           tables_used->table->s->table_name.str,
                           tables_used->table->s->db.str,
                           tables_used->table->s->db_type()->db_type));
-    *tables_type|= tables_used->table->file->table_cache_type();
 
-    /*
-      table_alias_charset used here because it depends of
-      lower_case_table_names variable
-    */
     table_count+= tables_used->table->file->
-      count_query_cache_dependant_tables(tables_type);
+      count_query_cache_dependant_tables();
 
     if (tables_used->table->s->not_usable_by_query_cache)
     {
@@ -4151,7 +4109,7 @@ will not be called, so QC can't get results of the query
 
 TABLE_COUNTER_TYPE
 Query_cache::is_cacheable(THD *thd, LEX *lex,
-                          TABLE_LIST *tables_used, uint8 *tables_type)
+                          TABLE_LIST *tables_used)
 {
   TABLE_COUNTER_TYPE table_count;
   DBUG_ENTER("Query_cache::is_cacheable");
@@ -4167,16 +4125,9 @@ Query_cache::is_cacheable(THD *thd, LEX *lex,
                           (long) lex->first_select_lex()->options,
                           (int) thd->variables.query_cache_type));
 
-    if (!(table_count= process_and_count_tables(thd, tables_used,
-                                                tables_type)))
+    if (!(table_count= process_and_count_tables(thd, tables_used)))
       DBUG_RETURN(0);
 
-    if (thd->in_multi_stmt_transaction_mode() &&
-	((*tables_type)&HA_CACHE_TBL_TRANSACT))
-    {
-      DBUG_PRINT("qcache", ("not in autocommit mode"));
-      DBUG_RETURN(0);
-    }
     DBUG_PRINT("qcache", ("select is using %d tables", table_count));
     DBUG_RETURN(table_count);
   }

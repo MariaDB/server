@@ -1,6 +1,6 @@
 /* Copyright (c) 2010, 2013, Oracle and/or its affiliates. All rights reserved.
    Copyright (c) 2014, SkySQL Ab.
-   Copyright (c) 2016, 2018, MariaDB Corporation.
+   Copyright (c) 2016, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -766,7 +766,7 @@ err:
   // For query cache
   table_list->table= NULL;
   table_list->next_local->table= NULL;
-  query_cache_invalidate3(thd, table_list, FALSE);
+  query_cache_invalidate2(thd, table_list);
 
   DBUG_RETURN(error);
 }
@@ -976,7 +976,7 @@ bool Sql_cmd_alter_table_truncate_partition::execute(THD *thd)
     if (force_if_exists)
       thd->variables.option_bits|= OPTION_IF_EXISTS;
 
-    query_cache_invalidate3(thd, first_table, FALSE);
+    query_cache_invalidate2(thd, first_table);
     if (binlog_stmt)
       error|= MY_TEST(write_bin_log(thd, !error, thd->query(),
                                     thd->query_length()));
@@ -996,7 +996,7 @@ bool Sql_cmd_alter_table_truncate_partition::execute(THD *thd)
 
   // Invalidate query cache
   DBUG_ASSERT(!first_table->next_local);
-  query_cache_invalidate3(thd, first_table, FALSE);
+  query_cache_invalidate2(thd, first_table);
 
   DBUG_RETURN(error);
 }
