@@ -149,3 +149,10 @@ SELECT FALSE MEMBER OF (JSON_ARRAY(FALSE)) AS f1, (1=0) MEMBER OF ('[false]') AS
 # (1=1), not TRUE: a view stores the literal TRUE as 1
 SELECT (1=1) MEMBER OF ('[true]') AS t3, (1=1) MEMBER OF ('[1]') AS t4;
 SELECT (NULL = 1) MEMBER OF ('[null]') AS n1;
+
+--echo #
+--echo # MEMBER OF with OF after a -- comment or in a nested executable comment
+--echo #
+SELECT 1 MEMBER --
+OF ('[1]');
+SELECT 1 /*!50000 MEMBER /*!50000 OF */ ('[1]');

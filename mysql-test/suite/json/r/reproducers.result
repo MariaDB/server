@@ -224,3 +224,14 @@ t3	t4
 SELECT (NULL = 1) MEMBER OF ('[null]') AS n1;
 n1
 1
+#
+# MEMBER OF with OF after a -- comment or in a nested executable comment
+#
+SELECT 1 MEMBER --
+OF ('[1]');
+1 MEMBER --
+OF ('[1]')
+1
+SELECT 1 /*!50000 MEMBER /*!50000 OF */ ('[1]');
+1  MEMBER  OF  ('[1]')
+1

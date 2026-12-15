@@ -1497,7 +1497,8 @@ static bool member_followed_by_of(CHARSET_INFO *cs, const char *ptr,
     {
       ptr+= 2;
       bool maria_syntax= ptr + 1 < end && ptr[0] == 'M' && ptr[1] == '!';
-      if (!in_exec_comment && ptr < end && (*ptr == '!' || maria_syntax))
+      /* As in the lexer, a nested executable comment is also executed */
+      if (ptr < end && (*ptr == '!' || maria_syntax))
       {
         ptr+= maria_syntax ? 2 : 1;
         bool reversed= ptr < end && *ptr == '!';
@@ -1537,9 +1538,10 @@ static bool member_followed_by_of(CHARSET_INFO *cs, const char *ptr,
     }
 
     if (ptr + 2 < end && ptr[0] == '-' && ptr[1] == '-' &&
-        my_isspace(cs, ptr[2]))
+        (my_isspace(cs, ptr[2]) || my_iscntrl(cs, ptr[2])))
     {
-      ptr+= 3;
+      /* Skip only "--": ptr[2] can be the newline that ends the comment */
+      ptr+= 2;
       while (ptr < end && *ptr != '\n')
         ptr++;
       continue;
