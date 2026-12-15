@@ -1,0 +1,41 @@
+--source include/not_embedded.inc
+--source include/linux.inc
+
+--source log_error_buffered_glibc.inc
+
+--echo #
+--echo # MDEV-43161 Buffered error log: text written directly to stderr/stdout
+--echo # bypasses the buffer, so the log is out of order and lines are split
+--echo #
+
+# The error of a statement in the init file is written to stderr with
+# fprintf(). It comes after the start-up messages of the buffered writer.
+--let $init_file= $MYSQLTEST_VARDIR/tmp/init_order.sql
+--write_file $init_file
+SELECT 1 FROM no_such_db.no_such_table;
+EOF
+--let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/io.err --log-error-file-buffer-size=1M --init-file=$init_file
+--source include/restart_mysqld.inc
+--source include/shutdown_mysqld.inc
+--let IOLOGF= $MYSQLTEST_VARDIR/tmp/io.err
+--perl
+open(my $fh, '<', $ENV{IOLOGF}) or die "$ENV{IOLOGF}: $!";
+my ($n, $start, $err, $joined)= (0, 0, 0, 0);
+while (my $l= <$fh>) {
+  $n++;
+  $start= $n if !$start && $l =~ /Starting MariaDB/;
+  $err=   $n if !$err   && $l =~ /^ERROR: 1146 /;
+  my @ts= $l =~ /\d{4}-\d\d-\d\d +\d+:\d\d:\d\d \d+ \[/g;
+  $joined++ if @ts > 1;
+}
+close($fh);
+print "init-file error is in the log: ", ($err ? 1 : 0), "\n";
+print "\"Starting MariaDB\" comes before the init-file error: ", ($start && $start < $err ? 1 : 0), "\n";
+print "joined lines: $joined\n";
+EOF
+--let $restart_parameters=
+--source include/start_mysqld.inc
+--remove_file $init_file
+--remove_file $MYSQLTEST_VARDIR/tmp/io.err
+
+--echo # End of 13.3 tests

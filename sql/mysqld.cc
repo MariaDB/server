@@ -272,6 +272,9 @@ extern "C" int gethostname(char *name, int namelen);
 #endif
 
 extern "C" sig_handler handle_fatal_signal(int sig);
+#ifndef _WIN32
+extern "C" sig_handler handle_terminating_signal(int sig);
+#endif
 
 #if defined(__linux__)
 #define ENABLE_TEMP_POOL 1
@@ -464,6 +467,11 @@ void clear_opt_noacl()
     set_ro_after_init_prot(MY_VMEM_READONLY);
   }
 }
+
+READ_ONLY_SYSVAR ulonglong log_error_file_buffer_size=0;
+READ_ONLY_SYSVAR uint log_error_file_rotations=0;
+READ_ONLY_SYSVAR ulonglong log_error_file_rotate_size=0;
+std::atomic<LOGGER_HANDLE*> error_logger{nullptr};
 
 my_bool opt_skip_slave_start = 0; ///< If set, slave is not autostarted
 my_bool opt_reckless_slave = 0;
@@ -2234,6 +2242,13 @@ static void clean_up(bool print_message, bool use_dummy_thd)
   free_root(&read_only_root, MYF(0));
   cleanup_errmsgs();
   free_error_messages();
+#ifndef EMBEDDED_LIBRARY
+  /*
+    Before logger.cleanup_end(): a failed write of the buffered messages
+    is logged through the LOGGER handlers.
+  */
+  close_error_logger();
+#endif
   /* Tell main we are ready */
   logger.cleanup_end();
   sys_var_end();
@@ -2341,6 +2356,7 @@ static void clean_up_mutexes()
   mysql_mutex_destroy(&LOCK_slave_deadlock_handler);
   mysql_cond_destroy(&COND_slave_deadlock_handler);
 #ifndef EMBEDDED_LIBRARY
+  free_error_log_buffer();
   mysql_mutex_destroy(&LOCK_error_log);
 #endif
   DBUG_VOID_RETURN;
@@ -3358,7 +3374,9 @@ void init_signals(void)
   struct sigaction sa;
   DBUG_ENTER("init_signals");
 
-  if (opt_stack_trace || (test_flags & TEST_CORE_ON_SIGNAL))
+  const bool fatal_handler= opt_stack_trace ||
+                            (test_flags & TEST_CORE_ON_SIGNAL);
+  if (fatal_handler)
   {
     sa.sa_flags = SA_RESETHAND | SA_NODEFER;
     sigemptyset(&sa.sa_mask);
@@ -3376,6 +3394,52 @@ void init_signals(void)
 #endif
     sigaction(SIGILL, &sa, NULL);
     sigaction(SIGFPE, &sa, NULL);
+  }
+
+  /*
+    Signals that end the process by default and that the server does not
+    handle: write the buffered error log messages first. A signal that is
+    ignored or already has a handler keeps it. Without handle_fatal_signal()
+    this includes the signals of a crash.
+  */
+  {
+    static const int terminating_signals[]=
+    {
+      SIGUSR1, SIGUSR2, SIGALRM, SIGVTALRM, SIGPROF, SIGXCPU, SIGXFSZ,
+#ifdef SIGPOLL
+      SIGPOLL,
+#endif
+#ifdef SIGPWR
+      SIGPWR,
+#endif
+#ifdef SIGSTKFLT
+      SIGSTKFLT,
+#endif
+      SIGSYS
+    };
+    static const int fatal_signals[]=
+    {
+      SIGSEGV, SIGABRT,
+#ifdef SIGBUS
+      SIGBUS,
+#endif
+      SIGILL, SIGFPE
+    };
+    struct sigaction old_sa;
+    sa.sa_flags= SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_handler= handle_terminating_signal;
+    auto install= [&](int sig)
+    {
+      if (!sigaction(sig, NULL, &old_sa) &&
+          !(old_sa.sa_flags & SA_SIGINFO) && old_sa.sa_handler == SIG_DFL)
+        sigaction(sig, &sa, NULL);
+    };
+    for (int sig : terminating_signals)
+      install(sig);
+    if (!fatal_handler)
+      for (int sig : fatal_signals)
+        install(sig);
   }
 
 #ifdef HAVE_GETRLIMIT
@@ -3442,6 +3506,7 @@ static void start_signal_handler(void)
   {
     sql_print_error("Can't create interrupt-thread (error %d, errno: %d)",
       error,errno);
+    sf_leaking_memory= 1; /* no safemalloc memory leak reports on exit */
     exit(1);
   }
   signal_thread_needs_join= true;
@@ -5208,6 +5273,28 @@ create_dir_path_if_needed(const char *dir)
 }
 
 
+#ifndef EMBEDDED_LIBRARY
+/*
+  Raise a size of the buffered error log that is above 0 and below min to
+  min, with a warning. 0 is kept.
+
+  @param name  The name of the system variable
+  @param size  The system variable
+  @param min   The smallest size above 0
+*/
+static void raise_to_min_size(const char *name, ulonglong *size,
+                              ulonglong min)
+{
+  if (*size && *size < min)
+  {
+    sql_print_warning("%s is changed from %llu to %llu: the smallest size "
+                      "above 0", name, *size, min);
+    *size= min;
+  }
+}
+#endif
+
+
 static int init_server_components()
 {
   DBUG_ENTER("init_server_components");
@@ -5300,6 +5387,75 @@ static int init_server_components()
   /* set up the hook before initializing plugins which may use it */
   error_handler_hook= my_message_sql;
   proc_info_hook= set_thd_stage_info;
+
+#ifndef EMBEDDED_LIBRARY
+  /*
+    The buffered writer has its own descriptor of the error log file.
+    The original stdout and stderr stay open on the same file, and are
+    reopened on the new file after each rotation. With the GNU C library,
+    stdout and stderr are then replaced by streams that write through the
+    buffered writer. With --help or --validate-config (opt_abort) the error
+    log file is not set up.
+  */
+  if (opt_error_log && !opt_abort)
+  {
+    raise_to_min_size("log_error_file_buffer_size",
+                      &log_error_file_buffer_size,
+                      MIN_LOG_ERROR_FILE_BUFFER_SIZE);
+    raise_to_min_size("log_error_file_rotate_size",
+                      &log_error_file_rotate_size,
+                      MIN_LOG_ERROR_FILE_ROTATE_SIZE);
+  }
+  if (opt_error_log && !opt_abort && log_error_file_buffer_size)
+  {
+    const size_t buffer_size= size_t(MY_MIN(log_error_file_buffer_size,
+                                            SIZE_T_MAX));
+    if (LOGGER_HANDLE *log= logger_open(log_error_file,
+                                        log_error_file_rotate_size,
+                                        log_error_file_rotations,
+                                        buffer_size))
+    {
+      /* A process that ends with exit() writes the buffered messages */
+      if (atexit(close_error_logger))
+      {
+        logger_close(log);
+        sql_print_warning("Could not register the error log '%s' for "
+                          "writing at exit. Writing without buffer.",
+                          log_error_file);
+      }
+      else
+      {
+        /* Show the size in use */
+        if (size_t size= logger_buffer_size(log);
+            size != log_error_file_buffer_size)
+        {
+          sql_print_warning("log_error_file_buffer_size is changed from %llu "
+                            "to %zu: with log_error_file_rotations > 0 a "
+                            "size above log_error_file_rotate_size is "
+                            "changed to it",
+                            log_error_file_buffer_size, size);
+          log_error_file_buffer_size= size;
+        }
+        if (log_error_file_rotations && !logger_is_regular_file(log))
+          sql_print_warning("log_error_file_rotations is ignored: the error "
+                            "log '%s' is not a regular file",
+                            log_error_file);
+        logger_set_std_streams(log, stdout, stderr);
+        logger_report_rotate_errors(log);
+        error_logger= log;
+        redirect_std_streams_to_error_logger();
+      }
+    }
+    else
+      sql_print_warning("Could not open the error log '%s' for buffered "
+                        "writing (errno: %iE). Writing without buffer.",
+                        log_error_file, errno);
+  }
+  else if (opt_error_log && !opt_abort && log_error_file_rotations)
+    sql_print_warning("log_error_file_rotations is ignored: rotation of "
+                      "the error log works only with "
+                      "log_error_file_buffer_size > 0");
+#endif
 
   /* Set up hook to handle disk full */
   my_sleep_for_space= mariadb_sleep_for_space;
@@ -6403,6 +6559,12 @@ int mysqld_main(int argc, char **argv)
 
   if (init_common_variables())
     unireg_abort(1);				// Will do exit
+
+#ifndef EMBEDDED_LIBRARY
+  /* After logger.init_base(): its errors are written to stderr */
+  if (init_error_log_buffer())
+    unireg_abort(1);
+#endif
 
   init_signals();
 
@@ -9776,6 +9938,7 @@ static void create_pid_file()
     mysql_file_close(file, MYF(0));
   }
   sql_perror("Can't start server: can't create PID file");
+  sf_leaking_memory= 1; /* no safemalloc memory leak reports on exit */
   exit(1);
 }
 #endif /* EMBEDDED_LIBRARY */

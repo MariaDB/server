@@ -1,0 +1,23 @@
+#
+# MDEV-43307 Buffered error log: rotation breaks a symlinked error log,
+# and hangs the server when the log is a named pipe
+#
+# With the buffered writer
+# The reader of the pipe is gone: FLUSH ERROR LOGS gives an error
+FLUSH ERROR LOGS;
+ERROR HY000: Can't create file 'err_pipe.log' (errno: 6)
+# With a new reader, FLUSH ERROR LOGS writes to the pipe again
+FLUSH ERROR LOGS;
+connection default;
+the new reader has the message after FLUSH: 1
+the new reader has the shutdown message: 1
+# Without the buffer
+# The reader of the pipe is gone: FLUSH ERROR LOGS gives an error
+FLUSH ERROR LOGS;
+ERROR HY000: Can't create file 'err_pipe.log' (errno: 6)
+# With a new reader, FLUSH ERROR LOGS writes to the pipe again
+FLUSH ERROR LOGS;
+connection default;
+the new reader has the message after FLUSH: 1
+the new reader has the shutdown message: 1
+# End of 13.3 tests

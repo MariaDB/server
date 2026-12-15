@@ -1,0 +1,20 @@
+#
+# MDEV-43161 Buffered error log: text written directly to stderr/stdout
+# bypasses the buffer, so the log is out of order and lines are split
+#
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/stdio_lost.err --log-error-file-buffer-size=10240 --log-warnings=2
+SET @save_dbug= @@debug_dbug;
+# Messages are lost while the start of a stderr line waits.
+# The line end writes the waiting text and the line end separately.
+SET debug_dbug= '+d,error_log_stderr_no_line_end';
+FLUSH ERROR LOGS;
+SET debug_dbug= @save_dbug;
+SET @save_global_dbug= @@global.debug_dbug;
+SET GLOBAL debug_dbug= '+d,simulate_file_write_error';
+SET GLOBAL debug_dbug= @save_global_dbug;
+SET debug_dbug= '+d,error_log_stderr_line_end';
+FLUSH ERROR LOGS;
+SET debug_dbug= @save_dbug;
+lost messages are reported: 1
+# restart
+# End of 13.3 tests

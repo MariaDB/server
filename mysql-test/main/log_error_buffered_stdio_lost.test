@@ -1,0 +1,37 @@
+--source include/not_embedded.inc
+--source include/linux.inc
+--source include/have_debug.inc
+
+--source log_error_buffered_glibc.inc
+
+--echo #
+--echo # MDEV-43161 Buffered error log: text written directly to stderr/stdout
+--echo # bypasses the buffer, so the log is out of order and lines are split
+--echo #
+
+--let $log= $MYSQLTEST_VARDIR/tmp/stdio_lost.err
+--let LOGF= $log
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=10240 --log-warnings=2
+--source include/restart_mysqld.inc
+SET @save_dbug= @@debug_dbug;
+
+--echo # Messages are lost while the start of a stderr line waits.
+--echo # The line end writes the waiting text and the line end separately.
+SET debug_dbug= '+d,error_log_stderr_no_line_end';
+FLUSH ERROR LOGS;
+SET debug_dbug= @save_dbug;
+--source log_error_buffered_stdio_lost.inc
+SET debug_dbug= '+d,error_log_stderr_line_end';
+FLUSH ERROR LOGS;
+SET debug_dbug= @save_dbug;
+--source include/shutdown_mysqld.inc
+--perl
+open(my $fh, '<', $ENV{LOGF}) or die "$ENV{LOGF}: $!"; my @l= <$fh>; close($fh);
+print "lost messages are reported: ", scalar(grep { /\[ERROR\] \d+ error log messages could not be written/ } @l), "\n";
+EOF
+--remove_file $log
+
+--let $restart_parameters=
+--source include/start_mysqld.inc
+
+--echo # End of 13.3 tests

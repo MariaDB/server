@@ -1,0 +1,11 @@
+#
+# MDEV-33763 Buffered error logging for Server error log
+#
+call mtr.add_suppression("log_error_file_rotations is ignored");
+# restart: --log-error-file-rotations=2
+SELECT @@global.log_error_file_rotations, @@global.log_error_file_buffer_size;
+@@global.log_error_file_rotations	@@global.log_error_file_buffer_size
+2	0
+FOUND 1 /log_error_file_rotations is ignored: rotation of the error log works only with log_error_file_buffer_size > 0/ in mysqld.1.err
+# restart
+# End of 13.3 tests

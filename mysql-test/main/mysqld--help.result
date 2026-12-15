@@ -566,6 +566,27 @@ The following specify which files/extra groups are read (specified before remain
  --log-error[=name]  Log errors to file (instead of stdout).  If file name is
  not specified then 'datadir'/'log-basename'.err or the
  'pid-file' path with extension .err is used
+ --log-error-file-buffer-size=# 
+ Size in bytes of the buffer of the error log file. 0
+ writes each message at once. A size from 1 to 10239 is
+ changed to 10240. With log_error_file_rotations > 0, a
+ size above log_error_file_rotate_size is changed to
+ log_error_file_rotate_size. Needs log-error. Set at
+ startup only
+ --log-error-file-rotate-size=# 
+ Rotate the error log when its size reaches this many
+ bytes. A size from 1 to 1048575 is changed to 1048576. 0
+ rotates the error log at each write, without buffer:
+ log_error_file_buffer_size is then changed to 0. Rotation
+ needs log_error_file_rotations > 0 and
+ log_error_file_buffer_size > 0 at startup. Set at startup
+ only
+ --log-error-file-rotations=# 
+ Number of rotated error log files to keep. 0 turns
+ rotation off. Rotation works only with
+ log_error_file_buffer_size > 0, and only for an error log
+ that is a regular file. When the error log is a symbolic
+ link, the file that it points to is rotated
  --log-isam[=name]   Log all MyISAM changes to file
  --log-output=name   How logs should be written. Any combination of: NONE, FILE,
  TABLE, or ALL to set all combinations
@@ -1891,6 +1912,9 @@ log-bin-trust-function-creators FALSE
 log-ddl-recovery ddl_recovery.log
 log-disabled-statements sp
 log-error 
+log-error-file-buffer-size 0
+log-error-file-rotate-size 1073741824
+log-error-file-rotations 0
 log-isam myisam.log
 log-output FILE
 log-queries-not-using-indexes FALSE

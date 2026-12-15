@@ -30,21 +30,36 @@
 /**
   @defgroup plugin_api_service_logger Logger Service
   @ingroup plugin_api_services
-  Log file with rotation implementation.
+  Log file with buffered writing and rotation implementation.
 
-  This service implements logging with possible rotation
-  of the log files. Interface intentionally tries to be similar to FILE*
-  related functions.
+  This service implements logging with possible buffered writing
+  and rotation of the log files. Interface intentionally tries to
+  be similar to FILE* related functions.
 
   So that one can open the log with @ref logger_open(), specifying
-  the limit on the logfile size and the rotations number.
+  the limit on the logfile size, possible buffer size and the
+  rotations number.
+
+  If buffer size is given, messages are written to the buffer.
+  When a message does not fit in the buffer, the buffer is written
+  to the log file first. A message larger than the buffer size goes
+  into the empty buffer, which grows for it, and is written at once.
+  Data that could not be written stays in the buffer and is written
+  later. logger_write() fails when the new message does not fit next
+  to it, and logger_resize_buffer() fails when it does not fit in the
+  new size.
 
   Then it's possible to write messages to the log with
-  @ref logger_printf() or @ref logger_vprintf() functions.
+  @ref logger_printf(), @ref logger_vprintf() or @ref logger_write() functions.
 
   As the size of the logfile grows over the specified limit,
   it is renamed to `logfile.1`. The former `logfile.1` becomes
   `logfile.2`, etc. The file `logfile.rotations` is removed.
+  When `logfile` is a symbolic link to `target`, the files are rotated
+  as `target.1`, `target.2`, etc. in the directory of `target`, and the
+  new file is created through the link, which is not changed. A log that
+  is not a regular file, such as a named pipe, is not rotated, and
+  @ref logger_rotate() returns 0 for it.
 
   That's how the rotation works.
 

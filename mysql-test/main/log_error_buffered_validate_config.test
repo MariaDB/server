@@ -1,0 +1,15 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-43172 Buffered error log: --validate-config and --help print a
+--echo # false error log warning
+--echo #
+
+--exec $MYSQLD --no-defaults --lc-messages-dir=$MYSQL_SHAREDIR --datadir=$MYSQLTEST_VARDIR/tmp --table-open-cache=10 --max-connections=10 --log-error=$MYSQLTEST_VARDIR/tmp/vc.err --log-error-file-buffer-size=10240 --validate-config 2>&1 | sed -e 's/^[0-9-]* *[0-9:]* 0 //'
+--echo # Warnings about the buffered error log in --help:
+--exec $MYSQLD --no-defaults --lc-messages-dir=$MYSQL_SHAREDIR --datadir=$MYSQLTEST_VARDIR/tmp --log-error=$MYSQLTEST_VARDIR/tmp/vc.err --log-error-file-buffer-size=10240 --help --verbose 2>&1 | grep -c "for buffered writing" || true
+--error 0,1
+--remove_file $MYSQLTEST_VARDIR/tmp/vc.err
+
+--echo # End of 13.3 tests

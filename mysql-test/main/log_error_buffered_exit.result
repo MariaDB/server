@@ -1,0 +1,6 @@
+#
+# MDEV-43156 Buffered error log is empty after a start-up failure that
+# calls exit()
+#
+FOUND 1 /Can't start server: can't create PID file/ in log_error_buffered_exit.err
+# End of 13.3 tests

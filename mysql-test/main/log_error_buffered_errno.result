@@ -1,0 +1,9 @@
+#
+# MDEV-43438 Buffered error log: a failed write changes my_errno, so
+# the server does not start when the error log cannot be written
+#
+# Without the buffered writer
+tc.log opened: 1
+# With the buffered writer
+tc.log opened: 1
+# End of 13.3 tests

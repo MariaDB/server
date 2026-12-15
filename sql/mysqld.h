@@ -25,6 +25,7 @@
 #include "my_decimal.h"                         /* my_decimal */
 #include "mysql_com.h"                     /* SERVER_VERSION_LENGTH */
 #include "my_counter.h"
+#include "my_atomic_wrapper.h"
 #include "mysql/psi/mysql_file.h"          /* MYSQL_FILE */
 #include "mysql/psi/mysql_socket.h"        /* MYSQL_SOCKET */
 #include "sql_list.h"                      /* I_List */
@@ -178,6 +179,30 @@ extern char *opt_logname, *opt_slow_logname, *opt_bin_logname,
             *opt_relay_logname;
 extern char *opt_binlog_index_name;
 extern my_bool opt_binlog_legacy_event_pos;
+
+extern ulonglong log_error_file_buffer_size;
+extern uint log_error_file_rotations;
+extern ulonglong log_error_file_rotate_size;
+/* The smallest sizes above 0 of the buffered error log */
+static constexpr ulonglong MIN_LOG_ERROR_FILE_BUFFER_SIZE= 10 * 1024;
+static constexpr ulonglong MIN_LOG_ERROR_FILE_ROTATE_SIZE= 1024 * 1024;
+/*
+  Buffered error log writer, set when log_error_file_buffer_size > 0 at
+  startup. With log_error_file_rotate_size= 0 and rotation, the writer
+  has no buffer and log_error_file_buffer_size is then 0.
+  Used and cleared under LOCK_error_log. It is atomic because startup sets
+  it, the signal handlers clear it, and some functions test it, without
+  the lock. The sequentially consistent store at startup makes the fields
+  of the handle visible to a thread that loads the pointer.
+*/
+extern std::atomic<LOGGER_HANDLE*> error_logger;
+extern bool init_error_log_buffer();
+extern void free_error_log_buffer();
+extern void close_error_logger();
+#ifndef EMBEDDED_LIBRARY
+extern void redirect_std_streams_to_error_logger();
+extern void error_log_direct_std_streams();
+#endif
 
 /* System Versioning begin */
 enum vers_system_time_t
