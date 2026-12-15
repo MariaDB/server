@@ -1092,12 +1092,12 @@ bool Item_func_member_of_candidate::fix_length_and_dec(THD *thd)
     return TRUE;
   /*
     A JSON-typed candidate is returned as is.  SQL NULL is returned as the
-    4-character literal null, which must fit even when the argument length
-    is 0 (e.g. a NULL literal).
+    4-character literal null and a boolean as true or false, which must fit
+    even when the argument length is shorter (e.g. a NULL literal or TRUE).
   */
   ulonglong len= json_passthrough ? (ulonglong) args[0]->max_char_length()
                                   : (ulonglong) max_char_length();
-  fix_char_length_ulonglong(MY_MAX(len, 4ULL));
+  fix_char_length_ulonglong(MY_MAX(len, 5ULL));   /* 5 = strlen("false") */
   set_maybe_null();
   return FALSE;
 }
@@ -1105,8 +1105,20 @@ bool Item_func_member_of_candidate::fix_length_and_dec(THD *thd)
 
 String *Item_func_member_of_candidate::val_str(String *str)
 {
-  String *res= json_passthrough ? args[0]->val_str(&tmp_s)
-                                : Item_func_json_quote::val_str(str);
+  String *res;
+  if (args[0]->type_handler()->is_bool_type())
+  {
+    /* A boolean is the JSON true or false, as in JSON_ARRAY() */
+    bool err;
+    if (args[0]->val_bool())
+      err= str->copy(STRING_WITH_LEN("true"), &my_charset_utf8mb4_bin);
+    else
+      err= str->copy(STRING_WITH_LEN("false"), &my_charset_utf8mb4_bin);
+    res= err ? NULL : str;
+  }
+  else
+    res= json_passthrough ? args[0]->val_str(&tmp_s)
+                          : Item_func_json_quote::val_str(str);
   if (args[0]->null_value)
   {
     if (str->copy(STRING_WITH_LEN("null"), &my_charset_utf8mb4_bin))

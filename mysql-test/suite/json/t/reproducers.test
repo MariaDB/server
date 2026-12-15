@@ -140,3 +140,12 @@ SELECT a NOT MEMBER OF (c) x, SUM(b) s FROM t1 GROUP BY a NOT MEMBER OF (c);
 SET sql_mode=DEFAULT;
 DROP TABLE t1;
 SET character_set_connection= @old_character_set_connection;
+
+--echo #
+--echo # MEMBER OF with a boolean value: JSON true or false, as in JSON_ARRAY()
+--echo #
+SELECT TRUE MEMBER OF (JSON_ARRAY(TRUE)) AS t1, (1=1) MEMBER OF (JSON_ARRAY(1=1)) AS t2;
+SELECT FALSE MEMBER OF (JSON_ARRAY(FALSE)) AS f1, (1=0) MEMBER OF ('[false]') AS f2;
+# (1=1), not TRUE: a view stores the literal TRUE as 1
+SELECT (1=1) MEMBER OF ('[true]') AS t3, (1=1) MEMBER OF ('[1]') AS t4;
+SELECT (NULL = 1) MEMBER OF ('[null]') AS n1;

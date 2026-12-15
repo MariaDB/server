@@ -209,3 +209,18 @@ x	s
 SET sql_mode=DEFAULT;
 DROP TABLE t1;
 SET character_set_connection= @old_character_set_connection;
+#
+# MEMBER OF with a boolean value: JSON true or false, as in JSON_ARRAY()
+#
+SELECT TRUE MEMBER OF (JSON_ARRAY(TRUE)) AS t1, (1=1) MEMBER OF (JSON_ARRAY(1=1)) AS t2;
+t1	t2
+1	1
+SELECT FALSE MEMBER OF (JSON_ARRAY(FALSE)) AS f1, (1=0) MEMBER OF ('[false]') AS f2;
+f1	f2
+1	1
+SELECT (1=1) MEMBER OF ('[true]') AS t3, (1=1) MEMBER OF ('[1]') AS t4;
+t3	t4
+1	0
+SELECT (NULL = 1) MEMBER OF ('[null]') AS n1;
+n1
+1
