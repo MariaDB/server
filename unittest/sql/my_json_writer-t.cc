@@ -95,7 +95,7 @@ int main(int args, char **argv)
 {
   MY_INIT(argv[0]);
 
-  plan(144);
+  plan(146);
   diag("Testing Json_writer checks");
 
   {
@@ -836,6 +836,34 @@ int main(int args, char **argv)
     ok(json_output_eq_len(*w, expected.ptr(), expected.length()),
        "Single-line helper falls back when line length exceeds threshold");
     ok(!w->invalid_json, "Long element fallback output stays valid");
+  }
+
+  /* The 90-char value overflows the line, flushing the buffered "a\"1" */
+  {
+    std::unique_ptr<Json_writer> w(new Json_writer());
+    char long_val[91];
+    memset(long_val, 'b', 90);
+    long_val[90]= 0;
+    w->start_object();
+    w->add_member("arr");
+    w->start_array();
+    w->add_str("a\"1");
+    w->add_str(long_val);
+    w->end_array();
+    w->end_object();
+
+    String expected;
+    expected.append(STRING_WITH_LEN("{\n"
+                                    "  \"arr\": [\n"
+                                    "    \"a\\\"1\",\n"
+                                    "    \""));
+    expected.append(long_val, 90);
+    expected.append(STRING_WITH_LEN("\"\n"
+                                    "  ]\n"
+                                    "}"));
+    ok(json_output_eq_len(*w, expected.ptr(), expected.length()),
+       "Buffered value is escaped once when the line threshold is exceeded");
+    ok(!w->invalid_json, "Escaped buffered value stays valid");
   }
 
   {

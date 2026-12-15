@@ -607,6 +607,23 @@ set optimizer_replay_context='';
 --remove_file "$MYSQLTEST_VARDIR/tmp/dump1.sql"
 drop table t1;
 
+--echo #
+--echo # MDEV-42166: Double escaping for first range in the list
+--echo #
+create table t1 (c varchar(20), key (c));
+insert into t1 values ('a"1'),('b"2'),('c"3'),('x'),('y');
+analyze table t1;
+
+set optimizer_record_context=1;
+explain select c from t1 where c in ('a"1', 'b"2', 'c"3');
+--source include/opt_context_save_in_var.inc
+set optimizer_record_context=0;
+select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.ranges')) as ranges_in_ctx;
+set optimizer_replay_context='opt_context';
+explain select c from t1 where c in ('a"1', 'b"2', 'c"3');
+set optimizer_replay_context='';
+drop table t1;
+
 --echo # End of 13.2 tests
 
 drop database db1;

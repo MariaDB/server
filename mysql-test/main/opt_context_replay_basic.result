@@ -797,5 +797,35 @@ id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	SIMPLE	t1	range	g_idx	g_idx	34	NULL	5	Using where
 set optimizer_replay_context='';
 drop table t1;
+#
+# MDEV-42166: Double escaping for first range in the list
+#
+create table t1 (c varchar(20), key (c));
+insert into t1 values ('a"1'),('b"2'),('c"3'),('x'),('y');
+analyze table t1;
+Table	Op	Msg_type	Msg_text
+db1.t1	analyze	status	Engine-independent statistics collected
+db1.t1	analyze	status	OK
+set optimizer_record_context=1;
+explain select c from t1 where c in ('a"1', 'b"2', 'c"3');
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	range	c	c	83	NULL	3	Using where; Using index
+SET @opt_context=(value from information_schema.optimizer_context)
+set optimizer_record_context=0;
+select JSON_DETAILED(JSON_EXTRACT(@opt_context, '$**.ranges')) as ranges_in_ctx;
+ranges_in_ctx
+[
+    [
+        "(a\"1) <= (c) <= (a\"1)",
+        "(b\"2) <= (c) <= (b\"2)",
+        "(c\"3) <= (c) <= (c\"3)"
+    ]
+]
+set optimizer_replay_context='opt_context';
+explain select c from t1 where c in ('a"1', 'b"2', 'c"3');
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	range	c	c	83	NULL	3	Using where; Using index
+set optimizer_replay_context='';
+drop table t1;
 # End of 13.2 tests
 drop database db1;

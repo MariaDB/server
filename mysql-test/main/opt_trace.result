@@ -14234,6 +14234,33 @@ rsa
     ]
 ]
 drop table t2;
+#
+# MDEV-42166: Double escaping for first range in the list
+#
+CREATE TABLE t1 (c VARCHAR(10), KEY (c));
+INSERT INTO t1 VALUES ('a"1'),('b"2'),('c"3'),('x'),('y');
+SET optimizer_trace='enabled=on';
+SELECT c FROM t1 WHERE c IN ('a"1', 'b"2', 'c"3');
+c
+a"1
+b"2
+c"3
+SELECT JSON_DETAILED(JSON_EXTRACT(trace, '$**.ranges')) AS ranges FROM information_schema.OPTIMIZER_TRACE;
+ranges
+[
+    [
+        "(a\"1) <= (c) <= (a\"1)",
+        "(b\"2) <= (c) <= (b\"2)",
+        "(c\"3) <= (c) <= (c\"3)"
+    ],
+    [
+        "(a\"1) <= (c) <= (a\"1)",
+        "(b\"2) <= (c) <= (b\"2)",
+        "(c\"3) <= (c) <= (c\"3)"
+    ]
+]
+SET optimizer_trace=DEFAULT;
+DROP TABLE t1;
 # End of 13.2 tests
 set  @@optimizer_switch= @save_optimizer_switch;
 set  @@use_stat_tables= @save_use_stat_tables;

@@ -1416,6 +1416,17 @@ drop table t1;
 --source include/opt_gis_range_print.inc
 --let $opt_gis_range_print_use_trace=
 
+--echo #
+--echo # MDEV-42166: Double escaping for first range in the list
+--echo #
+CREATE TABLE t1 (c VARCHAR(10), KEY (c));
+INSERT INTO t1 VALUES ('a"1'),('b"2'),('c"3'),('x'),('y');
+SET optimizer_trace='enabled=on';
+SELECT c FROM t1 WHERE c IN ('a"1', 'b"2', 'c"3');
+SELECT JSON_DETAILED(JSON_EXTRACT(trace, '$**.ranges')) AS ranges FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace=DEFAULT;
+DROP TABLE t1;
+
 --echo # End of 13.2 tests
 
 set  @@optimizer_switch= @save_optimizer_switch;

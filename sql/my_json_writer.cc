@@ -516,8 +516,7 @@ void Single_line_formatting_helper::disable_and_flush()
     }
     else
     {
-      //if (nr == 1)
-      //  owner->start_array();
+      /* Buffered values were already escaped and quoted by the callers */
       owner->add_escaped_quoted_str(str, len);
     }
     nr++;
