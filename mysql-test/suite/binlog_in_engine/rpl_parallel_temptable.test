@@ -10,3 +10,5 @@
 --source include/rpl_parallel_temptable.inc
 
 --source include/rpl_end.inc
+# This makes the test case work with mysql-test-run.pl --repeat
+--remove_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
