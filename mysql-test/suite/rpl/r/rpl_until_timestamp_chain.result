@@ -1,0 +1,66 @@
+include/rpl_init.inc [topology=1->2->3]
+connection server_1;
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+include/save_master_gtid.inc
+connection server_2;
+include/sync_with_master_gtid.inc
+include/save_master_gtid.inc
+connection server_3;
+include/sync_with_master_gtid.inc
+include/stop_slave.inc
+connection server_1;
+SET TIMESTAMP= 1800000000 - 1;
+INSERT INTO t1 VALUES (1);
+SET TIMESTAMP= 1800000000;
+BEGIN;
+INSERT INTO t1 VALUES (2);
+COMMIT;
+SET TIMESTAMP= 1800000000 + 1;
+INSERT INTO t1 VALUES (3);
+SET TIMESTAMP= 1800000000 - 10;
+INSERT INTO t1 VALUES (4);
+SET TIMESTAMP= 1800000000 + 5;
+INSERT INTO t1 VALUES (5);
+SET TIMESTAMP= DEFAULT;
+include/save_master_gtid.inc
+connection server_2;
+include/sync_with_master_gtid.inc
+SELECT * FROM t1 ORDER BY a;
+a
+1
+2
+3
+4
+5
+include/save_master_gtid.inc
+connection server_3;
+SET time_zone= '+00:00';
+START SLAVE UNTIL SQL_BEFORE_TIMESTAMP= '2027-01-15 08:00:00';
+include/wait_for_slave_sql_to_stop.inc
+SELECT * FROM t1 ORDER BY a;
+a
+1
+include/stop_slave_io.inc
+START SLAVE UNTIL SQL_AFTER_TIMESTAMP= '2027-01-15 08:00:01';
+include/wait_for_slave_sql_to_stop.inc
+SELECT * FROM t1 ORDER BY a;
+a
+1
+2
+3
+4
+include/stop_slave_io.inc
+SET time_zone= DEFAULT;
+include/start_slave.inc
+include/sync_with_master_gtid.inc
+SELECT * FROM t1 ORDER BY a;
+a
+1
+2
+3
+4
+5
+connection server_1;
+DROP TABLE t1;
+include/rpl_end.inc
+# End of rpl_until_timestamp_chain.test

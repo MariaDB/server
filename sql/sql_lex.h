@@ -475,6 +475,8 @@ struct LEX_MASTER_INFO
   LEX_CSTRING connection_name;
   /* Value in START SLAVE UNTIL master_gtid_pos=xxx */
   LEX_CSTRING gtid_pos_str;
+  /* Value in START SLAVE UNTIL SQL_{BEFORE,AFTER}_TIMESTAMP=xxx */
+  LEX_CSTRING until_timestamp_str;
   ulonglong pos;
   ulong relay_log_pos;
   ulong server_id;
@@ -482,6 +484,7 @@ struct LEX_MASTER_INFO
   int sql_delay;
   bool is_demotion_opt;
   bool is_until_before_gtids;
+  bool is_until_before_timestamp;
   bool show_all_slaves;
 
   /*
@@ -539,9 +542,11 @@ struct LEX_MASTER_INFO
     repl_ignore_server_ids_opt=
       repl_do_domain_ids_opt= repl_ignore_domain_ids_opt= LEX_MI_UNCHANGED;
     gtid_pos_str= null_clex_str;
+    until_timestamp_str= null_clex_str;
     sql_delay= -1;
     is_demotion_opt= 0;
     is_until_before_gtids= false;
+    is_until_before_timestamp= false;
     /*
       Clearing the bitmasks suffices for the DEFAULT-capable options;
       the value fields are only read when their bit is set.

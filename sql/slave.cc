@@ -3008,7 +3008,8 @@ void store_master_info(THD *thd, Master_info *mi, TABLE *table,
   msg= (mi->rli.until_condition==Relay_log_info::UNTIL_NONE ? "None" :
         (mi->rli.until_condition==Relay_log_info::UNTIL_MASTER_POS? "Master":
          (mi->rli.until_condition==Relay_log_info::UNTIL_RELAY_POS? "Relay":
-          "Gtid")));
+          (mi->rli.until_condition==Relay_log_info::UNTIL_GTID? "Gtid":
+           "Timestamp"))));
   (*field++)->store(msg, strlen(msg), &my_charset_bin);
   store_string_or_null(field++, mi->rli.until_log_name);
   (*field++)->store((ulonglong) mi->rli.until_log_pos, true);
@@ -3172,6 +3173,11 @@ void store_master_info(THD *thd, Master_info *mi, TABLE *table,
     (*field++)->set_null();
     (*field++)->set_null();
   }
+  /* Until_Timestamp, shown in the session time zone */
+  if (mi->rli.until_condition == Relay_log_info::UNTIL_TIMESTAMP)
+    (*field++)->store_timestamp(mi->rli.until_timestamp, 0);
+  else
+    (*field++)->set_null();
   mysql_mutex_unlock(&mi->rli.err_lock);
   mysql_mutex_unlock(&mi->err_lock);
   mysql_mutex_unlock(&mi->rli.data_lock);
@@ -4167,11 +4173,13 @@ static int exec_relay_log_event(THD* thd, Relay_log_info* rli,
       }
     }
     /*
-      This tests if the position of the beginning of the current event
-      hits the UNTIL barrier.
+      This tests if the position of the beginning of the current event, or
+      the timestamp of the GTID event that starts an event group, hits the
+      UNTIL barrier.
     */
     if ((rli->until_condition == Relay_log_info::UNTIL_MASTER_POS ||
-         rli->until_condition == Relay_log_info::UNTIL_RELAY_POS) &&
+         rli->until_condition == Relay_log_info::UNTIL_RELAY_POS ||
+         rli->until_condition == Relay_log_info::UNTIL_TIMESTAMP) &&
         (ev->server_id != global_system_variables.server_id ||
          rli->replicate_same_server_id) &&
         rli->is_until_satisfied(ev))
@@ -4188,6 +4196,35 @@ static int exec_relay_log_event(THD* thd, Relay_log_info* rli,
 #endif /* WITH_WSREP */
       delete ev;
       DBUG_RETURN(1);
+    }
+
+    /*
+      UNTIL SQL_BEFORE_TIMESTAMP / SQL_AFTER_TIMESTAMP needs the GTID event
+      at the start of each event group. An event group without one (a
+      master without GTID support) has no timestamp to check before the
+      group starts, so it is an error.
+    */
+    if (rli->until_condition == Relay_log_info::UNTIL_TIMESTAMP &&
+        Log_event::is_group_event(typ) &&
+        (ev->server_id != global_system_variables.server_id ||
+         rli->replicate_same_server_id))
+    {
+      if (typ == GTID_EVENT)
+        rli->until_timestamp_gtid_seen= true;
+      else if (!rli->is_in_group() && !rli->until_timestamp_gtid_seen)
+      {
+        my_error(ER_SLAVE_FATAL_ERROR, MYF(0),
+                 "START SLAVE UNTIL SQL_BEFORE_TIMESTAMP or "
+                 "SQL_AFTER_TIMESTAMP found an event group without a GTID "
+                 "event; it can only be used with a master that writes "
+                 "GTID events");
+        mysql_mutex_unlock(&rli->data_lock);
+#ifdef WITH_WSREP
+        wsrep_after_statement(thd);
+#endif /* WITH_WSREP */
+        delete ev;
+        DBUG_RETURN(1);
+      }
     }
 
     { /**
@@ -4226,6 +4263,12 @@ static int exec_relay_log_event(THD* thd, Relay_log_info* rli,
     }
 
     update_state_of_relay_log(rli, ev);
+
+    /* The event group that the GTID event started has ended */
+    if (rli->until_condition == Relay_log_info::UNTIL_TIMESTAMP &&
+        Log_event::is_group_event(typ) && typ != GTID_EVENT &&
+        !rli->is_in_group())
+      rli->until_timestamp_gtid_seen= false;
 
     if (rli->mi->using_parallel())
     {
@@ -5621,7 +5664,27 @@ pthread_handler_t handle_slave_sql(void *arg)
     rli->parallel.wait_for_done(thd, rli);
   };
  /* Gtid_list_log_event::do_apply_event has already reported the GTID until */
-  if (rli->stop_for_until && rli->until_condition != Relay_log_info::UNTIL_GTID)
+  if (rli->stop_for_until &&
+      rli->until_condition == Relay_log_info::UNTIL_TIMESTAMP)
+  {
+    /*
+      Not thd->variables.time_zone: applying a Query event sets it to the
+      time zone of the master's session.
+    */
+    Time_zone *tz= global_system_variables.time_zone;
+    const String *tz_name= tz->get_name();
+    MYSQL_TIME ltime;
+    char buf[MAX_DATE_STRING_REP_LENGTH];
+    tz->gmt_sec_to_TIME(&ltime, rli->until_timestamp);
+    my_datetime_to_str(&ltime, buf, 0);
+    sql_print_information("Slave SQL thread stopped because it reached its"
+                          " UNTIL %s '%s' (time_zone '%.*s')",
+                          rli->is_until_before_timestamp ?
+                          "SQL_BEFORE_TIMESTAMP" : "SQL_AFTER_TIMESTAMP",
+                          buf, (int) tz_name->length(), tz_name->ptr());
+  }
+  else if (rli->stop_for_until &&
+           rli->until_condition != Relay_log_info::UNTIL_GTID)
   {
     if (global_system_variables.log_warnings > 2)
       sql_print_information("Slave SQL thread UNTIL stop was requested at position "

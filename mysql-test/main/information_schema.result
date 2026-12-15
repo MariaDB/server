@@ -974,6 +974,7 @@ ROUTINES	CREATED	datetime
 ROUTINES	LAST_ALTERED	datetime
 SLAVE_STATUS	Master_last_event_time	datetime
 SLAVE_STATUS	Slave_last_event_time	datetime
+SLAVE_STATUS	Until_Timestamp	datetime
 TABLES	CREATE_TIME	datetime
 TABLES	UPDATE_TIME	datetime
 TABLES	CHECK_TIME	datetime
