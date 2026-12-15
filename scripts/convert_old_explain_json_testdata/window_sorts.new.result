@@ -1,0 +1,54 @@
+explain format=json select * from (select a, c,
+sum(b) over (partition by a,c) as sum_b,
+avg(b) over (partition by c) as avg_b
+from t2 ) as t
+where t.a > 2 and t.c in ('aa','bb','cc');
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "<derived2>",
+          "access_type": "ALL",
+          "rows": 20,
+          "filtered": 100,
+          "attached_condition": "t.a > 2 and t.c in ('aa','bb','cc')",
+          "materialized": {
+            "query_block": {
+              "select_id": 2,
+              "window_functions_computation": {
+                "sorts": [
+                  {
+                    "filesort": {
+                      "sort_key": "t2.a, t2.c"
+                    }
+                  },
+                  {
+                    "filesort": {
+                      "sort_key": "t2.c"
+                    }
+                  }
+                ],
+                "temporary_table": {
+                  "nested_loop": [
+                    {
+                      "table": {
+                        "table_name": "t2",
+                        "access_type": "ALL",
+                        "rows": 20,
+                        "filtered": 100,
+                        "attached_condition": "t2.c in ('aa','bb','cc')"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}
