@@ -891,6 +891,7 @@ err:
              ER_THD(get_thd(), ER_CANT_CREATE_GEOMETRY_OBJECT), MYF(0));
 err_exit:
   bzero(ptr, Field_blob::pack_length());
+  set_null();
   return -1;
 }
 
