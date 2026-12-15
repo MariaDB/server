@@ -562,6 +562,7 @@ sp_head::sp_head(MEM_ROOT *mem_root_arg, sp_package *parent,
      an assert when this is done.
    */
    m_qname(null_clex_str),
+   m_cache_key(null_clex_str),
    m_params(null_clex_str),
    m_body(null_clex_str),
    m_body_utf8(null_clex_str),
@@ -656,6 +657,14 @@ sp_package::~sp_package()
   if (m_current_routine)
     sp_head::destroy(m_current_routine->sphead);
   delete m_rcontext;
+}
+
+
+bool sp_head::init_qname()
+{
+  return !(m_qname= to_identifier_chain2().
+                      make_qname_casedn_part1(&main_mem_root)).str ||
+         !(m_cache_key= sp_cache_make_key(&main_mem_root, this)).str;
 }
 
 

@@ -32,3 +32,5 @@ i	j
 connection node_2b;
 connection node_1;
 DROP TABLE t1;
+connection node_2;
+CALL mtr.add_suppression("WSREP: Refusing exit for the last slave thread");

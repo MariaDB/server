@@ -9607,6 +9607,23 @@ CREATE PROCEDURE sp() SELECT @;
 --echo # End of 10.7 tests
 
 --echo #
+--echo # MDEV-42704 Package variables are not shared between calls which spell the package name differently (ſ and s)
+--echo #
+--echo # Dots in names must not make two routines share a routine cache entry
+--echo #
+
+CREATE DATABASE `a.b`;
+CREATE DATABASE a;
+CREATE PROCEDURE `a.b`.c() SELECT 'database a.b, procedure c' AS called;
+CREATE PROCEDURE a.`b.c`() SELECT 'database a, procedure b.c' AS called;
+CALL `a.b`.c();
+CALL a.`b.c`();
+DROP DATABASE `a.b`;
+DROP DATABASE a;
+
+--echo # End of 11.4 tests
+
+--echo #
 --echo # MDEV-35437 Suppress "This function has the same name" warnings in I_S queries
 --echo #
 

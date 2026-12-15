@@ -2,7 +2,8 @@ connection node_2;
 connection node_1;
 connection node_1;
 CREATE TABLE t1 (a INT PRIMARY KEY, b INT,
-c INT AS (b + 1) VIRTUAL, KEY(c)) ENGINE=InnoDB;
+c INT AS (b + 1) VIRTUAL, KEY(c))
+ENGINE=InnoDB STATS_AUTO_RECALC=0;
 INSERT INTO t1 (a, b) VALUES (1, 1), (2, 2), (3, 3);
 SET GLOBAL innodb_max_purge_lag_wait= 0;
 SET @old_debug_dbug= @@global.debug_dbug;

@@ -1,0 +1,49 @@
+#
+# MDEV-42891: binlog_alter_two_phase=ON has no effect when Galera is used.
+# With wsrep_on=ON, SET [GLOBAL|SESSION] binlog_alter_two_phase=ON gives an
+# error. A session with wsrep_on=OFF is not replicated, so it can set the
+# session value and log ALTER TABLE in two phases. It can not set the
+# global value, which is the default for sessions that use Galera.
+#
+--source include/have_log_bin.inc
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_1
+--error ER_WRONG_ARGUMENTS
+SET SESSION binlog_alter_two_phase= 1;
+--error ER_WRONG_ARGUMENTS
+SET GLOBAL binlog_alter_two_phase= 1;
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+
+--echo # A session with wsrep_on=OFF can set the session value
+SET SESSION wsrep_on= OFF;
+SET SESSION binlog_alter_two_phase= 1;
+--error ER_WRONG_ARGUMENTS
+SET GLOBAL binlog_alter_two_phase= 1;
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+
+CREATE TABLE t1 (a INT PRIMARY KEY) ENGINE=InnoDB;
+--let $binlog_start= query_get_value(SHOW MASTER STATUS, Position, 1)
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+ALTER TABLE t1 ADD COLUMN b INT;
+--replace_result $binlog_file BINLOG_FILE $binlog_start BINLOG_START
+--replace_column 1 # 2 # 4 # 5 #
+--replace_regex /GTID [0-9]+-[0-9]+-[0-9]+/GTID #/ /id=[0-9]+/id=#/
+--eval SHOW BINLOG EVENTS IN '$binlog_file' FROM $binlog_start
+INSERT INTO t1 VALUES (1, 1);
+SELECT * FROM t1;
+
+--connection node_2
+SELECT COUNT(*) FROM information_schema.tables
+WHERE table_schema = 'test' AND table_name = 't1';
+
+--connection node_1
+DROP TABLE t1;
+
+--echo # SET wsrep_on=ON sets the session value to OFF
+SET SESSION wsrep_on= ON;
+SELECT @@session.binlog_alter_two_phase, @@global.binlog_alter_two_phase;
+
+--echo # End of 10.11 tests
+--source include/galera_end.inc
