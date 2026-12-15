@@ -77,3 +77,5 @@ SET debug_sync='RESET';
 
 # Make sure no pending signals are leftover to surprise subsequent tests.
 SELECT @@debug_sync;
+
+--source include/galera_end.inc

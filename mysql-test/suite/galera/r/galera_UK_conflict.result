@@ -179,3 +179,5 @@ f1	f2	f3
 8	8	8
 10	10	0
 DROP TABLE t1;
+disconnect node_2;
+disconnect node_1;

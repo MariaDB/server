@@ -52,3 +52,5 @@ EXPECT_0
 connection node_1;
 DROP TABLE t1;
 DROP TABLE t2;
+disconnect node_2;
+disconnect node_1;

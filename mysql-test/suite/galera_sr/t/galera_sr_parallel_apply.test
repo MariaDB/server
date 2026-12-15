@@ -57,3 +57,5 @@ DROP TABLE t1;
 --disable_query_log
 --eval SET GLOBAL wsrep_slave_threads = $wsrep_slave_threads_orig;
 --enable_query_log
+
+--source include/galera_end.inc

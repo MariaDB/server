@@ -91,3 +91,5 @@ SELECT COUNT(DISTINCT f1) FROM t1;
 DROP TABLE t1;
 DROP TABLE ten;
 DROP PROCEDURE p1;
+
+--source include/galera_end.inc
