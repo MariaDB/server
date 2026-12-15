@@ -672,6 +672,7 @@ void log_t::header_rewrite(lsn_t old_first_lsn) noexcept
   sql_print_information("InnoDB: setting innodb_log_archive=%u"
                         " at innodb_log_recovery_start=" LSN_PF,
                         !!old_first_lsn, end_lsn);
+  DEBUG_SYNC_C("innodb_log_header_rewrite");
 
   byte* c= checkpoint_buf;
   ut_ad(end_lsn >= first_lsn);

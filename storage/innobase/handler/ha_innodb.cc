@@ -20523,7 +20523,9 @@ static void innodb_log_archive_update(THD *thd, st_mysql_sys_var*,
 {
   /* MDEV-36828 TODO: On failure, report which other setting
   conflicted with the request */
+  mysql_mutex_unlock(&LOCK_global_system_variables);
   log_sys.set_archive(*static_cast<const my_bool*>(save), thd);
+  mysql_mutex_lock(&LOCK_global_system_variables);
 }
 
 static MYSQL_SYSVAR_BOOL(log_archive, log_sys.archive,
