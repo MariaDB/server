@@ -1948,7 +1948,7 @@ void btr_search_move_or_delete_hash_entries(buf_block_t *new_block,
 
   dict_index_t *index= block->index;
 
-  if (!btr_search.may_be_enabled(index))
+  if (!btr_search.get_enabled())
     return;
 
   dict_index_t *new_block_index= new_block->index;
@@ -1960,8 +1960,7 @@ void btr_search_move_or_delete_hash_entries(buf_block_t *new_block,
   {
     ut_ad(!index || index == new_block_index);
 drop_exit:
-    if (btr_search.is_enabled(new_block_index))
-      btr_search_drop_page_hash_index(block, nullptr);
+    btr_search_drop_page_hash_index(block, nullptr);
     return;
   }
 
@@ -1985,6 +1984,12 @@ drop_exit:
     part.latch.rd_unlock();
     btr_search_build_page_hash_index(index, new_block, part,
                                      left_bytes_fields, mtr);
+    /* If the adaptive hash index was disabled for the index, new_block
+    was not hashed and the entries were not moved. Drop them, because
+    they point to records that will be deleted from block. No other
+    thread can hash new_block, because we hold new_block->page.lock. */
+    if (!new_block->index)
+      goto drop_exit;
     return;
   }
 
@@ -2002,11 +2007,14 @@ void btr_search_update_hash_on_delete(btr_cur_t *cursor) noexcept
 
   assert_block_ahi_valid(block);
   dict_index_t *index= block->index;
-  if (!index || !btr_search.is_enabled(index))
+  if (!index)
     return;
   ut_ad(!cursor->index()->table->is_temporary());
 
-  if (UNIV_UNLIKELY(index != cursor->index()))
+  /* If the adaptive hash index was disabled for the index after the
+  page was hashed, drop the entries instead of maintaining them. */
+  if (UNIV_UNLIKELY(index != cursor->index() ||
+                    !btr_search.is_enabled(index)))
   {
     btr_search_drop_page_hash_index(block, nullptr);
     return;
