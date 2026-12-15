@@ -3098,6 +3098,16 @@ static void get_sequence_structure(const char *seq, const char *db)
       DBUG_VOID_RETURN;
     }
 
+    if (multi_file_output)
+    {
+      if (!(sql_file= open_sql_file_for_table(db, seq, O_WRONLY)))
+      {
+        mysql_free_result(result);
+        DBUG_VOID_RETURN;
+      }
+      write_header(sql_file, db);
+    }
+
     print_comment(sql_file, 0,
               "\n--\n-- Sequence structure for %s\n--\n\n",
               fix_for_comment(result_seq));
@@ -3113,17 +3123,23 @@ static void get_sequence_structure(const char *seq, const char *db)
 
     // Restore next not cached value from sequence
     my_snprintf(buff, sizeof(buff), "SELECT next_not_cached_value FROM %s", result_seq);
-    if (mysql_query_with_error_report(mysql, &result, buff))
+    if (!mysql_query_with_error_report(mysql, &result, buff))
     {
-      DBUG_VOID_RETURN;
+      row= mysql_fetch_row(result);
+      if (row[0])
+      {
+        fprintf(sql_file, "DO SETVAL(%s, %s, 0);\n", result_seq, row[0]);
+      }
+      // Sequences will not use inserts, so no need for REPLACE and LOCKS
+      mysql_free_result(result);
     }
-    row= mysql_fetch_row(result);
-    if (row[0])
+
+    if (sql_file != md_result_file)
     {
-      fprintf(sql_file, "DO SETVAL(%s, %s, 0);\n", result_seq, row[0]);
+      fputs("\n", sql_file);
+      write_footer(sql_file);
+      my_fclose(sql_file, MYF(MY_WME));
     }
-    // Sequences will not use inserts, so no need for REPLACE and LOCKS
-    mysql_free_result(result);
   }
   DBUG_VOID_RETURN;
 }

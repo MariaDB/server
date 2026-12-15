@@ -52,6 +52,7 @@ struct TableDDLInfo
   std::vector<KeyDefinition> secondary_indexes;
   std::string storage_engine;
   std::string table_name;
+  bool is_sequence= false;
   /* Innodb is using first UNIQUE key for clustering, if no PK is set*/
   std::string non_pk_clustering_key_name;
 
