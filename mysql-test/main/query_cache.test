@@ -1972,22 +1972,28 @@ show status like "Qcache_inserts";
 alter table t1 sql_cache=1;
 show create table t1;
 select create_options from information_schema.tables where table_name='t1';
+--disable_cursor_protocol
 select * from t1;
 show status like "Qcache_inserts";
 select * from t1;
+--enable_cursor_protocol
 show status like "Qcache_hits";
 select * from t1,t2 where t1.a=t2.a;
 select * from t2;
 show status like "Qcache_inserts";
 alter table t2 sql_cache=1;
+--disable_cursor_protocol
 select * from t1,t2 where t1.a=t2.a;
+--enable_cursor_protocol
 show status like "Qcache_inserts";
 alter table t1 sql_cache=default;
 show create table t1;
 select a from t1;
 select * from t1,t2 where t1.a=t2.a;
 show status like "Qcache_inserts";
+--disable_cursor_protocol
 select sql_cache a from t1;
+--enable_cursor_protocol
 show status like "Qcache_inserts";
 drop table t1,t2;
 
@@ -2022,6 +2028,7 @@ create table t1 (a int);
 insert into t1 values (1),(2);
 create view v1 as select sql_cache * from t1;
 
+--disable_cursor_protocol
 --echo # DEMAND: SQL_CACHE is found by the parser, anywhere in the query
 set global query_cache_type=DEMAND;
 set query_cache_type=DEMAND;
@@ -2086,6 +2093,7 @@ select * from t1;
 --echo # 1 insert (done by ON), no hit
 show status like "Qcache_inserts";
 show status like "Qcache_hits";
+--enable_cursor_protocol
 
 --echo # SQL_NO_CACHE is honoured in any position in all modes
 set query_cache_type=ON;
