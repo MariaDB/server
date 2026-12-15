@@ -11,13 +11,13 @@
 --let $log= $MYSQLTEST_VARDIR/tmp/rf.err
 --mkdir $log.2
 --let $restart_noprint= 2
---let $restart_parameters= --log-error=$log --log-error-file-buffer-size=8192 --log-error-file-rotate-size=1 --log-error-file-rotations=2 --log-warnings=2
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=10240 --log-error-file-rotate-size=1M --log-error-file-rotations=2 --log-warnings=2
 --source include/restart_mysqld.inc
 
 --disable_query_log
 --disable_result_log
 --let $i= 0
-while ($i < 3)
+while ($i < 25000)
 {
   --error ER_ACCESS_DENIED_ERROR
   --connect (bad,localhost,rf_$i,wrong,test)

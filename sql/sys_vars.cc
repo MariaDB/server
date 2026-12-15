@@ -1671,10 +1671,10 @@ static Sys_var_charptr_fscs Sys_log_error(
 static Sys_var_ulonglong Sys_log_error_file_buffer_size(
   "log_error_file_buffer_size",
   "Size in bytes of the buffer of the error log file. 0 writes each "
-  "message at once. A size below 1024 is changed to 1024. Then, with "
+  "message at once. A size from 1 to 10239 is changed to 10240. With "
   "log_error_file_rotations > 0, a size above log_error_file_rotate_size "
-  "is changed to log_error_file_rotate_size, which can be below 1024. "
-  "Needs log-error. Set at startup only",
+  "is changed to log_error_file_rotate_size. Needs log-error. Set at "
+  "startup only",
   READ_ONLY GLOBAL_VAR(log_error_file_buffer_size),
   CMD_LINE(REQUIRED_ARG), VALID_RANGE(0, ULONGLONG_MAX),
   DEFAULT(0), BLOCK_SIZE(1));
@@ -1690,10 +1690,13 @@ static Sys_var_uint Sys_log_error_file_rotations(
 
 static Sys_var_ulonglong Sys_log_error_file_rotate_size(
   "log_error_file_rotate_size",
-  "Rotate the error log when its size reaches this many bytes. Rotation "
-  "needs log_error_file_rotations > 0 and log_error_file_buffer_size > 0",
+  "Rotate the error log when its size reaches this many bytes. A size "
+  "from 1 to 1048575 is changed to 1048576. 0 rotates the error log at "
+  "each write, without buffer: log_error_file_buffer_size is then changed "
+  "to 0. Rotation needs log_error_file_rotations > 0 and "
+  "log_error_file_buffer_size > 0 at startup. Set at startup only",
   READ_ONLY GLOBAL_VAR(log_error_file_rotate_size),
-  CMD_LINE(REQUIRED_ARG), VALID_RANGE(1, ULONGLONG_MAX),
+  CMD_LINE(REQUIRED_ARG), VALID_RANGE(0, ULONGLONG_MAX),
   DEFAULT(1024*1024*1024), BLOCK_SIZE(1));
 
 static Sys_var_bit Sys_log_queries_not_using_indexes(

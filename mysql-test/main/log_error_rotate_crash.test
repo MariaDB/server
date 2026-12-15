@@ -12,14 +12,14 @@
 --let $log= $MYSQLTEST_VARDIR/tmp/log_error_rotate_crash.err
 --remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_rotate_crash.err*
 --let $restart_noprint= 2
---let $restart_parameters= --log-error=$log --log-error-file-buffer-size=1024 --log-error-file-rotate-size=4096 --log-error-file-rotations=2 --log-warnings=2
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=10240 --log-error-file-rotate-size=1M --log-error-file-rotations=2 --log-warnings=2
 --source include/restart_mysqld.inc
 
 # Write enough messages to rotate the error log
 --disable_query_log
 --disable_result_log
 --let $i= 0
-while ($i < 120)
+while ($i < 12000)
 {
   --error ER_ACCESS_DENIED_ERROR
   --connect (con_bad_$i,localhost,no_such_user_$i,wrong_password,test)
@@ -64,14 +64,14 @@ EOF
 --source include/wait_until_disconnected.inc
 
 --let SEARCH_FILE= $log
---let SEARCH_PATTERN= \[Warning\] Access denied for user 'no_such_user_119'
+--let SEARCH_PATTERN= \[Warning\] Access denied for user 'no_such_user_11999'
 --source include/search_pattern_in_file.inc
 --let SEARCH_PATTERN= got signal 6
 --source include/search_pattern_in_file.inc
 --let LOG_FILE= $log
 --perl
 open(my $fh, '<', $ENV{LOG_FILE}) or die; my @l= <$fh>; close($fh);
-my ($last)= grep { $l[$_] =~ /no_such_user_119'/ } 0 .. $#l;
+my ($last)= grep { $l[$_] =~ /no_such_user_11999'/ } 0 .. $#l;
 my ($crash)= grep { $l[$_] =~ /got signal 6/ } 0 .. $#l;
 print "the buffered messages are before the crash report: ",
       (defined $last && defined $crash && $last < $crash ? 1 : 0), "\n";

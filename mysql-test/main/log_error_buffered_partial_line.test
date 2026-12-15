@@ -5,13 +5,13 @@
 --echo # line; buffer sizes below 8192 are rounded up silently
 --echo #
 
---let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=1024 --log-warnings=2
+--let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=10240 --log-warnings=2
 --source include/restart_mysqld.inc
 SELECT @@log_error_file_buffer_size;
 --disable_query_log
 --disable_result_log
 --let $i= 0
-while ($i < 10)
+while ($i < 200)
 {
   --error ER_ACCESS_DENIED_ERROR
   --connect (bad,localhost,bad_user_$i,wrong,test)
@@ -25,40 +25,63 @@ while ($i < 10)
 --perl
 open(my $fh, '<:raw', $ENV{PLLOGF}) or die "$ENV{PLLOGF}: $!";
 local $/; my $c= <$fh>; close($fh);
+my $n= () = $c =~ /Access denied for user 'bad_user_\d+'/g;
+print "the live error log has failed logins written from the buffer: ", ($n > 0 ? 1 : 0), "\n";
 print "the live error log ends with a complete line: ", (substr($c, -1) eq "\n" ? 1 : 0), "\n";
 EOF
 --remove_file $MYSQLTEST_VARDIR/tmp/pl.err
 
---echo # A size below 1024 is changed to 1024, with a warning
---let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=100
+--echo # A size from 1 to 10239 is changed to 10240, with a warning
+--let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=10239
 --source include/restart_mysqld.inc
 SELECT @@log_error_file_buffer_size;
 --let SEARCH_FILE= $MYSQLTEST_VARDIR/tmp/pl.err
---let SEARCH_PATTERN= \[Warning\] log_error_file_buffer_size is changed from 100 to 1024
+--let SEARCH_PATTERN= \[Warning\] log_error_file_buffer_size is changed from 10239 to 10240: the smallest size above 0\n
+--source include/search_pattern_in_file.inc
+
+--echo # A rotate size from 1 to 1048575 is changed to 1048576, with a warning
+--let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=10240 --log-error-file-rotate-size=1048575 --log-error-file-rotations=2
+--source include/restart_mysqld.inc
+SELECT @@log_error_file_buffer_size, @@log_error_file_rotate_size;
+--let SEARCH_PATTERN= \[Warning\] log_error_file_rotate_size is changed from 1048575 to 1048576: the smallest size above 0\n
+--source include/search_pattern_in_file.inc
+
+--echo # The smallest sizes above 0 are kept, without a warning
+--remove_file $MYSQLTEST_VARDIR/tmp/pl.err
+--let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=10240 --log-error-file-rotate-size=1048576 --log-error-file-rotations=2
+--source include/restart_mysqld.inc
+SELECT @@log_error_file_buffer_size, @@log_error_file_rotate_size;
+--let SEARCH_PATTERN= is changed from
 --source include/search_pattern_in_file.inc
 
 --echo # With rotation, a size above log_error_file_rotate_size is changed to it
---let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=8192 --log-error-file-rotate-size=1000000 --log-error-file-rotations=2
+--let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=20000 --log-error-file-rotate-size=1M --log-error-file-rotations=2
 --source include/restart_mysqld.inc
 SELECT @@log_error_file_buffer_size;
---let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=2000000 --log-error-file-rotate-size=1000000 --log-error-file-rotations=2
+--let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=2000000 --log-error-file-rotate-size=1M --log-error-file-rotations=2
 --source include/restart_mysqld.inc
 SELECT @@log_error_file_buffer_size;
---let SEARCH_PATTERN= \[Warning\] log_error_file_buffer_size is changed from 2000000 to 1000000
+--let SEARCH_PATTERN= \[Warning\] log_error_file_buffer_size is changed from 2000000 to 1048576: with log_error_file_rotations > 0 a size above log_error_file_rotate_size is changed to it\n
 --source include/search_pattern_in_file.inc
 
---echo # With rotation, the size can be below 1024: log_error_file_rotate_size
---echo # is applied after the minimum, and the warning says so
+--echo # A rotate size of 0 is kept: the error log is rotated at each write,
+--echo # without buffer
 --remove_files_wildcard $MYSQLTEST_VARDIR/tmp pl.err*
---let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=2000 --log-error-file-rotate-size=500 --log-error-file-rotations=50
+--let $restart_parameters= --log-error=$MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=10240 --log-error-file-rotate-size=0 --log-error-file-rotations=2
 --source include/restart_mysqld.inc
-SELECT @@log_error_file_buffer_size;
---let SEARCH_FILE= $MYSQLTEST_VARDIR/tmp/pl.err*
---let SEARCH_PATTERN= \[Warning\] log_error_file_buffer_size is changed from 2000 to 500: a size below 1024 is changed to 1024, then with log_error_file_rotations > 0 a size above log_error_file_rotate_size is changed to it\n
---source include/search_pattern_in_file.inc
+SELECT @@log_error_file_buffer_size, @@log_error_file_rotate_size;
+# The files are read after shutdown, when no write rotates them
+--source include/shutdown_mysqld.inc
+--let PLLOGF= $MYSQLTEST_VARDIR/tmp/pl.err
+--perl
+for my $f ("$ENV{PLLOGF}.2", "$ENV{PLLOGF}.1") {
+  open(my $fh, '<', $f) or die "$f: $!"; my @l= <$fh>; close($fh);
+  print "lines in a rotated file: ", scalar(@l), "\n";
+}
+EOF
 
 --let $restart_parameters=
---source include/restart_mysqld.inc
+--source include/start_mysqld.inc
 --remove_files_wildcard $MYSQLTEST_VARDIR/tmp pl.err*
 
 --echo # End of 13.3 tests

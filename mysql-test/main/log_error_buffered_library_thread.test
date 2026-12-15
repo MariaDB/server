@@ -11,7 +11,7 @@
 --let $log= $MYSQLTEST_VARDIR/tmp/log_error_buffered_library_thread.err
 --remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_buffered_library_thread.err*
 --let $restart_noprint= 2
---let $restart_parameters= --log-error=$log --log-error-file-buffer-size=1024
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=10240
 --source include/restart_mysqld.inc
 
 SET @saved_dbug= @@SESSION.debug_dbug;

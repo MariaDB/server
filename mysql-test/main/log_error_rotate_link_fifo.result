@@ -4,7 +4,7 @@
 #
 # The error log is a symbolic link: the rotation renames the file that
 # it points to, and the link stays
-# restart: --log-error=MYSQLTEST_VARDIR/tmp/sl_link/err.log --log-error-file-buffer-size=1024 --log-error-file-rotate-size=2048 --log-error-file-rotations=2 --log-warnings=2
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/sl_link/err.log --log-error-file-buffer-size=10240 --log-error-file-rotate-size=1M --log-error-file-rotations=2 --log-warnings=2
 connection default;
 FLUSH ERROR LOGS;
 err.log is a symbolic link
@@ -13,7 +13,7 @@ real.log
 real.log.1
 real.log.2
 # The error log is a named pipe: it is not rotated
-# restart: --log-error=MYSQLTEST_VARDIR/tmp/err_fifo.log --log-error-file-buffer-size=1024 --log-error-file-rotate-size=2048 --log-error-file-rotations=2 --log-warnings=2
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/err_fifo.log --log-error-file-buffer-size=10240 --log-error-file-rotate-size=1M --log-error-file-rotations=2 --log-warnings=2
 connection default;
 FLUSH ERROR LOGS;
 err_fifo.log is a named pipe

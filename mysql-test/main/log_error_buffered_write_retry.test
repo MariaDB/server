@@ -53,7 +53,7 @@ sub wait_exit {
   return undef;
 }
 
-foreach my $buf (1024) {
+foreach my $buf (10240) {
   my $dd=   "$vardir/tmp/we_wr_data_$buf";
   my $log=  "$vardir/tmp/we_wr_$buf.err";
   my $out=  "$vardir/tmp/we_wr_$buf.out";
@@ -83,7 +83,7 @@ foreach my $buf (1024) {
   system("$client --no-defaults -uroot -S $sock -e 'FLUSH ERROR LOGS'") == 0 or die "flush";
   my $limit= (-s $log) + 3000;
   system("$prlimit --pid $pid --fsize=$limit:unlimited") == 0 or die "prlimit";
-  $login->("we_full_$_") for (1 .. 100);
+  $login->("we_full_$_") for (1 .. 300);
   my $alive= kill(0, $pid) ? "yes" : "NO";
   system("$prlimit --pid $pid --fsize=unlimited:unlimited");
   $login->("we_post_$_") for (1 .. 3);
@@ -107,7 +107,7 @@ foreach my $buf (1024) {
   print "buffer $buf: server alive during the write failure: $alive, exit ", (defined $st ? ($st >> 8) . "/" . ($st & 127) : "?"),
         ", messages after the failure in the log: $post of 3, lines written twice: $twice\n";
   print "buffer $buf: joined lines: $joined, every message during the failure is in the log or counted as lost: ",
-        ($full + $lost >= 100 ? "yes" : "NO ($full in the log, $lost lost)"), "\n";
+        ($full + $lost >= 300 ? "yes" : "NO ($full in the log, $lost lost)"), "\n";
   system("rm -rf $dd $log $out $sock $vardir/tmp/we_wr_$buf.pid");
 }
 EOF

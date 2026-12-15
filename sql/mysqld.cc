@@ -5273,6 +5273,28 @@ create_dir_path_if_needed(const char *dir)
 }
 
 
+#ifndef EMBEDDED_LIBRARY
+/*
+  Raise a size of the buffered error log that is above 0 and below min to
+  min, with a warning. 0 is kept.
+
+  @param name  The name of the system variable
+  @param size  The system variable
+  @param min   The smallest size above 0
+*/
+static void raise_to_min_size(const char *name, ulonglong *size,
+                              ulonglong min)
+{
+  if (*size && *size < min)
+  {
+    sql_print_warning("%s is changed from %llu to %llu: the smallest size "
+                      "above 0", name, *size, min);
+    *size= min;
+  }
+}
+#endif
+
+
 static int init_server_components()
 {
   DBUG_ENTER("init_server_components");
@@ -5375,6 +5397,15 @@ static int init_server_components()
     buffered writer. With --help or --validate-config (opt_abort) the error
     log file is not set up.
   */
+  if (opt_error_log && !opt_abort)
+  {
+    raise_to_min_size("log_error_file_buffer_size",
+                      &log_error_file_buffer_size,
+                      MIN_LOG_ERROR_FILE_BUFFER_SIZE);
+    raise_to_min_size("log_error_file_rotate_size",
+                      &log_error_file_rotate_size,
+                      MIN_LOG_ERROR_FILE_ROTATE_SIZE);
+  }
   if (opt_error_log && !opt_abort && log_error_file_buffer_size)
   {
     const size_t buffer_size= size_t(MY_MIN(log_error_file_buffer_size,
@@ -5399,10 +5430,9 @@ static int init_server_components()
             size != log_error_file_buffer_size)
         {
           sql_print_warning("log_error_file_buffer_size is changed from %llu "
-                            "to %zu: a size below 1024 is changed to 1024, "
-                            "then with log_error_file_rotations > 0 a size "
-                            "above log_error_file_rotate_size is changed "
-                            "to it",
+                            "to %zu: with log_error_file_rotations > 0 a "
+                            "size above log_error_file_rotate_size is "
+                            "changed to it",
                             log_error_file_buffer_size, size);
           log_error_file_buffer_size= size;
         }

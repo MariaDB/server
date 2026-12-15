@@ -53,7 +53,7 @@ for (my $try= 0; $try < 300 && !$shutdown; $try++) {
   select(undef, undef, undef, 0.1) unless $shutdown;
 }
 print "the pipe has the warning: $warning\n";
-print "the pipe has every message: ", ($count == 60 ? 1 : 0), "\n";
+print "the pipe has every message: ", ($count == 20000 ? 1 : 0), "\n";
 print "the pipe has the shutdown message: $shutdown\n";
 # A reader that still waits for a writer ends: it reads end of file
 if (sysopen(my $w, $ENV{PIPE_LOG_FILE}, O_WRONLY | O_NONBLOCK)) {

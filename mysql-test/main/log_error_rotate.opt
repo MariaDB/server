@@ -1,1 +1,1 @@
---log-error-file-buffer-size=1024
+--log-error-file-buffer-size=10240

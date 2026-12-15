@@ -25,7 +25,7 @@ EOF
 --source $base/name.inc
 
 --error 1
---exec $MYSQLD --no-defaults --datadir=$base --skip-networking --socket=$base/s.sock --loose-skip-innodb --default-storage-engine=no_such_engine --log-error=$log --log-error-file-buffer-size=1024 --log-error-file-rotations=999 --log-error-file-rotate-size=1000000
+--exec $MYSQLD --no-defaults --datadir=$base --skip-networking --socket=$base/s.sock --loose-skip-innodb --default-storage-engine=no_such_engine --log-error=$log --log-error-file-buffer-size=10240 --log-error-file-rotations=999 --log-error-file-rotate-size=1M
 
 --copy_file $log $base/open_fail.err
 --let SEARCH_FILE= $base/open_fail.err

@@ -10,13 +10,13 @@
 --echo # stdout and stderr cannot be pointed at the new file after rotation
 --let $log= $MYSQLTEST_VARDIR/tmp/rsf.err
 --let $restart_noprint= 2
---let $restart_parameters= --log-error=$log --log-error-file-buffer-size=8192 --log-error-file-rotate-size=16384 --log-error-file-rotations=9 --log-warnings=2 --debug-dbug=+d,logger_reopen_streams_fail
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=10240 --log-error-file-rotate-size=1M --log-error-file-rotations=9 --log-warnings=2 --debug-dbug=+d,logger_reopen_streams_fail
 --source include/restart_mysqld.inc
 
 --disable_query_log
 --disable_result_log
 --let $i= 0
-while ($i < 300)
+while ($i < 25000)
 {
   --error ER_ACCESS_DENIED_ERROR
   --connect (bad,localhost,rsf_$i,wrong,test)

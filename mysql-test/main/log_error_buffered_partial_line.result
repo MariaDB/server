@@ -2,33 +2,47 @@
 # MDEV-43163 Buffered error log: the live error log ends in a partial
 # line; buffer sizes below 8192 are rounded up silently
 #
-# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=1024 --log-warnings=2
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=10240 --log-warnings=2
 SELECT @@log_error_file_buffer_size;
 @@log_error_file_buffer_size
-1024
+10240
+the live error log has failed logins written from the buffer: 1
 the live error log ends with a complete line: 1
-# A size below 1024 is changed to 1024, with a warning
-# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=100
+# A size from 1 to 10239 is changed to 10240, with a warning
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=10239
 SELECT @@log_error_file_buffer_size;
 @@log_error_file_buffer_size
-1024
-FOUND 1 /\[Warning\] log_error_file_buffer_size is changed from 100 to 1024/ in pl.err
+10240
+FOUND 1 /\[Warning\] log_error_file_buffer_size is changed from 10239 to 10240: the smallest size above 0\n/ in pl.err
+# A rotate size from 1 to 1048575 is changed to 1048576, with a warning
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=10240 --log-error-file-rotate-size=1048575 --log-error-file-rotations=2
+SELECT @@log_error_file_buffer_size, @@log_error_file_rotate_size;
+@@log_error_file_buffer_size	@@log_error_file_rotate_size
+10240	1048576
+FOUND 1 /\[Warning\] log_error_file_rotate_size is changed from 1048575 to 1048576: the smallest size above 0\n/ in pl.err
+# The smallest sizes above 0 are kept, without a warning
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=10240 --log-error-file-rotate-size=1048576 --log-error-file-rotations=2
+SELECT @@log_error_file_buffer_size, @@log_error_file_rotate_size;
+@@log_error_file_buffer_size	@@log_error_file_rotate_size
+10240	1048576
+NOT FOUND /is changed from/ in pl.err
 # With rotation, a size above log_error_file_rotate_size is changed to it
-# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=8192 --log-error-file-rotate-size=1000000 --log-error-file-rotations=2
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=20000 --log-error-file-rotate-size=1M --log-error-file-rotations=2
 SELECT @@log_error_file_buffer_size;
 @@log_error_file_buffer_size
-8192
-# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=2000000 --log-error-file-rotate-size=1000000 --log-error-file-rotations=2
+20000
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=2000000 --log-error-file-rotate-size=1M --log-error-file-rotations=2
 SELECT @@log_error_file_buffer_size;
 @@log_error_file_buffer_size
-1000000
-FOUND 1 /\[Warning\] log_error_file_buffer_size is changed from 2000000 to 1000000/ in pl.err
-# With rotation, the size can be below 1024: log_error_file_rotate_size
-# is applied after the minimum, and the warning says so
-# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=2000 --log-error-file-rotate-size=500 --log-error-file-rotations=50
-SELECT @@log_error_file_buffer_size;
-@@log_error_file_buffer_size
-500
-FOUND 1 /\[Warning\] log_error_file_buffer_size is changed from 2000 to 500: a size below 1024 is changed to 1024, then with log_error_file_rotations > 0 a size above log_error_file_rotate_size is changed to it\n/ in pl.err*
+1048576
+FOUND 1 /\[Warning\] log_error_file_buffer_size is changed from 2000000 to 1048576: with log_error_file_rotations > 0 a size above log_error_file_rotate_size is changed to it\n/ in pl.err
+# A rotate size of 0 is kept: the error log is rotated at each write,
+# without buffer
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/pl.err --log-error-file-buffer-size=10240 --log-error-file-rotate-size=0 --log-error-file-rotations=2
+SELECT @@log_error_file_buffer_size, @@log_error_file_rotate_size;
+@@log_error_file_buffer_size	@@log_error_file_rotate_size
+0	0
+lines in a rotated file: 1
+lines in a rotated file: 1
 # restart
 # End of 13.3 tests
