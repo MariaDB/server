@@ -1,0 +1,59 @@
+CREATE TABLE t(a INT PRIMARY KEY, b CHAR(255) DEFAULT '' NOT NULL, INDEX(b))
+ENGINE=INNODB;
+INSERT INTO t SELECT seq, MD5(seq) FROM seq_1_to_1000;
+CREATE TABLE t1(a INT PRIMARY KEY, b TEXT NOT NULL) ENGINE=InnoDB
+SELECT seq a, REPEAT('a', 4000) b FROM seq_1_to_3000;
+CREATE TABLE at1(i INTEGER) ENGINE=Aria TRANSACTIONAL=1;
+INSERT INTO at1 VALUES (1);
+CREATE TABLE at0 (i INTEGER) ENGINE=Aria TRANSACTIONAL=0;
+INSERT INTO at0 VALUES (0);
+CREATE DATABASE `$$$$$$$$$$$$`;
+CREATE TABLE `$$$$$$$$$$$$`.`$$$$$$$$$$$$`(a SERIAL) ENGINE=InnoDB
+SELECT 1;
+CHECKSUM TABLE t, t1, at0, at1, `$$$$$$$$$$$$`.`$$$$$$$$$$$$`;
+Table	Checksum
+test.t	1586263206
+test.t1	2314034343
+test.at0	1988518897
+test.at1	3459908756
+$$$$$$$$$$$$.$$$$$$$$$$$$	293855534
+BACKUP SERVER OPTIONS CONCURRENT=2;
+ERROR 22003: CONCURRENT value is out of range in 'BACKUP SERVER'
+DROP TABLE t, t1, at0, at1;
+DROP DATABASE `$$$$$$$$$$$$`;
+# restart: --defaults-file=MYSQLTEST_VARDIR/backup_to_client/backup.cnf --datadir=MYSQLTEST_VARDIR/backup_to_client
+SELECT COUNT(*), SUM(a) FROM t;
+COUNT(*)	SUM(a)
+1000	500500
+SELECT COUNT(*), SUM(LENGTH(b)) FROM t1;
+COUNT(*)	SUM(LENGTH(b))
+3000	12000000
+SELECT * FROM at0;
+i
+0
+SELECT * FROM at1;
+i
+1
+SELECT * FROM `$$$$$$$$$$$$`.`$$$$$$$$$$$$`;
+a	1
+1	1
+SELECT COUNT(*) FROM mysql.general_log;
+COUNT(*)
+0
+CHECKSUM TABLE t, t1, at0, at1, `$$$$$$$$$$$$`.`$$$$$$$$$$$$`;
+Table	Checksum
+test.t	1586263206
+test.t1	2314034343
+test.at0	1988518897
+test.at1	3459908756
+$$$$$$$$$$$$.$$$$$$$$$$$$	293855534
+CHECK TABLE t, t1, at0, at1, `$$$$$$$$$$$$`.`$$$$$$$$$$$$`;
+Table	Op	Msg_type	Msg_text
+test.t	check	status	OK
+test.t1	check	status	OK
+test.at0	check	status	OK
+test.at1	check	status	OK
+$$$$$$$$$$$$.$$$$$$$$$$$$	check	status	OK
+# restart
+SELECT * FROM t;
+ERROR 42S02: Table 'test.t' doesn't exist

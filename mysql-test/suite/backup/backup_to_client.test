@@ -1,0 +1,57 @@
+--source include/have_sequence.inc
+--source include/have_aria.inc
+--source include/have_innodb.inc
+
+CREATE TABLE t(a INT PRIMARY KEY, b CHAR(255) DEFAULT '' NOT NULL, INDEX(b))
+ENGINE=INNODB;
+INSERT INTO t SELECT seq, MD5(seq) FROM seq_1_to_1000;
+CREATE TABLE t1(a INT PRIMARY KEY, b TEXT NOT NULL) ENGINE=InnoDB
+SELECT seq a, REPEAT('a', 4000) b FROM seq_1_to_3000;
+
+CREATE TABLE at1(i INTEGER) ENGINE=Aria TRANSACTIONAL=1;
+INSERT INTO at1 VALUES (1);
+CREATE TABLE at0 (i INTEGER) ENGINE=Aria TRANSACTIONAL=0;
+INSERT INTO at0 VALUES (0);
+
+CREATE DATABASE `$$$$$$$$$$$$`;
+CREATE TABLE `$$$$$$$$$$$$`.`$$$$$$$$$$$$`(a SERIAL) ENGINE=InnoDB
+SELECT 1;
+
+CHECKSUM TABLE t, t1, at0, at1, `$$$$$$$$$$$$`.`$$$$$$$$$$$$`;
+
+--error ER_DATA_OUT_OF_RANGE
+BACKUP SERVER OPTIONS CONCURRENT=2;
+
+--let $target_directory=$MYSQLTEST_VARDIR/backup_to_client
+# Clean up after a previous failed test, in case we are retrying.
+--error 0,1
+--rmdir $target_directory
+--exec $MYSQL_FETCH_BACKUP $target_directory
+
+DROP TABLE t, t1, at0, at1;
+DROP DATABASE `$$$$$$$$$$$$`;
+
+--perl
+my $dir= $ENV{MYSQLTEST_VARDIR};
+open(my $in, '<', "$dir/my.cnf") or die "my.cnf: $!";
+open(my $out, '>>', "$dir/backup_to_client/backup.cnf") or die "backup.cnf: $!";
+print {$out} <$in>;
+EOF
+
+--let $restart_parameters=--defaults-file=$target_directory/backup.cnf --datadir=$target_directory
+--source include/restart_mysqld.inc
+SELECT COUNT(*), SUM(a) FROM t;
+SELECT COUNT(*), SUM(LENGTH(b)) FROM t1;
+SELECT * FROM at0;
+SELECT * FROM at1;
+SELECT * FROM `$$$$$$$$$$$$`.`$$$$$$$$$$$$`;
+SELECT COUNT(*) FROM mysql.general_log;
+CHECKSUM TABLE t, t1, at0, at1, `$$$$$$$$$$$$`.`$$$$$$$$$$$$`;
+CHECK TABLE t, t1, at0, at1, `$$$$$$$$$$$$`.`$$$$$$$$$$$$`;
+
+--let $restart_parameters=
+--source include/restart_mysqld.inc
+--error ER_NO_SUCH_TABLE
+SELECT * FROM t;
+
+--rmdir $target_directory

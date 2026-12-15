@@ -2232,6 +2232,7 @@ sub environment_setup {
   $ENV{'MYSQL_SLAP'}=               mysqlslap_arguments();
   $ENV{'MYSQL_IMPORT'}=             client_arguments("mariadb-import");
   $ENV{'MYSQL_SHOW'}=               client_arguments("mariadb-show");
+  $ENV{'MYSQL_FETCH_BACKUP'}=       client_arguments("mariadb-fetch-backup");
   $ENV{'MYSQL_BINLOG'}=             mysqlbinlog_arguments();
   $ENV{'MYSQL'}=                    client_arguments("mariadb");
   $ENV{'MYSQL_SLAVE'}=              client_arguments("mariadb", ".2");

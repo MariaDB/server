@@ -9,6 +9,7 @@ usr/bin/mariadb-conv
 usr/bin/mariadb-convert-table-format
 usr/bin/mariadb-dump
 usr/bin/mariadb-dumpslow
+usr/bin/mariadb-fetch-backup
 usr/bin/mariadb-find-rows
 usr/bin/mariadb-fix-extensions
 usr/bin/mariadb-hotcopy

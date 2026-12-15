@@ -70,6 +70,9 @@ ADD_DEPENDENCIES(mariadb-upgrade GenFixPrivs)
 MYSQL_ADD_EXECUTABLE(mariadb-show mysqlshow.c)
 TARGET_LINK_LIBRARIES(mariadb-show ${CLIENT_LIB})
 
+MYSQL_ADD_EXECUTABLE(mariadb-fetch-backup mariadb-fetch-backup.cc)
+TARGET_LINK_LIBRARIES(mariadb-fetch-backup ${CLIENT_LIB})
+
 MYSQL_ADD_EXECUTABLE(mariadb-plugin mysql_plugin.c)
 TARGET_LINK_LIBRARIES(mariadb-plugin ${CLIENT_LIB})
 
