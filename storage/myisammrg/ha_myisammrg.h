@@ -1,5 +1,6 @@
 /*
    Copyright (c) 2000, 2011, Oracle and/or its affiliates
+   Copyright (c) 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -149,12 +150,6 @@ public:
                            Alter_inplace_info *ha_alter_info) override;
   int check(THD* thd, HA_CHECK_OPT* check_opt) override;
   ha_rows records() override;
-  virtual uint count_query_cache_dependant_tables(uint8 *tables_type) override;
-  virtual my_bool
-    register_query_cache_dependant_tables(THD *thd,
-                                          Query_cache *cache,
-                                          Query_cache_block_table **block,
-                                          uint *n) override;
   virtual void set_lock_type(enum thr_lock_type lock) override;
 
   /* Internal interface functions, not part of the normal handler interface */

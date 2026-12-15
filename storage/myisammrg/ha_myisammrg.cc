@@ -1,5 +1,5 @@
 /* Copyright (c) 2000, 2011, Oracle and/or its affiliates
-   Copyright (c) 2009, 2016, MariaDB
+   Copyright (c) 2009, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1660,49 +1660,6 @@ ha_rows ha_myisammrg::records()
 {
   return myrg_records(file);
 }
-
-uint ha_myisammrg::count_query_cache_dependant_tables(uint8 *tables_type)
-{
-  MYRG_INFO *file = myrg_info();
-  /*
-    Here should be following statement
-  (*tables_type)|= HA_CACHE_TBL_NONTRANSACT;
-    but it has no effect because HA_CACHE_TBL_NONTRANSACT is 0
-  */
-  return (uint)(file->end_table - file->open_tables);
-}
-
-
-my_bool ha_myisammrg::register_query_cache_dependant_tables(THD *thd
-                                          __attribute__((unused)),
-                                          Query_cache *cache,
-                                          Query_cache_block_table **block_table,
-                                          uint *n)
-{
-  MYRG_INFO *file =myrg_info();
-  DBUG_ENTER("ha_myisammrg::register_query_cache_dependant_tables");
-
-  for (MYRG_TABLE *table =file->open_tables;
-       table != file->end_table ;
-       table++)
-  {
-    char key[MAX_DBKEY_LENGTH];
-    uint32 db_length;
-    uint key_length= cache->filename_2_table_key(key, table->table->filename,
-                                                 &db_length);
-    (++(*block_table))->n= ++(*n);
-    /*
-      There are not callback function for for MyISAM, and engine data
-    */
-    if (!cache->insert_table(thd, key_length, key, (*block_table),
-                             db_length, 0,
-                             table_cache_type(),
-                             0, 0, TRUE))
-      DBUG_RETURN(TRUE);
-  }
-  DBUG_RETURN(FALSE);
-}
-
 
 void ha_myisammrg::set_lock_type(enum thr_lock_type lock)
 {
