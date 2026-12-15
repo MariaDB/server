@@ -1502,6 +1502,15 @@ struct handlerton
   /* Called for all storage handlers after ddl recovery is done */
   int (*signal_ddl_recovery_done)(handlerton *hton);
 
+  /* Block until the storage engine has completed background tasks
+     started at recovery (e.g. rollback of recovered transactions),
+     which could conflict with applying replicated write sets.
+     Only used by WSREP, but must not be under #ifdef WITH_WSREP:
+     WITH_WSREP is not defined for the embedded server, while plugins
+     are shared with the non-embedded build, so a conditionally
+     present member would change the layout of handlerton between them. */
+  void (*wait_until_initialized)(handlerton *hton);
+
    /*
      Optional clauses in the CREATE/ALTER TABLE
    */
@@ -3053,7 +3062,8 @@ uint calculate_key_len(TABLE *, uint, const uchar *, key_part_map);
 */
 inline key_part_map make_keypart_map(uint N)
 {
-  return ((key_part_map)2 << (N)) - 1;
+  DBUG_ASSERT(N < MAX_REF_PARTS);
+  return (key_part_map) my_set_bits(N + 1);
 }
 
 /*
@@ -3062,7 +3072,9 @@ inline key_part_map make_keypart_map(uint N)
 */
 inline key_part_map make_prev_keypart_map(uint N)
 {
-  return ((key_part_map)1 << (N)) - 1;
+  DBUG_ASSERT(N <= MAX_REF_PARTS);
+  // do NOT call my_set_bit(0), 1<<-1 is undefined/compiler/overflow dependent
+  return N ? (key_part_map) my_set_bits(N) : 0;
 }
 
 
@@ -4212,7 +4224,7 @@ public:
 
   virtual uint max_supported_record_length() const { return HA_MAX_REC_LENGTH; }
   virtual uint max_supported_keys() const { return 0; }
-  virtual uint max_supported_key_parts() const { return MAX_REF_PARTS; }
+  virtual uint max_supported_key_parts() const { return uint(MAX_REF_PARTS); }
   virtual uint max_supported_key_length() const { return MAX_DATA_LENGTH_FOR_KEY; }
   virtual uint max_supported_key_part_length() const { return 255; }
   virtual uint min_record_length(uint options) const { return 1; }
@@ -5335,6 +5347,7 @@ int ha_savepoint(THD *thd, SAVEPOINT *sv);
 int ha_release_savepoint(THD *thd, SAVEPOINT *sv);
 #ifdef WITH_WSREP
 int ha_abort_transaction(THD *bf_thd, THD *victim_thd, my_bool signal);
+void wsrep_wait_until_innodb_initialized();
 #endif
 
 /* these are called by storage engines */

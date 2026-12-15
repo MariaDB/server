@@ -110,12 +110,3 @@ SET(CPACK_COMPONENT_GROUP_MISC_HIDDEN 1)
 SET(CPACK_COMPONENT_GROUP_MISC_WIX_LEVEL 100)
   SET(CPACK_COMPONENT_INIFILES_GROUP "Misc")
   SET(CPACK_COMPONENT_SERVER_SCRIPTS_GROUP "Misc")
-
-#Add Firewall exception for mysqld.exe
-SET(bin.mysqld.exe.FILE_EXTRA "
-  <FirewallException Id='firewallexception.mysqld.exe' Name='[ProductName]' Scope='any'
-       IgnoreFailure='yes' xmlns='http://schemas.microsoft.com/wix/FirewallExtension' 
-  />
-  "
-)
-

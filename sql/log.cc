@@ -7260,7 +7260,8 @@ err:
       mysql_mutex_assert_owner(&LOCK_after_binlog_sync);
       mysql_mutex_assert_not_owner(&LOCK_commit_ordered);
 #ifdef HAVE_REPLICATION
-      if (repl_semisync_master.wait_after_sync(log_file_name, offset))
+      if (likely(!error) &&
+          repl_semisync_master.wait_after_sync(log_file_name, offset))
       {
         error=1;
         /* error is already printed inside hook */
@@ -10771,7 +10772,7 @@ TC_LOG_BINLOG::log_and_order(THD *thd, my_xid xid, bool all,
   binlog_cache_mngr *cache_mngr= thd->binlog_setup_trx_data();
   if (!cache_mngr)
   {
-    WSREP_DEBUG("Skipping empty log_xid: %s", thd->query());
+    WSREP_DEBUG("Skipping empty log_xid: %s", wsrep_thd_query(thd));
     DBUG_RETURN(0);
   }
 
@@ -12486,7 +12487,7 @@ void wsrep_thd_binlog_trx_reset(THD * thd)
     cache_mngr->reset(false, true);
     if (!cache_mngr->stmt_cache.empty())
     {
-      WSREP_DEBUG("pending events in stmt cache, sql: %s", thd->query());
+      WSREP_DEBUG("pending events in stmt cache, sql: %s", wsrep_thd_query(thd));
       cache_mngr->stmt_cache.reset();
     }
   }
@@ -12524,9 +12525,7 @@ void wsrep_register_binlog_handler(THD *thd, bool trx)
     back a statement or a transaction. However, notifications do not happen
     if the binary log is set as read/write.
   */
-  binlog_cache_mngr *cache_mngr=
-    (binlog_cache_mngr*) thd_get_ha_data(thd, binlog_hton);
-  /* cache_mngr may be missing e.g. in mtr test ev51914.test */
+  binlog_cache_mngr *cache_mngr= thd->binlog_setup_trx_data();
   if (cache_mngr)
   {
     /*

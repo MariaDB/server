@@ -79,6 +79,12 @@ extern "C" const char *wsrep_thd_query(const THD *thd)
     // Mask away some security related details from error log
     case SQLCOM_CREATE_USER:
       return "CREATE USER";
+    case SQLCOM_ALTER_USER:
+      return "ALTER USER";
+    case SQLCOM_CREATE_SERVER:
+      return "CREATE SERVER";
+    case SQLCOM_ALTER_SERVER:
+      return "ALTER SERVER";
     case SQLCOM_GRANT:
       return "GRANT";
     case SQLCOM_REVOKE:

@@ -268,3 +268,32 @@ select * from t1;
 drop table t1;
 drop table log_tbl;
 drop procedure log;
+
+--echo #
+--echo # MDEV-40821 SIGSEGV in Window_funcs_sort::setup
+--echo #
+--echo # Bound referencing another table must not delete whole rows
+create table t1 (x int, s date, e date, period for app(s,e));
+create table t2 (d date);
+insert into t1 values (1, '2000-01-01', '2000-01-10'),
+                      (2, '2000-02-01', '2000-02-10');
+insert into t2 values ('2000-01-05');
+delete from t1 for portion of app from (select d from t2) to '2000-01-20';
+--sorted_result
+select * from t1;
+drop table t1, t2;
+
+--echo #
+--echo # MDEV-42920 Stale STORED generated column in rows inserted by
+--echo #            UPDATE/DELETE ... FOR PORTION OF when a BEFORE INSERT
+--echo #            trigger changes the base column
+--echo #
+create table t1 (id int, b blob, gs blob as (concat('S', b)) stored,
+  s date, e date, period for p (s, e));
+insert into t1 (id, b, s, e) values (1, 'nn', '2020-01-01', '2020-12-31');
+create trigger tr1 before insert on t1 for each row set new.b= 'xx';
+delete from t1 for portion of p from '2020-03-01' to '2020-06-01';
+select id, b, gs, s, e from t1 order by s;
+drop table t1;
+
+--echo # End of 10.11 tests

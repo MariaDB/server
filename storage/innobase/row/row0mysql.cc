@@ -1219,6 +1219,29 @@ static dberr_t row_mysql_get_table_error(trx_t *trx, dict_table_t *table)
   return DB_TABLESPACE_NOT_FOUND;
 }
 
+/** Determine the savepoint for rolling back a failed row insert
+in bulk insert mode or in ALTER IGNORE...ALGORITHM=COPY.
+@param trx    transaction
+@param table  table being inserted into
+@return undo log number to roll back to */
+ATTRIBUTE_NOINLINE ATTRIBUTE_COLD
+static undo_no_t row_insert_bulk_error(const trx_t *trx,
+                                       const dict_table_t *table) noexcept
+{
+  if (!(trx->bulk_insert & 2) &&
+      table->skip_alter_undo == dict_table_t::IGNORE_UNDO &&
+      trx->error_info && trx->error_info->is_clust())
+    /* In ALTER IGNORE, a duplicate in the clustered index is detected
+    before any undo log record is written for the failed row. The
+    surviving record belongs to the previous row and must be kept. */
+    return trx->undo_no;
+  /* A duplicate in a secondary index is reported after the clustered
+  index record and its undo log record were written for this row.
+  In bulk insert mode we must roll back to the start of the
+  transaction. */
+  return 0;
+}
+
 /** Does an insert for MySQL.
 @param[in]	mysql_rec	row in the MySQL format
 @param[in,out]	prebuilt	prebuilt struct in MySQL handle
@@ -1318,8 +1341,9 @@ error_exit:
 		static_assert(TRX_DML_BULK & 2, "");
 		static_assert(TRX_DDL_BULK & 2, "");
 		static_assert(dict_table_t::IGNORE_UNDO == 2, "");
-		if ((trx->bulk_insert | table->skip_alter_undo) & 2) {
-			savept = 0;
+		if (UNIV_UNLIKELY((trx->bulk_insert | table->skip_alter_undo)
+				  & 2)) {
+			savept = row_insert_bulk_error(trx, table);
 		}
 
 		was_lock_wait = row_mysql_handle_errors(
@@ -1388,7 +1412,7 @@ error_exit:
 		} else {
 			/* Pass NULL for the columns affected, since an INSERT affects
 			all FTS indexes. */
-			fts_trx_add_op(trx, table, doc_id, FTS_INSERT, NULL);
+			fts_trx_add_op(trx, table, doc_id, FTS_INSERT);
 		}
 	}
 
@@ -1520,9 +1544,11 @@ row_fts_do_update(
 	doc_id_t	new_doc_id)	/* in: new document id */
 {
 	if(trx->fts_next_doc_id) {
-		fts_trx_add_op(trx, table, old_doc_id, FTS_DELETE, NULL);
-		if(new_doc_id != FTS_NULL_DOC_ID)
-		fts_trx_add_op(trx, table, new_doc_id, FTS_INSERT, NULL);
+		fts_trx_add_op(trx, table, old_doc_id, FTS_DELETE);
+		if (new_doc_id != FTS_NULL_DOC_ID) {
+			fts_trx_add_op(trx, table, new_doc_id,
+				       FTS_INSERT);
+		}
 	}
 }
 
@@ -1547,8 +1573,7 @@ row_fts_update_or_delete(
 
 	/* Deletes are simple; get them out of the way first. */
 	if (node->is_delete) {
-		/* A delete affects all FTS indexes, so we pass NULL */
-		fts_trx_add_op(trx, table, old_doc_id, FTS_DELETE, NULL);
+		fts_trx_add_op(trx, table, old_doc_id, FTS_DELETE);
 	} else {
 		doc_id_t	new_doc_id;
 		new_doc_id = fts_read_doc_id((byte*) &trx->fts_next_doc_id);
@@ -2467,6 +2492,7 @@ rollback:
   trx->commit(deleted);
   const auto space_id= table->space_id;
   pfs_os_file_t d= fil_delete_tablespace(space_id);
+  const lsn_t lsn{log_sys.get_flushed_lsn()};
   DBUG_EXECUTE_IF("ib_discard_after_commit_crash", DBUG_SUICIDE(););
   row_mysql_unlock_data_dictionary(trx);
 
@@ -2479,7 +2505,21 @@ rollback:
     purge_sys.resume_FTS();
 
   ibuf_delete_for_discarded_space(space_id);
+  DBUG_EXECUTE_IF("ib_flush_discarded_space_wait",
+    buf_flush_discarded_space_id= space_id;);
+  DEBUG_SYNC_C("ib_discard_before_remove_pages");
+  DBUG_EXECUTE_IF("ib_flush_discarded_space_wait",
+    /* Wait for the page cleaner to latch a page of the discarded
+    tablespace, so that buf_flush_remove_pages() runs in its window. */
+    for (unsigned i= 6000; i-- && !buf_flush_discarded_space_held; )
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    buf_flush_discarded_space_id= 0;);
   buf_flush_remove_pages(space_id);
+
+  /* Make the FILE_DELETE record of fil_delete_tablespace() disappear
+  during recovery because a possible subsequent row_import_for_mysql()
+  on the same tablespace ID will not write a FILE_CREATE record. */
+  buf_flush_sync_batch(lsn, true);
   trx->op_info= "";
   return err;
 }

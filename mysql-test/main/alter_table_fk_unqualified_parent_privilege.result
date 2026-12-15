@@ -1,0 +1,54 @@
+CREATE DATABASE db1;
+CREATE DATABASE db2;
+CREATE TABLE db1.parent (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE db1.child (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE USER u@localhost;
+GRANT ALL ON db2.* TO u@localhost;
+GRANT ALTER, SELECT, INSERT, CREATE, DROP, INDEX ON db1.child TO u@localhost;
+connect  con_u,localhost,u,,db2;
+CREATE TABLE db2.parent (a INT PRIMARY KEY) ENGINE=InnoDB;
+# Parent table with database: refused
+ALTER TABLE db1.child ADD CONSTRAINT fk_q FOREIGN KEY (a) REFERENCES db1.parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# Parent table without database, db2 is the current database: refused
+ALTER TABLE db1.child ADD CONSTRAINT fk_u FOREIGN KEY (a) REFERENCES parent (a);
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# The same through CREATE TABLE in db1
+connection default;
+GRANT CREATE ON db1.* TO u@localhost;
+connection con_u;
+CREATE TABLE db1.child2 (a INT PRIMARY KEY, FOREIGN KEY (a) REFERENCES parent (a)) ENGINE=InnoDB;
+ERROR 42000: REFERENCES command denied to user 'u'@'localhost' for table `db1`.`parent`
+# With REFERENCES on db1.parent the same statement succeeds
+# and the constraint references db1.parent
+connection default;
+GRANT REFERENCES ON db1.parent TO u@localhost;
+connection con_u;
+ALTER TABLE db1.child ADD CONSTRAINT fk_u FOREIGN KEY (a) REFERENCES parent (a);
+# RENAME to db2: the parent table is in db2, the new database
+connection default;
+CREATE TABLE db1.child3 (a INT PRIMARY KEY) ENGINE=InnoDB;
+GRANT ALTER, DROP ON db1.child3 TO u@localhost;
+connection con_u;
+ALTER TABLE db1.child3 RENAME TO db2.child3,
+ADD CONSTRAINT fk_r FOREIGN KEY (a) REFERENCES parent (a);
+connection default;
+disconnect con_u;
+SELECT CONSTRAINT_SCHEMA, CONSTRAINT_NAME, TABLE_NAME,
+UNIQUE_CONSTRAINT_SCHEMA, REFERENCED_TABLE_NAME
+FROM information_schema.REFERENTIAL_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA IN ('db1', 'db2') ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_SCHEMA	CONSTRAINT_NAME	TABLE_NAME	UNIQUE_CONSTRAINT_SCHEMA	REFERENCED_TABLE_NAME
+db2	fk_r	child3	db2	parent
+db1	fk_u	child	db1	parent
+SHOW CREATE TABLE db1.child;
+Table	Create Table
+child	CREATE TABLE `child` (
+  `a` int(11) NOT NULL,
+  PRIMARY KEY (`a`),
+  CONSTRAINT `fk_u` FOREIGN KEY (`a`) REFERENCES `parent` (`a`)
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
+DROP USER u@localhost;
+DROP DATABASE db1;
+DROP DATABASE db2;
+# End of 10.11 tests

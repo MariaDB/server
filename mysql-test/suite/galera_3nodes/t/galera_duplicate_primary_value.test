@@ -65,12 +65,15 @@ SELECT * from t1;
 SELECT * from t1;
 
 --connection node_1a
+--source ../galera/include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = reset;
 
 --connection node_1e
 set debug_sync = reset;
 
 --connection node_1
+--let $wait_condition= SELECT COUNT(*) = 3 FROM t1
+--source include/wait_condition.inc
 SELECT * from t1;
 
 --disconnect node_1a

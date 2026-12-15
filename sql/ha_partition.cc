@@ -6474,7 +6474,7 @@ int ha_partition::multi_range_key_create_key(RANGE_SEQ_IF *seq,
     DBUG_PRINT("info",("partition range->range_flag: %u", range->range_flag));
     DBUG_PRINT("info",("partition start_key->key: %p", start_key->key));
     DBUG_PRINT("info",("partition start_key->length: %u", start_key->length));
-    DBUG_PRINT("info",("partition start_key->keypart_map: %lu",
+    DBUG_PRINT("info",("partition start_key->keypart_map: %u",
                        start_key->keypart_map));
     DBUG_PRINT("info",("partition start_key->flag: %u", start_key->flag));
 
@@ -6499,7 +6499,7 @@ int ha_partition::multi_range_key_create_key(RANGE_SEQ_IF *seq,
     end_key= &range->end_key;
     DBUG_PRINT("info",("partition end_key->key: %p", end_key->key));
     DBUG_PRINT("info",("partition end_key->length: %u", end_key->length));
-    DBUG_PRINT("info",("partition end_key->keypart_map: %lu",
+    DBUG_PRINT("info",("partition end_key->keypart_map: %u",
                        end_key->keypart_map));
     DBUG_PRINT("info",("partition end_key->flag: %u", end_key->flag));
     if (end_key->key)
@@ -7214,6 +7214,24 @@ void ha_partition::swap_blobs(uchar * rec_buf, Ordered_blob_storage ** storage, 
 {
   uint *ptr, *end;
   uint blob_n= 0;
+  if (keyread_enabled())
+  {
+    /*
+      keyread fills only index columns, and a blob is never one of them
+      (BLOB and long unique hash keys never get part_of_key, see table.cc).
+      Mark the blobs as unset, so MSAN or Valgrind reports any read of them.
+    */
+#ifdef HAVE_MEM_CHECK
+    for (ptr= table->s->blob_field, end= ptr + table->s->blob_fields;
+         ptr != end; ++ptr)
+    {
+      Field *blob= table->field[*ptr];
+      MEM_UNDEFINED(rec_buf + blob->offset(table->record[0]),
+                    blob->pack_length());
+    }
+#endif
+    return;
+  }
   table->move_fields(table->field, rec_buf, table->record[0]);
   for (ptr= table->s->blob_field, end= ptr + table->s->blob_fields;
        ptr != end; ++ptr, ++blob_n)
@@ -11107,6 +11125,7 @@ void ha_partition::get_auto_increment(ulonglong offset, ulonglong increment,
     part_share->next_auto_inc_val+= nb_desired_values * increment;
 
     unlock_auto_increment();
+    DEBUG_SYNC(ha_thd(), "ha_partition_get_auto_increment_after_reservation");
     DBUG_PRINT("info", ("*first_value: %lu", (ulong) *first_value));
     *nb_reserved_values= nb_desired_values;
   }
@@ -11139,7 +11158,8 @@ void ha_partition::release_auto_increment()
         we can lower the reserved value.
       */
       if (next_insert_id < next_auto_inc_val &&
-          auto_inc_interval_for_cur_row.maximum() >= next_auto_inc_val)
+          auto_inc_interval_for_cur_row.maximum() >= next_auto_inc_val &&
+          next_insert_id >= auto_inc_interval_for_cur_row.minimum())
       {
         THD *thd= ha_thd();
         /*

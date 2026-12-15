@@ -866,12 +866,7 @@ row_sel_build_committed_vers_for_mysql(
 					column version if any */
 	mtr_t*		mtr)		/*!< in: mtr */
 {
-	if (prebuilt->trx->snapshot_isolation) {
-		ut_ad(prebuilt->trx->isolation_level
-		    == TRX_ISO_READ_UNCOMMITTED);
-		*old_vers = rec;
-		return;
-	}
+	ut_ad(!prebuilt->trx->snapshot_isolation);
 
 	if (prebuilt->old_vers_heap) {
 		mem_heap_empty(prebuilt->old_vers_heap);
@@ -5266,7 +5261,6 @@ no_gap_lock:
 				       lock_type, thr, &mtr);
 
 		switch (err) {
-			const rec_t*	old_vers;
 		case DB_SUCCESS_LOCKED_REC:
 			if (trx->isolation_level <= TRX_ISO_READ_COMMITTED) {
 				/* Note that a record of
@@ -5277,33 +5271,47 @@ no_gap_lock:
 			/* fall through */
 		case DB_SUCCESS:
 			break;
+		case DB_RECORD_NOT_FOUND:
+			if (dict_index_is_spatial(index)) {
+				goto next_rec;
+			} else {
+				goto lock_wait_or_error;
+			}
+			break;
+		case DB_LOCK_WAIT_TIMEOUT:
+			if (prebuilt->skip_locked) {
+				err = DB_SUCCESS;
+				goto next_rec;
+			}
+			/* fall through */
+		default:
+			goto lock_wait_or_error;
 		case DB_LOCK_WAIT:
+			/* trx->read_view.is_open() may or may not hold here.
+			At this point, another transaction is or was holding a
+			conflicting lock on the record. It is known yet
+			whether the other transaction will be rolled back. */
+
 			/* Lock wait for R-tree should already
 			be handled in sel_set_rtr_rec_lock() */
 			ut_ad(!dict_index_is_spatial(index));
 			/* Never unlock rows that were part of a conflict. */
 			prebuilt->new_rec_locks = 0;
+			const rec_t* old_vers = rec;
 
 			if (UNIV_LIKELY(prebuilt->row_read_type
 					!= ROW_READ_TRY_SEMI_CONSISTENT)
 			    || unique_search
-			    || index != clust_index
-			    /* If read view was opened, sel_set_rec_lock()
-			    would return DB_RECORD_CHANGED, and we would not be
-			    here. As read view wasn't opened, do locking read
-			    instead of semi-consistent one for READ COMMITTED.
-			    For READ UNCOMMITTED
-			    row_sel_build_committed_vers_for_mysql() must read
-			    uncommitted version of the record. For REPEATABLE
-			    READ and SERIALIZABLE prebuilt->row_read_type
-			    must be not equal to ROW_READ_TRY_SEMI_CONSISTENT,
-			    so there will be locking read for those isolation
-			    levels. */
-			    || (trx->snapshot_isolation && trx->isolation_level
-			      == TRX_ISO_READ_COMMITTED )) {
+			    || index != clust_index) {
 				if (!prebuilt->skip_locked) {
 					goto lock_wait_or_error;
 				}
+			} else if (trx->snapshot_isolation) {
+				/* ha_innobase::try_semi_consistent_read(true)
+				is a no-op for READ COMMITTED if
+				innodb_snapshot_isolation=ON */
+				ut_ad(trx->isolation_level
+				      == TRX_ISO_READ_UNCOMMITTED);
 			} else {
 				/* The following call returns 'offsets'
 				associated with 'old_vers' */
@@ -5360,22 +5368,6 @@ no_gap_lock:
 			did_semi_consistent_read = true;
 			rec = old_vers;
 			break;
-		case DB_RECORD_NOT_FOUND:
-			if (dict_index_is_spatial(index)) {
-				goto next_rec;
-			} else {
-				goto lock_wait_or_error;
-			}
-			break;
-		case DB_LOCK_WAIT_TIMEOUT:
-			if (prebuilt->skip_locked) {
-				err = DB_SUCCESS;
-				goto next_rec;
-			}
-			/* fall through */
-		default:
-
-			goto lock_wait_or_error;
 		}
 	} else {
 		/* This is a non-locking consistent read: if necessary, fetch

@@ -379,7 +379,6 @@ static int check_update_fields(THD *thd, TABLE_LIST *insert_table_list,
 {
   TABLE *table= insert_table_list->table;
   my_bool UNINIT_VAR(autoinc_mark);
-  enum_sql_command sql_command_save= thd->lex->sql_command;
 
   table->next_number_field_updated= FALSE;
 
@@ -394,18 +393,17 @@ static int check_update_fields(THD *thd, TABLE_LIST *insert_table_list,
                                         field_index);
   }
 
-  thd->lex->sql_command= SQLCOM_UPDATE;
-
   /* Check the fields we are going to modify */
-  if (setup_fields(thd, Ref_ptr_array(),
-                   update_fields, MARK_COLUMNS_WRITE, 0, NULL, 0,
-                   THD_WHERE::UPDATE_CLAUSE))
   {
-    thd->lex->sql_command= sql_command_save;
-    return -1;
-  }
+    SCOPE_VALUE(thd->lex->sql_command, SQLCOM_UPDATE);
+    SCOPE_VALUE(table->grant.want_privilege,
+                UPDATE_ACL & ~table->grant.privilege);
 
-  thd->lex->sql_command= sql_command_save;
+    if (setup_fields(thd, Ref_ptr_array(),
+                     update_fields, MARK_COLUMNS_WRITE, 0, NULL, 0,
+                     THD_WHERE::UPDATE_CLAUSE))
+      return -1;
+  }
 
   if (insert_table_list->is_view() &&
       insert_table_list->is_merged_derived() &&
@@ -835,11 +833,12 @@ bool mysql_insert(THD *thd, TABLE_LIST *table_list,
   if (returning)
   {
     result->prepare(returning->item_list, NULL);
-    if (thd->is_bulk_op())
+    if (thd->is_bulk_op() && !bulk_execution_per_row(thd))
     {
       /*
         It is RETURNING which needs network buffer to write result set and
-        it is array binfing which need network buffer to read parameters.
+        it is array binding which needs a network buffer to read parameters
+        (unless they are read by Prepared_statement::execute_bulk_loop()).
         So we allocate yet another network buffer.
         The old buffer will be freed at the end of operation.
       */
@@ -1035,8 +1034,12 @@ bool mysql_insert(THD *thd, TABLE_LIST *table_list,
     to the client so that it knows that it has to expect an EOF or ERROR.
     At this point we have all the required information to send the result set
     metadata.
+    In non-optimized array binding execution
+    thd->get_stmt_da()->is_set() means it is not the first iteration, and
+    metadata was already sent.
   */
   if (returning &&
+      !(bulk_execution_per_row(thd) && thd->get_stmt_da()->is_set()) &&
       result->send_result_set_metadata(returning->item_list,
                                        Protocol::SEND_NUM_ROWS |
                                        Protocol::SEND_EOF))
@@ -1985,24 +1988,43 @@ ushort Write_record::get_last_unique_key() const
  Inserts one historical row to a table.
 
  Copies content of the row from table->record[1] to table->record[0],
- sets Sys_end to now() and calls ha_write_row() .
+ sets Sys_end to now() and calls ha_write_row(). The history row is not
+ written if its lifetime is not positive (row_start >= row_end).
+
+ The caller saves the new row into record[2] and restores it afterwards.
+ This function keeps the generated blobs of the new row in
+ Field_blob::value while it computes the history row.
 */
 
 int vers_insert_history_row(TABLE *table)
 {
   DBUG_ASSERT(table->versioned(VERS_TIMESTAMP));
   DBUG_ASSERT(table->vers_write);
+  String *blob_storage= NULL;
+  int error= 0;
   restore_record(table,record[1]);
+  /*
+    vers_update_end() computes generated blobs into Field_blob::value, which
+    holds the generated blobs of the new row saved by the caller in record[2].
+  */
+  if (table->vfield)
+  {
+    blob_storage= (String *) alloca(sizeof(String) *
+                                    table->s->virtual_fields);
+    table->remember_blob_values(blob_storage, true);
+  }
 
   // Set Sys_end to now()
   table->vers_update_end();
 
   Field *row_start= table->vers_start_field();
   Field *row_end= table->vers_end_field();
-  if (row_start->cmp(row_start->ptr, row_end->ptr) >= 0)
-    return 0;
+  if (row_start->cmp(row_start->ptr, row_end->ptr) < 0)
+    error= table->file->ha_write_row(table->record[0]);
 
-  return table->file->ha_write_row(table->record[0]);
+  if (blob_storage)
+    table->restore_blob_values(blob_storage, true);
+  return error;
 }
 
 /*

@@ -488,10 +488,8 @@ Events::update_event(THD *thd, Event_parse_data *parse_data,
   if (new_dbname)                               /* It's a rename */
   {
     /* Check that the new and the old names differ. */
-    if ( !sortcmp_lex_string(&parse_data->dbname, new_dbname,
-                             system_charset_info) &&
-         !sortcmp_lex_string(&parse_data->name, new_name,
-                             system_charset_info))
+    if (event_identifier_equal(&parse_data->dbname, &parse_data->name,
+                               new_dbname, new_name))
     {
       my_error(ER_EVENT_SAME_NAME, MYF(0));
       DBUG_RETURN(TRUE);
@@ -1310,7 +1308,7 @@ int wsrep_create_event_query(THD *thd, uchar** buf, size_t* buf_len)
   if (create_query_string(thd, &log_query))
   {
     WSREP_WARN("events create string failed: schema: %s, query: %s",
-               thd->get_db(), thd->query());
+               thd->get_db(), wsrep_thd_query(thd));
     return 1;
   }
   return wsrep_to_buf_helper(thd, log_query.ptr(), log_query.length(), buf, buf_len);

@@ -159,6 +159,9 @@ MDL_ticket *get_mdl_ticket(TABLE *table) noexcept;
 #ifdef WITH_WSREP
 #include <mysql/service_md5.h>
 #include "wsrep_sst.h"
+static
+void
+wsrep_wait_until_initialized(handlerton* hton);
 #endif /* WITH_WSREP */
 
 #define INSIDE_HA_INNOBASE_CC
@@ -903,7 +906,9 @@ static MYSQL_THDVAR_BOOL(table_locks, PLUGIN_VAR_OPCMDARG,
   /* default */ TRUE);
 
 static MYSQL_THDVAR_BOOL(snapshot_isolation, PLUGIN_VAR_OPCMDARG,
-  "Use snapshot isolation (write-write conflict detection).",
+  "Use REPEATABLE READ and SERIALIZABLE snapshot isolation"
+  " (write-write conflict detection)"
+  " and disable 'semi-consistent read' for READ COMMITTED.",
   NULL, NULL, FALSE);
 
 static MYSQL_THDVAR_BOOL(strict_mode, PLUGIN_VAR_OPCMDARG,
@@ -2816,9 +2821,6 @@ static int innobase_savepoint(handlerton*, THD *thd, void *savepoint) noexcept
     trx->last_stmt_start= savept;
     trx->end_bulk_insert();
 
-    if (trx->fts_trx)
-      fts_savepoint_take(trx->fts_trx, savepoint);
-
     DBUG_RETURN(0);
   }
 }
@@ -2831,14 +2833,10 @@ static int innobase_savepoint(handlerton*, THD *thd, void *savepoint) noexcept
 
   @return 0 always
 */
-static int innobase_release_savepoint(handlerton*, THD *thd, void *savepoint)
-  noexcept
+static int innobase_release_savepoint(handlerton*, THD *thd, void*) noexcept
 {
   DBUG_ENTER("innobase_release_savepoint");
-  trx_t *trx= check_trx_exists(thd);
-  ut_ad(trx->mysql_thd == thd);
-  if (trx->fts_trx)
-    fts_savepoint_release(trx, savepoint);
+  ut_ad(check_trx_exists(thd)->mysql_thd == thd);
   DBUG_RETURN(0);
 }
 
@@ -4106,6 +4104,7 @@ static int innodb_init(void* p)
 	innobase_hton->set_checkpoint=innobase_wsrep_set_checkpoint;
 	innobase_hton->get_checkpoint=innobase_wsrep_get_checkpoint;
 	innobase_hton->disable_internal_writes=innodb_disable_internal_writes;
+	innobase_hton->wait_until_initialized=wsrep_wait_until_initialized;
 #endif /* WITH_WSREP */
 
 	innobase_hton->check_version = innodb_check_version;
@@ -4437,8 +4436,6 @@ static bool end_of_statement(trx_t *trx) noexcept
   ut_d(const trx_state_t trx_state{trx->state});
   ut_ad(trx_state == TRX_STATE_ACTIVE || trx_state == TRX_STATE_NOT_STARTED);
 
-  if (trx->fts_trx)
-    fts_savepoint_laststmt_refresh(trx);
   if (trx->is_bulk_insert())
   {
     /* Allow a subsequent INSERT into an empty table
@@ -4639,11 +4636,6 @@ innobase_rollback(
       ut_a(trx_state == TRX_STATE_ACTIVE);
       ut_ad(!trx->is_autocommit_non_locking() || trx->read_only);
       error= trx->rollback(&trx->last_stmt_start);
-      if (trx->fts_trx)
-      {
-        fts_savepoint_rollback_last_stmt(trx);
-        fts_savepoint_laststmt_refresh(trx);
-      }
       trx->last_stmt_start= trx->undo_no;
       trx->end_bulk_insert();
     }
@@ -4816,11 +4808,6 @@ innobase_rollback_to_savepoint(
 
   dberr_t error= trx->rollback(savept);
   /* Store the position for rolling back the next SQL statement */
-  if (trx->fts_trx)
-  {
-    fts_savepoint_laststmt_refresh(trx);
-    fts_savepoint_rollback(trx, savept);
-  }
   trx->last_stmt_start= trx->undo_no;
   trx->end_bulk_insert();
   DBUG_RETURN(convert_error_code_to_mysql(error, 0, nullptr));
@@ -8266,7 +8253,7 @@ calc_row_difference(
 	const uchar*	new_row,
 	TABLE*		table,
 	uchar*		upd_buff,
-	ulint		buff_len,
+	size_t		buff_len,
 	row_prebuilt_t*	prebuilt,
 	ib_uint64_t&	auto_inc)
 {
@@ -8799,6 +8786,21 @@ ha_innobase::update_row(
 		m_upd_buf_size = table->s->reclength + table->s->max_key_length
 			+ MAX_REF_PARTS * 3;
 
+		/* Reserve an extra packed value for every
+		virtual column. calc_row_difference() may retain
+		both new and old values for indexed virtual
+		columns, including columns indexed by an online
+		rebuild.
+		The buffer is reused, so its capacity must also
+		cover virtual columns that become indexed
+		after the initial allocation. */
+		for (uint i = 0; i < table->s->fields; i++) {
+			Field *field = table->field[i];
+			if (!field->stored_in_db()) {
+				m_upd_buf_size += field->pack_length();
+			}
+		}
+
 		m_upd_buf = reinterpret_cast<uchar*>(
 			my_malloc(PSI_INSTRUMENT_ME,
                                   m_upd_buf_size,
@@ -9034,14 +9036,14 @@ ha_innobase::was_semi_consistent_read(void)
 /* See handler.h and row0mysql.h for docs on this function. */
 void ha_innobase::try_semi_consistent_read(bool yes)
 {
-	ut_ad(m_prebuilt->trx == thd_to_trx(ha_thd()));
-	/* Row read type is set to semi consistent read if this was
-	requested by the SQL layer and the transaction isolation level is
-	READ UNCOMMITTED or READ COMMITTED. */
-	m_prebuilt->row_read_type = yes
-		&& m_prebuilt->trx->isolation_level <= TRX_ISO_READ_COMMITTED
-		? ROW_READ_TRY_SEMI_CONSISTENT
-		: ROW_READ_WITH_LOCKS;
+  ut_ad(m_prebuilt->trx == thd_to_trx(ha_thd()));
+  /* Enable semi consistent read for READ COMMITTED when
+  innodb_snapshot_isolation=OFF, and for READ UNCOMMITTED. */
+  static_assert(ROW_READ_WITH_LOCKS == 0, "");
+  static_assert(ROW_READ_TRY_SEMI_CONSISTENT == 1, "");
+  m_prebuilt->row_read_type= yes &
+    (m_prebuilt->trx->isolation_level +
+     m_prebuilt->trx->snapshot_isolation <= TRX_ISO_READ_COMMITTED);
 }
 
 /******************************************************************//**
@@ -17059,75 +17061,31 @@ ha_innobase::store_lock(
 		unexpected if an obsolete consistent read view would be
 		used. */
 
-		/* Use consistent read for checksum table
-		and for read-only table accesses in multi-table
-		UPDATE.
-
-		Multi-table UPDATE modifies some tables and only
-		reads others. The read-only tables do not need
-		S locks: the MVCC snapshot provides read
-		consistency, and rows being modified still get
-		X locks via the write-side table handle.
-
-		For TL_READ we use consistent read (LOCK_NONE) at
-		all isolation levels below SERIALIZABLE. This is
-		safe because:
-		 - The MVCC snapshot is stable within a transaction
-		   in REPEATABLE READ.
-		 - Rows being modified still get X locks via the
-		   write-side table handle (F_WRLCK / LOCK_X).
-		SERIALIZABLE must be excluded here: the
-		::external_lock() upgrade of LOCK_NONE to LOCK_S
-		applies only to non-autocommit transactions, so an
-		autocommit multi-table UPDATE would otherwise do a
-		consistent read at SERIALIZABLE.
-
-		We limit this to SQLCOM_UPDATE_MULTI (not
-		SQLCOM_UPDATE) because single-table UPDATE with
-		scalar subqueries on other tables traditionally
-		uses S locks to block concurrent modifications to
-		those tables, and changing that would alter
-		observable behavior for existing applications.
-
-		For TL_READ_NO_INSERT we keep the pre-existing
-		behavior: consistent read only at READ COMMITTED
-		and below, S locks at REPEATABLE READ and above,
-		because statement-based replication needs locking
-		reads for serializable execution ordering. */
+		/* Use consistent read for checksum table */
 
 		if (sql_command == SQLCOM_CHECKSUM
 		    || sql_command == SQLCOM_CREATE_SEQUENCE
 		    || (sql_command == SQLCOM_ANALYZE && lock_type == TL_READ)
-		    || (lock_type == TL_READ
-			&& trx->isolation_level != TRX_ISO_SERIALIZABLE
-			&& sql_command == SQLCOM_UPDATE_MULTI)
 		    || (trx->isolation_level <= TRX_ISO_READ_COMMITTED
 			&& (lock_type == TL_READ
 			    || lock_type == TL_READ_NO_INSERT)
 			&& (sql_command == SQLCOM_INSERT_SELECT
 			    || sql_command == SQLCOM_REPLACE_SELECT
 			    || sql_command == SQLCOM_UPDATE
-			    || sql_command == SQLCOM_UPDATE_MULTI
 			    || sql_command == SQLCOM_CREATE_SEQUENCE
 			    || sql_command == SQLCOM_CREATE_TABLE))) {
 
-			DBUG_PRINT("ib_lock",
-				   ("consistent read for DML: "
-				    "lock_type=%d sql_command=%d "
-				    "isolation_level=%u",
-				    lock_type, sql_command,
-				    trx->isolation_level));
+			/* If the transaction isolation level is
+			READ UNCOMMITTED or READ COMMITTED and we are executing
+			INSERT INTO...SELECT or REPLACE INTO...SELECT
+			or UPDATE ... = (SELECT ...) or CREATE  ...
+			SELECT... without FOR UPDATE or IN SHARE
+			MODE in select, then we use consistent read
+			for select. */
 
 			m_prebuilt->select_lock_type = LOCK_NONE;
 			m_prebuilt->stored_select_lock_type = LOCK_NONE;
 		} else {
-			DBUG_PRINT("ib_lock",
-				   ("LOCK_S for DML read: "
-				    "lock_type=%d sql_command=%d "
-				    "isolation_level=%u",
-				    lock_type, sql_command,
-				    trx->isolation_level));
-
 			m_prebuilt->select_lock_type = LOCK_S;
 			m_prebuilt->stored_select_lock_type = LOCK_S;
 		}
@@ -19281,6 +19239,19 @@ void lock_wait_wsrep_kill(trx_t *bf_trx, my_thread_id thd_id, trx_id_t trx_id)
 #endif /* ENABLED_DEBUG_SYNC*/
 }
 
+/** Block until the background rollback of transactions recovered at
+startup has completed. Called by wsrep before IST applying starts, as
+IST appliers could otherwise block on locks held by the recovered
+transactions. */
+static
+void
+wsrep_wait_until_initialized(handlerton*)
+{
+	DBUG_ENTER("wsrep_wait_until_initialized");
+	trx_rollback_wait_for_recovered();
+	DBUG_VOID_RETURN;
+}
+
 /** This function forces the victim transaction to abort. Aborting the
   transaction does NOT end it, it still has to be rolled back.
 
@@ -20356,7 +20327,7 @@ static MYSQL_SYSVAR_BOOL(immediate_scrub_data_uncompressed,
 
 static MYSQL_SYSVAR_BOOL(encrypt_temporary_tables, innodb_encrypt_temporary_tables,
   PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
-  "Enrypt the temporary table data.",
+  "Encrypt the temporary table data.",
   NULL, NULL, false);
 
 static struct st_mysql_sys_var* innobase_system_variables[]= {

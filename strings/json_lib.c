@@ -1172,23 +1172,39 @@ int json_path_setup(json_path_t *p,
       p->types_used|= JSON_PATH_WILD;
       continue;
     case PS_INT:
+    {
+      int digit= p->s.c_next - '0';
+      longlong value;
       cur_val= is_to ? &(p->last_step->n_item_end) :
                        &(p->last_step->n_item);
       if (is_last)
       {
-        prev_value*= 10;
-        prev_value-= p->s.c_next - '0';
-        *cur_val= -1 + prev_value;
+        value= ((longlong) prev_value) * 10 - digit;
+        if (value <= INT_MIN32)
+          goto index_overflow_error;
+
+        prev_value= (int) value;
+        *cur_val= prev_value - 1;
       }
       else
       {
-        (*cur_val)*= 10;
+        value= ((longlong) *cur_val) * 10;
         if (is_negative_index)
-          *cur_val-= p->s.c_next - '0';
+        {
+          value-= digit;
+          if (value < INT_MIN32)
+            goto index_overflow_error;
+        }
         else
-          *cur_val+= p->s.c_next - '0';
+        {
+          value+= digit;
+          if (value > INT_MAX32)
+            goto index_overflow_error;
+        }
+        *cur_val= (int) value;
       }
       continue;
+    }
     case PS_EKYX:
       p->last_step->key_end= p->s.c_str - c_len;
       state= PS_PT;
@@ -1273,6 +1289,11 @@ int json_path_setup(json_path_t *p,
   } while (state != PS_OK);
 
   return double_wildcard ? (p->s.error= JE_SYN) : 0;
+
+index_overflow_error:
+  /* An array index doesn't fit in an int. Point to the overflowing digit */
+  p->s.c_str-= c_len;
+  return p->s.error= JE_SYN;
 }
 
 

@@ -1,0 +1,167 @@
+#
+# MDEV-41902: wsrep_new_cluster stays set after wsrep_cluster_address is
+# changed to gcomm:// at runtime
+#
+# Setting wsrep_cluster_address to 'gcomm://' at runtime makes
+# wsrep_start_replication() detect the bootstrap case and set the process
+# global wsrep_new_cluster. The flag is reset only on the startup path, so a
+# later runtime change of wsrep_cluster_address to a real address still passes
+# bootstrap=true to the provider. The node then starts a new cluster instead of
+# joining the configured one.
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+# Save original auto_increment_offset values.
+--let $node_1=node_1
+--let $node_2=node_2
+--source include/auto_increment_offset_save.inc
+
+--connection node_1
+CREATE TABLE t1 (f1 INTEGER PRIMARY KEY) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1);
+
+--connection node_1
+--let $wsrep_cluster_address_node1 = `SELECT @@wsrep_cluster_address`
+--let $wsrep_node_address_node1 = `SELECT @@wsrep_node_address`
+--connection node_2
+--let $wsrep_cluster_address_node2 = `SELECT @@wsrep_cluster_address`
+--let $wsrep_node_address_node2 = `SELECT @@wsrep_node_address`
+
+--echo #
+--echo # Make node_1 leave the cluster, so that node_2 is the last node and can
+--echo # safely bootstrap.
+--echo #
+--connection node_1
+SET GLOBAL wsrep_cluster_address = '';
+
+--connection node_2
+--let $members = 1
+--source include/wsrep_wait_membership.inc
+
+--echo #
+--echo # Bootstrap a new cluster on node_2: this sets wsrep_new_cluster
+--echo #
+--let $gcomm_uuid_before = `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_gcomm_uuid'`
+SET GLOBAL wsrep_cluster_address = 'gcomm://';
+--source include/galera_wait_ready.inc
+
+--echo #
+--echo # node_2 was already primary with cluster size 1 after node_1 left, so
+--echo # that does not tell whether the change took effect. Check that node_2
+--echo # reconnected (it gets a new gcomm uuid) and that the provider was asked
+--echo # to bootstrap.
+--echo #
+--let $gcomm_uuid_changed = `SELECT VARIABLE_VALUE != '$gcomm_uuid_before' FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_gcomm_uuid'`
+--eval SELECT $gcomm_uuid_changed AS node_2_reconnected
+--let SEARCH_FILE = $MYSQLTEST_VARDIR/log/mysqld.2.err
+--let SEARCH_PATTERN = Connecting with bootstrap option: 1
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN = bootstrapping new group
+--source include/search_pattern_in_file.inc
+
+SELECT VARIABLE_VALUE AS node_2_cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+
+--echo #
+--echo # Let node_1 join node_2
+--echo #
+--connection node_1
+--disable_query_log
+--eval SET GLOBAL wsrep_cluster_address = 'gcomm://$wsrep_node_address_node2'
+--enable_query_log
+--source include/galera_wait_ready.inc
+
+--connection node_2
+--let $members = 2
+--source include/wsrep_wait_membership.inc
+SELECT VARIABLE_VALUE AS node_2_cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+
+--echo #
+--echo # Make node_2 leave the cluster by pointing it to an invalid address.
+--echo # The connection fails, so node_2 stays disconnected and node_1 is left
+--echo # alone in the cluster.
+--echo #
+SET GLOBAL wsrep_cluster_address = 'foo://';
+--source include/wsrep_wait_disconnect.inc
+
+--connection node_1
+--let $members = 1
+--source include/wsrep_wait_membership.inc
+
+--echo #
+--echo # Point node_2 to node_1: it must join node_1's cluster rather than
+--echo # bootstrap a new one
+--echo #
+--connection node_2
+--disable_query_log
+--eval SET GLOBAL wsrep_cluster_address = 'gcomm://$wsrep_node_address_node1'
+--enable_query_log
+
+--echo #
+--echo # The provider must have been asked to bootstrap only for gcomm://
+--echo #
+--let SEARCH_PATTERN = Connecting with bootstrap option: 1
+--source include/search_pattern_in_file.inc
+
+--source include/galera_wait_ready.inc
+
+--connection node_1
+--let $members = 2
+--source include/wsrep_wait_membership.inc
+SELECT VARIABLE_VALUE AS node_1_cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+
+--connection node_2
+SELECT VARIABLE_VALUE AS node_2_cluster_size FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+
+--echo #
+--echo # The nodes must be in the same cluster: changes replicate
+--echo #
+--connection node_1
+INSERT INTO t1 VALUES (2);
+--connection node_2
+SELECT COUNT(*) AS expect_2 FROM t1;
+
+--echo #
+--echo # Node_2 must have bootstrapped only once
+--echo #
+--let SEARCH_PATTERN = bootstrapping new group
+--source include/search_pattern_in_file.inc
+
+--echo #
+--echo # Restore the original cluster addresses
+--echo #
+--connection node_2
+SET GLOBAL wsrep_cluster_address = '';
+
+--connection node_1
+--let $members = 1
+--source include/wsrep_wait_membership.inc
+--disable_query_log
+--eval SET GLOBAL wsrep_cluster_address = '$wsrep_cluster_address_node1'
+--enable_query_log
+--source include/galera_wait_ready.inc
+
+--connection node_2
+--disable_query_log
+--eval SET GLOBAL wsrep_cluster_address = '$wsrep_cluster_address_node2'
+--enable_query_log
+--source include/galera_wait_ready.inc
+
+--connection node_1
+--let $members = 2
+--source include/wsrep_wait_membership.inc
+
+DROP TABLE t1;
+
+--connection node_2
+CALL mtr.add_suppression("Backend not supported: foo");
+CALL mtr.add_suppression("Failed to initialize backend using 'foo");
+CALL mtr.add_suppression("Failed to open channel 'my_wsrep_cluster' at 'foo");
+CALL mtr.add_suppression("gcs connect failed: Socket type not supported");
+CALL mtr.add_suppression("wsrep::connect\\(\\) failed: 7");
+CALL mtr.add_suppression("WSREP: wsrep::connect\\(foo://\\) failed: 7");
+
+--source include/auto_increment_offset_restore.inc
+--source include/galera_end.inc
+

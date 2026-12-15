@@ -1205,7 +1205,8 @@ public:
   /** The minimum allowed innodb_buffer_pool_size in garbage_collect() */
   size_t size_in_bytes_auto_min;
 #endif
-#if SIZEOF_SIZE_T < 8 || defined _AIX || defined HAVE_valgrind || defined __SANITIZE_THREAD__
+#if SIZEOF_SIZE_T < 8 || defined _AIX || defined HAVE_valgrind || \
+  defined __SANITIZE_THREAD__ || __has_feature(thread_sanitizer)
   /* In constrained environments, innodb_buffer_pool_size_max
    will default to the initial innodb_buffer_pool_size, that is,
    by default, it will not be possible to increase innodb_buffer_pool_size.
@@ -1715,6 +1716,13 @@ public:
 
   /** number of index page splits */
   Atomic_counter<ulint> pages_split;
+  /** the maximum modify_clock of any block that shrink() withdrew;
+  resize() initializes the modify_clock of the blocks that it adds to
+  one more than this, so that the modify_clock at a block descriptor
+  address never repeats an earlier value and a stale
+  btr_pcur_t::restore_position() cannot succeed optimistically;
+  protected by mutex */
+  uint64_t withdrawn_modify_clock;
 
   /** @name Page flushing algorithm fields */
   /* @{ */

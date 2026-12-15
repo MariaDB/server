@@ -625,6 +625,11 @@ static bool wsrep_BF_has_to_wait(const lock_t *lock, const trx_t *trx,
   if (wsrep_thd_is_SR(granted_thd))
     return false;
 
+  /* Earlier-ordered requester must not wait for a later-ordered
+     holder: it is the holder that will be BF aborted/replayed. */
+  if (wsrep_thd_order_before(request_thd, granted_thd))
+    return false;
+
 #ifdef UNIV_DEBUG
   if (report_bf_bf_wait)
     wsrep_report_error(lock, trx);
@@ -4949,7 +4954,12 @@ reiterate:
 ATTRIBUTE_COLD
 void lock_release_on_rollback(trx_t *trx, dict_table_t *table)
 {
-  trx->mod_tables.erase(table);
+  /* A recovered transaction references the metadata lock of
+  each table in trx_t::mod_tables. Drop that reference
+  along with the entry, so that trx_t::commit_in_memory()
+  will not miss it. */
+  if (trx->mod_tables.erase(table))
+    trx_sys.recovery_release_table(*trx, table->id);
 
   /* This is very rarely executed code, in the rare case that an
   CREATE TABLE operation is being rolled back. Theoretically,
@@ -6355,8 +6365,9 @@ lock_clust_rec_read_check_and_lock(
 	trx_id_t trx_id = 0;
 
 	if (heap_no > PAGE_HEAP_NO_SUPREMUM && gap_mode != LOCK_GAP
+	    && trx->read_view.is_open()
 	    && trx->snapshot_isolation
-	    && trx->read_view.is_open()) {
+	    && trx->isolation_level >= TRX_ISO_REPEATABLE_READ) {
 		trx_id = trx_read_trx_id(rec + row_trx_id_offset(rec, index));
 		if (!trx->read_view.changes_visible(trx_id)
 		    && IF_WSREP(!(trx->is_wsrep()

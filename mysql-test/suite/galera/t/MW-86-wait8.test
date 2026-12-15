@@ -67,7 +67,7 @@ SHOW DATABASES;
 --error 0
 SHOW ENGINE InnoDB STATUS;
 
---error ER_SP_DOES_NOT_EXIST
+--error ER_LOCK_WAIT_TIMEOUT
 SHOW FUNCTION CODE f1;
 
 --error ER_LOCK_WAIT_TIMEOUT
@@ -82,7 +82,7 @@ SHOW INDEX FROM t1;
 --error ER_LOCK_WAIT_TIMEOUT
 SHOW OPEN TABLES;
 
---error ER_SP_DOES_NOT_EXIST
+--error ER_LOCK_WAIT_TIMEOUT
 SHOW PROCEDURE CODE p1;
 
 --error ER_LOCK_WAIT_TIMEOUT
@@ -118,10 +118,14 @@ SHOW WARNINGS;
 # Unblock the background INSERT and remove the sync point.
 SET GLOBAL debug_dbug = @orig_debug;
 
-SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
-SET debug_sync='RESET';
-
+# The causal wait is not needed any more, and must not be in effect for the
+# wait condition below.
 SET SESSION wsrep_sync_wait = default;
+
+SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
+# Wait until the applier has consumed the signal before RESET.
+--source include/galera_debug_sync_wait_resumed.inc
+SET debug_sync='RESET';
 
 # This will wait for the background INSERT to complete before we quit
 # from the test.

@@ -980,7 +980,11 @@ bool Item_field::check_field_expression_processor(void *arg)
 bool Item_field::update_vcol_processor(void *arg)
 {
   MY_BITMAP *map= (MY_BITMAP *) arg;
-  if (field->vcol_info &&
+  /*
+    Stored vcols are not recomputed: the caller must have their values
+    in the record (the engine fills them as base columns).
+  */
+  if (!field->stored_in_db() &&
       !bitmap_fast_test_and_set(map, field->field_index))
   {
     field->vcol_info->expr->walk(&Item::update_vcol_processor, 0, arg);
@@ -4176,6 +4180,7 @@ Item_param::Item_param(THD *thd, const LEX_CSTRING *name_arg,
   Type_handler_hybrid_field_type(&type_handler_null),
   state(NO_VALUE),
   m_empty_string_is_null(false),
+  m_changing_value(false),
   indicator(STMT_INDICATOR_NONE),
   m_out_param_info(NULL),
   /*
@@ -4237,6 +4242,7 @@ void Item_param::sync_clones()
 
     c->state= state;
     c->m_empty_string_is_null= m_empty_string_is_null;
+    c->m_changing_value= m_changing_value;
 
     c->value.PValue_simple::operator=(value);
     c->value.Type_handler_hybrid_field_type::operator=(value);
@@ -4946,14 +4952,22 @@ bool Item_param::convert_str_value(THD *thd)
 }
 
 
+void Item_param::set_changing_value(bool changing)
+{
+  m_changing_value= changing;
+  for (Item_param **c= m_clones.begin(); c < m_clones.end(); c++)
+    (*c)->m_changing_value= changing;
+}
+
+
 bool Item_param::basic_const_item() const
 {
   switch (state) {
   case LONG_DATA_VALUE:
   case NULL_VALUE:
-    return true;
+    return !m_changing_value;
   case SHORT_DATA_VALUE:
-    return type_handler()->cmp_type() != TIME_RESULT;
+    return !m_changing_value && type_handler()->cmp_type() != TIME_RESULT;
   case DEFAULT_VALUE:
   case IGNORE_VALUE:
     invalid_default_param();
@@ -10355,6 +10369,7 @@ bool Item_insert_value::fix_fields(THD *thd, Item **items)
       set_field(tmp_field);
       // the index is important when read bits set
       tmp_field->field_index= field_arg->field->field_index;
+      tmp_field->vcol_info= field_arg->field->vcol_info;
     }
   }
   return FALSE;
@@ -10593,6 +10608,16 @@ int stored_field_cmp_to_item(THD *thd, Field *field, Item *item)
     return 0;
   }
   return cmp.type_handler()->stored_field_cmp_to_item(thd, field, item);
+}
+
+
+int stored_field_cmp_to_item_no_warnings(THD *thd, Field *field, Item *item)
+{
+  Suppress_warnings_and_notes_error_handler warning_handler;
+  thd->push_internal_handler(&warning_handler);
+  int res= stored_field_cmp_to_item(thd, field, item);
+  thd->pop_internal_handler();
+  return res;
 }
 
 

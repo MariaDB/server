@@ -34,6 +34,10 @@ INSERT INTO t1 VALUES (1, 'A');
 
 # Introduce inconsistency on node #4
 --connection node_4
+# node_4 may not have applied the CREATE TABLE yet. With wsrep_on=OFF the
+# INSERT below does no causal wait and can fail with ER_NO_SUCH_TABLE.
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1';
+--source include/wait_condition.inc
 SET SESSION wsrep_on=OFF;
 INSERT INTO t1 VALUES (2, 'B');
 SET SESSION wsrep_on=ON;
@@ -60,6 +64,7 @@ SET GLOBAL wsrep_provider_options = 'gmcast.isolate = 0';
 
 # Confirm that all is good
 --connection node_3
+SELECT COUNT(*) AS expect_1 FROM t1;
 SELECT COUNT(*) = 1 FROM t1 WHERE f2 = 'A';
 SELECT COUNT(*) = 0 FROM t1 WHERE f2 = 'B';
 
@@ -78,6 +83,7 @@ SET SESSION wsrep_on=OFF;
 # Confirm that all is good and all nodes have identical data
 
 --connection node_1
+SELECT COUNT(*) AS expect_1 FROM t1;
 SELECT COUNT(*) = 1 FROM t1 WHERE f2 = 'A';
 SELECT COUNT(*) = 0 FROM t1 WHERE f2 = 'B';
 CALL mtr.add_suppression("mariadbd: Can't find record in 't1'");
@@ -86,6 +92,7 @@ CALL mtr.add_suppression("WSREP: Event 3 Delete_rows_v1 apply failed: 120, seqno
 SET GLOBAL wsrep_provider_options = 'pc.weight=1';
 
 --connection node_2
+SELECT COUNT(*) AS expect_1 FROM t1;
 SELECT COUNT(*) = 1 FROM t1 WHERE f2 = 'A';
 SELECT COUNT(*) = 0 FROM t1 WHERE f2 = 'B';
 CALL mtr.add_suppression("mariadbd: Can't find record in 't1'");
@@ -93,11 +100,13 @@ CALL mtr.add_suppression("Slave SQL: Could not execute Delete_rows");
 CALL mtr.add_suppression("WSREP: Event 3 Delete_rows_v1 apply failed: 120, seqno ");
 
 --connection node_3
+SELECT COUNT(*) AS expect_1 FROM t1;
 SELECT COUNT(*) = 1 FROM t1 WHERE f2 = 'A';
 SELECT COUNT(*) = 0 FROM t1 WHERE f2 = 'B';
 
 --connection node_4
 --source include/galera_wait_ready.inc
+SELECT COUNT(*) AS expect_1 FROM t1;
 SELECT COUNT(*) = 1 FROM t1 WHERE f2 = 'A';
 SELECT COUNT(*) = 0 FROM t1 WHERE f2 = 'B';
 CALL mtr.add_suppression("inconsistent with group");
@@ -105,3 +114,4 @@ CALL mtr.add_suppression("inconsistent with group");
 DROP TABLE t1;
 
 --source include/auto_increment_offset_restore.inc
+--source include/galera_end.inc
