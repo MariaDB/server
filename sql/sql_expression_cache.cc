@@ -82,6 +82,56 @@ static uint field_enumerator(uchar *arg)
 
 
 /**
+  Choose the item that defines the type of the cache's result column
+
+  @details
+  A DECIMAL value can carry more fraction digits than its declared scale.
+  AVG over an INT column declares scale 4 and returns 9 fraction digits,
+  because decimal division fills the fraction in words of 9 digits.  A
+  column with the declared scale rounds such a value on store, and a cache
+  hit then returns a value different from the one returned on the miss.
+  The result column for a DECIMAL value gets DECIMAL_MAX_SCALE fraction
+  digits, reduced so that the integer digits of value plus the fraction
+  digits fit in DECIMAL_MAX_PRECISION.  A value with more fraction digits,
+  such as the result of five nested divisions, is rounded to the column's
+  scale.
+
+  @param thd    Thread handle
+  @param value  The cached item
+
+  @return value, an Item_type_holder with the wider scale, or NULL on out
+  of memory
+*/
+
+static Item *result_column_item(THD *thd, Item *value)
+{
+  Item_type_holder *holder;
+  decimal_digits_t intg, scale;
+
+  if (value->result_type() != DECIMAL_RESULT)
+    return value;
+
+  intg= value->decimal_int_part();
+  scale= (decimal_digits_t) MY_MIN(DECIMAL_MAX_SCALE,
+                                   DECIMAL_MAX_PRECISION - intg);
+  if (scale <= value->decimals)
+    return value;
+
+  if (!(holder= new (thd->mem_root)
+        Item_type_holder(thd, value, value->type_handler(), value,
+                         value->maybe_null())))
+    return NULL;
+  holder->decimals= scale;
+  holder->max_length=
+    my_decimal_precision_to_length_no_truncation((decimal_digits_t)
+                                                 (intg + scale),
+                                                 scale,
+                                                 holder->unsigned_flag);
+  return holder;
+}
+
+
+/**
   Initialize temporary table and auxiliary structures for the expression
   cache
 
@@ -97,6 +147,7 @@ void Expression_cache_tmptable::init()
   List_iterator<Item> li(items);
   Item_iterator_list it(li);
   uint field_counter;
+  Item *result_item;
   LEX_CSTRING cache_table_name= { STRING_WITH_LEN("subquery-cache-table") };
   DBUG_ENTER("Expression_cache_tmptable::init");
   DBUG_ASSERT(!inited);
@@ -110,7 +161,12 @@ void Expression_cache_tmptable::init()
   }
 
   /* add result field */
-  items.push_front(val);
+  if (!(result_item= result_column_item(table_thd, val)))
+  {
+    DBUG_PRINT("error", ("creating result item failed, caching switched off"));
+    DBUG_VOID_RETURN;
+  }
+  items.push_front(result_item);
 
   cache_table_param.init();
   /* dependent items and result */

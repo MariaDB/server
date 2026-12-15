@@ -3960,5 +3960,51 @@ Note	1981	Aggregate function 'bit_or()' of SELECT #4 belongs to SELECT #3
 Note	1276	Field or reference 'd' of SELECT #3 was resolved in SELECT #1
 Note	1003	/* select#1 */ select `test`.`t1`.`c` AS `d` from `test`.`t1` join `test`.`t1` where <expr_cache><`test`.`t1`.`c`>((/* select#3 */ select ord(<expr_cache><`test`.`t1`.`c`,bit_or(`test`.`t1`.`c`),bit_or(`test`.`t1`.`c`)>((/* select#4 */ select bit_or(`test`.`t1`.`c`)))) from `test`.`t1` group by `test`.`t1`.`c`))
 DROP TABLE t0, t1;
+#
+# MDEV-39351 ROUND(AVG()) produces different results via window
+# function path vs scalar subquery path
+#
+CREATE TABLE t1 (p INT, v INT);
+INSERT INTO t1 VALUES (1,1),(1,0),(1,0);
+# AVG declares scale 4 and returns 9 fraction digits
+flush status;
+SELECT ROUND((SELECT AVG(t2.v) FROM t1 t2 WHERE t2.p = t1.p), 6) AS r FROM t1;
+r
+0.333333
+0.333333
+0.333333
+show status like "subquery_cache%";
+Variable_name	Value
+Subquery_cache_hit	2
+Subquery_cache_miss	1
+# Division by 1.000001 declares scale 4 and returns 18 fraction digits
+flush status;
+SELECT ROUND((SELECT SUM(t2.v)/1.000001 FROM t1 t2 WHERE t2.p = t1.p), 30) AS r
+FROM t1;
+r
+0.999999000000999999000000000000
+0.999999000000999999000000000000
+0.999999000000999999000000000000
+show status like "subquery_cache%";
+Variable_name	Value
+Subquery_cache_hit	2
+Subquery_cache_miss	1
+DROP TABLE t1;
+# The result column keeps all 60 integer digits of the AVG value
+CREATE TABLE t1 (p INT, v DECIMAL(60,0));
+INSERT INTO t1 VALUES
+(1,999999999999999999999999999999999999999999999999999999999999),
+(1,0),(1,0);
+flush status;
+SELECT ROUND((SELECT AVG(t2.v) FROM t1 t2 WHERE t2.p = t1.p), 6) AS r FROM t1;
+r
+333333333333333333333333333333333333333333333333333333333333.000000
+333333333333333333333333333333333333333333333333333333333333.000000
+333333333333333333333333333333333333333333333333333333333333.000000
+show status like "subquery_cache%";
+Variable_name	Value
+Subquery_cache_hit	2
+Subquery_cache_miss	1
+DROP TABLE t1;
 # End of 11.4 tests
 SET optimizer_switch=@save_optimizer_switch;

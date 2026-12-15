@@ -1769,6 +1769,37 @@ EXPLAIN EXTENDED SELECT t2.d FROM (SELECT c AS d FROM t1) AS t2 JOIN t1 ON (
 
 DROP TABLE t0, t1;
 
+--echo #
+--echo # MDEV-39351 ROUND(AVG()) produces different results via window
+--echo # function path vs scalar subquery path
+--echo #
+
+CREATE TABLE t1 (p INT, v INT);
+INSERT INTO t1 VALUES (1,1),(1,0),(1,0);
+
+--echo # AVG declares scale 4 and returns 9 fraction digits
+flush status;
+SELECT ROUND((SELECT AVG(t2.v) FROM t1 t2 WHERE t2.p = t1.p), 6) AS r FROM t1;
+show status like "subquery_cache%";
+
+--echo # Division by 1.000001 declares scale 4 and returns 18 fraction digits
+flush status;
+SELECT ROUND((SELECT SUM(t2.v)/1.000001 FROM t1 t2 WHERE t2.p = t1.p), 30) AS r
+FROM t1;
+show status like "subquery_cache%";
+
+DROP TABLE t1;
+
+--echo # The result column keeps all 60 integer digits of the AVG value
+CREATE TABLE t1 (p INT, v DECIMAL(60,0));
+INSERT INTO t1 VALUES
+  (1,999999999999999999999999999999999999999999999999999999999999),
+  (1,0),(1,0);
+flush status;
+SELECT ROUND((SELECT AVG(t2.v) FROM t1 t2 WHERE t2.p = t1.p), 6) AS r FROM t1;
+show status like "subquery_cache%";
+DROP TABLE t1;
+
 --echo # End of 11.4 tests
 
 SET optimizer_switch=@save_optimizer_switch;
