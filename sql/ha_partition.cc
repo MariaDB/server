@@ -1,6 +1,6 @@
 /*
   Copyright (c) 2005, 2019, Oracle and/or its affiliates.
-  Copyright (c) 2009, 2022, MariaDB
+  Copyright (c) 2009, 2026, MariaDB plc.
 
   This program is free software; you can redistribute it and/or modify
   it under the terms of the GNU General Public License as published by
@@ -2588,18 +2588,16 @@ rename_error:
   DBUG_RETURN(error);
 }
 
-uint ha_partition::count_query_cache_dependant_tables(uint8 *tables_type)
+uint ha_partition::count_query_cache_dependant_tables()
 {
   DBUG_ENTER("ha_partition::count_query_cache_dependant_tables");
   /* Here we rely on the fact that all tables are of the same type */
   uint8 type= m_file[0]->table_cache_type();
-  (*tables_type)|= type;
   DBUG_PRINT("enter", ("cnt: %u", (uint) m_tot_parts));
   /*
     We need save underlying tables only for HA_CACHE_TBL_ASKTRANSACT:
     HA_CACHE_TBL_NONTRANSACT - because all changes goes through partition table
     HA_CACHE_TBL_NOCACHE - because will not be cached
-    HA_CACHE_TBL_TRANSACT - QC need to know that such type present
   */
   DBUG_RETURN(type == HA_CACHE_TBL_ASKTRANSACT ? m_tot_parts : 0);
 }

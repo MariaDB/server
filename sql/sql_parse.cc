@@ -4793,7 +4793,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
           /* INSERT ... SELECT should invalidate only the very first table */
           TABLE_LIST *save_table= first_table->next_local;
           first_table->next_local= 0;
-          query_cache_invalidate3(thd, first_table, 1);
+          query_cache_invalidate2(thd, first_table);
           first_table->next_local= save_table;
         }
         if (explain)

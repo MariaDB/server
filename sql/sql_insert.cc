@@ -1,6 +1,6 @@
 /*
    Copyright (c) 2000, 2016, Oracle and/or its affiliates.
-   Copyright (c) 2010, 2022, MariaDB Corporation
+   Copyright (c) 2010, 2026, MariaDB plc.
 
    This program is free software; you can redistribute it and/or modify
    it under the terms of the GNU General Public License as published by
@@ -1316,7 +1316,7 @@ values_loop_end:
         For the transactional algorithm to work the invalidation must be
         before binlog writing and ha_autocommit_or_rollback
       */
-      query_cache_invalidate3(thd, table_list, 1);
+      query_cache_invalidate2(thd, table_list);
     }
 
     if (thd->transaction->stmt.modified_non_trans_table)
@@ -4104,7 +4104,7 @@ bool Delayed_insert::handle_inserts(void)
           DBUG_PRINT("error", ("HA_EXTRA_NO_CACHE failed in loop"));
 	  goto err;
 	}
-	query_cache_invalidate3(&thd, table, 1);
+	query_cache_invalidate2(&thd, table);
 	if (thr_reschedule_write_lock(*thd.lock->locks,
                                 thd.variables.lock_wait_timeout))
 	{
@@ -4156,7 +4156,7 @@ bool Delayed_insert::handle_inserts(void)
     DBUG_PRINT("error", ("HA_EXTRA_NO_CACHE failed after loop"));
     goto err;
   }
-  query_cache_invalidate3(&thd, table, 1);
+  query_cache_invalidate2(&thd, table);
   mysql_mutex_lock(&mutex);
   DBUG_RETURN(0);
 
@@ -4706,7 +4706,7 @@ bool select_insert::prepare_eof()
       We must invalidate the table in the query cache before binlog writing
       and ha_autocommit_or_rollback.
     */
-    query_cache_invalidate3(thd, table, 1);
+    query_cache_invalidate2(thd, table);
   }
 
   if (thd->transaction->stmt.modified_non_trans_table)
@@ -4867,7 +4867,7 @@ void select_insert::abort_result_set()
         We must invalidate the table in the query cache before binlog writing
         and ha_autocommit_or_rollback.
       */
-      query_cache_invalidate3(thd, table, 1);
+      query_cache_invalidate2(thd, table);
     }
     transactional_table= table->file->has_transactions_and_rollback();
     if (!create_info &&
@@ -4893,7 +4893,7 @@ void select_insert::abort_result_set()
       {
         if (!binary_logged)
           table->mark_as_not_binlogged();
-        query_cache_invalidate3(thd, table, 1);
+        query_cache_invalidate2(thd, table);
       }
       else
         thd->tmp_table_binlog_handled= 1;        // tmp table not changed
