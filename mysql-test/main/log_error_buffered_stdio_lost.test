@@ -11,7 +11,7 @@
 
 --let $log= $MYSQLTEST_VARDIR/tmp/stdio_lost.err
 --let LOGF= $log
---let $restart_parameters= --log-error=$log --log-error-file-buffer-size=1024 --log-warnings=2
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=10240 --log-warnings=2
 --source include/restart_mysqld.inc
 SET @save_dbug= @@debug_dbug;
 

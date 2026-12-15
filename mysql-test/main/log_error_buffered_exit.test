@@ -16,7 +16,7 @@
 # InnoDB is skipped: its memory pressure thread can make exit() abort,
 # and then the crash handler writes the buffer, also without the fix.
 --error 1
---exec $MYSQLD --no-defaults --datadir=$datadir --skip-networking --socket=$MYSQLTEST_VARDIR/tmp/log_error_buffered_exit.sock --log-error=$log --pid-file=$MYSQLTEST_VARDIR/tmp/no_such_dir/x.pid --log-error-file-buffer-size=1024 --loose-skip-innodb --default-storage-engine=MyISAM
+--exec $MYSQLD --no-defaults --datadir=$datadir --skip-networking --socket=$MYSQLTEST_VARDIR/tmp/log_error_buffered_exit.sock --log-error=$log --pid-file=$MYSQLTEST_VARDIR/tmp/no_such_dir/x.pid --log-error-file-buffer-size=10240 --loose-skip-innodb --default-storage-engine=MyISAM
 
 --let SEARCH_FILE= $log
 --let SEARCH_PATTERN= Can't start server: can't create PID file

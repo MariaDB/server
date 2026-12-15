@@ -9,7 +9,7 @@
 --let $log= $MYSQLTEST_VARDIR/tmp/log_error_rotate.err
 --remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_rotate.err*
 --let $restart_noprint= 2
---let $restart_parameters= --log-error=$log --log-error-file-buffer-size=1024 --log-error-file-rotate-size=4096 --log-error-file-rotations=2 --log-warnings=2
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=10240 --log-error-file-rotate-size=1M --log-error-file-rotations=2 --log-warnings=2
 --source include/restart_mysqld.inc
 
 SELECT @@global.log_error_file_buffer_size, @@global.log_error_file_rotate_size, @@global.log_error_file_rotations;
@@ -17,13 +17,13 @@ SELECT @@global.log_error_file_buffer_size, @@global.log_error_file_rotate_size,
 --disable_query_log
 --disable_result_log
 --let $i= 0
-while ($i < 120)
+while ($i < 30000)
 {
   --error ER_ACCESS_DENIED_ERROR
   --connect (con_bad_$i,localhost,no_such_user_$i,wrong_password,test)
   --inc $i
   # The file that FLUSH ERROR LOGS opens again is rotated like the others
-  if ($i == 60)
+  if ($i == 15000)
   {
     FLUSH ERROR LOGS;
   }
@@ -53,10 +53,10 @@ for my $k (1 .. $#seen) {
 }
 print "rotated files: .1 ", (-f "$log.1" ? 1 : 0), ", .2 ",
       (-f "$log.2" ? 1 : 0), ", .3 ", (-f "$log.3" ? 1 : 0), "\n";
-print "the last message is no_such_user_119: ",
-      (@seen && $seen[-1] == 119 ? 1 : 0), "\n";
+print "the last message is no_such_user_29999: ",
+      (@seen && $seen[-1] == 29999 ? 1 : 0), "\n";
 print "messages are in order, with no gap and no duplicate: $in_order\n";
-print "more messages than one file holds: ", (@seen > 60 ? 1 : 0), "\n";
+print "more messages than one file holds: ", (@seen > 12000 ? 1 : 0), "\n";
 EOF
 
 --remove_files_wildcard $MYSQLTEST_VARDIR/tmp log_error_rotate.err*

@@ -9,7 +9,7 @@
 
 --let $dir= $MYSQLTEST_VARDIR/tmp/logdir
 --mkdir $dir
---let $restart_parameters= --log-error=$dir/err.log --log-error-file-buffer-size=1024 --log-warnings=11
+--let $restart_parameters= --log-error=$dir/err.log --log-error-file-buffer-size=10240 --log-warnings=11
 --source include/restart_mysqld.inc
 --let LOGDIRX= $dir
 --perl

@@ -41,7 +41,7 @@ EOF
 
 --echo # With the buffered writer
 --mkdir $datadir
---exec $mysqld --log-error-file-buffer-size=1024
+--exec $mysqld --log-error-file-buffer-size=10240
 --cat_file $out
 --remove_file $out
 --remove_files_wildcard $datadir *

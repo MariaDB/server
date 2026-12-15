@@ -3,7 +3,7 @@
 # deadlocks on LOCK_error_log when the log file cannot be opened or
 # written
 #
-# restart: --log-error=MYSQLTEST_VARDIR/tmp/logdir/err.log --log-error-file-buffer-size=1024 --log-warnings=11
+# restart: --log-error=MYSQLTEST_VARDIR/tmp/logdir/err.log --log-error-file-buffer-size=10240 --log-warnings=11
 FLUSH ERROR LOGS;
 ERROR HY000: Can't create file 'MYSQLTEST_VARDIR/tmp/logdir/err.log' (errno: 2 "No such file or directory")
 SELECT 1;

@@ -14,7 +14,7 @@
 --let $i= 0
 while ($i < 2)
 {
-  --let $buffer_size= `SELECT $i * 1024`
+  --let $buffer_size= `SELECT $i * 10240`
   --error 1
   --exec $MYSQLD --no-defaults --datadir=$datadir --skip-networking --socket=$MYSQLTEST_VARDIR/tmp/log_error_long_line.sock --log-error=$log --log-error-file-buffer-size=$buffer_size --default-storage-engine=$name
   --let SEARCH_FILE= $log

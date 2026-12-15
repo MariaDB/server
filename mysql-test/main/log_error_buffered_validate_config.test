@@ -6,9 +6,9 @@
 --echo # false error log warning
 --echo #
 
---exec $MYSQLD --no-defaults --lc-messages-dir=$MYSQL_SHAREDIR --datadir=$MYSQLTEST_VARDIR/tmp --table-open-cache=10 --max-connections=10 --log-error=$MYSQLTEST_VARDIR/tmp/vc.err --log-error-file-buffer-size=1024 --validate-config 2>&1 | sed -e 's/^[0-9-]* *[0-9:]* 0 //'
+--exec $MYSQLD --no-defaults --lc-messages-dir=$MYSQL_SHAREDIR --datadir=$MYSQLTEST_VARDIR/tmp --table-open-cache=10 --max-connections=10 --log-error=$MYSQLTEST_VARDIR/tmp/vc.err --log-error-file-buffer-size=10240 --validate-config 2>&1 | sed -e 's/^[0-9-]* *[0-9:]* 0 //'
 --echo # Warnings about the buffered error log in --help:
---exec $MYSQLD --no-defaults --lc-messages-dir=$MYSQL_SHAREDIR --datadir=$MYSQLTEST_VARDIR/tmp --log-error=$MYSQLTEST_VARDIR/tmp/vc.err --log-error-file-buffer-size=1024 --help --verbose 2>&1 | grep -c "for buffered writing" || true
+--exec $MYSQLD --no-defaults --lc-messages-dir=$MYSQL_SHAREDIR --datadir=$MYSQLTEST_VARDIR/tmp --log-error=$MYSQLTEST_VARDIR/tmp/vc.err --log-error-file-buffer-size=10240 --help --verbose 2>&1 | grep -c "for buffered writing" || true
 --error 0,1
 --remove_file $MYSQLTEST_VARDIR/tmp/vc.err
 

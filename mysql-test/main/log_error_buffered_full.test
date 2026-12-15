@@ -12,7 +12,7 @@
 --let $log= $MYSQLTEST_VARDIR/tmp/log_error_buffered_full.err
 --exec ln -sf /dev/full $log
 
---let $restart_parameters= --log-error=$log --log-error-file-buffer-size=1024
+--let $restart_parameters= --log-error=$log --log-error-file-buffer-size=10240
 --let $restart_noprint= 2
 --source include/restart_mysqld.inc
 
@@ -34,7 +34,7 @@ SELECT 1;
 --write_file $init
 SHUTDOWN;
 EOF
---exec $MYSQLD --no-defaults --datadir=$datadir --skip-networking --socket=$MYSQLTEST_VARDIR/tmp/log_error_buffered_full.sock --log-error=$log --log-error-file-buffer-size=1024 --log-warnings=11 --skip-grant-tables --loose-skip-innodb --default-storage-engine=MyISAM --init-file=$init
+--exec $MYSQLD --no-defaults --datadir=$datadir --skip-networking --socket=$MYSQLTEST_VARDIR/tmp/log_error_buffered_full.sock --log-error=$log --log-error-file-buffer-size=10240 --log-warnings=11 --skip-grant-tables --loose-skip-innodb --default-storage-engine=MyISAM --init-file=$init
 --remove_file $init
 --remove_files_wildcard $datadir *
 --rmdir $datadir

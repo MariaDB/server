@@ -1745,7 +1745,7 @@ COMMAND_LINE_ARGUMENT	OPTIONAL
 VARIABLE_NAME	LOG_ERROR_FILE_BUFFER_SIZE
 VARIABLE_SCOPE	GLOBAL
 VARIABLE_TYPE	BIGINT UNSIGNED
-VARIABLE_COMMENT	Size in bytes of the buffer of the error log file. 0 writes each message at once. A size below 1024 is changed to 1024. Then, with log_error_file_rotations > 0, a size above log_error_file_rotate_size is changed to log_error_file_rotate_size, which can be below 1024. Needs log-error. Set at startup only
+VARIABLE_COMMENT	Size in bytes of the buffer of the error log file. 0 writes each message at once. A size from 1 to 10239 is changed to 10240. With log_error_file_rotations > 0, a size above log_error_file_rotate_size is changed to log_error_file_rotate_size. Needs log-error. Set at startup only
 NUMERIC_MIN_VALUE	0
 NUMERIC_MAX_VALUE	18446744073709551615
 NUMERIC_BLOCK_SIZE	1
@@ -1755,8 +1755,8 @@ COMMAND_LINE_ARGUMENT	REQUIRED
 VARIABLE_NAME	LOG_ERROR_FILE_ROTATE_SIZE
 VARIABLE_SCOPE	GLOBAL
 VARIABLE_TYPE	BIGINT UNSIGNED
-VARIABLE_COMMENT	Rotate the error log when its size reaches this many bytes. Rotation needs log_error_file_rotations > 0 and log_error_file_buffer_size > 0
-NUMERIC_MIN_VALUE	1
+VARIABLE_COMMENT	Rotate the error log when its size reaches this many bytes. A size from 1 to 1048575 is changed to 1048576. 0 rotates the error log at each write, without buffer: log_error_file_buffer_size is then changed to 0. Rotation needs log_error_file_rotations > 0 and log_error_file_buffer_size > 0 at startup. Set at startup only
+NUMERIC_MIN_VALUE	0
 NUMERIC_MAX_VALUE	18446744073709551615
 NUMERIC_BLOCK_SIZE	1
 ENUM_VALUE_LIST	NULL

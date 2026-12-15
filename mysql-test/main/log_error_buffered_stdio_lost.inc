@@ -5,7 +5,7 @@ SET GLOBAL debug_dbug= '+d,simulate_file_write_error';
 --disable_query_log
 --disable_result_log
 --let $i= 0
-while ($i < 20)
+while ($i < 200)
 {
   --error ER_ACCESS_DENIED_ERROR
   --connect (bad,localhost,lost_user,wrong,test)

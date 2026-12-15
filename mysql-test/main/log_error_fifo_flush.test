@@ -7,7 +7,7 @@
 --echo #
 
 --echo # With the buffered writer
---let $buffer_size= 1024
+--let $buffer_size= 10240
 --source log_error_fifo_flush.inc
 
 --echo # Without the buffer
