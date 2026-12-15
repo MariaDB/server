@@ -5692,4 +5692,30 @@ ST_GeomFromText('LINESTRING(10 10, 11 11, 12 10)') AS b
 WHERE ST_Distance(a, b) > 0;
 1
 1
+#
+# MDEV-42451 ST_Distance_Sphere assertion failure on empty MultiPoint operand
+#
+SET @p= ST_GeomFromText('POINT(0 0)');
+SET @empty= ST_GeomFromWKB(0x010400000000000000);
+SELECT ST_NumGeometries(@empty);
+ST_NumGeometries(@empty)
+0
+SELECT ST_Distance_Sphere(@p, @empty);
+ST_Distance_Sphere(@p, @empty)
+NULL
+SELECT ST_Distance_Sphere(@empty, @p);
+ST_Distance_Sphere(@empty, @p)
+NULL
+SELECT ST_Distance_Sphere(@empty, @empty);
+ST_Distance_Sphere(@empty, @empty)
+NULL
+SELECT ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(1 1,2 2)'), @empty);
+ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(1 1,2 2)'), @empty)
+NULL
+SELECT ST_Distance_Sphere(@p, @empty, 10);
+ST_Distance_Sphere(@p, @empty, 10)
+NULL
+SELECT ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(0 0,1 1)'));
+ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(0 0,1 1)'))
+0
 # End of 10.11 tests

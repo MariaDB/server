@@ -3635,4 +3635,18 @@ SELECT 1 FROM (
 ) AS t
 WHERE ST_Distance(a, b) > 0;
 
+--echo #
+--echo # MDEV-42451 ST_Distance_Sphere assertion failure on empty MultiPoint operand
+--echo #
+SET @p= ST_GeomFromText('POINT(0 0)');
+SET @empty= ST_GeomFromWKB(0x010400000000000000);
+SELECT ST_NumGeometries(@empty);
+SELECT ST_Distance_Sphere(@p, @empty);
+SELECT ST_Distance_Sphere(@empty, @p);
+SELECT ST_Distance_Sphere(@empty, @empty);
+SELECT ST_Distance_Sphere(ST_GeomFromText('MULTIPOINT(1 1,2 2)'), @empty);
+SELECT ST_Distance_Sphere(@p, @empty, 10);
+# Non-empty MultiPoint still works
+SELECT ST_Distance_Sphere(@p, ST_GeomFromText('MULTIPOINT(0 0,1 1)'));
+
 --echo # End of 10.11 tests

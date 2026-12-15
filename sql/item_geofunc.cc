@@ -2564,6 +2564,14 @@ mem_error:
 }
 
 
+static bool is_empty_multipoint(Geometry *g)
+{
+  uint32 n_points;
+  return g->get_class_info()->m_type_id == Geometry::wkb_multipoint &&
+         !g->num_geometries(&n_points) && n_points == 0;
+}
+
+
 double Item_func_sphere_distance::val_real()
 {
   /* To test null_value of item, first get well-known bytes as a backups */
@@ -2610,6 +2618,12 @@ double Item_func_sphere_distance::val_real()
   {
     // Generate error message in case of unexpected geometry.
     my_error(ER_GIS_UNSUPPORTED_ARGUMENT, MYF(0), func_name());
+    return 0;
+  }
+  /* The distance to an empty MultiPoint is undefined, as in ST_Distance() */
+  if (is_empty_multipoint(g1) || is_empty_multipoint(g2))
+  {
+    null_value= true;
     return 0;
   }
   distance= spherical_distance_points(g1, g2, sphere_radius);
