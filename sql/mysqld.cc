@@ -4920,13 +4920,13 @@ struct SSL_ACCEPTOR_STATS
   long verify_depth;
   long zero;
   const char *session_cache_mode;
-  char cert_types[sizeof("RSA") + sizeof("ECDSA") + sizeof("EdDSA") +
-                  2 * sizeof(", ")];
+  char cert_types[STRING_BUFFER_USUAL_SIZE];
 
   SSL_ACCEPTOR_STATS():
     accept(),accept_good(),cache_size(),verify_mode(),verify_depth(),zero(),
     session_cache_mode("NONE")
   {
+    bzero(cert_types, sizeof(cert_types));
   }
 
   void init()
@@ -4956,7 +4956,17 @@ struct SSL_ACCEPTOR_STATS
     default:
       session_cache_mode= "Unknown"; break;
     }
-    /* Build list of loaded certificate types */
+    /*
+      Build the list of loaded certificate types.
+
+      Note: this list is rebuilt on every FLUSH SSL, because the
+      certificate files are re-read from disk and their key types may
+      change. SHOW STATUS reads cert_types without LOCK_ssl_refresh,
+      so it can observe the update in progress: the buffer is zeroed
+      (see the constructor) and every intermediate state written here
+      is NUL-terminated, which guarantees that a concurrent reader
+      sees an older or a newer value, but never garbage.
+    */
     cert_types[0]= 0;
     {
 #ifdef HAVE_WOLFSSL
