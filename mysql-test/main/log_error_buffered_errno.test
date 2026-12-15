@@ -1,0 +1,53 @@
+--source include/not_embedded.inc
+--source include/linux.inc
+--source include/not_as_root.inc
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-43438 Buffered error log: a failed write changes my_errno, so
+--echo # the server does not start when the error log cannot be written
+--echo #
+
+# Every write to /dev/full fails with ENOSPC
+--let $log= $MYSQLTEST_VARDIR/tmp/log_error_buffered_errno.err
+--exec ln -sf /dev/full $log
+
+# With InnoDB and the binary log handlerton, the server opens tc.log. A new
+# data directory has no tc.log, so my_open() fails with ENOENT. With
+# log_warnings >= 10 it logs "File not found", and the write of that
+# message fails. TC_LOG_MMAP::open() must still see ENOENT and create the
+# file. The server must start and end with exit status 0. Tc_log_page_size
+# is more than 0 when the server opened tc.log, which a clean shutdown
+# deletes.
+--let $datadir= $MYSQLTEST_VARDIR/tmp/log_error_buffered_errno_data
+--let $init= $MYSQLTEST_VARDIR/tmp/log_error_buffered_errno.sql
+--let $out= $MYSQLTEST_VARDIR/tmp/log_error_buffered_errno.out
+--write_file $init
+SELECT CONCAT('tc.log opened: ', VARIABLE_VALUE > 0)
+  FROM INFORMATION_SCHEMA.SESSION_STATUS
+  WHERE VARIABLE_NAME = 'TC_LOG_PAGE_SIZE'
+  INTO OUTFILE '../log_error_buffered_errno.out';
+SHUTDOWN;
+EOF
+--let $mysqld= $MYSQLD --no-defaults --datadir=$datadir --skip-networking --socket=$MYSQLTEST_VARDIR/tmp/log_error_buffered_errno.sock --tmpdir=$MYSQLTEST_VARDIR/tmp --secure-file-priv=$MYSQLTEST_VARDIR/tmp --log-error=$log --log-warnings=10 --skip-grant-tables --innodb --innodb-buffer-pool-size=32M --init-file=$init
+
+--echo # Without the buffered writer
+--mkdir $datadir
+--exec $mysqld --log-error-file-buffer-size=0
+--cat_file $out
+--remove_file $out
+--remove_files_wildcard $datadir *
+--rmdir $datadir
+
+--echo # With the buffered writer
+--mkdir $datadir
+--exec $mysqld --log-error-file-buffer-size=1024
+--cat_file $out
+--remove_file $out
+--remove_files_wildcard $datadir *
+--rmdir $datadir
+
+--remove_file $init
+--remove_file $log
+
+--echo # End of 13.3 tests

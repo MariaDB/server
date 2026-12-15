@@ -12347,6 +12347,39 @@ public:
 };
 
 
+/*
+  Keeps errno and my_errno of the thread that logs a message. A failed
+  write of the error log sets them, and the code that logs a message often
+  checks them next: my_open() logs "File not found" with
+  log_warnings >= 10, and its caller then checks my_errno for ENOENT.
+*/
+class Error_log_errno_guard
+{
+  /*
+    The mysys thread data of the thread, NULL when it has none. A message
+    logged under LOCK_error_log by a thread without its own data gets
+    error_log_thread_var here, which stays valid while the lock is held.
+  */
+  st_my_thread_var *const var;
+  const int saved_errno;
+  const int saved_my_errno;
+public:
+  Error_log_errno_guard(const Error_log_errno_guard &)= delete;
+  Error_log_errno_guard &operator=(const Error_log_errno_guard &)= delete;
+  /** Save errno and, when the thread has mysys thread data, my_errno */
+  Error_log_errno_guard()
+    : var(my_thread_var), saved_errno(errno),
+      saved_my_errno(var ? var->thr_errno : 0) {}
+  /** Restore what the constructor saved */
+  ~Error_log_errno_guard()
+  {
+    if (var)
+      var->thr_errno= saved_my_errno;
+    errno= saved_errno;
+  }
+};
+
+
 /**
   Allocate the message buffer and create error_log_thread_var.
   Called once at startup, in the main thread, before other threads log.
@@ -12937,6 +12970,8 @@ static void print_rotate_error(logger_rotate_step step, int error)
 */
 int vprint_msg_to_log(enum loglevel level, const char *format, va_list args)
 {
+  /* Declared first, so that it restores errno after DBUG_RETURN too */
+  Error_log_errno_guard errno_guard;
   /* DBUG does nothing in a thread without mysys thread data */
   DBUG_ENTER("vprint_msg_to_log");
 
