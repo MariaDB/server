@@ -1678,6 +1678,8 @@ char *opt_tls_version= NULL;
 static const char *ssl_cert_files[SSL_MAX_CERTS];
 static const char *ssl_key_files[SSL_MAX_CERTS];
 static uint ssl_cert_count= 0, ssl_key_count= 0;
+/* whether ssl_{cert,key}_files[0] holds a --ssl-cert/--ssl-key primary */
+static bool ssl_cert_primary= false, ssl_key_primary= false;
 #endif
 
 static scheduler_functions thread_scheduler_struct, extra_thread_scheduler_struct;
@@ -5024,10 +5026,17 @@ static void init_ssl()
 #if defined(HAVE_OPENSSL)
   if (opt_use_ssl)
   {
-    if (ssl_cert_count != ssl_key_count)
+    /*
+      --ssl-cert / --ssl-key may be specified alone or share one
+      combined PEM file, so only the additional --ssl-cert-add /
+      --ssl-key-add options are required to pair up.
+    */
+    uint cert_adds= ssl_cert_count - (ssl_cert_primary ? 1 : 0);
+    uint key_adds= ssl_key_count - (ssl_key_primary ? 1 : 0);
+    if (cert_adds != key_adds)
     {
       sql_print_error("Mismatched --ssl-cert-add/--ssl-key-add: %u certs, %u keys",
-                      ssl_cert_count, ssl_key_count);
+                      cert_adds, key_adds);
       if (!opt_bootstrap)
         unireg_abort(1);
     }
@@ -5036,7 +5045,7 @@ static void init_ssl()
 
     /* having ssl_acceptor_fd != 0 signals the use of SSL */
     ssl_acceptor_fd= new_VioSSLAcceptorFd(ssl_key_files, ssl_cert_files,
-                                          ssl_cert_count,
+                                          MY_MAX(ssl_cert_count, ssl_key_count),
                                           opt_ssl_ca, opt_ssl_capath,
                                           opt_ssl_cipher, &error,
                                           opt_ssl_crl, opt_ssl_crlpath,
@@ -5085,7 +5094,7 @@ int reinit_ssl()
   enum enum_ssl_init_error error = SSL_INITERR_NOERROR;
 
   st_VioSSLFd *new_fd = new_VioSSLAcceptorFd(ssl_key_files, ssl_cert_files,
-    ssl_cert_count,
+    MY_MAX(ssl_cert_count, ssl_key_count),
     opt_ssl_ca, opt_ssl_capath, opt_ssl_cipher, &error, opt_ssl_crl,
     opt_ssl_crlpath, tls_version, get_ssl_passphrase());
 
@@ -8764,12 +8773,26 @@ mysqld_get_one_option(const struct my_option *opt, const char *argument,
   if (opt->id == OPT_SSL_CERT)
   {
     ssl_cert_count= 0;
-    ssl_cert_files[ssl_cert_count++]= opt_ssl_cert;
+    ssl_cert_primary= false;
+    /* an empty --ssl-cert= means "no primary", don't take a slot */
+    bzero(ssl_cert_files, sizeof(ssl_cert_files));
+    if (opt_ssl_cert && opt_ssl_cert[0])
+    {
+      ssl_cert_primary= true;
+      ssl_cert_files[ssl_cert_count++]= opt_ssl_cert;
+    }
   }
   else if (opt->id == OPT_SSL_KEY)
   {
     ssl_key_count= 0;
-    ssl_key_files[ssl_key_count++]= opt_ssl_key;
+    ssl_key_primary= false;
+    /* an empty --ssl-key= means "no primary", don't take a slot */
+    bzero(ssl_key_files, sizeof(ssl_key_files));
+    if (opt_ssl_key && opt_ssl_key[0])
+    {
+      ssl_key_primary= true;
+      ssl_key_files[ssl_key_count++]= opt_ssl_key;
+    }
   }
 #endif
 
@@ -8838,23 +8861,25 @@ mysqld_get_one_option(const struct my_option *opt, const char *argument,
 #include <sslopt-case.h>
 #if defined(HAVE_OPENSSL) && !defined(EMBEDDED_LIBRARY)
   case OPT_SSL_CERT_ADD:
+    /* if no primary exists, the first add becomes the primary */
     if (!opt_ssl_cert || !opt_ssl_cert[0])
       opt_ssl_cert= (char *) argument;
     if (ssl_cert_count >= SSL_MAX_CERTS)
     {
-      sql_print_error("Too many --ssl-cert-add options (max %u)",
-                      (uint) (SSL_MAX_CERTS - 1));
+      sql_print_error("Too many certificates specified (max %u)",
+                      (uint) SSL_MAX_CERTS);
       return 1;
     }
     ssl_cert_files[ssl_cert_count++]= argument;
     break;
   case OPT_SSL_KEY_ADD:
+    /* if no primary exists, the first add becomes the primary */
     if (!opt_ssl_key || !opt_ssl_key[0])
       opt_ssl_key= (char *) argument;
     if (ssl_key_count >= SSL_MAX_CERTS)
     {
-      sql_print_error("Too many --ssl-key-add options (max %u)",
-                      (uint) (SSL_MAX_CERTS - 1));
+      sql_print_error("Too many keys specified (max %u)",
+                      (uint) SSL_MAX_CERTS);
       return 1;
     }
     ssl_key_files[ssl_key_count++]= argument;
