@@ -118,10 +118,14 @@ SHOW WARNINGS;
 # Unblock the background INSERT and remove the sync point.
 SET GLOBAL debug_dbug = @orig_debug;
 
-SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
-SET debug_sync='RESET';
-
+# The causal wait is not needed any more, and must not be in effect for the
+# wait condition below.
 SET SESSION wsrep_sync_wait = default;
+
+SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
+# Wait until the applier has consumed the signal before RESET.
+--source include/galera_debug_sync_wait_resumed.inc
+SET debug_sync='RESET';
 
 # This will wait for the background INSERT to complete before we quit
 # from the test.

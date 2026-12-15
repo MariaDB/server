@@ -488,10 +488,8 @@ Events::update_event(THD *thd, Event_parse_data *parse_data,
   if (new_dbname)                               /* It's a rename */
   {
     /* Check that the new and the old names differ. */
-    if ( !sortcmp_lex_string(&parse_data->dbname, new_dbname,
-                             system_charset_info) &&
-         !sortcmp_lex_string(&parse_data->name, new_name,
-                             system_charset_info))
+    if (event_identifier_equal(&parse_data->dbname, &parse_data->name,
+                               new_dbname, new_name))
     {
       my_error(ER_EVENT_SAME_NAME, MYF(0));
       DBUG_RETURN(TRUE);

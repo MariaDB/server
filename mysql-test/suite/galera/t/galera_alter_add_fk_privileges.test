@@ -1,0 +1,139 @@
+#
+# MDEV-43086 ALTER TABLE ... ADD FOREIGN KEY refused on first node but
+# applied on secondaries
+#
+# Every form of ALTER TABLE that adds a foreign key must check the
+# privileges on the parent table before the statement is replicated.
+# A user without enough privileges on the parent table gets an error on
+# the node that runs the statement, and no node creates the constraint.
+#
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+
+--connection node_1
+CREATE DATABASE db1;
+CREATE TABLE db1.parent (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE db1.parent2 (a INT PRIMARY KEY) ENGINE=InnoDB;
+CREATE TABLE db1.child (a INT PRIMARY KEY, b INT, KEY (b)) ENGINE=InnoDB;
+CREATE USER u@localhost;
+GRANT ALTER, SELECT, INSERT, CREATE, DROP, INDEX ON db1.child TO u@localhost;
+GRANT SELECT ON db1.parent2 TO u@localhost;
+CREATE ROLE r;
+GRANT REFERENCES ON db1.parent TO r;
+GRANT r TO u@localhost;
+CREATE PROCEDURE db1.add_fk() SQL SECURITY INVOKER
+  ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+GRANT EXECUTE ON PROCEDURE db1.add_fk TO u@localhost;
+
+--connect (con_u,127.0.0.1,u,,db1,$NODE_MYPORT_1)
+
+--echo # Table level foreign key
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+
+--echo # Named constraint
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD CONSTRAINT fk1 FOREIGN KEY (b) REFERENCES db1.parent (a);
+
+--echo # IF NOT EXISTS
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD FOREIGN KEY IF NOT EXISTS fk1 (b) REFERENCES db1.parent (a);
+
+--echo # Column level REFERENCES
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD COLUMN c INT REFERENCES db1.parent (a);
+
+--echo # Column and foreign key in one list
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD (c INT, FOREIGN KEY (c) REFERENCES db1.parent (a));
+
+--echo # Foreign key together with other operations
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD INDEX i (b), ADD COLUMN d INT,
+  ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+
+--echo # Parent table name without database
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES parent (a);
+
+--echo # In place, with foreign_key_checks=0
+SET SESSION foreign_key_checks= 0;
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a),
+  ALGORITHM=INPLACE;
+SET SESSION foreign_key_checks= 1;
+
+--echo # Two foreign keys, privileges on one parent table only
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD FOREIGN KEY (a) REFERENCES db1.parent2 (a),
+  ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+
+--echo # Prepared statement, executed twice
+PREPARE s FROM 'ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a)';
+--error ER_TABLEACCESS_DENIED_ERROR
+EXECUTE s;
+--error ER_TABLEACCESS_DENIED_ERROR
+EXECUTE s;
+DEALLOCATE PREPARE s;
+
+--echo # Stored procedure with SQL SECURITY INVOKER
+--error ER_TABLEACCESS_DENIED_ERROR
+CALL db1.add_fk();
+
+--echo # Role granted but not active
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+
+--connection node_1
+--echo # Column level privileges on the parent table only
+GRANT SELECT (a), REFERENCES (a) ON db1.parent TO u@localhost;
+--connection con_u
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+
+--connection node_1
+--echo # GRANT OPTION on the parent table only
+REVOKE SELECT (a), REFERENCES (a) ON db1.parent FROM u@localhost;
+GRANT USAGE ON db1.parent TO u@localhost WITH GRANT OPTION;
+--connection con_u
+--error ER_TABLEACCESS_DENIED_ERROR
+ALTER TABLE db1.child ADD FOREIGN KEY (b) REFERENCES db1.parent (a);
+
+--echo # No node has any change from the refused statements
+--connection node_1
+CREATE TABLE db1.marker (a INT) ENGINE=InnoDB;
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'db1' AND TABLE_NAME = 'marker'
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+SHOW CREATE TABLE db1.child;
+--connection node_1
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+SHOW CREATE TABLE db1.child;
+SELECT VARIABLE_VALUE FROM information_schema.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
+
+--echo # With the role active the ALTER succeeds on both nodes
+--connection con_u
+SET ROLE r;
+ALTER TABLE db1.child ADD CONSTRAINT fk_ok FOREIGN KEY (b) REFERENCES db1.parent (a);
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1'
+--source include/wait_condition.inc
+SELECT CONSTRAINT_NAME, REFERENCED_TABLE_NAME FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+
+--echo # DROP FOREIGN KEY needs no privilege on the parent table
+--connection con_u
+SET ROLE NONE;
+ALTER TABLE db1.child DROP FOREIGN KEY fk_ok;
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 0 FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1'
+--source include/wait_condition.inc
+SELECT COUNT(*) FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = 'db1';
+
+--connection node_1
+--disconnect con_u
+DROP ROLE r;
+DROP USER u@localhost;
+DROP DATABASE db1;
+
+--echo # End of 10.11 tests

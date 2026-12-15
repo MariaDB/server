@@ -189,6 +189,22 @@ static void wsrep_rollback_high_priority(THD *thd, THD *rollbacker)
     .release_high_priority_service(thd->wsrep_applier_service);
 }
 
+#ifdef ENABLED_DEBUG_SYNC
+/*
+  Run a debug sync action on the rollbacker THD. While the rollbacker
+  works on the client THD, current_thd is the client THD, so it is
+  switched to the rollbacker THD for the duration of the action.
+*/
+static void wsrep_rollbacker_debug_sync(THD *rollbacker, THD *thd,
+                                        const char *act, size_t len)
+{
+  set_current_thd(rollbacker);
+  bool error= debug_sync_set_action(rollbacker, act, len);
+  set_current_thd(thd);
+  DBUG_ASSERT(!error);
+}
+#endif
+
 static void wsrep_rollback_local(THD *thd, THD *rollbacker)
 {
   WSREP_DEBUG("Rollbacker aborting local thd (%llu %lu)",
@@ -203,11 +219,27 @@ static void wsrep_rollback_local(THD *thd, THD *rollbacker)
      callbacks to threadpool wait_begin() during rollback. */
   auto saved_esd= thd->event_scheduler.data;
   thd->event_scheduler.data= 0;
+#ifdef ENABLED_DEBUG_SYNC
+  DBUG_EXECUTE_IF("sync.wsrep_rollback_local",
+                  wsrep_rollbacker_debug_sync(rollbacker, thd,
+                    STRING_WITH_LEN(
+                      "now "
+                      "SIGNAL sync.wsrep_rollback_local_reached "
+                      "WAIT_FOR signal.wsrep_rollback_local")););
+#endif
   mysql_mutex_lock(&thd->LOCK_thd_data);
   /* prepare THD for rollback processing */
   thd->reset_for_next_command();
   thd->lex->sql_command= SQLCOM_ROLLBACK;
   mysql_mutex_unlock(&thd->LOCK_thd_data);
+#ifdef ENABLED_DEBUG_SYNC
+  DBUG_EXECUTE_IF("sync.wsrep_rollback_local",
+                  wsrep_rollbacker_debug_sync(rollbacker, thd,
+                    STRING_WITH_LEN(
+                      "now "
+                      "SIGNAL sync.wsrep_rollback_local_reset "
+                      "WAIT_FOR signal.wsrep_rollback_local_reset")););
+#endif
   /* Perform a client rollback, restore globals and signal
      the victim only when all the resources have been
      released */
