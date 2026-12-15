@@ -733,6 +733,27 @@ protected:
 };
 
 
+class Item_func_initcap :public Item_str_func
+{
+  uint multiply;
+  String tmp_value;
+public:
+  Item_func_initcap(THD *thd, Item *item):
+    Item_str_func(thd, item), multiply(1) {}
+  LEX_CSTRING func_name_cstring() const override
+  {
+    static LEX_CSTRING name= {STRING_WITH_LEN("initcap") };
+    return name;
+  }
+  String *val_str(String *) override;
+  bool fix_length_and_dec(THD *thd) override;
+
+protected:
+  Item *shallow_copy(THD *thd) const override
+  { return get_item_copy<Item_func_initcap>(thd, this); }
+};
+
+
 class Item_func_left :public Item_str_func
 {
   String tmp_value;
