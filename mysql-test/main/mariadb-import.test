@@ -275,3 +275,47 @@ drop database `con_schöne_grüße`;
 drop database `com1`;
 drop database `con/bar`;
 drop database `con@fame`;
+
+--echo #
+--echo # MDEV-43260 mariadb-import --dir - an account puts a statement in a dump through a column name with a line feed, and it runs at the restore
+--echo #
+
+CREATE DATABASE db1;
+SET @c= CONCAT('x', CHAR(10), 'CONSTRAINT IF EXISTS x;CREATE DATABASE mdev43260#');
+SET @s= CONCAT('CREATE TABLE db1.t1 (a INT, `', @c,
+               '` INT, CONSTRAINT c1 CHECK (a > 0)) ENGINE=InnoDB');
+PREPARE s FROM @s;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+INSERT INTO db1.t1 VALUES (1, 2);
+
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_mdev43260
+--exec $MYSQL_DUMP --dir=$MYSQLTEST_VARDIR/tmp/dump_mdev43260 db1
+DROP DATABASE db1;
+--exec $MYSQL_IMPORT --dir $MYSQLTEST_VARDIR/tmp/dump_mdev43260 --silent
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_mdev43260
+
+SHOW DATABASES LIKE 'mdev43260';
+SHOW CREATE TABLE db1.t1;
+SELECT * FROM db1.t1;
+DROP DATABASE db1;
+
+--echo # A quote in the database name, which the dump header has unquoted
+CREATE DATABASE `khaled's`;
+CREATE TABLE `khaled's`.t1 (a INT, b INT, KEY k1 (b),
+                            CONSTRAINT c1 CHECK (a > 0)) ENGINE=InnoDB;
+INSERT INTO `khaled's`.t1 VALUES (1, 2);
+
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_mdev43260
+--exec $MYSQL_DUMP --dir=$MYSQLTEST_VARDIR/tmp/dump_mdev43260 "khaled's"
+DROP DATABASE `khaled's`;
+--echo # "Adding secondary indexes" must be in the output
+--replace_result $MYSQLTEST_VARDIR vardir
+--exec $MYSQL_IMPORT --verbose --dir $MYSQLTEST_VARDIR/tmp/dump_mdev43260
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_mdev43260
+
+SHOW CREATE TABLE `khaled's`.t1;
+SELECT * FROM `khaled's`.t1;
+DROP DATABASE `khaled's`;
+
+--echo # End of 11.8 tests
