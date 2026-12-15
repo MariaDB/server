@@ -1465,6 +1465,7 @@ public:
 
   bool mark_as_dependent(THD *thd, st_select_lex *last,
                          Item_ident *dependency);
+  void mark_siblings_uncacheable();
 
   void set_braces(bool value)
   {

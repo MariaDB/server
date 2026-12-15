@@ -1628,6 +1628,8 @@ bool st_select_lex::check_subqueries_with_recursive_references()
         break;
       sl->uncacheable|= UNCACHEABLE_DEPENDENT;
       sl_master->uncacheable|= UNCACHEABLE_DEPENDENT;
+      /* Each step of the recursion runs this unit again. */
+      sl->mark_siblings_uncacheable();
       if (sl_master->derived)
         sl_master->derived->register_as_derived_with_rec_ref(rec_elem);
       if (sl_master->item)
