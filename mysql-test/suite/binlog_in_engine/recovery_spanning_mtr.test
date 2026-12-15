@@ -1,0 +1,58 @@
+--source include/have_binlog_format_row.inc
+--source include/have_innodb_binlog.inc
+
+--echo #
+--echo # MDEV-42917: crash recovery applies the first record of a
+--echo # file-spanning mini-transaction to the wrong binlog file.
+--echo #
+
+--echo # Small binlog files. RESET MASTER makes the first file with this size.
+SET GLOBAL max_binlog_size= 131072;
+--source include/reset_master.inc
+CREATE TABLE t1 (a INT AUTO_INCREMENT PRIMARY KEY, b LONGBLOB) ENGINE=InnoDB;
+
+--echo # Fill binlog-000000.ibb (--max-binlog-size=128K) to a little before its end.
+let $pos= 0;
+while ($pos < 120000)
+{
+  INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+  let $pos= query_get_value(SHOW MASTER STATUS, Position, 1);
+}
+
+--echo # Checkpoint, and keep any further checkpoint from happening.
+SET GLOBAL innodb_log_checkpoint_now= ON;
+--let $no_checkpoint_flush= 1
+--let no_checkpoint_kill= 1
+--source ../../suite/innodb/include/no_checkpoint_start.inc
+
+--echo # One row that does not fit in the rest of the file: its
+--echo # mini-transaction is the first binlog redo after the checkpoint and
+--echo # spans into the next file.
+INSERT INTO t1 (b) VALUES (REPEAT('y', 100000));
+--let $file= query_get_value(SHOW MASTER STATUS, File, 1)
+if ($file != binlog-000001.ibb)
+{
+  --die The row did not span into binlog-000001.ibb
+}
+
+--echo # Wait for binlog-000002.ibb to be pre-allocated, which means that
+--echo # binlog-000000.ibb is closed and the header of binlog-000001.ibb written.
+--let $binlog_name= binlog-000002.ibb
+--let $binlog_size= 131072
+--source include/wait_for_engine_binlog.inc
+
+--echo # Kill the server and recover.
+--write_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+wait-recovery.test
+EOF
+--shutdown_server 0
+--source include/wait_until_disconnected.inc
+--source ../../suite/innodb/include/no_checkpoint_end.inc
+--append_file $MYSQLTEST_VARDIR/tmp/mysqld.1.expect
+restart
+EOF
+--enable_reconnect
+--source include/wait_until_connected_again.inc
+
+SELECT COUNT(*), SUM(LENGTH(b)) FROM t1;
+DROP TABLE t1;

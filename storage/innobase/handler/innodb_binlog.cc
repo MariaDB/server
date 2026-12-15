@@ -786,8 +786,8 @@ public:
                   const byte *buf, size_t size) noexcept;
   int get_header(uint64_t file_no, lsn_t &out_lsn, bool &out_empty) noexcept;
   bool init_recovery_from(uint64_t file_no, lsn_t file_lsn, uint32_t page_no,
-                           uint16_t offset, lsn_t lsn,
-                           const byte *buf, size_t size) noexcept;
+                          uint16_t offset, lsn_t lsn, bool space_id,
+                          const byte *buf, size_t size) noexcept;
   void init_recovery_empty() noexcept;
   void init_recovery_skip_all() noexcept;
   void end_actions(bool recovery_successful) noexcept;
@@ -970,7 +970,7 @@ bool binlog_recovery::init_recovery(bool space_id, uint32_t page_no,
           page_no == 0 && offset == 0)
         ++start_file_no;
       return init_recovery_from(start_file_no, lsn2, page_no, offset,
-                                start_lsn, buf, size);
+                                start_lsn, space_id, buf, size);
     }
 
     int res1= get_header(file_no1, lsn1, is_empty1);
@@ -1033,16 +1033,16 @@ bool binlog_recovery::init_recovery(bool space_id, uint32_t page_no,
       if (space_id != (file_no1 & 1) && start_lsn >= lsn1 &&
           page_no == 0 && offset == 0)
         return init_recovery_from(file_no2, lsn1, page_no, offset,
-                                start_lsn, buf, size);
+                                  start_lsn, space_id, buf, size);
       else
         return init_recovery_from(file_no1, lsn1, page_no, offset,
-                                start_lsn, buf, size);
+                                  start_lsn, space_id, buf, size);
     }
     else if (space_id == (file_no2 & 1) && start_lsn >= lsn2)
     {
       /* The record must apply to file_no2. */
-      return init_recovery_from(file_no2, lsn2,
-                                page_no, offset, start_lsn, buf, size);
+      return init_recovery_from(file_no2, lsn2, page_no, offset, start_lsn,
+                                space_id, buf, size);
     }
     else
     {
@@ -1050,8 +1050,8 @@ bool binlog_recovery::init_recovery(bool space_id, uint32_t page_no,
         The record cannot apply to file_no2, as either the space_id differs
         or the lsn is too early. Start from file_no1.
       */
-      return init_recovery_from(file_no1, lsn1,
-                                page_no, offset, start_lsn, buf, size);
+      return init_recovery_from(file_no1, lsn1, page_no, offset, start_lsn,
+                                space_id, buf, size);
     }
     /* NotReached. */
   }
@@ -1061,7 +1061,8 @@ bool binlog_recovery::init_recovery(bool space_id, uint32_t page_no,
 bool
 binlog_recovery::init_recovery_from(uint64_t file_no, lsn_t file_lsn,
                                     uint32_t page_no, uint16_t offset,
-                                    lsn_t lsn, const byte *buf, size_t size)
+                                    lsn_t lsn, bool space_id,
+                                    const byte *buf, size_t size)
   noexcept
 {
   cur_file_no= file_no;
@@ -1077,7 +1078,32 @@ binlog_recovery::init_recovery_from(uint64_t file_no, lsn_t file_lsn,
   skip_recovery= false;
   start_empty= false;
   skipping_partial_page= true;
-  if (lsn < start_file_lsn)
+  /*
+    Determine whether the first redo record(s) should be applied to one of our
+    two binlog files under consideration; or if it applies to an earlier binlog
+    file (that we know was already durably written) and should be skipped.
+
+    We have the current LSN at time of file creation stored in the file header,
+    passed in as file_lsn. An LSN smaller that the file_lsn is known to not
+    apply to that file.
+
+    However, since mini-transactions can span across two binlog files, it is
+    possible that the LSN can be larger than the file_lsn, but still be for an
+    earlier file. But since a mini-transaction can span at most two files,
+    this case can be identified by the space_id of the record not matching the
+    file_no.
+
+    Justification for this logic:
+
+     - If the space_id matches, then the LSN can be safely used to distinguish
+       if this record applies to file_no or file_no-2.
+
+     - If the space_id does not match, then the record must apply to
+       file_no-1. If it applied to file_no+1, then its LSN would have been
+       larger than the file-LSN of file_no+1, and our caller would have used
+       file_no+1 as our starting file_no.
+  */
+  if (lsn < start_file_lsn || prev_space_id != space_id)
     skipping_early_lsn= true;
   else
   {

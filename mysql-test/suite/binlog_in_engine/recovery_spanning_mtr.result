@@ -1,0 +1,64 @@
+#
+# MDEV-42917: crash recovery applies the first record of a
+# file-spanning mini-transaction to the wrong binlog file.
+#
+# Small binlog files. RESET MASTER makes the first file with this size.
+SET GLOBAL max_binlog_size= 131072;
+include/reset_master.inc
+CREATE TABLE t1 (a INT AUTO_INCREMENT PRIMARY KEY, b LONGBLOB) ENGINE=InnoDB;
+# Fill binlog-000000.ibb (--max-binlog-size=128K) to a little before its end.
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+INSERT INTO t1 (b) VALUES (REPEAT('x', 3000));
+# Checkpoint, and keep any further checkpoint from happening.
+SET GLOBAL innodb_log_checkpoint_now= ON;
+
+# Flush all dirty pages from buffer pool
+SET @no_checkpoint_save_pct= @@GLOBAL.innodb_max_dirty_pages_pct;
+SET @no_checkpoint_save_pct_lwm= @@GLOBAL.innodb_max_dirty_pages_pct_lwm;
+SET GLOBAL innodb_max_dirty_pages_pct_lwm=0.0;
+SET GLOBAL innodb_max_dirty_pages_pct=0.0;
+SET GLOBAL innodb_max_dirty_pages_pct= @no_checkpoint_save_pct;
+SET GLOBAL innodb_max_dirty_pages_pct_lwm= @no_checkpoint_save_pct_lwm;
+
+# One row that does not fit in the rest of the file: its
+# mini-transaction is the first binlog redo after the checkpoint and
+# spans into the next file.
+INSERT INTO t1 (b) VALUES (REPEAT('y', 100000));
+# Wait for binlog-000002.ibb to be pre-allocated, which means that
+# binlog-000000.ibb is closed and the header of binlog-000001.ibb written.
+# Kill the server and recover.
+SELECT COUNT(*), SUM(LENGTH(b)) FROM t1;
+COUNT(*)	SUM(LENGTH(b))
+34	199000
+DROP TABLE t1;
