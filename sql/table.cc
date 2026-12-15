@@ -51,6 +51,8 @@
 #endif
 #include "log_event.h"           // MAX_TABLE_MAP_ID
 #include "sql_class.h"
+#include "sql_test.h"            // dbug_print_table_row()
+#include "tztime.h"              // Time_zone
 
 /* For MySQL 5.7 virtual fields */
 #define MYSQL57_GENERATED_FIELD 128
@@ -10585,6 +10587,9 @@ bool TR_table::open()
   All_tmp_tables_list *temporary_tables= thd->temporary_tables;
   bool error= !open_log_table(thd, this, open_tables_backup);
   thd->temporary_tables= temporary_tables;
+  /* Force Item_field to be non-const in query() */
+  if (!error)
+    table->map= 1;
 
   if (use_transaction_registry == MAYBE)
     error= check(error);
@@ -10645,104 +10650,384 @@ bool TR_table::update(ulonglong start_id, ulonglong end_id)
 }
 
 #define newx new (thd->mem_root)
+#ifndef DBUG_OFF
+static constexpr const char *VERS_TRT_SCAN= "vers_trt_scan";
+#endif
+
 bool TR_table::query(ulonglong trx_id)
 {
+  DBUG_ENTER("query(trx)");
   if (!table && open())
-    return false;
-  SQL_SELECT_auto select;
-  READ_RECORD info;
+    DBUG_RETURN(false);
   int error;
-  List<TABLE_LIST> dummy;
-  SELECT_LEX &slex= *(thd->lex->first_select_lex());
-  Name_resolution_context_backup backup(slex.context, *this);
-  Item *field= newx Item_field(thd, &slex.context, (*this)[FLD_TRX_ID]);
-  Item *value= newx Item_int(thd, trx_id);
-  COND *conds= newx Item_func_eq(thd, field, value);
-  if (unlikely((error= setup_conds(thd, this, dummy, &conds))))
-    return false;
-  select= make_select(table, 0, 0, conds, NULL, 0, &error);
-  if (unlikely(error || !select))
+  const field_index_t fld=  FLD_TRX_ID;
+  const uint idx=           IDX_TRX_ID;
+
+  bool found= false;
+  DBUG_ASSERT(!table->file->keyread_enabled());
+  DBUG_ASSERT(table->read_set != &table->tmp_set);
+  handler *file= table->file;
+
+  SCOPE_VALUE(table->read_set, &table->s->all_set);
+
+  if (is_idx_correct(idx, fld) && !DBUG_IF(VERS_TRT_SCAN))
   {
-    my_error(ER_OUT_OF_RESOURCES, MYF(0));
-    return false;
+    KEY *key= &table->key_info[idx];
+    uchar search_key[MAX_KEY_LENGTH];
+
+    DBUG_ASSERT(thd->mdl_context.is_lock_owner(MDL_key::TABLE, table->s->db.str,
+                                               table->s->table_name.str, MDL_SHARED_READ));
+
+    store(fld, trx_id);
+    key_copy(search_key, table->record[0], key, key->key_part[0].store_length);
+    error= file->ha_index_read_idx_map(table->record[0], idx, search_key,
+                                       (key_part_map) 1, HA_READ_KEY_EXACT);
+    if (!error)
+      found= true;
+    else if (error == HA_ERR_END_OF_FILE || error == HA_ERR_KEY_NOT_FOUND)
+      error= 0;
   }
-  // FIXME: (performance) force index 'transaction_id'
-  error= init_read_record(&info, thd, table, select, NULL,
-                          1 /* use_record_cache */, true /* print_error */,
-                          false /* disable_rr_cache */);
-  while (!(error= info.read_record()) && !thd->killed && !thd->is_error())
+  else
   {
-    if (select->skip_record(thd) > 0)
-      return true;
+    /* Unexpected transaction_registry definition, using slow scan */
+    warn_slow_scan();
+    SQL_SELECT_auto select;
+    READ_RECORD info;
+    List<TABLE_LIST> dummy;
+    SELECT_LEX &slex= *(thd->lex->first_select_lex());
+    Name_resolution_context_backup backup(slex.context, *this);
+
+    Item *field= newx Item_field(thd, &slex.context, (*this)[fld]);
+    DBUG_ASSERT(!field->const_item());
+    Item *value= newx Item_int(thd, trx_id);
+    COND *conds= newx Item_func_eq(thd, field, value);
+    if (unlikely((error= setup_conds(thd, this, dummy, &conds))))
+      DBUG_RETURN(false);
+    select= make_select(table, 0, 0, conds, NULL, 0, &error);
+    if (unlikely(error || !select))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      DBUG_RETURN(false);
+    }
+    error= init_read_record(&info, thd, table, select, NULL,
+                            1 /* use_record_cache */, true /* print_error */,
+                            false /* disable_rr_cache */);
+    if (error)
+      DBUG_RETURN(false);
+
+    while (!(error= info.read_record()) && !thd->killed && !thd->is_error())
+    {
+      if (select->skip_record(thd) > 0)
+      {
+        found= true;
+        break;
+      }
+    }
+
+    /* Error or kill is reported by rr_handle_error() or by the statement */
+    if (error > 0 || thd->killed || thd->is_error())
+      DBUG_RETURN(false);
+    /* rr_handle_error() set -1 for HA_ERR_END_OF_FILE */
+    error= 0;
   }
-  my_error(ER_VERS_NO_TRX_ID, MYF(0), (longlong) trx_id);
-  return false;
+
+  if (error)
+  {
+    file->print_error(error, MYF(0));
+    found= false;
+  }
+  else if (!found)
+  {
+    DBUG_PRINT("vers_trx_id", ("%llu: %s", trx_id,
+                               "Not found!"));
+    my_error(ER_VERS_NO_TRX_ID, MYF(0), (longlong) trx_id);
+  }
+  else
+  {
+    DBUG_LOCK_FILE;
+    DBUG_PRINT("vers_trx_id", ("%llu: %s", trx_id,
+                               dbug_print_table_row(table, false)));
+    DBUG_UNLOCK_FILE;
+  }
+
+  DBUG_RETURN(found);
 }
 
 bool TR_table::query(MYSQL_TIME &commit_time, bool backwards)
 {
-  if (!table && open())
-    return false;
-  SQL_SELECT_auto select;
-  READ_RECORD info;
-  int error;
-  List<TABLE_LIST> dummy;
-  SELECT_LEX &slex= *(thd->lex->first_select_lex());
-  Name_resolution_context_backup backup(slex.context, *this);
-  Item *field= newx Item_field(thd, &slex.context, (*this)[FLD_COMMIT_TS]);
-  Datetime dt(&commit_time);
-  Item *value= newx Item_datetime_literal(thd, &dt, 6);
-  COND *conds;
-  if (backwards)
-    conds= newx Item_func_ge(thd, field, value);
-  else
-    conds= newx Item_func_le(thd, field, value);
-  if (unlikely((error= setup_conds(thd, this, dummy, &conds))))
-    return false;
-  // FIXME: (performance) force index 'commit_timestamp'
-  select= make_select(table, 0, 0, conds, NULL, 0, &error);
-  if (unlikely(error || !select))
-    return false;
-  error= init_read_record(&info, thd, table, select, NULL,
-                          1 /* use_record_cache */, true /* print_error */,
-                          false /* disable_rr_cache */);
+  DBUG_ENTER("query(ts)");
 
-  // With PK by transaction_id the records are ordered by PK, so we have to
-  // scan TRT fully and collect min (backwards == true)
-  // or max (backwards == false) stats.
+#ifndef DBUG_OFF
+  char dbug_commit_time[MAX_DATE_STRING_REP_LENGTH];
+  my_time_to_str(&commit_time, dbug_commit_time, 6);
+#endif /* DBUG_OFF */
+
+  if (!table && open())
+    DBUG_RETURN(false);
+
+  /*
+    Get FLD_TRX_ID by FLD_COMMIT_TS
+
+    Forward direction: find rec before or at commit_time;
+    Backward direction: find rec at commit_time or after.
+
+    TODO performance: Store more fields into COMMIT_TS index and get them at once,
+    without searching COMMIT_ID later. Important for commit_id0 in query_sees().
+
+    Stage 2. consulting PK index is then optional (depending on whether the scheme is old).
+  */
+  int error= 0;
+
+  const field_index_t fld=  FLD_COMMIT_TS;
+  const uint idx=           IDX_COMMIT_TS;
+
   bool found= false;
-  MYSQL_TIME found_ts;
-  while (!(error= info.read_record()) && !thd->killed && !thd->is_error())
+  DBUG_ASSERT(!table->file->keyread_enabled());
+  DBUG_ASSERT(table->read_set != &table->tmp_set);
+  handler *file= table->file;
+
+  /*
+    The index search needs the key (commit_timestamp, transaction_id) in
+    ascending order and commit_timestamp with microseconds.
+  */
+  const bool commit_ts_key_ok=
+    is_idx_correct(idx, fld) &&
+    table->field[fld]->decimals() == TIME_SECOND_PART_DIGITS &&
+    table->key_info[idx].user_defined_key_parts >= 2 &&
+    table->key_info[idx].key_part[1].fieldnr - 1 == FLD_TRX_ID &&
+    !(table->key_info[idx].key_part[1].key_part_flag & HA_REVERSE_SORT);
+
+  const bool use_index= commit_ts_key_ok &&
+                        is_idx_correct(IDX_TRX_ID, FLD_TRX_ID) &&
+                        !DBUG_IF(VERS_TRT_SCAN);
+  /*
+    Search key (commit_timestamp, transaction_id) for the index and the way
+    to search it.
+  */
+  my_time_t key_ts= 0;
+  ulong key_usec= commit_time.second_part;
+  ulonglong key_trx_id= backwards ? 0 : ULONGLONG_MAX;
+  ha_rkey_function find_flag= backwards ? HA_READ_KEY_OR_NEXT :
+                                          HA_READ_KEY_OR_PREV;
+  /* false: no record can match, the index is not read */
+  bool match= true;
+  /*
+    Zero in date and invalid date cannot be converted to timestamp, they are
+    searched by scan.
+  */
+  int date_warn;
+  bool lookup= use_index &&
+               !check_date(&commit_time, TIME_NO_ZERO_IN_DATE | TIME_NO_ZERO_DATE,
+                           &date_warn);
+  if (lookup)
   {
-    int res= select->skip_record(thd);
-    if (res > 0)
+    uint conv_error;
+    key_ts= TIME_to_timestamp(thd, &commit_time, &conv_error);
+    if (conv_error == ER_WARN_DATA_OUT_OF_RANGE || (!key_ts && !key_usec))
     {
-      MYSQL_TIME commit_ts;
-      if ((*this)[FLD_COMMIT_TS]->get_date(&commit_ts, date_mode_t(0)))
+      /*
+        commit_time is out of TIMESTAMP range or it is the zero timestamp,
+        which cannot be stored. All records are at one side of it: take
+        the last record, the first record or nothing. The year tells the
+        side, as commit_time is not in the range.
+      */
+      const bool above_max= commit_time.year >= TIMESTAMP_MAX_YEAR;
+      if (above_max == backwards)
+        match= false;
+      else if (above_max)
+      {
+        key_ts= TIMESTAMP_MAX_VALUE;
+        key_usec= TIME_MAX_SECOND_PART;
+      }
+      else
+      {
+        /* The smallest non-zero timestamp */
+        key_ts= 0;
+        key_usec= 1;
+      }
+    }
+    else if (conv_error == ER_WARN_INVALID_TIMESTAMP)
+    {
+      /*
+        commit_time is in DST gap and no record is committed inside the gap.
+        key_ts is the end of the gap: forward search takes the record before
+        it, backward search takes the record at it or after.
+      */
+      key_usec= 0;
+      /*
+        System time zone conversion returns the end of the gap only if the
+        gap is one hour long. Check that key_ts is the first second after
+        the gap, otherwise search by scan.
+      */
+      MYSQL_TIME gap_end, gap_start;
+      thd->variables.time_zone->gmt_sec_to_TIME(&gap_end, key_ts);
+      thd->variables.time_zone->gmt_sec_to_TIME(&gap_start, key_ts - 1);
+      if (my_time_compare(&gap_end, &commit_time) <= 0 ||
+          my_time_compare(&gap_start, &commit_time) >= 0)
+        lookup= false;
+      if (!backwards)
+      {
+        find_flag= HA_READ_BEFORE_KEY;
+        key_trx_id= 0;
+      }
+    }
+  }
+
+  if (lookup && match)
+  {
+    KEY *key= &table->key_info[idx];
+    uchar search_key[MAX_KEY_LENGTH];
+    /* 1. get trx_id (into table row) */
+    MY_BITMAP *old_read_set= table->prepare_for_keyread(idx, &table->tmp_set);
+
+    DBUG_ASSERT(thd->mdl_context.is_lock_owner(MDL_key::TABLE, table->s->db.str,
+                                               table->s->table_name.str, MDL_SHARED_READ));
+
+    DBUG_ASSERT(key->key_part->fieldnr - 1 == fld);
+    KEY_PART_INFO *key_part= key->key_part;
+    uint key_prefix_len= key_part[0].store_length + key_part[1].store_length;
+    /*
+      When multiple records stay at the same key_part[0], key_trx_id
+      chooses proper record among them in forward search. Backward search
+      takes the first one by the first key part only.
+    */
+    store(FLD_TRX_ID, key_trx_id);
+    /* Non-zero timestamp is stored into TIMESTAMP(6) without warnings */
+    int res __attribute__((unused))=
+      table->field[fld]->store_timestamp(key_ts, key_usec);
+    DBUG_ASSERT(!res);
+    table->field[fld]->set_notnull();
+    key_copy(search_key, table->record[0], key, key_prefix_len);
+
+    const key_part_map key_map= make_prev_keypart_map(backwards ? 1 : 2);
+    error= file->ha_index_read_idx_map(table->record[0], idx, search_key,
+                                       key_map, find_flag);
+    if (!error)
+      found= true;
+    else if (error == HA_ERR_END_OF_FILE || error == HA_ERR_KEY_NOT_FOUND)
+      error= 0;
+    table->restore_column_maps_after_keyread(old_read_set);
+
+    if (!error && found)
+    {
+      /* 2. get full row from PK */
+      SCOPE_VALUE(table->read_set, &table->s->all_set);
+      key= &table->key_info[IDX_TRX_ID];
+      DBUG_ASSERT(key->key_part->fieldnr - 1 == FLD_TRX_ID);
+      key_copy(search_key, table->record[0], key,
+               key->key_part[0].store_length);
+      /* Now HA_ERR_END_OF_FILE/HA_ERR_KEY_NOT_FOUND is strange, don't ignore it */
+      error= file->ha_index_read_idx_map(table->record[0], IDX_TRX_ID,
+                                         search_key, (key_part_map) 1,
+                                         HA_READ_KEY_EXACT);
+    } /* if (!error && found) */
+  }
+  else if (!lookup)
+  {
+    if (!use_index)
+    {
+      /* Unexpected transaction_registry definition, using slow scan */
+      warn_slow_scan();
+    }
+    SCOPE_VALUE(table->read_set, &table->s->all_set);
+    SQL_SELECT_auto select;
+    READ_RECORD info;
+    List<TABLE_LIST> dummy;
+    SELECT_LEX &slex= *(thd->lex->first_select_lex());
+    Name_resolution_context_backup backup(slex.context, *this);
+    Item *field= newx Item_field(thd, &slex.context, (*this)[FLD_COMMIT_TS]);
+    DBUG_ASSERT(!field->const_item());
+    Datetime dt(&commit_time);
+    Item *value= newx Item_datetime_literal(thd, &dt, 6);
+    COND *conds;
+    if (backwards)
+      conds= newx Item_func_ge(thd, field, value);
+    else
+      conds= newx Item_func_le(thd, field, value);
+    if (unlikely((error= setup_conds(thd, this, dummy, &conds))))
+      DBUG_RETURN(false);
+    select= make_select(table, 0, 0, conds, NULL, 0, &error);
+    if (unlikely(error || !select))
+    {
+      my_error(ER_OUT_OF_RESOURCES, MYF(0));
+      DBUG_RETURN(false);
+    }
+    error= init_read_record(&info, thd, table, select, NULL,
+                            1 /* use_record_cache */, true /* print_error */,
+                            false /* disable_rr_cache */);
+    if (error)
+      DBUG_RETURN(false);
+
+    // With PK by transaction_id the records are ordered by PK, so we have to
+    // scan TRT fully and collect min (backwards == true)
+    // or max (backwards == false) stats.
+    MYSQL_TIME found_ts;
+    ulonglong found_trx_id= 0;
+    while (!(error= info.read_record()) && !thd->killed && !thd->is_error())
+    {
+      int res= select->skip_record(thd);
+      if (res > 0)
+      {
+        MYSQL_TIME commit_ts;
+        if ((*this)[FLD_COMMIT_TS]->get_date(&commit_ts, date_mode_t(0)))
+        {
+          found= false;
+          break;
+        }
+        /*
+          On commit_ts tie forward search takes the bigger trx_id and
+          backward search takes the smaller one, as the index search does.
+        */
+        const ulonglong trx_id= (*this)[FLD_TRX_ID]->val_int();
+        int c= found ? my_time_compare(&commit_ts, &found_ts) : 0;
+        if (found && !c)
+          c= trx_id < found_trx_id ? -1 : 1;
+        if (!found || (backwards ? c < 0 : c > 0))
+        {
+          found_ts= commit_ts;
+          found_trx_id= trx_id;
+          found= true;
+          // TODO: (performance) make ORDER DESC and break after first found.
+          // Otherwise it is O(n) scan (+copy)!
+          store_record(table, record[1]);
+        }
+      }
+      else if (res < 0)
       {
         found= false;
         break;
       }
-      int c;
-      if (!found || ((c= my_time_compare(&commit_ts, &found_ts)) &&
-        (backwards ? c < 0 : c > 0)))
-      {
-        found_ts= commit_ts;
-        found= true;
-        // TODO: (performance) make ORDER DESC and break after first found.
-        // Otherwise it is O(n) scan (+copy)!
-        store_record(table, record[1]);
-      }
     }
-    else if (res < 0)
-    {
-      found= false;
-      break;
-    }
- }
-  if (found)
-    restore_record(table, record[1]);
-  return found;
+
+    /* Error or kill is reported by rr_handle_error() or by the statement */
+    if (error > 0 || thd->killed || thd->is_error())
+      DBUG_RETURN(false);
+    /* rr_handle_error() set -1 for HA_ERR_END_OF_FILE */
+    error= 0;
+
+    if (found)
+      restore_record(table, record[1]);
+  }
+
+  if (error)
+  {
+    file->print_error(error, MYF(0));
+    found= false;
+  }
+  else if (!found)
+    DBUG_PRINT("vers_trx_id", ("%s%s: %s", dbug_commit_time,
+                               (backwards ? "(b)" : ""),
+                               "Not found!"));
+  else
+  {
+    DBUG_LOCK_FILE;
+    DBUG_PRINT("vers_trx_id", ("%s%s: %s", dbug_commit_time,
+                               (backwards ? "(b)" : ""),
+                               dbug_print_table_row(table, false)));
+    DBUG_UNLOCK_FILE;
+  }
+
+  DBUG_RETURN(found);
 }
 #undef newx
 
@@ -10750,27 +11035,34 @@ bool TR_table::query_sees(bool &result, ulonglong trx_id1, ulonglong trx_id0,
                           ulonglong commit_id1, enum_tx_isolation iso_level1,
                           ulonglong commit_id0)
 {
+  DBUG_ENTER("query_sees");
   if (trx_id1 == trx_id0)
   {
-    return false;
+    DBUG_PRINT("vers_trx_id", ("%llu == %llu (result depends on accept_eq)", trx_id1, trx_id0));
+    DBUG_RETURN(false);
   }
 
   if (trx_id1 == ULONGLONG_MAX || trx_id0 == 0)
   {
+    DBUG_PRINT("vers_trx_id", ("%llu sees %llu (border values)", trx_id1, trx_id0));
     result= true;
-    return false;
+    DBUG_RETURN(false);
   }
 
   if (trx_id0 == ULONGLONG_MAX || trx_id1 == 0)
   {
+    DBUG_PRINT("vers_trx_id", ("%llu sees NOT %llu (border values)", trx_id1, trx_id0));
     result= false;
-    return false;
+    DBUG_RETURN(false);
   }
 
   if (!commit_id1)
   {
     if (!query(trx_id1))
-      return true;
+    {
+      DBUG_PRINT("vers_trx_id", ("query(%llu) failed", trx_id1));
+      DBUG_RETURN(true);
+    }
 
     commit_id1= (*this)[FLD_COMMIT_ID]->val_int();
     iso_level1= iso_level();
@@ -10779,7 +11071,10 @@ bool TR_table::query_sees(bool &result, ulonglong trx_id1, ulonglong trx_id0,
   if (!commit_id0)
   {
     if (!query(trx_id0))
-      return true;
+    {
+      DBUG_PRINT("vers_trx_id", ("query(%llu) failed", trx_id0));
+      DBUG_RETURN(true);
+    }
 
     commit_id0= (*this)[FLD_COMMIT_ID]->val_int();
   }
@@ -10789,14 +11084,42 @@ bool TR_table::query_sees(bool &result, ulonglong trx_id1, ulonglong trx_id0,
       // Concurrent transactions: TX1 committed after TX0 and TX1 is read (un)committed
       || (commit_id1 > commit_id0 && iso_level1 < ISO_REPEATABLE_READ))
   {
+    DBUG_PRINT("vers_trx_id", ("(%llu, %llu) sees (%llu, %llu); %s; iso_level: %d",
+                               trx_id1, commit_id1, trx_id0, commit_id0,
+                               (trx_id1 > commit_id0 ? "trivial" : "concurrent"), iso_level1));
     result= true;
   }
   else // All other cases: TX1 does not see TX0
   {
+    DBUG_PRINT("vers_trx_id", ("(%llu, %llu) sees NOT (%llu, %llu); iso_level: %d",
+                               trx_id1, commit_id1, trx_id0, commit_id0, iso_level1));
     result= false;
   }
 
-  return false;
+  DBUG_RETURN(false);
+}
+
+void TR_table::warn_slow_scan()
+{
+#if MYSQL_VERSION_ID < 130000
+  /* New warning cannot be added in a stable release */
+  if (!thd->get_stmt_da()->has_sql_condition(ER_UNKNOWN_ERROR))
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE, ER_UNKNOWN_ERROR,
+                        "%`s.%`s has unexpected definition; using slow scan. "
+                        "Expected commit_timestamp TIMESTAMP(6) and default "
+                        "indexes in default order: PRIMARY KEY "
+                        "(transaction_id), UNIQUE KEY (commit_id), INDEX "
+                        "(begin_timestamp), INDEX (commit_timestamp, "
+                        "transaction_id)",
+                        db.str, table_name.str);
+#else
+  /* Uncomment WARN_VERS_TRT_DEFINITION in errmsg-utf8.txt */
+  if (!thd->get_stmt_da()->has_sql_condition(WARN_VERS_TRT_DEFINITION))
+    push_warning_printf(thd, Sql_condition::WARN_LEVEL_NOTE,
+                        WARN_VERS_TRT_DEFINITION,
+                        ER_THD(thd, WARN_VERS_TRT_DEFINITION),
+                        db.str, table_name.str);
+#endif
 }
 
 void TR_table::warn_schema_incorrect(const char *reason)

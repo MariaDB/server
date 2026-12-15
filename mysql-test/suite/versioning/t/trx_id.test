@@ -5,9 +5,30 @@ if (!$TEST_VERSIONING_SO)
 --source include/have_innodb.inc
 --source include/have_partition.inc
 --source include/default_charset.inc
+--source include/maybe_debug.inc
+
+if ($MTR_COMBINATION_SCAN)
+{
+  if (!$have_debug)
+  {
+    --skip Requires debug build
+  }
+}
 
 --disable_query_log
 --eval install plugin test_versioning soname '$TEST_VERSIONING_SO'
+--enable_query_log
+
+if ($MTR_COMBINATION_SCAN)
+{
+  --disable_query_log
+  set debug_dbug= '+d,vers_trt_scan';
+  --enable_query_log
+}
+
+# Previous combination run may leave transaction_registry rows.
+--disable_query_log
+set @trt_start= (select coalesce(max(transaction_id), 0) from mysql.transaction_registry);
 --enable_query_log
 
 set default_storage_engine= innodb;
@@ -280,7 +301,10 @@ commit;
 --disable_cursor_protocol
 select row_start from t1 into @trx_id;
 --enable_cursor_protocol
+# --ps does not produce warning in scan combination
+--disable_warnings
 select trt_begin_ts(@trx_id) <= @ts1 as BEGIN_TS_GOOD;
+--enable_warnings
 
 drop table t1;
 
@@ -573,7 +597,7 @@ SELECT COUNT(*) FROM t FOR SYSTEM_TIME ALL;
 DROP TABLE t;
 SET @@SYSTEM_VERSIONING_ALTER_HISTORY=ERROR;
 
-SELECT count(*) from mysql.transaction_registry where begin_timestamp>=commit_timestamp;
+SELECT count(*) from mysql.transaction_registry where transaction_id > @trt_start and begin_timestamp>=commit_timestamp;
 
 --echo # MDEV-18875 Assertion `thd->transaction.stmt.ha_list == __null ||
 --echo # trans == &thd->transaction.stmt' failed or bogus ER_DUP_ENTRY upon
@@ -665,4 +689,269 @@ select * from t where row_end > current_time();
 
 drop table t;
 
+--echo #
+--echo # MDEV-39384 Wrong result when selecting from precise-versioned table
+--echo #
+create or replace table t1 (
+  x int primary key,
+  sys_trx_start bigint(20) unsigned as row start invisible,
+  sys_trx_end bigint(20) unsigned as row end invisible,
+  period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+
+create or replace table t2 (
+  x int primary key,
+  sys_trx_start timestamp(6) as row start invisible,
+  sys_trx_end timestamp(6) as row end invisible,
+  period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+insert into t1 values (1);
+insert into t2 values (1);
+set timestamp= unix_timestamp('2000-01-01 00:00:10');
+delete from t1;
+delete from t2;
+set timestamp= unix_timestamp('2000-01-01 00:00:20');
+insert into t1 values (2);
+insert into t2 values (2);
+
+# TABLE::map left by previous queries of transaction_registry hides the bug
+flush tables;
+
+--echo # TRX result
+select * from t1 for system_time all;
+select * from t1 for system_time as of '2000-01-01 00:00:09';
+select * from t1 for system_time as of '2000-01-01 00:00:10';
+
+--echo # Timestamp result
+select * from t2 for system_time all;
+select * from t2 for system_time as of '2000-01-01 00:00:09';
+select * from t2 for system_time as of '2000-01-01 00:00:10';
+
+drop tables t1, t2;
+
+--echo #
+--echo # Transactions with same commit_timestamp
+--echo #
+create or replace table t1 (
+  x int primary key,
+  sys_trx_start bigint(20) unsigned as row start invisible,
+  sys_trx_end bigint(20) unsigned as row end invisible,
+  period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+
+set timestamp= unix_timestamp('2001-01-01 00:00:00');
+insert into t1 values (1);
+insert into t1 values (2);
+set timestamp= default;
+
+select * from t1 for system_time as of '2001-01-01 00:00:00';
+
+drop table t1;
+
+--echo #
+--echo # Slow scan fallback does not fail DML in strict mode
+--echo #
+create or replace table t1 (
+  x int,
+  sys_trx_start bigint(20) unsigned as row start invisible,
+  sys_trx_end bigint(20) unsigned as row end invisible,
+  period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+create or replace table t2 (x int) engine innodb;
+insert into t1 values (1);
+insert into t2 select * from t1 for system_time as of now(6);
+insert into t2 select * from t1 for system_time as of '2038-12-30 00:00:00';
+select * from t2;
+drop tables t1, t2;
+
+--echo #
+--echo # Slow scan on unexpected transaction_registry index
+--echo #
+create or replace table t1 (
+  x int primary key,
+  sys_trx_start bigint(20) unsigned as row start invisible,
+  sys_trx_end bigint(20) unsigned as row end invisible,
+  period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+
+set timestamp= unix_timestamp('2002-01-01 00:00:00');
+insert into t1 values (1);
+set timestamp= unix_timestamp('2002-01-01 00:00:10');
+delete from t1;
+set timestamp= unix_timestamp('2002-01-01 00:00:20');
+insert into t1 values (2);
+set timestamp= default;
+
+alter table mysql.transaction_registry drop index commit_timestamp,
+  add index commit_timestamp (commit_timestamp);
+--echo # MDEV-39384 is checked by scan also in lookup combination
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+select * from t1 for system_time as of '2002-01-01 00:00:10';
+--echo # The note does not fail DML in strict mode
+create or replace table t2 (x int) engine innodb;
+insert into t2 select * from t1 for system_time as of '2002-01-01 00:00:09';
+select * from t2;
+drop table t2;
+--echo # Other unexpected definitions of the index
+alter table mysql.transaction_registry drop index commit_timestamp,
+  add index commit_timestamp (commit_timestamp desc, transaction_id);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+alter table mysql.transaction_registry drop index commit_timestamp,
+  add index commit_timestamp (commit_timestamp, transaction_id desc);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+alter table mysql.transaction_registry drop index commit_timestamp,
+  add index commit_timestamp (commit_timestamp, commit_id);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+alter table mysql.transaction_registry drop index commit_timestamp,
+  add index commit_timestamp (begin_timestamp, transaction_id);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+--echo # Unique index goes before begin_timestamp index
+alter table mysql.transaction_registry drop index commit_timestamp,
+  add unique index commit_timestamp (commit_timestamp, transaction_id);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+alter table mysql.transaction_registry drop index commit_timestamp,
+  add index commit_timestamp (commit_timestamp, transaction_id);
+--echo # Unexpected definition of the primary key
+alter table mysql.transaction_registry drop primary key,
+  add primary key (transaction_id desc);
+select * from t1 for system_time as of '2002-01-01 00:00:09';
+alter table mysql.transaction_registry drop primary key,
+  add primary key (transaction_id);
+
+drop table t1;
+
+--echo #
+--echo # Search by time out of TIMESTAMP range or in DST gap
+--echo #
+--disable_query_log
+--eval install plugin test_versioning soname '$TEST_VERSIONING_SO'
+--enable_query_log
+if ($MTR_COMBINATION_SCAN)
+{
+  # --ps does not produce slow scan note for some statements
+  --disable_warnings
+}
+
+create or replace table t1 (
+  x int,
+  sys_trx_start bigint(20) unsigned as row start invisible,
+  sys_trx_end bigint(20) unsigned as row end invisible,
+  period for system_time (sys_trx_start, sys_trx_end)
+) with system versioning engine innodb;
+
+set time_zone= 'MET';
+--echo # Commits before the gap, at the end of the gap and after it
+set timestamp= unix_timestamp('2003-03-30 01:59:59');
+insert into t1 values (1);
+set timestamp= unix_timestamp('2003-03-30 03:00:00');
+insert into t1 values (2);
+set timestamp= unix_timestamp('2003-03-30 03:00:30');
+insert into t1 values (3);
+set timestamp= default;
+insert into t1 values (4);
+
+# --cursor-protocol returns 0 for NULL of trt_trx_id()
+--disable_cursor_protocol
+select trt_commit_ts(trt_trx_id('2003-03-30 02:00:00')) as forward,
+       trt_commit_ts(trt_trx_id('2003-03-30 02:00:00', true)) as backward;
+select trt_commit_ts(trt_trx_id('2003-03-30 02:30:45.5')) as forward,
+       trt_commit_ts(trt_trx_id('2003-03-30 02:30:45.5', true)) as backward;
+select trt_commit_ts(trt_trx_id('2003-03-30 02:59:59.999999')) as forward,
+       trt_commit_ts(trt_trx_id('2003-03-30 02:59:59.999999', true)) as backward;
+--enable_cursor_protocol
+select * from t1 for system_time as of '2003-03-30 02:30:45.5';
+
+--echo # Check for table scan
+flush status;
+--disable_cursor_protocol
+select trt_trx_id('2003-03-30 02:30:45.5') is not null as dst_gap,
+       trt_trx_id('2200-01-01 00:00:00') is not null as above_max,
+       trt_trx_id('1960-01-01 00:00:00', true) is not null as below_min,
+       trt_trx_id('2200-01-01 00:00:00', true) is not null as above_max_backward,
+       trt_trx_id('1960-01-01 00:00:00') is not null as below_min_forward,
+       trt_trx_id('2003-03-30 02:30:45.5', true) is not null as dst_gap_backward,
+       trt_trx_id('2003-03-30 01:59:59') is not null as in_range,
+       trt_trx_id('2003-03-30 01:59:59', true) is not null as in_range_backward;
+--enable_cursor_protocol
+--disable_ps2_protocol
+--disable_cursor_protocol
+select variable_value = 0 as no_scan from information_schema.session_status
+where variable_name = 'Handler_read_rnd_next';
+--enable_cursor_protocol
+--enable_ps2_protocol
+
+--echo # Microseconds
+set timestamp= unix_timestamp('2004-01-01 00:00:05.25');
+insert into t1 values (6);
+set timestamp= unix_timestamp('2004-01-01 00:00:05.75');
+insert into t1 values (7);
+set timestamp= default;
+--disable_cursor_protocol
+select trt_commit_ts(trt_trx_id('2004-01-01 00:00:05.5')) as forward,
+       trt_commit_ts(trt_trx_id('2004-01-01 00:00:05.5', true)) as backward;
+--enable_cursor_protocol
+
+--echo # Zero in date is searched by scan
+set timestamp= unix_timestamp('2003-02-28 12:00:00');
+insert into t1 values (5);
+set timestamp= default;
+--disable_cursor_protocol
+select trt_commit_ts(trt_trx_id('2003-03-00 00:00:00')) as forward,
+       trt_commit_ts(trt_trx_id('2003-03-00 00:00:00', true)) as backward;
+select trt_commit_ts(trt_trx_id('2003-00-01 00:00:00')) =
+         (select max(commit_timestamp) from mysql.transaction_registry
+          where commit_timestamp < '2003-01-01') as forward,
+       trt_commit_ts(trt_trx_id('2003-00-01 00:00:00', true)) as backward;
+--enable_cursor_protocol
+
+# x = 5, 6, 7 are not seen below: they are committed after the transaction found
+set time_zone= 'MET';
+let $i= 2;
+while ($i)
+{
+  --echo # Out of TIMESTAMP range
+  select @@time_zone;
+  --disable_cursor_protocol
+  select trt_trx_id('2200-01-01 00:00:00', true) as above_backward,
+         trt_trx_id('1960-01-01 00:00:00') as below_forward;
+  select trt_commit_ts(trt_trx_id('2200-01-01 00:00:00')) =
+           (select max(commit_timestamp) from mysql.transaction_registry)
+           as above_forward,
+         trt_commit_ts(trt_trx_id('1960-01-01 00:00:00', true)) =
+           (select min(commit_timestamp) from mysql.transaction_registry)
+           as below_backward;
+  --enable_cursor_protocol
+  select * from t1 for system_time as of '2200-01-01 00:00:00';
+  select * from t1 for system_time as of '1960-01-01 00:00:00';
+  set time_zone= default;
+  dec $i;
+}
+
+--echo # Zero timestamp
+set time_zone= '+00:00';
+--disable_cursor_protocol
+select trt_trx_id('1970-01-01 00:00:00') as forward,
+       trt_commit_ts(trt_trx_id('1970-01-01 00:00:00', true)) =
+         (select min(commit_timestamp) from mysql.transaction_registry)
+         as backward;
+--enable_cursor_protocol
+create or replace table t2 (x int) engine innodb;
+insert into t2 select * from t1 for system_time as of '1970-01-01 00:00:00';
+select * from t2;
+set time_zone= default;
+
+drop tables t1, t2;
+uninstall plugin test_versioning;
+--enable_warnings
+
 --echo # End of 10.11 tests
+
+if ($MTR_COMBINATION_SCAN)
+{
+  # Don't use @old_dbug pattern as truncates command-line --debug=O file!
+  --disable_query_log
+  set debug_dbug= '-d,vers_trt_scan';
+  --enable_query_log
+}

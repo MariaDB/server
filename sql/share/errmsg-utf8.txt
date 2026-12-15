@@ -10758,3 +10758,7 @@ ER_CM_OPTION_MISSING_REQUIREMENT
         eng "CHANGE MASTER TO option '%s=%s' is missing requirement %s"
 ER_SLAVE_STATEMENT_TIMEOUT 70100
         eng "Slave log event execution was interrupted (slave_max_statement_time exceeded)"
+# TODO Merge: uncomment in 13.0 (new warning cannot be added in a stable release),
+# TR_table::warn_slow_scan() does not compile in 13.0 without it:
+# WARN_VERS_TRT_DEFINITION
+#         eng "%`s.%`s has unexpected definition; using slow scan. Expected commit_timestamp TIMESTAMP(6) and default indexes in default order: PRIMARY KEY (transaction_id), UNIQUE KEY (commit_id), INDEX (begin_timestamp), INDEX (commit_timestamp, transaction_id)"
