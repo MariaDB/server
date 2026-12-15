@@ -207,19 +207,6 @@ public:
             enabled <= uint8_t{index->search_info.get_enabled()});
   }
 
-  /** Check if AHI is enabled for an index, supposing it is enabled for
-  a nullptr index. This to handle the case where we do not yet know if
-  AHI for the index is enabled or not.
-  @see btr_sea::is_enabled(), equivalent when index is not nullptr.
-  @param index the index (can be nullptr)
-  @return true if AHI may be enabled for the index */
-  bool may_be_enabled(const dict_index_t *index) const noexcept
-  {
-    const ahi_status enabled{get_enabled()};
-    return (unlikely(enabled != AHI_OFF) &&
-            (!index || enabled <= uint8_t{index->search_info.get_enabled()}));
-  }
-
   ahi_status get_enabled() const noexcept { return enabled; }
 
   /** Disable the adaptive hash search system and empty the index.
