@@ -1840,25 +1840,21 @@ transaction.
 dberr_t
 trx_undo_report_row_operation(
 /*==========================*/
-	que_thr_t*	thr,		/*!< in: query thread */
-	dict_index_t*	index,		/*!< in: clustered index */
-	const dtuple_t*	clust_entry,	/*!< in: in the case of an insert,
-					index entry to insert into the
-					clustered index; in updates,
-					may contain a clustered index
-					record tuple that also contains
-					virtual columns of the table;
-					otherwise, NULL */
-	const upd_t*	update,		/*!< in: in the case of an update,
-					the update vector, otherwise NULL */
-	ulint		cmpl_info,	/*!< in: compiler info on secondary
-					index updates */
-	const rec_t*	rec,		/*!< in: case of an update or delete
-					marking, the record in the clustered
-					index; NULL if insert */
-	const rec_offs*	offsets,	/*!< in: rec_get_offsets(rec) */
-	roll_ptr_t*	roll_ptr)	/*!< out: DB_ROLL_PTR to the
-					undo log record */
+	que_thr_t*		thr,	/*!< in: query thread */
+	dict_index_t*		index,	/*!< in: clustered index */
+	const trx_undo_row_op&	op,	/*!< in: the row change */
+	roll_ptr_t*		roll_ptr,
+				/*!< out: DB_ROLL_PTR to the undo log record */
+	mtr_t&			mtr)	/*!< in/out: mini-transaction that
+				was started by the caller, and that the
+				caller will commit. If it is not holding
+				anything yet, it may be committed and
+				restarted here. Otherwise, it is the
+				mini-transaction that is going to modify the
+				instant ALTER TABLE metadata record, and it
+				is never committed here, so that the undo log
+				record and that modification cannot be
+				separated by a crash. */
 {
 	trx_t*		trx;
 #ifdef UNIV_DEBUG
@@ -1866,8 +1862,8 @@ trx_undo_report_row_operation(
 #endif /* UNIV_DEBUG */
 
 	ut_a(dict_index_is_clust(index));
-	ut_ad(!update || rec);
-	ut_ad(!rec || rec_offs_validate(rec, index, offsets));
+	ut_ad(!op.update || op.rec);
+	ut_ad(!op.rec || rec_offs_validate(op.rec, index, op.offsets));
 	ut_ad(!srv_read_only_mode);
 
 	trx = thr_get_trx(thr);
@@ -1885,7 +1881,7 @@ trx_undo_report_row_operation(
 		trx->apply_online_log= true;
 	}
 
-	bool bulk = !rec;
+	bool bulk = !op.rec;
 
 	if (!bulk) {
 		/* An UPDATE or DELETE must not be covered by an
@@ -1911,25 +1907,37 @@ trx_undo_report_row_operation(
 			thd_sql_command(trx->mysql_thd) != SQLCOM_LOAD);
 
 		if (dberr_t err = m.first->second.bulk_insert_buffered(
-			    *clust_entry, *index, trx)) {
+			    *op.clust_entry, *index, trx)) {
 			return err;
 		}
 	} else {
 		bulk = false;
 	}
 
-	mtr_t		mtr;
+	ut_ad(mtr.is_active());
+	const bool	may_commit = mtr.is_empty();
 	dberr_t		err;
-	mtr.start();
 	trx_undo_t**	pundo;
 	trx_rseg_t*	rseg;
 	const bool	is_temp	= index->table->is_temporary();
 	buf_block_t*	undo_block;
+	/* Whether trx_undo_assign_low() is going to assign an undo log
+	to the transaction in mtr, by reusing a cached one or creating
+	one. See the comment before trx_undo_add_page() below. */
+	bool		undo_assigned;
 
 	if (is_temp) {
+		/* A temporary table never has an instant ALTER TABLE
+		metadata record, so the mini-transaction is one that the
+		caller started for writing the undo log record only. That
+		is essential here: changing the log mode would also disable
+		redo logging for any page modifications that it had
+		already buffered. */
+		ut_ad(may_commit);
 		mtr.set_log_mode(MTR_LOG_NO_REDO);
 		rseg = trx->get_temp_rseg();
 		pundo = &trx->rsegs.m_noredo.undo;
+		undo_assigned = !*pundo;
 		undo_block = trx_undo_assign_low<true>(trx, rseg, pundo,
 						       &mtr, &err);
 	} else {
@@ -1942,100 +1950,43 @@ trx_undo_report_row_operation(
 			== dict_table_t::IGNORE_UNDO;
 
 		rseg = trx->rsegs.m_redo.rseg;
+		undo_assigned = !*pundo;
 		undo_block = trx_undo_assign_low<false>(trx, rseg, pundo,
 							&mtr, &err);
 		if (clear_ignore) {
-			ut_ad(!rec);
+			ut_ad(!op.rec);
 			m = trx_undo_rewrite_ignore(&mtr, undo_block,
 						    index->table, trx, *pundo);
 		}
 	}
 
+	/* The transaction of instant ALTER TABLE has modified the data
+	dictionary tables before the metadata record, so an undo log
+	has already been assigned to it. */
+	ut_ad(may_commit || !undo_assigned);
+
 	trx_undo_t*	undo	= *pundo;
 	ut_ad((err == DB_SUCCESS) == (undo_block != NULL));
 	if (UNIV_UNLIKELY(undo_block == NULL)) {
 err_exit:
-		mtr.commit();
 		return err;
 	}
 
 	ut_ad(undo != NULL);
 
 	do {
-		uint16_t offset = !rec
+		uint16_t offset = !op.rec
 			? trx_undo_page_report_insert(
-				undo_block, trx, index, clust_entry, &mtr,
+				undo_block, trx, index, op.clust_entry, &mtr,
 				bulk)
 			: trx_undo_page_report_modify(
-				undo_block, trx, index, rec, offsets, update,
-				cmpl_info, clust_entry, &mtr);
+				undo_block, trx, index, op.rec,
+				op.offsets, op.update, op.cmpl_info,
+				op.clust_entry, &mtr);
 
-		if (UNIV_UNLIKELY(offset == 0)) {
-			const uint16_t first_free = mach_read_from_2(
-				TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE
-				+ undo_block->page.frame);
-			memset(undo_block->page.frame + first_free, 0,
-			       (srv_page_size - FIL_PAGE_DATA_END)
-			       - first_free);
-
-			if (first_free
-			    == TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE) {
-				/* The record did not fit on an empty
-				undo page. Discard the freshly allocated
-				page and return an error. */
-
-				/* When we remove a page from an undo
-				log, this is analogous to a
-				pessimistic insert in a B-tree, and we
-				must reserve the counterpart of the
-				tree latch, which is the rseg
-				mutex. We must commit the mini-transaction
-				first, because it may be holding lower-level
-				latches, such as SYNC_FSP_PAGE. */
-
-				mtr.commit();
-				mtr.start();
-				if (is_temp) {
-					mtr.set_log_mode(MTR_LOG_NO_REDO);
-				}
-
-				rseg->latch.wr_lock(SRW_LOCK_CALL);
-				err = trx_undo_free_last_page(undo, &mtr);
-				rseg->latch.wr_unlock();
-
-				if (m.second) {
-					/* We are not going to modify
-					this table after all. */
-					trx->mod_tables.erase(m.first);
-				}
-
-				if (err == DB_SUCCESS) {
-					err = DB_UNDO_RECORD_TOO_BIG;
-				}
-				goto err_exit;
-			} else {
-				/* Write log for clearing the unused
-				tail of the undo page. It might
-				contain some garbage from a previously
-				written record, and mtr_t::write()
-				will optimize away writes of unchanged
-				bytes. Failure to write this caused a
-				recovery failure when we avoided
-				reading the undo log page from the
-				data file and initialized it based on
-				redo log records (which included the
-				write of the previous garbage). */
-				mtr.memset(*undo_block, first_free,
-					   srv_page_size - first_free
-					   - FIL_PAGE_DATA_END, 0);
-			}
-
-			mtr.commit();
-		} else {
+		if (UNIV_LIKELY(offset != 0)) {
 			/* Success */
 			undo->top_page_no = undo_block->page.id().page_no();
-			mtr.commit();
-
 			undo->old_offset = offset;
 			undo->top_offset  = offset;
 			undo->top_undo_no = trx->undo_no++;
@@ -2048,20 +1999,81 @@ err_exit:
 
 				if (!time.is_versioned()
 				    && index->table->versioned_by_id()
-				    && (!rec /* INSERT */
-					|| (update
-					    && update->affects_versioned()))) {
+				    && (!op.rec /* INSERT */
+					|| (op.update
+					    && op.update
+					    ->affects_versioned()))) {
 					time.set_versioned(undo->top_undo_no);
 				}
 			}
 
 			if (!bulk) {
 				*roll_ptr = trx_undo_build_roll_ptr(
-					!rec, trx_sys.rseg_id(rseg, !is_temp),
+					!op.rec,
+					trx_sys.rseg_id(rseg, !is_temp),
 					undo->top_page_no, offset);
 			}
 
-			return(DB_SUCCESS);
+			return DB_SUCCESS;
+		}
+
+		const uint16_t first_free = mach_read_from_2(
+			TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_FREE
+			+ undo_block->page.frame);
+		memset(undo_block->page.frame + first_free, 0,
+		       (srv_page_size - FIL_PAGE_DATA_END) - first_free);
+		/* Write log for clearing the unused tail of the undo
+		page. It might contain some garbage from a previously
+		written record, and mtr_t::write() will optimize away
+		writes of unchanged bytes. Failure to write this caused
+		a recovery failure when we avoided reading the undo log
+		page from the data file and initialized it based on redo
+		log records (which included the write of the previous
+		garbage). */
+		mtr.memset(*undo_block, first_free,
+			   srv_page_size - first_free - FIL_PAGE_DATA_END, 0);
+		/* FIXME: construct the undo log record outside this function,
+		and detect this condition before allocating undo pages! */
+		if (first_free == TRX_UNDO_PAGE_HDR + TRX_UNDO_PAGE_HDR_SIZE) {
+			/* The record did not fit on an empty undo page.
+			Discard the page and return DB_UNDO_RECORD_TOO_BIG. */
+			if (UNIV_UNLIKELY(!may_commit)) {
+				/* If mtr may not be committed, keep
+				the page allocated to the undo log; it
+				will be used by the next undo log
+				record, or freed by trx_undo_truncate_end()
+				or purge. */
+				ut_ad(err == DB_SUCCESS);
+			} else {
+				/* Removing an undo page is analogous
+				to a pessimistic B-tree operation, so
+				we must reserve rseg->latch, the
+				counterpart of the index->lock. To
+				prevent lock order inversion with
+				allocation metadata page latches, we
+				commit and restart mtr. */
+				mtr.commit();
+				mtr.start();
+				if (is_temp) {
+					mtr.set_log_mode(MTR_LOG_NO_REDO);
+				}
+
+				rseg->latch.wr_lock(SRW_LOCK_CALL);
+				err = trx_undo_free_last_page(undo, &mtr);
+				rseg->latch.wr_unlock();
+			}
+
+			if (m.second) {
+				/* We are not going to modify
+				this table after all. */
+				trx->mod_tables.erase(m.first);
+			}
+
+			if (err == DB_SUCCESS) {
+				err = DB_UNDO_RECORD_TOO_BIG;
+			}
+
+			goto err_exit;
 		}
 
 		ut_ad(undo_block->page.id().page_no() == undo->last_page_no);
@@ -2069,12 +2081,30 @@ err_exit:
 		/* We have to extend the undo log by one page */
 
 		ut_ad(++loop_count < 2);
-		mtr.start();
 
-		if (is_temp) {
-			mtr.set_log_mode(MTR_LOG_NO_REDO);
+		if (UNIV_UNLIKELY(undo_assigned)) {
+			/* trx_undo_assign_low() may have created the
+			undo log in mtr. Then, mtr is holding latches
+			that it acquired while holding rseg->latch:
+			the rollback segment header page and page
+			allocation metadata. trx_undo_add_page() would
+			acquire rseg->latch while holding them, while
+			trx_write_serialisation_history() acquires
+			rseg->latch before the rollback segment header
+			page. Commit mtr to release them.
+
+			Otherwise, mtr is only holding undo log pages
+			of this transaction, which no thread will wait
+			for while holding rseg->latch. */
+			ut_ad(may_commit);
+			mtr.commit();
+			mtr.start();
+			if (is_temp) {
+				mtr.set_log_mode(MTR_LOG_NO_REDO);
+			}
 		}
 
+		DEBUG_SYNC_C("trx_undo_report_add_page");
 		undo_block = trx_undo_add_page(undo, &mtr, &err);
 
 		DBUG_EXECUTE_IF("ib_err_ins_undo_page_add_failure",
