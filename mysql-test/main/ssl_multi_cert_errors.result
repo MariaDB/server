@@ -1,9 +1,9 @@
 #
-# Test 1: --ssl-cert-add with invalid file
+# Test 1: --ssl-cert-add with nonexistent file
 #
 FOUND 1 /\[ERROR\] SSL error: Unable to get certificate/ in ssl_multi_cert_errors.err
 #
-# Test 2: --ssl-key-add with invalid file
+# Test 2: --ssl-key-add with nonexistent file
 #
 FOUND 1 /\[ERROR\] SSL error: Unable to get private key/ in ssl_multi_cert_errors.err
 #
@@ -15,79 +15,74 @@ FOUND 1 /Mismatched --ssl-cert-add/--ssl-key-add/ in ssl_multi_cert_errors.err
 #
 FOUND 1 /Mismatched --ssl-cert-add/--ssl-key-add/ in ssl_multi_cert_errors.err
 #
-# Test 5: same cert type added twice (OpenSSL replaces, last wins)
+# Test 5: too many certificates (SSL_MAX_CERTS exceeded)
 #
-# restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-key.pem
-SELECT 1;
-1
-1
-# Kill the server
+FOUND 1 /Too many certificates specified \(max 3\)/ in ssl_multi_cert_errors.err
 #
-# Test 6: one valid cert-add + one invalid cert-add (invalid /etc/hosts)
+# Test 6: same cert type added twice, the last one wins
+# (server-new-cert has a different notAfter than server-cert)
+#
+# restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-key.pem --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-new-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-new-key.pem
+connect  con1,localhost,root,,,,,SSL-CIPHER=ECDHE-RSA-AES128-GCM-SHA256;
+SHOW STATUS LIKE 'Ssl_server_not_after';
+Variable_name	Value
+Ssl_server_not_after	Apr 18 18:06:08 2046 GMT
+disconnect con1;
+connection default;
+#
+# Test 7: one valid cert-add + one invalid cert-add
 #
 FOUND 1 /\[ERROR\] SSL error: Unable to get certificate/ in ssl_multi_cert_errors.err
 #
-# Test 7: add second pair (RSA + ECDSA), verify Ssl_server_cert_types
+# Test 8: add an ECDSA pair alongside the default RSA one
 #
 # restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem
-Ssl_server_cert_types contains RSA and ECDSA: OK
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA, ECDSA
 #
-# Test 8: FLUSH SSL reloads alt certs correctly
+# Test 9: FLUSH SSL picks up certificate files changed on disk
+# (the added pair is copied into vardir, then replaced by an ECDSA pair)
 #
+# restart: --ssl-cert-add=MYSQLTEST_VARDIR/tmp-cert.pem --ssl-key-add=MYSQLTEST_VARDIR/tmp-key.pem
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA
 FLUSH SSL;
-After FLUSH SSL, Ssl_server_cert_types still contains RSA and ECDSA: OK
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA, ECDSA
 #
-# Test 9: --ssl-cert override + --ssl-cert-add (no interference)
+# Test 10: --ssl-cert override + --ssl-cert-add (no interference)
 #
-# Kill the server
 # restart: --ssl-cert=MYSQL_TEST_DIR/std_data/server-cert.pem --ssl-key=MYSQL_TEST_DIR/std_data/server-key.pem --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem
---ssl-cert override + --ssl-cert-add: OK
-# Kill the server
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA, ECDSA
 #
-# Test 10: --ssl-cert-add then --ssl-cert resets alt certs
+# Test 11: --ssl-cert-add then --ssl-cert resets the added certs
 # (like --plugin-load resets --plugin-load-add)
 #
 # restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem --ssl-cert=MYSQL_TEST_DIR/std_data/server-cert.pem --ssl-key=MYSQL_TEST_DIR/std_data/server-key.pem
---ssl-cert-add then --ssl-cert resets alt certs: OK
-# Kill the server
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA
 #
-# Test 11: --ssl-cert-add alongside my.cnf default (appends to existing)
-#
-# restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem
---ssl-cert-add alongside my.cnf default: OK
-# Kill the server
-#
-# Test 12: --ssl-cert-add as sole cert (--ssl-cert= clears, first add becomes primary)
+# Test 12: --ssl-cert=/--ssl-key= (empty) + adds, the first add
+# becomes the primary
 #
 # restart: --ssl-cert= --ssl-key= --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem
---ssl-cert-add as sole cert (first add becomes primary): OK
-# Kill the server
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	ECDSA
 #
-# Test 13: cert-adds before key-adds (order independent)
-# --ssl-cert-add --ssl-cert-add --ssl-key-add --ssl-key-add
+# Test 13: all --ssl-cert-add before all --ssl-key-add
+# (only the position within each list matters, not the interleaving)
 #
 # restart: --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-new-cert.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-new-key.pem
-cert-adds before key-adds (order independent): OK
-# Kill the server
-#
-# Test 14: key-adds before cert-adds (order independent)
-# --ssl-key-add --ssl-key-add --ssl-cert-add --ssl-cert-add
-#
-# restart: --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem --ssl-key-add=MYSQL_TEST_DIR/std_data/server-new-key.pem --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-new-cert.pem
-key-adds before cert-adds (order independent): OK
-# Kill the server
-#
-# Test 15: --ssl-key override resets alt keys independently
-#
-# restart: --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem --ssl-key=MYSQL_TEST_DIR/std_data/server-key.pem --ssl-cert=MYSQL_TEST_DIR/std_data/server-cert.pem
---ssl-key override resets alt keys: OK
-# Kill the server
-#
-# Test 16: --ssl-key-add as sole key (--ssl-key= clears, first add becomes primary)
-#
-# restart: --ssl-cert= --ssl-key= --ssl-key-add=MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem --ssl-cert-add=MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem
---ssl-key-add as sole key (first add becomes primary): OK
-# Kill the server
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA, ECDSA
 #
 # Cleanup
 #
