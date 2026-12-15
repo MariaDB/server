@@ -3721,3 +3721,36 @@ SELECT ST_ISVALID(ST_GEOMFROMTEXT('POLYGON((0 0, 10 0, 10 10, 0 10, 0 0), (15 15
 --echo #
 --echo # End of 11.6 tests
 --echo #
+
+--echo #
+--echo # Start of 13.1 tests
+--echo #
+
+--echo #
+--echo # MDEV-40016 Virtual POINT column empty value
+--echo #
+
+CREATE TABLE t1 (id INT, a VARBINARY(128),
+                 b POINT AS (a) VIRTUAL,
+                 c GEOMETRY AS (a) VIRTUAL);
+INSERT INTO t1 (id, a) VALUES
+  (1, ST_GeomFromText('POINT(1 2)')),
+  (2, 'test'),
+  (3, ST_GeomFromText('LINESTRING(0 0,1 1)')),
+  (4, NULL);
+SELECT id, ST_AsText(b), b IS NULL, ST_AsText(c), c IS NULL FROM t1 ORDER BY id;
+CREATE TABLE t2 (g POINT NOT NULL);
+--error ER_BAD_NULL_ERROR
+INSERT INTO t2 SELECT b FROM t1 WHERE id=2;
+DROP TABLE t2;
+DROP TABLE t1;
+
+--echo # Ordinary geometry columns still reject wrong values
+CREATE TABLE t1 (g POINT NULL);
+--error ER_CANT_CREATE_GEOMETRY_OBJECT
+INSERT IGNORE INTO t1 VALUES ('test');
+DROP TABLE t1;
+
+--echo #
+--echo # End of 13.1 tests
+--echo #

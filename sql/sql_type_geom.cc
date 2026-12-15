@@ -937,6 +937,13 @@ err:
              ER_THD(get_thd(), ER_CANT_CREATE_GEOMETRY_OBJECT), MYF(0));
 err_exit:
   bzero(ptr, Field_blob::pack_length());
+  /*
+    GEOMETRY has no "zero" value that could replace a wrong value.
+    If the caller downgrades the error to a warning (e.g. when a
+    virtual column is calculated on read), return NULL rather than
+    an empty, invalid geometry. This is a no-op for NOT NULL fields.
+  */
+  set_null();
   return -1;
 }
 

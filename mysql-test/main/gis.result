@@ -5769,3 +5769,40 @@ t
 #
 # End of 11.6 tests
 #
+#
+# Start of 13.1 tests
+#
+#
+# MDEV-40016 Virtual POINT column empty value
+#
+CREATE TABLE t1 (id INT, a VARBINARY(128),
+b POINT AS (a) VIRTUAL,
+c GEOMETRY AS (a) VIRTUAL);
+INSERT INTO t1 (id, a) VALUES
+(1, ST_GeomFromText('POINT(1 2)')),
+(2, 'test'),
+(3, ST_GeomFromText('LINESTRING(0 0,1 1)')),
+(4, NULL);
+SELECT id, ST_AsText(b), b IS NULL, ST_AsText(c), c IS NULL FROM t1 ORDER BY id;
+id	ST_AsText(b)	b IS NULL	ST_AsText(c)	c IS NULL
+1	POINT(1 2)	0	POINT(1 2)	0
+2	NULL	1	NULL	1
+3	NULL	1	LINESTRING(0 0,1 1)	0
+4	NULL	1	NULL	1
+Warnings:
+Warning	1416	Cannot get geometry object from data you send to the GEOMETRY field
+Warning	1416	Cannot get geometry object from data you send to the GEOMETRY field
+Warning	1366	Incorrect POINT value: 'LINESTRING(0 0,1 1)' for column `test`.`t1`.`b` at row 3
+CREATE TABLE t2 (g POINT NOT NULL);
+INSERT INTO t2 SELECT b FROM t1 WHERE id=2;
+ERROR 23000: Column 'g' cannot be null
+DROP TABLE t2;
+DROP TABLE t1;
+# Ordinary geometry columns still reject wrong values
+CREATE TABLE t1 (g POINT NULL);
+INSERT IGNORE INTO t1 VALUES ('test');
+ERROR 22003: Cannot get geometry object from data you send to the GEOMETRY field
+DROP TABLE t1;
+#
+# End of 13.1 tests
+#
