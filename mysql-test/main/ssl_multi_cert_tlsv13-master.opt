@@ -1,5 +1,5 @@
---loose-ssl-cert-add=$MYSQL_TEST_DIR/std_data/server-ecdsa-cert.pem
---loose-ssl-key-add=$MYSQL_TEST_DIR/std_data/server-ecdsa-key.pem
---loose-ssl-cert-add=$MYSQL_TEST_DIR/std_data/server-eddsa-cert.pem
---loose-ssl-key-add=$MYSQL_TEST_DIR/std_data/server-eddsa-key.pem
+--ssl-cert=
+--ssl-key=
+--ssl-cert-add=$MYSQL_TEST_DIR/std_data/server-eddsa-cert.pem
+--ssl-key-add=$MYSQL_TEST_DIR/std_data/server-eddsa-key.pem
 --tls-version=TLSv1.3
