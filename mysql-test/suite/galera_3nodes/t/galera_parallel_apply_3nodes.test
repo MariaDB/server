@@ -73,3 +73,6 @@ DROP TABLE t1;
 
 --connection node_1
 SET DEBUG_SYNC= 'RESET';
+
+--let $galera_cluster_size = 3
+--source include/galera_end.inc

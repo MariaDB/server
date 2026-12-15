@@ -42,3 +42,5 @@ ERROR 40001: Deadlock found when trying to get lock; try restarting transaction
 SET debug_sync = "RESET";
 DROP TABLE t1;
 SET GLOBAL wsrep_slave_threads = DEFAULT;
+disconnect node_2;
+disconnect node_1;

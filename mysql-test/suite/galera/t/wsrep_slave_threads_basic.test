@@ -40,4 +40,5 @@ SELECT @global.wsrep_slave_threads;
 --echo # restore the initial value
 SET @@global.wsrep_slave_threads = @wsrep_slave_threads_global_saved;
 
+--source include/galera_end.inc
 --echo # End of test
