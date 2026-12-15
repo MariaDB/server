@@ -55,8 +55,126 @@ std::string extract_first_create_table(const std::string &script)
   return "";
 }
 
+/*
+  Return a same-length copy of the script with the text inside quoted
+  identifiers, strings and comments replaced by 'x' (line feeds inside
+  comments are kept). An identifier, or the database name in the dump
+  header comment, can hold any character, so the patterns below must
+  not match on that text. Offsets in the copy map back to the original.
+  Executable comments, with ! or M! after the opening, are code for the
+  server, so they are left as code.
+*/
+static std::string mask_non_code(const std::string &script)
+{
+  std::string res(script);
+  const size_t len= res.size();
+  for (size_t i= 0; i < len; i++)
+  {
+    const char c= res[i];
+    if (c == '`' || c == '"' || c == '\'')
+    {
+      /* Up to the closing quote; a doubled quote does not close */
+      for (i++; i < len; i++)
+      {
+        if (res[i] == c)
+        {
+          if (i + 1 < len && res[i + 1] == c)
+            res[i++]= 'x';
+          else
+            break;
+        }
+        else if (res[i] == '\\' && c == '\'' && i + 1 < len)
+          res[i++]= 'x';
+        res[i]= 'x';
+      }
+    }
+    else if (c == '#' ||
+             (c == '-' && i + 1 < len && res[i + 1] == '-' &&
+              (i + 2 == len || static_cast<unsigned char>(res[i + 2]) <= ' ')))
+    {
+      /* Up to the end of the line */
+      for (; i < len && res[i] != '\n'; i++)
+        res[i]= 'x';
+    }
+    else if (c == '/' && i + 1 < len && res[i + 1] == '*' &&
+             !(i + 2 < len && res[i + 2] == '!') &&
+             !(i + 3 < len && res[i + 2] == 'M' && res[i + 3] == '!'))
+    {
+      /* Up to the closing star and slash */
+      size_t end= res.find("*/", i + 2);
+      end= end == std::string::npos ? len : end + 2;
+      for (; i < end; i++)
+      {
+        if (res[i] != '\n')
+          res[i]= 'x';
+      }
+      i--;
+    }
+  }
+  return res;
+}
+
+/* If the word w is at pos in s, with no letter, digit, _ or $ after it */
+static bool word_at(const std::string &s, size_t pos, const std::string &w)
+{
+  const size_t n= w.size();
+  if (pos >= s.size() || s.compare(pos, n, w))
+    return false;
+  const unsigned char c= pos + n < s.size() ? s[pos + n] : ' ';
+  return !isalnum(c) && c != '_' && c != '$';
+}
+
+/*
+  Offset of the code in the line [b, e) of s, after the opening of an
+  executable comment, if the line has one.
+*/
+static size_t line_code(const std::string &s, size_t b, size_t e)
+{
+  size_t i= s.find_first_not_of(" \t", b);
+  if (i == std::string::npos || i >= e)
+    return e;
+  if (!s.compare(i, 3, "/*!") || !s.compare(i, 4, "/*M!"))
+  {
+    i= s.find_first_not_of(' ', s.find(' ', i));
+    if (i == std::string::npos || i >= e)
+      return e;
+  }
+  return i;
+}
+
+/*
+  Check if the first line of code that starts with CREATE in a masked
+  script makes a view. mariadb-dump writes every line before it in the
+  character set of the dump: a quoted name there is masked, and an unquoted
+  one does not start a line. The lines after it are not read, as a view
+  body is in the character set the view was made with and a trigger body
+  in its own sql_mode.
+*/
+static bool creates_view(const std::string &masked)
+{
+  for (size_t b= 0; b < masked.size();)
+  {
+    size_t e= masked.find('\n', b);
+    if (e == std::string::npos)
+      e= masked.size();
+    const size_t i= line_code(masked, b, e);
+    if (word_at(masked, i, "CREATE"))
+    {
+      const size_t w= masked.find_first_not_of(" \t\n", i + 6);
+      return word_at(masked, w, "ALGORITHM") || word_at(masked, w, "VIEW");
+    }
+    b= e + 1;
+  }
+  return false;
+}
+
 TableDDLInfo::TableDDLInfo(const std::string &create_table_stmt)
 {
+  /* Match on the masked copy, take the text from the original script */
+  const std::string masked= mask_non_code(create_table_stmt);
+  /* A view has no keys or constraints */
+  if (creates_view(masked))
+    return;
   regex_t primary_key_regex, constraint_regex, index_regex, engine_regex,
       table_name_regex;
   constexpr size_t MAX_MATCHES= 10;
@@ -74,13 +192,14 @@ TableDDLInfo::TableDDLInfo(const std::string &create_table_stmt)
   regcomp(&table_name_regex, "CREATE\\s+TABLE\\s+(`?(?:[^`]|``)+`?)\\s*\\(",
           REG_EXTENDED);
 
-  const char *stmt= create_table_stmt.c_str();
+  const char *stmt= masked.c_str();
+  const char *orig= create_table_stmt.c_str();
   const char *search_start= stmt;
 
   // Extract primary key
   if (regexec(&primary_key_regex, search_start, MAX_MATCHES, match, 0) == 0)
   {
-    primary_key= {std::string(stmt + match[1].rm_so,  match[1].rm_eo - match[1].rm_so),
+    primary_key= {std::string(orig + match[1].rm_so,  match[1].rm_eo - match[1].rm_so),
         "PRIMARY"};
   }
 
@@ -90,8 +209,9 @@ TableDDLInfo::TableDDLInfo(const std::string &create_table_stmt)
   {
     assert(match[2].rm_so != -1);
     assert(match[1].rm_so != -1);
-    std::string name(search_start + match[2].rm_so, match[2].rm_eo - match[2].rm_so);
-    std::string definition(search_start + match[1].rm_so, match[1].rm_eo - match[1].rm_so);
+    const char *start= orig + (search_start - stmt);
+    std::string name(start + match[2].rm_so, match[2].rm_eo - match[2].rm_so);
+    std::string definition(start + match[1].rm_so, match[1].rm_eo - match[1].rm_so);
     constraints.push_back({definition, name});
     search_start+= match[0].rm_eo - 1;
   }
@@ -101,8 +221,9 @@ TableDDLInfo::TableDDLInfo(const std::string &create_table_stmt)
   while (regexec(&index_regex, search_start, MAX_MATCHES, match, 0) == 0)
   {
     assert(match[4].rm_so != -1);
-    std::string name(search_start + match[4].rm_so, match[4].rm_eo - match[4].rm_so);
-    std::string definition(search_start + match[1].rm_so, match[1].rm_eo - match[1].rm_so);
+    const char *start= orig + (search_start - stmt);
+    std::string name(start + match[4].rm_so, match[4].rm_eo - match[4].rm_so);
+    std::string definition(start + match[1].rm_so, match[1].rm_eo - match[1].rm_so);
     secondary_indexes.push_back({definition, name});
     search_start+= match[0].rm_eo -1;
   }
@@ -110,13 +231,13 @@ TableDDLInfo::TableDDLInfo(const std::string &create_table_stmt)
   // Extract storage engine
   if (regexec(&engine_regex, stmt, MAX_MATCHES, match, 0) == 0)
   {
-    storage_engine= std::string(stmt + match[1].rm_so,  match[1].rm_eo - match[1].rm_so);
+    storage_engine= std::string(orig + match[1].rm_so,  match[1].rm_eo - match[1].rm_so);
   }
 
   // Extract table name
   if (regexec(&table_name_regex, stmt, MAX_MATCHES, match, 0) == 0)
   {
-    table_name= std::string(stmt + match[1].rm_so,  match[1].rm_eo - match[1].rm_so);
+    table_name= std::string(orig + match[1].rm_so,  match[1].rm_eo - match[1].rm_so);
   }
   if (primary_key.definition.empty() && storage_engine == "InnoDB")
   {
