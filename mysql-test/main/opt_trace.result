@@ -11156,4 +11156,39 @@ valid_json	json_detailed(json_extract(trace,'$**.expanded_query'))
 1	["Error: failed to escape query string for JSON output"]
 SET NAMES DEFAULT;
 set optimizer_trace=@saved_optimizer_trace;
+#
+# MDEV-40607 use-of-uninitialized-value in sel_arg_range_seq_next(void*, st_key_multi_range*)
+#
+create table t1 (c2 int, key(c2));
+insert into t1 values (1),(2),(3);
+set @saved_optimizer_trace=@@optimizer_trace;
+set optimizer_trace='enabled=on';
+select 1 from t1 where c2=rand(1) group by c2 limit 1;
+1
+select json_valid(trace) as valid_json,
+json_detailed(json_extract(trace, '$**.potential_group_range_indexes')) as group_indexes
+from information_schema.optimizer_trace;
+valid_json	group_indexes
+1	[
+    [
+        {
+            "index": "c2",
+            "covering": true,
+            "rows": 4,
+            "cost": 1.6
+        }
+    ],
+    [
+        {
+            "index": "c2",
+            "covering": true,
+            "ranges": 
+            [],
+            "rows": 4,
+            "cost": 1.6
+        }
+    ]
+]
+set optimizer_trace=@saved_optimizer_trace;
+drop table t1;
 # End of 10.11 tests
