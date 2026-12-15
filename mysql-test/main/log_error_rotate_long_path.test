@@ -1,0 +1,66 @@
+--source include/not_embedded.inc
+--source include/not_windows.inc
+
+--echo #
+--echo # MDEV-43440 Buffered error log: rotation never works with a 510-byte
+--echo # error log path
+--echo #
+
+call mtr.add_suppression("Access denied for user");
+
+# An error log name of 510 bytes (FN_REFLEN - 2), the longest that the
+# server takes with 3 rotations. The temporary directory is resolved first,
+# so that the name has no symbolic link and keeps its length.
+--let LP_TOP= $MYSQLTEST_VARDIR/tmp/elp
+--let LP_INC= $MYSQLTEST_VARDIR/tmp/elp_path.inc
+--perl
+use Cwd qw(realpath);
+use File::Path qw(make_path);
+my $top= $ENV{LP_TOP};
+make_path($top);
+$top= realpath($top);
+my $len= 510; my $name= "e.err";
+my $p= "$top/"; my $need= $len - length($p) - length($name);
+die "vardir path too long" if $need < 2;
+while ($need > 0) {
+  my $seg= $need > 101 ? 100 : $need - 1;
+  $p.= ("d" x $seg) . "/"; $need-= $seg + 1;
+}
+make_path($p);
+die "wrong length" if length("$p$name") != $len;
+open(my $o, '>', $ENV{LP_INC}) or die;
+print $o "let \$long_log= $p$name;\n";
+close $o;
+EOF
+--source $MYSQLTEST_VARDIR/tmp/elp_path.inc
+--let LP_LOG= $long_log
+
+--let $restart_parameters= --log-error=$long_log --log-error-file-buffer-size=1024 --log-error-file-rotate-size=2048 --log-error-file-rotations=3
+--let $restart_noprint= 2
+--source include/restart_mysqld.inc
+
+--disable_query_log
+--disable_result_log
+--let $i= 0
+while ($i < 100)
+{
+  --error ER_ACCESS_DENIED_ERROR
+  --connect (bad,localhost,elp_$i,wrong,test)
+  --inc $i
+}
+--connection default
+--enable_result_log
+--enable_query_log
+FLUSH ERROR LOGS;
+
+--perl
+my $log= $ENV{LP_LOG};
+print "rotated file <log>.$_: ", (-e "$log.$_" ? "exists" : "MISSING"), "\n" for (1..3);
+print "file with a cut suffix <log>.: ", (-e "$log." ? "EXISTS" : "none"), "\n";
+EOF
+
+--let $restart_parameters=
+--source include/restart_mysqld.inc
+--exec rm -rf $MYSQLTEST_VARDIR/tmp/elp $MYSQLTEST_VARDIR/tmp/elp_path.inc
+
+--echo # End of 13.3 tests

@@ -515,6 +515,106 @@ static void test_rotate_symlink()
 
 
 /*
+  The name of the log has the largest length that logger_open() takes: the
+  name, a dot and the digits of the rotation number fill FN_REFLEN bytes,
+  without the terminating NUL. The rotation must work. The name is in
+  directories of at most 100 bytes each, under the resolved temporary
+  directory, so that the name has no symbolic link.
+
+  @param rotations  The number of rotations, which sets the number of
+                    digits of the rotation suffix
+*/
+static void test_rotate_long_path(unsigned int rotations)
+{
+  char dir[FN_REFLEN], path[FN_REFLEN], name[FN_REFLEN + 4];
+  const unsigned int digits= rotations < 10 ? 1 : rotations < 100 ? 2 : 3;
+  const size_t len= FN_REFLEN - 1 - digits;
+  size_t dirs[FN_REFLEN / 2], n_dirs= 0, path_len, i;
+  LOGGER_HANDLE *log= NULL;
+  int errors= 0, rotate_errors= 0, step= 0, rotated;
+
+  tmp_log_name(path, sizeof(path), "");
+  *strrchr(path, '/')= 0;
+  if (my_realpath(dir, path, MYF(0)))
+  {
+    skip(2, "long path: the temporary directory %s cannot be resolved "
+         "(errno: %d)", path, my_errno);
+    return;
+  }
+  path_len= (size_t) snprintf(path, sizeof(path), "%s/file_logger-t.%d.d",
+                              dir, (int) getpid());
+  if (path_len + 8 > len)
+  {
+    skip(2, "long path: the temporary directory name %s is too long", dir);
+    return;
+  }
+  /* Directories of at most 100 bytes, then a file name of at least 2 */
+  for (;;)
+  {
+    size_t seg;
+    if (my_mkdir(path, 0777, MYF(0)))
+    {
+      skip(2, "long path: mkdir of %s failed (errno: %d)", path, errno);
+      break;
+    }
+    dirs[n_dirs++]= path_len;
+    if (len - path_len - 1 <= 101)
+    {
+      path[path_len]= '/';
+      memset(path + path_len + 1, 'e', len - path_len - 1);
+      path[len]= 0;
+      path_len= len;
+      break;
+    }
+    seg= MY_MIN(100, len - path_len - 1 - 3);
+    path[path_len]= '/';
+    memset(path + path_len + 1, 'd', seg);
+    path_len+= 1 + seg;
+    path[path_len]= 0;
+  }
+
+  if (path_len == len)
+  {
+    log= logger_open(path, 1, rotations, 1024);
+    ok(log != NULL, "long path: logger_open() of a name of %zu bytes with "
+       "%u rotations", len, rotations);
+    if (!log)
+      skip(1, "no logger");
+  }
+  if (path_len == len && log)
+  {
+    logger_report_rotate_errors(log);
+    write_lines(log, 4, &errors, &rotate_errors, &step);
+    logger_close(log);
+    snprintf(name, sizeof(name), "%s.%0*u", path, (int) digits, 1);
+    rotated= !access(name, F_OK);
+    ok(errors == 0 && rotate_errors == 0 && rotated,
+       "long path: the log is rotated (errors: %d, rotate errors: %d, "
+       "step: %d, rotated file: %d)", errors, rotate_errors, step, rotated);
+  }
+
+  if (path_len == len)
+  {
+    for (i= 0; i <= rotations; i++)
+    {
+      if (i)
+        snprintf(name, sizeof(name), "%s.%0*u", path, (int) digits,
+                 (unsigned int) i);
+      else
+        strcpy(name, path);
+      (void) my_delete(name, MYF(0));
+    }
+  }
+  while (n_dirs)
+  {
+    path[dirs[--n_dirs]]= 0;
+    if (rmdir(path))
+      diag("long path: rmdir of %s failed (errno: %d)", path, errno);
+  }
+}
+
+
+/*
   The log file, or the file a symbolic link points to, is removed while
   it is open. The rotation cannot rename it, and it opens the log by name
   again, which creates the file, so the next lines are in it. The link
@@ -1023,7 +1123,7 @@ int main(int argc __attribute__((unused)), char *argv[])
 {
   MY_INIT(argv[0]);
 
-  plan(55);
+  plan(59);
   error_handler_hook= count_error;
 
   if (access(FULL_DEVICE, W_OK))
@@ -1043,6 +1143,8 @@ int main(int argc __attribute__((unused)), char *argv[])
   test_rotate_error_first();
 #endif
   test_rotate_symlink();
+  test_rotate_long_path(3);
+  test_rotate_long_path(999);
   test_rotate_deleted(FALSE);
   test_rotate_deleted(TRUE);
 #ifdef _WIN32

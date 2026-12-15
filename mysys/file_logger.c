@@ -726,14 +726,25 @@ int logger_close(LOGGER_HANDLE *log)
 
 
 /*
+  The size of a buffer for the name of a rotated file: a name of at most
+  FN_REFLEN - 2 bytes, see real_log_name(), a dot, at most 3 digits
+  (rotations <= 999) and the terminating NUL
+*/
+#define ROTATED_NAME_SIZE (FN_REFLEN + 3)
+
+
+/*
   Put the name of rotated file n_log in buf, of buf_size bytes, which
-  holds the name of the log file in its first name_len bytes
+  holds the name of the log file in its first name_len bytes. The suffix
+  fits when name_len is at most FN_REFLEN - 2 and n_log at most 999.
 */
 static char *logname(LOGGER_HANDLE *log, char *buf, size_t buf_size,
                      size_t name_len, unsigned int n_log)
 {
-  snprintf(buf + name_len, buf_size - name_len,
-           ".%0*u", n_dig(log->rotations), n_log);
+  int len= snprintf(buf + name_len, buf_size - name_len,
+                    ".%0*u", n_dig(log->rotations), n_log);
+  DBUG_ASSERT(len > 0 && (size_t) len < buf_size - name_len);
+  (void) len;
   return buf;
 }
 
@@ -792,19 +803,20 @@ static int win_realpath(char *buf, const char *name)
 
 
 /*
-  Put the name of the file that the log file name points to in buf, of
-  FN_REFLEN bytes, and its length in *name_len. The symbolic links are
-  resolved. The name has room for the rotation suffix.
+  Put the name of the file that the log file name points to in buf, and
+  its length in *name_len. The symbolic links are resolved. The name has
+  at most FN_REFLEN - 2 bytes, so that buf holds the name of a rotated
+  file too.
 
   @param log       The log handle
-  @param buf       The buffer of FN_REFLEN bytes that the function sets to
-                   the name
+  @param buf       The buffer of ROTATED_NAME_SIZE bytes that the function
+                   sets to the name
   @param name_len  The function sets it to the length of the name
 
   @retval 0   Success
   @retval -1  Error, with my_errno set: the name cannot be resolved, for
-              example when the file does not exist, or the name of a rotated
-              file is too long (ENAMETOOLONG)
+              example when the file does not exist, or the resolved name
+              is too long (ENAMETOOLONG)
 */
 static int real_log_name(LOGGER_HANDLE *log, char *buf, size_t *name_len)
 {
@@ -818,10 +830,10 @@ static int real_log_name(LOGGER_HANDLE *log, char *buf, size_t *name_len)
     return -1;
   *name_len= strlen(buf);
   /*
-    Room for the suffix. A name that my_realpath() cut has FN_REFLEN - 1
-    bytes, so this also catches it.
+    my_realpath() cuts a longer name to FN_REFLEN - 1 bytes, so a name of
+    that length may be cut. The suffix fits in ROTATED_NAME_SIZE bytes.
   */
-  if (*name_len + n_dig(log->rotations) + 1 >= FN_REFLEN)
+  if (*name_len >= FN_REFLEN - 1)
   {
     my_errno= ENAMETOOLONG;
     return -1;
@@ -872,7 +884,7 @@ static void set_rotate_error(LOGGER_HANDLE *log, enum logger_rotate_step step)
 */
 static int do_rotate(LOGGER_HANDLE *log)
 {
-  char name1[FN_REFLEN], name2[FN_REFLEN];
+  char name1[ROTATED_NAME_SIZE], name2[ROTATED_NAME_SIZE];
   size_t name_len;
   int result;
   enum logger_rotate_step step= LOGGER_ROTATE_RENAME;
@@ -890,7 +902,7 @@ static int do_rotate(LOGGER_HANDLE *log)
     buf_old= name1;
     for (i=log->rotations-1; i>0; i--)
     {
-      logname(log, buf_old, FN_REFLEN, name_len, i);
+      logname(log, buf_old, ROTATED_NAME_SIZE, name_len, i);
       if (!access(buf_old, F_OK) &&
           (result= my_rename(buf_old, buf_new, MYF(0))))
         goto exit;
@@ -911,7 +923,8 @@ static int do_rotate(LOGGER_HANDLE *log)
     /* buf_old and buf_new are name1 and name2, in some order */
     buf_old[name_len]= 0;
     result= my_rename(buf_old,
-                      logname(log, buf_new, FN_REFLEN, name_len, 1), MYF(0));
+                      logname(log, buf_new, ROTATED_NAME_SIZE, name_len, 1),
+                      MYF(0));
   }
 
   /*
