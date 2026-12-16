@@ -961,8 +961,8 @@ int mysql_update(THD *thd,
       if (unlikely(thd->killed) && !error)
 	error= 1;				// Aborted
       limit= tmp_limit;
-      table->file->try_semi_consistent_read(0);
-      end_read_record(&info);
+      if (unlikely(end_read_record(&info)) && error < 0)
+        error= 1;
      
       /* Change select to use tempfile */
       if (select)
@@ -1316,7 +1316,8 @@ update_end:
   if (!transactional_table && updated > 0)
     thd->transaction->stmt.modified_non_trans_table= TRUE;
 
-  end_read_record(&info);
+  if (unlikely(end_read_record(&info)) && error < 0)
+    error= 1;
   delete select;
   select= NULL;
   THD_STAGE_INFO(thd, stage_end);
