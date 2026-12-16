@@ -153,7 +153,7 @@ sys_var::sys_var(sys_var_chain *chain, const char *name_arg,
                  PolyLock *lock, enum binlog_status_enum binlog_status_arg,
                  on_check_function on_check_func,
                  on_update_function on_update_func,
-                 const char *substitute) :
+                 const char *substitute, const char *option_name) :
   next(0), binlog_status(binlog_status_arg), value_origin(COMPILE_TIME),
   flags(flags_arg), show_val_type(show_val_type_arg),
   guard(lock), offset(off), on_check(on_check_func), on_update(on_update_func)
@@ -176,7 +176,7 @@ sys_var::sys_var(sys_var_chain *chain, const char *name_arg,
   DBUG_ASSERT(!comment || !comment[0] || comment[strlen(comment)-1] != ' ');
 
   bzero(&option, sizeof(option));
-  option.name= name_arg;
+  option.name= option_name ? option_name : name_arg;
   option.id= getopt_id;
   option.comment= comment;
   option.arg_type= getopt_arg_type;

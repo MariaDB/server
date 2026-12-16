@@ -100,7 +100,7 @@ public:
           enum get_opt_arg_type getopt_arg_type, SHOW_TYPE show_val_type_arg,
           longlong def_val, PolyLock *lock, enum binlog_status_enum binlog_status_arg,
           on_check_function on_check_func, on_update_function on_update_func,
-          const char *substitute);
+          const char *substitute, const char *option_name= 0);
 
   virtual ~sys_var() = default;
 
