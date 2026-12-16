@@ -346,6 +346,7 @@ TODO list:
 #include "probes_mysql.h"
 #include "transaction.h"
 #include "strfunc.h"
+#include <xxhash.h>
 #ifdef WITH_WSREP
 #include "wsrep_mysqld.h"
 #endif
@@ -1001,6 +1002,129 @@ const uchar *query_cache_query_get_key(const void *record, size_t *length,
 }
 }
 
+
+/** Hash of a query key (query, database, flags), see Query_cache::filter */
+
+static inline uint64 query_key_hash(const uchar *key, size_t length)
+{
+  return XXH3_64bits(key, length);
+}
+
+
+/** queries hash function, the same hash as in the filter */
+
+static my_hash_value_type query_hash_function(CHARSET_INFO *,
+                                              const uchar *key, size_t length)
+{
+  return (my_hash_value_type) query_key_hash(key, length);
+}
+
+
+static uint64 query_block_hash(const Query_cache_block *query_block)
+{
+  size_t length;
+  const uchar *key= query_cache_query_get_key(query_block, &length, 0);
+  return query_key_hash(key, length);
+}
+
+
+/** Query_cache::filter element, the key is the hash */
+
+struct Query_cache_filter_entry
+{
+  uint64 hash;
+  uint count;                                   // queries with this hash
+};
+
+
+static my_hash_value_type filter_hash_function(CHARSET_INFO *,
+                                               const uchar *key, size_t)
+{
+  uint64 hash;
+  memcpy(&hash, key, sizeof(hash));
+  return (my_hash_value_type) (hash >> 32);
+}
+
+
+/** Pins of the filter for this thread, NULL if out of memory */
+
+LF_PINS *Query_cache::filter_pins(THD *thd)
+{
+  if (!thd->qc_filter_pins)
+    thd->qc_filter_pins= lf_hash_get_pins(&filter);
+  return thd->qc_filter_pins;
+}
+
+
+/**
+  Add a hash of a query key to the filter, under the query cache lock
+
+  @retval true  out of memory
+*/
+
+bool Query_cache::filter_add(THD *thd, uint64 hash)
+{
+  LF_PINS *pins= filter_pins(thd);
+  if (!pins)
+    return true;
+  auto entry= static_cast<Query_cache_filter_entry *>
+    (lf_hash_search(&filter, pins, &hash, sizeof(hash)));
+  if (entry)
+  {
+    entry->count++;
+    lf_hash_search_unpin(pins);
+    return false;
+  }
+  Query_cache_filter_entry new_entry= { hash, 1 };
+  return lf_hash_insert(&filter, pins, &new_entry);
+}
+
+
+/**
+  Remove a hash added by filter_add(), under the query cache lock
+
+  The callers don't always have a THD at hand, the pins are of
+  current_thd. Without them (out of memory, or no THD when the cache is
+  destroyed at shutdown) the hash stays in the filter.
+*/
+
+void Query_cache::filter_remove(uint64 hash)
+{
+  THD *thd= current_thd;
+  LF_PINS *pins= thd ? filter_pins(thd) : NULL;
+  if (!pins)
+    return;
+  auto entry= static_cast<Query_cache_filter_entry *>
+    (lf_hash_search(&filter, pins, &hash, sizeof(hash)));
+  DBUG_ASSERT(entry);
+  if (!entry)
+    return;
+  uint count= --entry->count;
+  lf_hash_search_unpin(pins);
+  if (!count)
+    lf_hash_delete(&filter, pins, &hash, sizeof(hash));
+}
+
+
+/**
+  Check without the query cache lock if a query can be in the cache
+
+  @retval false  the query is not in the cache
+  @retval true   the query may be in the cache
+*/
+
+bool Query_cache::filter_may_contain(THD *thd, uint64 hash)
+{
+  LF_PINS *pins= filter_pins(thd);
+  if (!pins)
+    return true;
+  if (!lf_hash_search(&filter, pins, &hash, sizeof(hash)))
+    return false;
+  lf_hash_search_unpin(pins);
+  return true;
+}
+
+
 /*****************************************************************************
   Functions to store things into the query cache
 *****************************************************************************/
@@ -1472,33 +1596,6 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
                             (int)flags.in_trans,
                             (int)flags.autocommit));
 
-    /*
-      A table- or a full flush operation can potentially take a long time to
-      finish. We choose not to wait for them and skip caching statements
-      instead.
-
-      In case the wait time can't be determined there is an upper limit which
-      causes try_lock() to abort with a time out.
-
-      The 'TIMEOUT' parameter indicate that the lock is allowed to timeout
-
-    */
-    if (try_lock(thd, Query_cache::TIMEOUT))
-      DBUG_VOID_RETURN;
-    if (query_cache_size == 0)
-    {
-      unlock();
-      DBUG_VOID_RETURN;
-    }
-    DUMP(this);
-
-    if (ask_handler_allowance(thd, tables_used))
-    {
-      refused++;
-      unlock();
-      DBUG_VOID_RETURN;
-    }
-
     query=        thd->base_query.ptr();
     query_length= thd->base_query.length();
 
@@ -1522,13 +1619,49 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
     */
     memcpy((void*) (query + (tot_length - QUERY_CACHE_FLAGS_SIZE)),
 	   &flags, QUERY_CACHE_FLAGS_SIZE);
+    uint64 query_hash= query_key_hash((uchar*) query, tot_length);
+
+    /*
+      A table- or a full flush operation can potentially take a long time to
+      finish. We choose not to wait for them and skip caching statements
+      instead.
+
+      In case the wait time can't be determined there is an upper limit which
+      causes try_lock() to abort with a time out.
+
+      The 'TIMEOUT' parameter indicate that the lock is allowed to timeout
+    */
+    if (try_lock(thd, Query_cache::TIMEOUT))
+      DBUG_VOID_RETURN;
+    if (query_cache_size == 0)
+    {
+      unlock();
+      DBUG_VOID_RETURN;
+    }
+    DUMP(this);
+
+    if (ask_handler_allowance(thd, tables_used))
+    {
+      refused++;
+      unlock();
+      DBUG_VOID_RETURN;
+    }
 
     /* Check if another thread is processing the same query? */
     Query_cache_block *competitor = (Query_cache_block *)
-      my_hash_search(&queries, (uchar*) query, tot_length);
+      my_hash_search_using_hash_value(&queries,
+                                      (my_hash_value_type) query_hash,
+                                      (uchar*) query, tot_length);
     DBUG_PRINT("qcache", ("competitor %p", competitor));
     if (competitor == 0)
     {
+      if (filter_add(thd, query_hash))
+      {
+        refused++;
+        DBUG_PRINT("qcache", ("Can't add to the query filter"));
+        unlock();
+        goto end;
+      }
       /* Query is not in cache and no one is working with it; Store it */
       Query_cache_block *query_block;
       query_block= write_block_data(tot_length, (uchar*) query,
@@ -1547,6 +1680,7 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
 	  DBUG_PRINT("qcache", ("insertion in query hash"));
 	  header->unlock_n_destroy();
 	  free_memory_block(query_block);
+          filter_remove(query_hash);
           unlock();
 	  goto end;
 	}
@@ -1557,6 +1691,7 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
 	  my_hash_delete(&queries, (uchar *) query_block);
 	  header->unlock_n_destroy();
 	  free_memory_block(query_block);
+          filter_remove(query_hash);
           unlock();
 	  goto end;
 	}
@@ -1577,6 +1712,7 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
       {
 	// We have not enough memory to store query => do nothing
 	refused++;
+        filter_remove(query_hash);
         unlock();
 	DBUG_PRINT("warning", ("Can't allocate query"));
       }
@@ -1713,6 +1849,7 @@ Query_cache::send_result_to_client(THD *thd, char *org_sql, uint query_length)
   Query_cache_block *result_block;
   Query_cache_block_table *block_table, *block_table_end;
   size_t tot_length;
+  uint64 query_hash;
   Query_cache_query_flags flags;
   const char *sql, *sql_end, *found_brace= 0;
   DBUG_ENTER("Query_cache::send_result_to_client");
@@ -1870,21 +2007,6 @@ Query_cache::send_result_to_client(THD *thd, char *org_sql, uint query_length)
       goto err;
     }
   }
-  /*
-    Try to obtain an exclusive lock on the query cache. If the cache is
-    disabled or if a full cache flush is in progress, the attempt to
-    get the lock is aborted.
-
-    The TIMEOUT parameter indicate that the lock is allowed to timeout.
-  */
-  if (try_lock(thd, Query_cache::TIMEOUT))
-    goto err;
-
-  if (query_cache_size == 0)
-  {
-    thd->query_cache_is_applicable= 0;            // Query can't be cached
-    goto err_unlock;
-  }
 
   Query_cache_block *query_block;
   if (thd->variables.query_cache_strip_comments)
@@ -1917,8 +2039,6 @@ Query_cache::send_result_to_client(THD *thd, char *org_sql, uint query_length)
   {
     DBUG_PRINT("qcache", ("No active database"));
   }
-
-  THD_STAGE_INFO(thd, stage_checking_query_cache_for_query);
 
   // fill all gaps between fields with 0 to get repeatable key
   bzero(&flags, QUERY_CACHE_FLAGS_SIZE);
@@ -1976,14 +2096,41 @@ Query_cache::send_result_to_client(THD *thd, char *org_sql, uint query_length)
   memcpy((uchar *)(sql + (tot_length - QUERY_CACHE_FLAGS_SIZE)),
 	 (uchar*) &flags, QUERY_CACHE_FLAGS_SIZE);
 
+  query_hash= query_key_hash((uchar*) sql, tot_length);
+  if (!filter_may_contain(thd, query_hash))
+  {
+    DBUG_PRINT("qcache", ("Not in the query filter"));
+    MYSQL_QUERY_CACHE_MISS(thd->query());
+    DBUG_RETURN(0);
+  }
+
+  /*
+    Try to obtain an exclusive lock on the query cache. If the cache is
+    disabled or if a full cache flush is in progress, the attempt to
+    get the lock is aborted.
+
+    The TIMEOUT parameter indicate that the lock is allowed to timeout.
+  */
+  if (try_lock(thd, Query_cache::TIMEOUT))
+    goto err;
+
+  if (query_cache_size == 0)
+  {
+    thd->query_cache_is_applicable= 0;            // Query can't be cached
+    goto err_unlock;
+  }
+
+  THD_STAGE_INFO(thd, stage_checking_query_cache_for_query);
+
 #ifdef WITH_WSREP
   bool once_more;
   once_more= true;
 lookup:
 #endif /* WITH_WSREP */
 
-  query_block = (Query_cache_block *)  my_hash_search(&queries, (uchar*) sql,
-                                                      tot_length);
+  query_block= (Query_cache_block *)
+    my_hash_search_using_hash_value(&queries, (my_hash_value_type) query_hash,
+                                    (uchar*) sql, tot_length);
   /* Quick abort on unlocked data */
   if (query_block == 0 ||
       query_block->query()->result() == 0 ||
@@ -2482,10 +2629,13 @@ void Query_cache::destroy()
   }
   else
   {
+    /* THDs keep pins of the filter, they must be gone before it is */
+    DBUG_ASSERT(THD_count::value() == 0);
     /* Underlying code expects the lock. */
     lock_and_suspend();
     free_cache();
     unlock();
+    lf_hash_destroy(&filter);
 
     mysql_cond_destroy(&COND_cache_status_changed);
     mysql_mutex_destroy(&structure_guard_mutex);
@@ -2518,6 +2668,10 @@ void Query_cache::init()
   m_cache_lock_status= Query_cache::UNLOCKED;
   m_cache_status= Query_cache::OK;
   m_requests_in_progress= 0;
+  lf_hash_init(&filter, sizeof(Query_cache_filter_entry), LF_HASH_UNIQUE,
+               offsetof(Query_cache_filter_entry, hash), sizeof(uint64), 0,
+               &my_charset_bin);
+  filter.hash_function= filter_hash_function;
   initialized = 1;
   /*
     Using state_map from latin1 should be fine in all cases:
@@ -2698,8 +2852,9 @@ size_t Query_cache::init_cache()
 
   DUMP(this);
 
-  (void) my_hash_init(key_memory_Query_cache, &queries, &my_charset_bin,
-                      def_query_hash_size, 0,0, query_cache_query_get_key,0,0);
+  (void) my_hash_init2(key_memory_Query_cache, &queries, 0, &my_charset_bin,
+                       def_query_hash_size, 0, 0, query_cache_query_get_key,
+                       query_hash_function, 0, 0);
 #ifndef FN_NO_CASE_SENSE
   /*
     If lower_case_table_names!=0 then db and table names are already 
@@ -2789,6 +2944,7 @@ void Query_cache::free_cache()
       BLOCK_UNLOCK_WR(block);
 
       mysql_rwlock_destroy(&query->lock);
+      filter_remove(query_block_hash(block));
       block= block->next;
     } while (block != queries_blocks);
   }
@@ -2833,6 +2989,7 @@ void Query_cache::flush_cache()
   while (queries_blocks != 0)
   {
     BLOCK_LOCK_WR(queries_blocks);
+    filter_remove(query_block_hash(queries_blocks));
     free_query_internal(queries_blocks);
   }
 }
@@ -2976,6 +3133,7 @@ void Query_cache::free_query(Query_cache_block *query_block)
 		      query_block,
 		      query_block->query()->length() ));
 
+  filter_remove(query_block_hash(query_block));
   my_hash_delete(&queries,(uchar *) query_block);
   free_query_internal(query_block);
 

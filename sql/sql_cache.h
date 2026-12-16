@@ -19,6 +19,7 @@
 
 #include "hash.h"
 #include "my_base.h"                            /* ha_rows */
+#include <lf.h>
 
 class MY_LOCALE;
 struct TABLE_LIST;
@@ -318,6 +319,10 @@ private:
 
   void free_query_internal(Query_cache_block *point);
   void invalidate_table_internal(uchar *key, size_t key_length);
+  LF_PINS *filter_pins(THD *thd);
+  bool filter_add(THD *thd, uint64 hash);
+  void filter_remove(uint64 hash);
+  bool filter_may_contain(THD *thd, uint64 hash);
 
 protected:
   /*
@@ -344,6 +349,14 @@ protected:
   Query_cache_memory_bin *bins;			// free block lists
   Query_cache_memory_bin_step *steps;		// bins spacing info
   HASH queries, tables;
+  /*
+    64-bit hashes of the keys of the cached queries with the number of
+    queries per hash. Changed under the query cache lock, looked up
+    without it: a query whose hash isn't here cannot be a hit and skips
+    the lock. A stale answer costs either a locked lookup or a missed hit,
+    never a wrong result.
+  */
+  LF_HASH filter;
   /* options */
   size_t min_allocation_unit, min_result_data_size;
   uint def_query_hash_size, def_table_hash_size;

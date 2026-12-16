@@ -2174,7 +2174,6 @@ static void clean_up(bool print_message, bool use_dummy_thd)
   acl_free(1);
   grant_free();
 #endif
-  query_cache_destroy();
   hostname_cache_free();
   item_func_sleep_free();
   lex_free();				/* Free some memory */
@@ -2185,6 +2184,7 @@ static void clean_up(bool print_message, bool use_dummy_thd)
   semi_sync_master_deinit();
 #endif
   plugin_shutdown();
+  query_cache_destroy();
   udf_free();
   ha_end();
   if (tc_log)
