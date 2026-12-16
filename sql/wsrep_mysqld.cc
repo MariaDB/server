@@ -4534,6 +4534,23 @@ enum wsrep::streaming_context::fragment_unit wsrep_fragment_unit(ulong unit)
   }
 }
 
+void THD::wsrep_parallel_slave_mark_start_commit()
+{
+  /* Serial replica: no parallel_entry, which mark_start_commit() locks. */
+  if (!rgi_slave || !rgi_slave->parallel_entry)
+    return;
+  /* No-op if mark_start_commit_unless_wsrep() already marked it. */
+  rgi_slave->mark_start_commit();
+#ifdef ENABLED_DEBUG_SYNC
+  DBUG_EXECUTE_IF("sync.wsrep_parallel_slave_after_mark", {
+    const char act[]= "now "
+                      "SIGNAL sync.wsrep_parallel_slave_after_mark_reached "
+                      "WAIT_FOR signal.wsrep_parallel_slave_after_mark";
+    debug_sync_set_action(this, STRING_WITH_LEN(act));
+  };);
+#endif
+}
+
 bool THD::wsrep_parallel_slave_wait_for_prior_commit()
 {
   if (rgi_slave && rgi_slave->is_parallel_exec)

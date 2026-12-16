@@ -354,6 +354,7 @@ static inline int wsrep_before_commit(THD* thd, bool all)
                    thd->wsrep_trx().ws_meta().gtid(),
                    wsrep_gtid_server.gtid());
     wsrep_register_for_group_commit(thd);
+    thd->wsrep_parallel_slave_mark_start_commit();
   }
 
   mysql_mutex_lock(&thd->LOCK_thd_kill);
