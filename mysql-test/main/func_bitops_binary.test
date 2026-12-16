@@ -673,5 +673,32 @@ SELECT SQL_BIG_RESULT g, HEX(BIT_AND(a)) FROM t GROUP BY g;
 DROP TABLE t;
 
 --echo #
+--echo # MDEV-42956 BIT_AND/BIT_OR/BIT_XOR over binary strings treat an empty string as "no value": result depends on row order and on the plan
+--echo #
+
+CREATE TABLE t (id INT, g INT, a VARBINARY(4));
+INSERT INTO t VALUES (1,1,NULL),(2,1,x'0102');
+
+SELECT HEX(BIT_OR(a)) FROM t;
+
+DELETE FROM t;
+
+INSERT INTO t VALUES (1,1,x'0102'),(2,1,NULL);
+--echo # BUG if the result differs from the first one
+
+SELECT HEX(BIT_OR(a)) FROM t;
+
+DELETE FROM t;
+
+INSERT INTO t VALUES (1,1,NULL),(2,1,NULL), (3,1,x'0102');
+--echo # BUG if the three results differ
+
+SELECT HEX(BIT_AND(a)) FROM t;
+SELECT HEX(BIT_AND(a)) FROM t GROUP BY g;
+SELECT HEX(BIT_AND(a) OVER ()) FROM t;
+
+DROP TABLE t;
+
+--echo #
 --echo # End of 13.3 tests
 --echo #
