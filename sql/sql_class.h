@@ -5780,6 +5780,12 @@ public:
     If node is async slave and have parallel execution, wait for prior commits.
    */
   bool wsrep_parallel_slave_wait_for_prior_commit();
+  /*
+    If node is async slave with parallel execution, mark the event group's
+    commit as started now that the commit order has been entered. No-op if
+    mark_start_commit_unless_wsrep() already marked it.
+   */
+  void wsrep_parallel_slave_mark_start_commit();
 private:
   wsrep_trx_id_t m_wsrep_next_trx_id; /* cast from query_id_t */
   /* wsrep-lib */
