@@ -108,11 +108,21 @@ int json_index::parse_array_first(TABLE *tbl, const uchar *rec,
   return parse_value(je);
 }
 
+
 /*
-  Encode the JSON value "je" is currently positioned on (a scalar: bool, null,
-  number or string) as a 1-byte type tag (JSON_VALUE_* constant) plus a
-  type-specific payload written to "buf"
+  @brief
+    Encode a JSON value for JSON array index.
+
+  @details
+    Encode the JSON value "je" is currently positioned on (a scalar: bool,
+    null, number or string) as a 1-byte type tag (JSON_VALUE_* constant)
+    plus a type-specific payload written to "buf"
+
+  @note
+    json_index::print_key() must be in sync with this as it tries to
+    decode value back.
 */
+
 static int json_index_encode_token(json_engine_t *je, uchar *tag_out,
                                    uchar *buf, size_t buf_size, int *len_out)
 {
@@ -137,7 +147,10 @@ static int json_index_encode_token(json_engine_t *je, uchar *tag_out,
         double d= je->s.cs->strntod(s, je->value_len, &e, &er);
         if (er)
           return HA_ERR_BAD_FIELD_VALUE;
-        float8store(buf, d);
+        DBUG_ASSERT(std::isfinite(d));
+
+        /* Store doubles in mem-comparable form */
+        change_double_for_sort(d, buf);
         len= 8;
       }
       break;
@@ -332,8 +345,7 @@ void json_index::print_key(String *out, const uchar *key, size_t key_len)
     break;
   case JSON_VALUE_NUMBER:
   {
-    double d;
-    float8get(d, payload);
+    double d= change_sort_key_to_double(payload);
     out->qs_append(d);
     break;
   }
