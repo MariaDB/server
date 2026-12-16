@@ -13496,6 +13496,18 @@ int read_keys_and_merge_scans(THD *thd,
   if (!head->key_info[cur_quick->index].is_hlindex())
     head->file->ha_start_keyread(cur_quick->index);
 
+  {
+    List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
+    /*
+      cpk filter needs record[0].
+
+      With intersection duplicate rowids could result in false
+      positives but a recheck eliminates them.
+    */
+    while (QUICK_MERGEABLE_SELECT *q= it++)
+      q->set_rowid_only(pk_quick_select == NULL);
+  }
+
   /*
     We reuse the same instance of handler so we need to call both init and 
     reset here.
@@ -13565,7 +13577,7 @@ int read_keys_and_merge_scans(THD *thd,
         pk_quick_select->row_in_ranges() != intersection )
       continue;
 
-    cur_quick->file->position(cur_quick->record);
+    cur_quick->save_last_pos();
     if (unique->unique_add((char*)cur_quick->file->ref))
       goto err;
   }

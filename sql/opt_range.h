@@ -1467,6 +1467,8 @@ public:
     (if any) to res, for EXPLAIN.
   */
   virtual void append_mrr_info(String *res) {}
+  /* Whether to get rowids only, instead of whole rows */
+  virtual void set_rowid_only(bool rowid_only) {}
 };
 
 
@@ -1599,6 +1601,7 @@ class QUICK_JSON_INDEX_SELECT: public QUICK_MERGEABLE_SELECT
   bool reading_from_unique;
   /* true <=> get_next() has started the scan */
   bool scan_started;
+  bool ref_only;
   int collect_rowids();
   void end_unique_read();
 public:
@@ -1616,7 +1619,7 @@ public:
                           bool no_alloc, MEM_ROOT *parent_alloc)
     :QUICK_MERGEABLE_SELECT(thd, table, index_arg, no_alloc, parent_alloc),
      unique(0), reading_from_unique(false), scan_started(false),
-     points(0), points_length(0), n_points(0)
+     ref_only(false), points(0), points_length(0), n_points(0)
     {};
   ~QUICK_JSON_INDEX_SELECT();
   int init() override { return 0; }
@@ -1629,6 +1632,15 @@ public:
 #ifndef DBUG_OFF
   void dbug_dump(int indent, bool verbose) override;
 #endif
+  void set_rowid_only(bool rowid_only) override
+  { ref_only= rowid_only; }
+  /*
+    Put the rowid of the last row from get_next() into file->ref. In
+    rowid-only mode json_index has already copied it there and no row
+    was read, so there is nothing to do
+  */
+  void save_last_pos() override
+  { if (!ref_only) file->position(record); }
 };
 
 QUICK_JSON_INDEX_SELECT *get_quick_select_json_index(PARAM *param, uint idx,

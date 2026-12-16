@@ -488,7 +488,7 @@ int QUICK_JSON_INDEX_SELECT::get_next()
   DBUG_ENTER("QUICK_JSON_INDEX_SELECT::get_next");
   DBUG_ASSERT(n_points >= 1 && points);
 
-  if (n_points > 1)
+  if (n_points > 1 && !ref_only)
   {
     if (!scan_started)
     {
@@ -513,7 +513,7 @@ int QUICK_JSON_INDEX_SELECT::get_next()
   {
     scan_started= true;
     result= head->hlindex_read_first(index, points, points_length,
-                                     HA_POS_ERROR);
+                                     HA_POS_ERROR, ref_only);
   }
   else
     result= head->hlindex_read_next();

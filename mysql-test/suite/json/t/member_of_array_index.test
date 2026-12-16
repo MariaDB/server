@@ -1142,6 +1142,18 @@ SELECT COUNT(*), SUM(id) FROM t26 IGNORE INDEX (arr_idx, cidx)
   WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
 SET optimizer_switch=DEFAULT;
 
+SET optimizer_switch='index_merge=on,index_merge_sort_union=on';
+--echo # the array part only returns rowids, which are deduplicated by
+--echo # index_merge and each row is read once
+FLUSH STATUS;
+SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)  WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+SHOW STATUS LIKE 'Handler_read_rnd';
+--echo # same with a one-point array part (no second Unique, still read twice)
+FLUSH STATUS;
+SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)  WHERE JSON_OVERLAPS(j, '[50]') OR c < 5;
+SHOW STATUS LIKE 'Handler_read_rnd';
+SET optimizer_switch=DEFAULT;
+
 --echo # The subquery is re-executed for each row of t26o, and LIMIT 1 stops
 --echo # the one-point array index scan before its end each time
 CREATE TABLE t26o (x INT);
@@ -1163,5 +1175,59 @@ SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
   FROM t26o;
 SET optimizer_switch= @save_optimizer_switch;
 DROP TABLE t26, t26o;
+
+--echo #
+--echo # 27. With innodb sort_union of an array index and a clustered
+--echo # PRIMARY KEY range: array rows inside the PK range are
+--echo # filtered out with pk_quick_select->row_in_ranges(), which
+--echo # reads record[0]
+--echo #
+CREATE TABLE t27 (
+  pk INT PRIMARY KEY,
+  j JSON NOT NULL,
+  INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t27 SELECT seq, JSON_ARRAY(seq % 100) FROM seq_1_to_1000;
+SET optimizer_switch='index_merge=on,index_merge_sort_union=on';
+--replace_column 9 #
+EXPLAIN SELECT COUNT(*) FROM t27 FORCE INDEX (arr_idx, PRIMARY)
+  WHERE JSON_OVERLAPS(j, '[1, 5]') OR pk < 3;
+SELECT COUNT(*), COUNT(DISTINCT pk), SUM(pk) FROM t27
+  FORCE INDEX (arr_idx, PRIMARY)
+  WHERE JSON_OVERLAPS(j, '[1, 5]') OR pk < 3;
+SELECT COUNT(*), COUNT(DISTINCT pk), SUM(pk) FROM t27
+  IGNORE INDEX (arr_idx, PRIMARY)
+  WHERE JSON_OVERLAPS(j, '[1, 5]') OR pk < 3;
+SET optimizer_switch=DEFAULT;
+DROP TABLE t27;
+
+--echo #
+--echo # 28. sort_intersect with a several-point array part whose rows can
+--echo # match two points. The WHERE is re-checked after index_merge, so
+--echo # a row added twice by the array part is at worst a wasted read.
+--echo #
+CREATE TABLE t28 (
+  id INT PRIMARY KEY,
+  j JSON NOT NULL,
+  c INT,
+  INDEX arr_idx (CAST(j AS UNSIGNED ARRAY)),
+  INDEX cidx (c)
+);
+INSERT INTO t28 SELECT seq, JSON_ARRAY(seq % 10, seq % 10 + 1), seq
+  FROM seq_1_to_1000;
+--replace_result "Table is already up to date" OK
+ANALYZE TABLE t28;
+SET optimizer_switch='index_merge=on,index_merge_sort_intersection=on';
+--replace_column 9 #
+EXPLAIN SELECT COUNT(*) FROM t28 FORCE INDEX (arr_idx, cidx)
+  WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+FLUSH STATUS;
+SELECT COUNT(*), SUM(id) FROM t28 FORCE INDEX (arr_idx, cidx)
+  WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+SHOW STATUS LIKE 'Handler_read_rnd';
+SELECT COUNT(*), SUM(id) FROM t28 IGNORE INDEX (arr_idx, cidx)
+  WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+SET optimizer_switch=DEFAULT;
+DROP TABLE t28;
 
 --echo # End of 13.3 tests
