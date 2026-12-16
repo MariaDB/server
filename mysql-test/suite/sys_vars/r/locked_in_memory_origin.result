@@ -1,0 +1,10 @@
+select variable_name, global_value_origin, global_value_path, command_line_argument
+from information_schema.system_variables where variable_name='locked_in_memory';
+variable_name	global_value_origin	global_value_path	command_line_argument
+LOCKED_IN_MEMORY	COMPILE-TIME	NULL	OPTIONAL
+# restart: --memlock
+select variable_name, global_value_origin, global_value_path, command_line_argument
+from information_schema.system_variables where variable_name='locked_in_memory';
+variable_name	global_value_origin	global_value_path	command_line_argument
+LOCKED_IN_MEMORY	COMMAND-LINE	NULL	OPTIONAL
+# restart
