@@ -1,0 +1,39 @@
+--source ../include/have_duckdb.inc
+
+--echo #
+--echo # MDEV-43239 DuckDB changes the query result: LOG() with one argument
+--echo # gives the base-10 logarithm where the server gives the natural logarithm
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY, i INT, d DOUBLE, n DECIMAL(10,4)) ENGINE=DuckDB;
+INSERT INTO t1 VALUES (1, 100, 100, 100), (2, 1, 1, 1), (3, 0, 0, 0),
+(4, -100, -100, -100), (5, NULL, NULL, NULL);
+
+SELECT a, ROUND(LOG(i) * 1000000) AS log_i, ROUND(LOG(d) * 1000000) AS log_d,
+ROUND(LOG(n) * 1000000) AS log_n FROM t1 ORDER BY a;
+SELECT a FROM t1 WHERE LOG(i) > 4.6 AND LOG(i) < 4.7;
+
+--echo # Same values as the server computes, to the last digit
+SELECT LOG(d), LN(d), LOG2(d), LOG10(d), SQRT(d), LOG(3, d) FROM t1 WHERE a = 1;
+
+--echo # Arguments outside the domain give NULL, not an error
+SELECT a, ROUND(LN(d) * 1000000) AS ln_d, ROUND(LOG2(d) * 1000000) AS log2_d,
+ROUND(LOG10(d) * 1000000) AS log10_d, ROUND(SQRT(d) * 1000000) AS sqrt_d
+FROM t1 ORDER BY a;
+DROP TABLE t1;
+
+CREATE TABLE t1 (a INT PRIMARY KEY, x DOUBLE) ENGINE=DuckDB;
+INSERT INTO t1 VALUES (1, 1), (2, -1), (3, 0.5), (4, 1.5), (5, -1.5), (6, NULL);
+SELECT a, ROUND(ACOS(x) * 1000000) AS acos_x, ROUND(ASIN(x) * 1000000) AS asin_x
+FROM t1 ORDER BY a;
+DROP TABLE t1;
+
+--echo # LOG(B, X) takes the base first, NULL unless B > 0, B <> 1 and X > 0
+CREATE TABLE t1 (a INT PRIMARY KEY, b DOUBLE, x DOUBLE) ENGINE=DuckDB;
+INSERT INTO t1 VALUES (1, 2, 8), (2, 10, 100), (3, 0.5, 4), (4, 1, 10),
+(5, 0, 10), (6, -2, 8), (7, 2, 0), (8, 2, -8),
+(9, NULL, 8), (10, 2, NULL);
+SELECT a, ROUND(LOG(b, x) * 1000000) AS l FROM t1 ORDER BY a;
+DROP TABLE t1;
+
+--echo # End of 11.8 tests
