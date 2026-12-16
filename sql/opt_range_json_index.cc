@@ -318,12 +318,12 @@ ha_rows check_quick_select_array(PARAM *param, uint keynr, SEL_ARG *tree,
 
   @return NULL on error
 */
-QUICK_JSON_INDEX_SELECT *get_quick_select_array(PARAM *param, uint idx,
-                                                SEL_ARG *key_tree,
-                                                MEM_ROOT *parent_alloc)
+QUICK_JSON_INDEX_SELECT *get_quick_select_json_index(PARAM *param, uint idx,
+                                                     SEL_ARG *key_tree,
+                                                     MEM_ROOT *parent_alloc)
 {
   QUICK_JSON_INDEX_SELECT *quick;
-  DBUG_ENTER("get_quick_select_array");
+  DBUG_ENTER("get_quick_select_json_index");
   DBUG_ASSERT(param->table->key_info[param->real_keynr[idx]].algorithm ==
               HA_KEY_ALG_ARRAY);
 
