@@ -32563,7 +32563,7 @@ bool JOIN_TAB::save_explain_data(Explain_table_access *eta,
 
     if (quick_type == QUICK_SELECT_I::QS_TYPE_RANGE)
     {
-      static_cast<QUICK_SINGLE_INDEX_SELECT*>(tab_select->quick)->
+      static_cast<QUICK_MERGEABLE_SELECT*>(tab_select->quick)->
         append_mrr_info(&eta->mrr_type);
       if (eta->mrr_type.length() > 0)
         eta->push_extra(ET_USING_MRR);

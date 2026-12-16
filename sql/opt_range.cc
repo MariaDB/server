@@ -1309,10 +1309,10 @@ QUICK_SELECT_I::QUICK_SELECT_I()
                        thd->mem_root: the caller must restore it.
 */
 
-QUICK_SINGLE_INDEX_SELECT::QUICK_SINGLE_INDEX_SELECT(THD *thd, TABLE *table,
-                                                     uint key_nr,
-                                                     bool no_alloc,
-                                                     MEM_ROOT *parent_alloc)
+QUICK_MERGEABLE_SELECT::QUICK_MERGEABLE_SELECT(THD *thd, TABLE *table,
+                                               uint key_nr,
+                                               bool no_alloc,
+                                               MEM_ROOT *parent_alloc)
   :thd(thd), no_alloc(no_alloc), parent_alloc(parent_alloc), dont_free(0)
 {
   index= key_nr;
@@ -1332,7 +1332,7 @@ QUICK_SINGLE_INDEX_SELECT::QUICK_SINGLE_INDEX_SELECT(THD *thd, TABLE *table,
 }
 
 
-QUICK_SINGLE_INDEX_SELECT::~QUICK_SINGLE_INDEX_SELECT()
+QUICK_MERGEABLE_SELECT::~QUICK_MERGEABLE_SELECT()
 {
   if (!dont_free)
     free_root(&alloc,MYF(0));
@@ -1342,7 +1342,7 @@ QUICK_SINGLE_INDEX_SELECT::~QUICK_SINGLE_INDEX_SELECT()
 QUICK_RANGE_SELECT::QUICK_RANGE_SELECT(THD *thd, TABLE *table, uint key_nr,
                                        bool no_alloc, MEM_ROOT *parent_alloc,
                                        bool *create_error)
-  :QUICK_SINGLE_INDEX_SELECT(thd, table, key_nr, no_alloc, parent_alloc),
+  :QUICK_MERGEABLE_SELECT(thd, table, key_nr, no_alloc, parent_alloc),
    free_file(0),cur_range(NULL),last_range(0)
 {
   my_bitmap_map *bitmap;
@@ -1422,7 +1422,7 @@ QUICK_RANGE_SELECT::~QUICK_RANGE_SELECT()
       }
     }
     delete_dynamic(&ranges); /* ranges are allocated in alloc */
-    /* ~QUICK_SINGLE_INDEX_SELECT() frees alloc */
+    /* ~QUICK_MERGEABLE_SELECT() frees alloc */
   }
   my_free(mrr_buf_desc);
   DBUG_VOID_RETURN;
@@ -1460,7 +1460,7 @@ int QUICK_INDEX_SORT_SELECT::reset()
 }
 
 bool
-QUICK_INDEX_SORT_SELECT::push_quick_back(QUICK_SINGLE_INDEX_SELECT *quick_sel_range)
+QUICK_INDEX_SORT_SELECT::push_quick_back(QUICK_MERGEABLE_SELECT *quick_sel_range)
 {
   DBUG_ENTER("QUICK_INDEX_SORT_SELECT::push_quick_back");
   if (!head->key_info[quick_sel_range->index].is_hlindex() &&
@@ -1486,8 +1486,8 @@ QUICK_INDEX_SORT_SELECT::push_quick_back(QUICK_SINGLE_INDEX_SELECT *quick_sel_ra
 
 QUICK_INDEX_SORT_SELECT::~QUICK_INDEX_SORT_SELECT()
 {
-  List_iterator_fast<QUICK_SINGLE_INDEX_SELECT> quick_it(quick_selects);
-  QUICK_SINGLE_INDEX_SELECT *quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> quick_it(quick_selects);
+  QUICK_MERGEABLE_SELECT *quick;
   DBUG_ENTER("QUICK_INDEX_SORT_SELECT::~QUICK_INDEX_SORT_SELECT");
   delete unique;
   quick_it.rewind();
@@ -2360,7 +2360,7 @@ public:
                              MEM_ROOT *parent_alloc) override
   {
     DBUG_ENTER("TRP_RANGE::make_quick");
-    QUICK_SINGLE_INDEX_SELECT *quick;
+    QUICK_MERGEABLE_SELECT *quick;
     const KEY &keyinfo= param->table->key_info[param->real_keynr[key_idx]];
     if (keyinfo.algorithm == HA_KEY_ALG_ARRAY)
       quick= get_quick_select_json_index(param, key_idx, key, parent_alloc);
@@ -8234,7 +8234,7 @@ QUICK_SELECT_I *TRP_INDEX_MERGE::make_quick(PARAM *param,
                                             MEM_ROOT *parent_alloc)
 {
   QUICK_INDEX_MERGE_SELECT *quick_imerge;
-  QUICK_SINGLE_INDEX_SELECT *quick;
+  QUICK_MERGEABLE_SELECT *quick;
   /* index_merge always retrieves full rows, ignore retrieve_full_rows */
   if (!(quick_imerge= new QUICK_INDEX_MERGE_SELECT(param->thd, param->table)))
     return NULL;
@@ -8244,7 +8244,7 @@ QUICK_SELECT_I *TRP_INDEX_MERGE::make_quick(PARAM *param,
   for (TRP_RANGE **range_scan= range_scans; range_scan != range_scans_end;
        range_scan++)
   {
-    if (!(quick= (QUICK_SINGLE_INDEX_SELECT*)
+    if (!(quick= (QUICK_MERGEABLE_SELECT*)
           ((*range_scan)->make_quick(param, FALSE, &quick_imerge->alloc)))||
         quick_imerge->push_quick_back(quick))
     {
@@ -8262,7 +8262,7 @@ QUICK_SELECT_I *TRP_INDEX_INTERSECT::make_quick(PARAM *param,
                                                 MEM_ROOT *parent_alloc)
 {
   QUICK_INDEX_INTERSECT_SELECT *quick_intersect;
-  QUICK_SINGLE_INDEX_SELECT *quick;
+  QUICK_MERGEABLE_SELECT *quick;
   /* index_merge always retrieves full rows, ignore retrieve_full_rows */
   if (!(quick_intersect= new QUICK_INDEX_INTERSECT_SELECT(param->thd, param->table)))
     return NULL;
@@ -8273,7 +8273,7 @@ QUICK_SELECT_I *TRP_INDEX_INTERSECT::make_quick(PARAM *param,
   for (TRP_RANGE **range_scan= range_scans; range_scan != range_scans_end;
        range_scan++)
   {
-    if (!(quick= (QUICK_SINGLE_INDEX_SELECT*)
+    if (!(quick= (QUICK_MERGEABLE_SELECT*)
           ((*range_scan)->make_quick(param, FALSE, &quick_intersect->alloc)))||
         quick_intersect->push_quick_back(quick))
     {
@@ -13282,8 +13282,8 @@ bool QUICK_SELECT_I::is_keys_used(const MY_BITMAP *fields)
 
 bool QUICK_INDEX_SORT_SELECT::is_keys_used(const MY_BITMAP *fields)
 {
-  QUICK_SINGLE_INDEX_SELECT *quick;
-  List_iterator_fast<QUICK_SINGLE_INDEX_SELECT> it(quick_selects);
+  QUICK_MERGEABLE_SELECT *quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
   while ((quick= it++))
   {
     if (is_key_used(head, quick->index, fields))
@@ -13471,15 +13471,15 @@ err:
 
 int read_keys_and_merge_scans(THD *thd,
                               TABLE *head,
-                              List<QUICK_SINGLE_INDEX_SELECT> quick_selects,
+                              List<QUICK_MERGEABLE_SELECT> quick_selects,
                               QUICK_RANGE_SELECT *pk_quick_select,
                               READ_RECORD *read_record,
                               bool intersection,
                               key_map *filtered_scans,
                               Unique **unique_ptr)
 {
-  List_iterator_fast<QUICK_SINGLE_INDEX_SELECT> cur_quick_it(quick_selects);
-  QUICK_SINGLE_INDEX_SELECT *cur_quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> cur_quick_it(quick_selects);
+  QUICK_MERGEABLE_SELECT *cur_quick;
   int result;
   Unique *unique= *unique_ptr;
   handler *file= head->file;
@@ -14450,7 +14450,7 @@ void QUICK_SELECT_I::add_key_name(String *str, bool *first)
  
 
 Explain_quick_select*
-QUICK_SINGLE_INDEX_SELECT::get_explain(MEM_ROOT *local_alloc)
+QUICK_MERGEABLE_SELECT::get_explain(MEM_ROOT *local_alloc)
 {
   Explain_quick_select *res;
   if ((res= new (local_alloc) Explain_quick_select(QS_TYPE_RANGE)))
@@ -14476,9 +14476,9 @@ QUICK_INDEX_SORT_SELECT::get_explain(MEM_ROOT *local_alloc)
   if (!(res= new (local_alloc) Explain_quick_select(get_type())))
     return NULL;
 
-  QUICK_SINGLE_INDEX_SELECT *quick;
+  QUICK_MERGEABLE_SELECT *quick;
   Explain_quick_select *child_explain;
-  List_iterator_fast<QUICK_SINGLE_INDEX_SELECT> it(quick_selects);
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
   while ((quick= it++))
   {
     if ((child_explain= quick->get_explain(local_alloc)))
@@ -14520,8 +14520,8 @@ QUICK_INDEX_INTERSECT_SELECT::get_explain(MEM_ROOT *local_alloc)
       return NULL;
   }
 
-  QUICK_SINGLE_INDEX_SELECT *quick;
-  List_iterator_fast<QUICK_SINGLE_INDEX_SELECT> it(quick_selects);
+  QUICK_MERGEABLE_SELECT *quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
   while ((quick= it++))
   {
     if ((child_explain= quick->get_explain(local_alloc)))
@@ -14607,8 +14607,8 @@ void QUICK_SELECT_I::add_key_and_length(String *key_names,
 }
 
 
-void QUICK_SINGLE_INDEX_SELECT::add_keys_and_lengths(String *key_names,
-                                                     String *used_lengths)
+void QUICK_MERGEABLE_SELECT::add_keys_and_lengths(String *key_names,
+                                                  String *used_lengths)
 {
   bool first= TRUE;
 
@@ -14631,10 +14631,10 @@ void QUICK_RANGE_SELECT::append_mrr_info(String *res)
 void QUICK_INDEX_MERGE_SELECT::add_keys_and_lengths(String *key_names,
                                                     String *used_lengths)
 {
-  QUICK_SINGLE_INDEX_SELECT *quick;
+  QUICK_MERGEABLE_SELECT *quick;
   bool first= TRUE;
 
-  List_iterator_fast<QUICK_SINGLE_INDEX_SELECT> it(quick_selects);
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
 
   while ((quick= it++))
   {
@@ -14649,10 +14649,10 @@ void QUICK_INDEX_MERGE_SELECT::add_keys_and_lengths(String *key_names,
 void QUICK_INDEX_INTERSECT_SELECT::add_keys_and_lengths(String *key_names,
                                                         String *used_lengths)
 {
-  QUICK_SINGLE_INDEX_SELECT *quick;
+  QUICK_MERGEABLE_SELECT *quick;
   bool first= TRUE;
 
-  List_iterator_fast<QUICK_SINGLE_INDEX_SELECT> it(quick_selects);
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
 
   if (pk_quick_select)
     pk_quick_select->add_key_and_length(key_names, used_lengths, &first);
@@ -14752,8 +14752,8 @@ void QUICK_ROR_INTERSECT_SELECT::add_used_key_part_to_set()
 
 void QUICK_INDEX_SORT_SELECT::add_used_key_part_to_set()
 {
-  QUICK_SINGLE_INDEX_SELECT *quick;
-  List_iterator_fast<QUICK_SINGLE_INDEX_SELECT> it(quick_selects);
+  QUICK_MERGEABLE_SELECT *quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
   while ((quick= it++))
   {
     quick->add_used_key_part_to_set();
@@ -17850,8 +17850,8 @@ void QUICK_RANGE_SELECT::dbug_dump(int indent, bool verbose)
 
 void QUICK_INDEX_SORT_SELECT::dbug_dump(int indent, bool verbose)
 {
-  List_iterator_fast<QUICK_SINGLE_INDEX_SELECT> it(quick_selects);
-  QUICK_SINGLE_INDEX_SELECT *quick;
+  List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
+  QUICK_MERGEABLE_SELECT *quick;
   fprintf(DBUG_FILE, "%*squick index_merge select\n", indent, "");
   fprintf(DBUG_FILE, "%*smerged scans {\n", indent, "");
   while ((quick= it++))
