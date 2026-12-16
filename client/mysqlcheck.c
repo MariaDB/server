@@ -1091,6 +1091,7 @@ static int dbConnect(char *host, char *user, char *passwd)
     mysql_options(&mysql_connection, MYSQL_OPT_COMPRESS, NullS);
   SET_SSL_OPTS(&mysql_connection);
   set_common_cli_vars(&mysql_connection);
+  set_common_cli_init_command(&mysql_connection);
   mysql_options(&mysql_connection, MYSQL_SET_CHARSET_NAME, default_charset);
   mysql_options(&mysql_connection, MYSQL_OPT_CONNECT_ATTR_RESET, 0);
   mysql_options4(&mysql_connection, MYSQL_OPT_CONNECT_ATTR_ADD,

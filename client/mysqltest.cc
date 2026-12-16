@@ -290,6 +290,7 @@ static int replace(DYNAMIC_STRING *ds_str,
 
 DYNAMIC_ARRAY q_lines;
 
+#define COMMON_CLI_NO_INIT_COMMAND
 #include "common-cli-vars.h"
 #include "sslopt-vars.h"
 

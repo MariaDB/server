@@ -119,6 +119,7 @@ int main(int argc, char **argv)
     mysql_options(&mysql,MYSQL_OPT_COMPRESS,NullS);
   SET_SSL_OPTS(&mysql);
   set_common_cli_vars(&mysql);
+  set_common_cli_init_command(&mysql);
 
   if (!strcmp(default_charset,MYSQL_AUTODETECT_CHARSET_NAME))
     default_charset= (char *)my_default_csname();

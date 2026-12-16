@@ -118,8 +118,7 @@ static char *opt_password= NULL,
             *user_supplied_post_statements= NULL,
             *default_engine= NULL,
             *pre_system= NULL,
-            *post_system= NULL,
-            *opt_init_command= NULL;
+            *post_system= NULL;
 
 const char *delimiter= "\n";
 
@@ -601,11 +600,6 @@ static struct my_option my_long_options[] =
    "engine after a `:', like memory:max_row=2300",
    &default_engine, &default_engine, 0,
     GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
-  {"init-command", 0,
-   "SQL Command to execute when connecting to MariaDB server. Will "
-   "automatically be re-executed when reconnecting.",
-   &opt_init_command, &opt_init_command, 0,
-   GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"iterations", 'i', "Number of times to run the tests.", &iterations,
     &iterations, 0, GET_UINT, REQUIRED_ARG, 1, 0, 0, 0, 0, 0},
   {"no-drop", 0, "Do not drop the schema after the test.",
@@ -2265,8 +2259,7 @@ slap_connect(MYSQL *mysql)
   for (x= 0; x < 10; x++)
   {
     set_mysql_connect_options(mysql);
-    if (opt_init_command)
-      mysql_options(mysql, MYSQL_INIT_COMMAND, opt_init_command);
+    set_common_cli_init_command(mysql);
     if (mysql_real_connect(mysql, opt_host, opt_user, opt_password,
                            create_schema_string,
                            opt_mysql_port,

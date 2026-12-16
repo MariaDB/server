@@ -1,0 +1,37 @@
+--source include/not_embedded.inc
+--source include/have_log_bin.inc
+
+--echo #
+--echo # MDEV-28911 Add --init-command to the client programs
+--echo #
+
+--let $binlog= query_get_value(SHOW MASTER STATUS, File, 1)
+CREATE TABLE t1 (a INT);
+--write_file $MYSQLTEST_VARDIR/tmp/t1.txt
+1
+EOF
+
+--exec $MYSQL --init-command="CREATE TABLE test.mysql (a INT)" -e "SELECT 1" > /dev/null 2>&1
+--exec $MYSQLADMIN --init-command="CREATE TABLE test.mysqladmin (a INT)" ping > /dev/null 2>&1
+--exec $MYSQL_BINLOG --read-from-remote-server --protocol=TCP -h 127.0.0.1 --init_command="CREATE TABLE test.mysqlbinlog (a INT)" $binlog > /dev/null 2>&1
+--exec $MYSQL_CHECK --init-command="CREATE TABLE test.mysqlcheck (a INT)" test t1 > /dev/null 2>&1
+--exec $MYSQL_DUMP --init_command="CREATE TABLE test.mysqldump (a INT)" test t1 > /dev/null 2>&1
+--exec $MYSQL_IMPORT --init-command="CREATE TABLE test.mysqlimport (a INT)" test $MYSQLTEST_VARDIR/tmp/t1.txt > /dev/null 2>&1
+--exec $MYSQL_SHOW --init_command="CREATE TABLE test.mysqlshow (a INT)" test > /dev/null 2>&1
+--exec $MYSQL_SLAP --create-schema=test --init-command="CREATE TABLE test.mysqlslap (a INT)" --query="SELECT 1" --silent > /dev/null 2>&1
+
+SELECT table_name FROM information_schema.tables
+WHERE table_schema='test' AND table_name LIKE 'mysql%' ORDER BY table_name;
+DROP TABLE mysql, mysqladmin, mysqlbinlog, mysqlcheck, mysqldump,
+           mysqlimport, mysqlshow, mysqlslap;
+SELECT * FROM t1;
+
+--echo # mariadb-test has no --init-command
+--replace_regex /.*: unknown variable/CLIENT: unknown variable/
+--error 1
+--exec $MYSQL_TEST --init-command="SELECT 1" 2>&1
+
+--remove_file $MYSQLTEST_VARDIR/tmp/t1.txt
+DROP TABLE t1;
+
+--echo # End of 13.3 tests

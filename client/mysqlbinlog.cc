@@ -3066,6 +3066,7 @@ static Exit_status safe_connect()
 
   SET_SSL_OPTS_WITH_CHECK(mysql);
   set_common_cli_vars(mysql);
+  set_common_cli_init_command(mysql);
 
   mysql_options(mysql, MYSQL_OPT_CONNECT_ATTR_RESET, 0);
   mysql_options4(mysql, MYSQL_OPT_CONNECT_ATTR_ADD,

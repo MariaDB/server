@@ -865,6 +865,7 @@ static MYSQL *db_connect(char *host, char *database,
 		  (char*) &opt_local_file);
   SET_SSL_OPTS(mysql);
   set_common_cli_vars(mysql);
+  set_common_cli_init_command(mysql);
   mysql_options(mysql, MYSQL_SET_CHARSET_NAME, default_charset);
   mysql_options(mysql, MYSQL_OPT_CONNECT_ATTR_RESET, 0);
   mysql_options4(mysql, MYSQL_OPT_CONNECT_ATTR_ADD,

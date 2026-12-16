@@ -2063,6 +2063,7 @@ static MYSQL* connect_to_db(char *host, char *user,char *passwd)
     mysql_options(con,MYSQL_OPT_COMPRESS,NullS);
   SET_SSL_OPTS_WITH_CHECK(con);
   set_common_cli_vars(con);
+  set_common_cli_init_command(con);
   mysql_options(con, MYSQL_SET_CHARSET_NAME, default_charset);
 
   mysql_options(con, MYSQL_OPT_CONNECT_ATTR_RESET, 0);

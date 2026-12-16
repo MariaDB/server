@@ -9,6 +9,13 @@
   {"host", 'h', "Connect to host. Defaults to, in the order of preference, "
    "$MARIADB_HOST, $MYSQL_HOST, localhost.",
    &opt_host, &opt_host, 0, GET_STR_ALLOC, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
+#ifndef COMMON_CLI_NO_INIT_COMMAND
+  {"init-command", 0,
+   "SQL Command to execute when connecting to MariaDB server. Will "
+   "automatically be re-executed when reconnecting.",
+   &opt_init_command, &opt_init_command, 0, GET_STR, REQUIRED_ARG,
+   0, 0, 0, 0, 0, 0},
+#endif
   {"plugin-dir", 0, "Directory for client-side plugins. Defaults to, in the "
    "order of preference, $MARIADB_PLUGIN_DIR, built-in default"
 #ifdef PLUGINDIR

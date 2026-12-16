@@ -6,7 +6,9 @@
 
   Include this file where the option variables are declared,
   common-cli-longopts.h in the my_option array, and call
-  set_common_cli_vars() on every MYSQL handle before connecting.
+  set_common_cli_vars() and set_common_cli_init_command() on every
+  MYSQL handle before connecting. Define COMMON_CLI_NO_INIT_COMMAND
+  before including common-cli-longopts.h to leave out --init-command.
 */
 
 static char *opt_host, *opt_user, *opt_mysql_unix_port;
@@ -14,6 +16,7 @@ static uint opt_mysql_port;
 static uint opt_protocol;
 static const char *opt_protocol_type= "";
 static char *opt_client_plugin_dir, *opt_default_auth;
+static char *opt_init_command;
 
 /* $MARIADB_HOST is preferred over $MYSQL_HOST */
 static inline void set_common_cli_host_from_env(void)
@@ -36,6 +39,16 @@ static inline void set_common_cli_vars(MYSQL *mysql)
     mysql_options(mysql, MYSQL_PLUGIN_DIR, opt_client_plugin_dir);
   if (opt_default_auth && *opt_default_auth)
     mysql_options(mysql, MYSQL_DEFAULT_AUTH, opt_default_auth);
+}
+
+/*
+  MYSQL_INIT_COMMAND adds to a list, so call this once per MYSQL handle.
+  The command is run again on every reconnect.
+*/
+static inline void set_common_cli_init_command(MYSQL *mysql)
+{
+  if (opt_init_command)
+    mysql_options(mysql, MYSQL_INIT_COMMAND, opt_init_command);
 }
 
 static inline void free_common_cli_vars(void)

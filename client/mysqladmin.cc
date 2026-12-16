@@ -337,6 +337,7 @@ int main(int argc,char *argv[])
   if (opt_compress)
     mysql_options(&mysql,MYSQL_OPT_COMPRESS,NullS);
   set_common_cli_vars(&mysql);
+  set_common_cli_init_command(&mysql);
   if (opt_connect_timeout)
   {
     uint tmp=opt_connect_timeout;
