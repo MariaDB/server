@@ -43,9 +43,10 @@ Datafile::shutdown()
 
 /** Create/open a data file.
 @param[in]	read_only_mode	if true, then readonly mode checks are enforced.
+@param[in]	require_atomic	check RWF_ATOMIC before initializing the file
 @return DB_SUCCESS or error code */
 dberr_t
-Datafile::open_or_create(bool read_only_mode)
+Datafile::open_or_create(bool read_only_mode, bool require_atomic)
 {
 	bool success;
 	ut_a(m_filepath != NULL);
@@ -59,6 +60,14 @@ Datafile::open_or_create(bool read_only_mode)
 		m_last_os_error = os_file_get_last_error(true);
 		ib::error() << "Cannot open datafile '" << m_filepath << "'";
 		return(DB_CANNOT_OPEN_FILE);
+	}
+
+	if (require_atomic && !os_file_supports_rwf_atomic(m_filepath, m_handle)) {
+		if (m_open_flags == OS_FILE_CREATE || m_open_flags == OS_FILE_CREATE_SILENT) {
+			os_file_delete(innodb_data_file_key, m_filepath);
+		}
+		close();
+		return DB_UNSUPPORTED;
 	}
 
 	return(DB_SUCCESS);

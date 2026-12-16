@@ -417,6 +417,13 @@ static bool fil_node_open_file_low(fil_node_t *node, const byte *page,
 
   ut_ad(node->is_open());
 
+  if (srv_use_rwf_atomic && !node->space->is_temporary() &&
+      !os_file_supports_rwf_atomic(node->name, node->handle, node->space->flags))
+    /* A failed acquire can make the page cleaner discard dirty pages as
+    belonging to a dropped space. This space is registered, not dropped. */
+    ib::fatal() << "Cannot use registered tablespace " << node->name
+                << " in experimental RWF_ATOMIC mode";
+
   fil_system.move_opened_last_to_space_list(node->space);
 
   fil_system.n_open++;
@@ -1403,6 +1410,8 @@ ATTRIBUTE_COLD void fil_space_t::reopen_all()
                                          type,
                                          srv_read_only_mode, &success);
             ut_a(success);
+            ut_a(!srv_use_rwf_atomic || space.is_temporary() ||
+                 os_file_supports_rwf_atomic(node->name, node->handle, space.flags));
             goto next_file;
           }
         }
@@ -2113,6 +2122,11 @@ func_exit:
 		DBUG_EXECUTE_IF("checkpoint_after_file_create",
 				log_make_checkpoint(););
 		return space;
+	}
+
+	if (srv_use_rwf_atomic && !os_file_supports_rwf_atomic(path, file, flags)) {
+		*err = DB_UNSUPPORTED;
+		goto err_exit;
 	}
 
 #ifdef _WIN32

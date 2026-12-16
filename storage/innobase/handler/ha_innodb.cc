@@ -231,6 +231,7 @@ static my_bool innodb_truncate_temporary_tablespace_now;
 
 /** Whether ROW_FORMAT=COMPRESSED tables are read-only */
 static my_bool innodb_read_only_compressed;
+static my_bool innodb_experimental_rwf_atomic;
 
 /** A dummy variable */
 static uint innodb_max_purge_lag_wait;
@@ -1044,6 +1045,8 @@ static SHOW_VAR innodb_status_variables[]= {
   {"data_reads", &export_vars.innodb_data_reads, SHOW_SIZE_T},
   {"data_writes", &export_vars.innodb_data_writes, SHOW_SIZE_T},
   {"data_written", &export_vars.innodb_data_written, SHOW_SIZE_T},
+  {"rwf_atomic_pages_written", &export_vars.innodb_rwf_atomic_pages_written,
+   SHOW_SIZE_T},
   {"dblwr_pages_written", &export_vars.innodb_dblwr_pages_written,SHOW_SIZE_T},
   {"dblwr_writes", &export_vars.innodb_dblwr_writes, SHOW_SIZE_T},
   {"deadlocks", &lock_sys.deadlocks, SHOW_SIZE_T},
@@ -3892,6 +3895,10 @@ static int innodb_init_params()
 {
   DBUG_ENTER("innodb_init_params");
 
+  /* Latch the startup choice, not transient changes to buf_dblwr.use. */
+  srv_use_rwf_atomic= innodb_experimental_rwf_atomic &&
+                      buf_dblwr.use == buf_dblwr.USE_NO;
+
   srv_page_size_shift= innodb_page_size_validate(srv_page_size);
   if (!srv_page_size_shift)
   {
@@ -4044,7 +4051,7 @@ static int innodb_init_params()
 
   srv_sys_space.set_path(srv_data_home);
 
-  if (!srv_sys_space.parse_params(innobase_data_file_path, true))
+  if (!srv_sys_space.parse_params(innobase_data_file_path, !srv_use_rwf_atomic))
   {
     sql_print_error("InnoDB: Unable to parse innodb_data_file_path=%s",
                     innobase_data_file_path);
@@ -4206,6 +4213,31 @@ static int innodb_init_params()
     log_sys.log_buffered= true;
 skip_buffering_tweak:
 #endif
+
+  if (srv_use_rwf_atomic)
+  {
+#ifdef HAVE_LINUX_ATOMIC_WRITE
+    const char *requirement= nullptr;
+    if (srv_use_native_aio)
+      requirement= "innodb_use_native_aio=OFF";
+    else if (srv_page_size != (16U << 10))
+      requirement= "innodb_page_size=16384";
+    else if (fil_system.is_buffered())
+      requirement= "innodb_data_file_buffering=OFF (direct I/O)";
+    else if (srv_read_only_mode || srv_force_recovery || recv_sys.rpo ||
+             srv_operation != SRV_OPERATION_NORMAL)
+      requirement= "a normal writable startup without forced or targeted recovery";
+    if (requirement)
+    {
+      sql_print_error("InnoDB: innodb_experimental_rwf_atomic requires %s",
+                      requirement);
+      DBUG_RETURN(HA_ERR_INITIALIZATION);
+    }
+#else
+    sql_print_error("InnoDB: this build does not support Linux RWF_ATOMIC");
+    DBUG_RETURN(HA_ERR_INITIALIZATION);
+#endif
+  }
 
   log_sys.archived_lsn= innodb_log_archive_start;
 
@@ -6006,6 +6038,13 @@ dberr_t ha_innobase::statistics_init(dict_table_t *table, bool recalc)
   return err;
 }
 
+static int innodb_rwf_atomic_import_error()
+{
+  my_error(ER_NOT_SUPPORTED_YET, MYF(0),
+           "IMPORT TABLESPACE with innodb_experimental_rwf_atomic");
+  return HA_ERR_UNSUPPORTED;
+}
+
 /** Open an InnoDB table
 @param[in]	name	table name
 @return	error code
@@ -6035,6 +6074,9 @@ ha_innobase::open(const char* name, int, uint)
 
 	if (UNIV_LIKELY(ib_table != nullptr)) {
 	} else if (thd_ddl_options(thd)->import_tablespace()) {
+		if (srv_use_rwf_atomic) {
+			DBUG_RETURN(innodb_rwf_atomic_import_error());
+		}
 		/* If the table does not exist and we are trying to
 		import, create a "stub" table similar to the effects
 		of CREATE TABLE followed by ALTER TABLE ... DISCARD
@@ -12379,6 +12421,13 @@ index_bad:
 	if (is_temp) {
 		m_flags2 |= DICT_TF2_TEMPORARY;
 	} else {
+		if (srv_use_rwf_atomic && (zip_ssize || options->page_compressed)) {
+			push_warning(m_thd, Sql_condition::WARN_LEVEL_WARN,
+				     ER_ILLEGAL_HA_CREATE_OPTION,
+				     "InnoDB: innodb_experimental_rwf_atomic "
+				     "does not support compressed tablespaces");
+			DBUG_RETURN(false);
+		}
 		if (m_use_file_per_table) {
 			m_flags2 |= DICT_TF2_USE_FILE_PER_TABLE;
 		}
@@ -13979,6 +14028,10 @@ ha_innobase::discard_or_import_tablespace(
 {
 
 	DBUG_ENTER("ha_innobase::discard_or_import_tablespace");
+
+	if (srv_use_rwf_atomic && !discard) {
+		DBUG_RETURN(innodb_rwf_atomic_import_error());
+	}
 
 	if (int err = is_valid_trx()) {
 		DBUG_RETURN(err);
@@ -19520,6 +19573,12 @@ static void innodb_log_file_write_through_update(THD *, st_mysql_sys_var*,
 static void innodb_data_file_buffering_update(THD *, st_mysql_sys_var*,
                                               void *, const void *save)
 {
+  if (srv_use_rwf_atomic && *static_cast<const my_bool*>(save))
+  {
+    my_printf_error(ER_WRONG_USAGE, "innodb_experimental_rwf_atomic requires "
+                    "innodb_data_file_buffering=OFF", MYF(0));
+    return;
+  }
   mysql_mutex_unlock(&LOCK_global_system_variables);
   fil_system.set_buffered(*static_cast<const my_bool*>(save));
   mysql_mutex_lock(&LOCK_global_system_variables);
@@ -19536,6 +19595,14 @@ static void innodb_data_file_write_through_update(THD *, st_mysql_sys_var*,
 static void innodb_doublewrite_update(THD *, st_mysql_sys_var*,
                                       void *, const void *save)
 {
+  if (innodb_experimental_rwf_atomic &&
+      (*static_cast<const ulong*>(save) == buf_dblwr.USE_NO) !=
+      srv_use_rwf_atomic)
+  {
+    my_printf_error(ER_WRONG_USAGE, "Entering or leaving experimental "
+                    "RWF_ATOMIC mode requires a restart", MYF(0));
+    return;
+  }
   ut_ad(!srv_read_only_mode || recv_sys.rpo);
   if (!recv_sys.rpo)
     fil_system.set_use_doublewrite(*static_cast<const ulong*>(save));
@@ -19912,6 +19979,12 @@ static MYSQL_SYSVAR_BOOL(use_atomic_writes, srv_use_atomic_writes,
   "Enable atomic writes, instead of using the doublewrite buffer, for files "
   "on devices that supports atomic writes",
   NULL, NULL, TRUE);
+
+static MYSQL_SYSVAR_BOOL(experimental_rwf_atomic, innodb_experimental_rwf_atomic,
+  PLUGIN_VAR_OPCMDARG | PLUGIN_VAR_READONLY,
+  "With innodb_doublewrite=OFF at startup, require Linux RWF_ATOMIC for "
+  "persistent InnoDB page writes (16 KiB, direct I/O, simulated AIO only)",
+  nullptr, nullptr, FALSE);
 
 static MYSQL_SYSVAR_BOOL(stats_include_delete_marked,
   srv_stats_include_delete_marked,
@@ -20952,6 +21025,7 @@ static struct st_mysql_sys_var* innobase_system_variables[]= {
   MYSQL_SYSVAR(temp_data_file_path),
   MYSQL_SYSVAR(data_home_dir),
   MYSQL_SYSVAR(doublewrite),
+  MYSQL_SYSVAR(experimental_rwf_atomic),
   MYSQL_SYSVAR(stats_include_delete_marked),
   MYSQL_SYSVAR(use_atomic_writes),
   MYSQL_SYSVAR(fast_shutdown),

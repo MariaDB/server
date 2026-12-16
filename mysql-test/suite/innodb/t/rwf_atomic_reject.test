@@ -1,0 +1,40 @@
+--source include/have_static_innodb.inc
+--source include/not_embedded.inc
+--let $datadir=`SELECT @@datadir`
+--let $restart_noprint=2
+--source include/shutdown_mysqld.inc
+--write_file $MYSQL_TMP_DIR/rwf_atomic.sql
+SELECT 1;
+EOF
+--let $cmd=$MYSQLD_BOOTSTRAP_CMD --datadir=$datadir --innodb=FORCE --default-storage-engine=InnoDB --innodb-doublewrite=OFF --innodb-experimental-rwf-atomic=ON --innodb-use-native-aio=OFF
+--error 1
+--exec $cmd --innodb-page-size=8192 < $MYSQL_TMP_DIR/rwf_atomic.sql > $MYSQL_TMP_DIR/rwf_atomic.err 2>&1
+--let SEARCH_FILE=$MYSQL_TMP_DIR/rwf_atomic.err
+--let SEARCH_PATTERN=innodb_experimental_rwf_atomic requires innodb_page_size=16384|this build does not support Linux RWF_ATOMIC
+--let SEARCH_ABORT=NOT FOUND
+--disable_result_log
+--source include/search_pattern_in_file.inc
+
+# Reject native AIO at configuration time, not after a backend fallback.
+--error 1
+--exec $cmd --innodb-page-size=16384 --innodb-use-native-aio=ON < $MYSQL_TMP_DIR/rwf_atomic.sql > $MYSQL_TMP_DIR/rwf_atomic.err 2>&1
+--let SEARCH_FILE=$MYSQL_TMP_DIR/rwf_atomic.err
+--let SEARCH_PATTERN=innodb_experimental_rwf_atomic requires innodb_use_native_aio=OFF|this build does not support Linux RWF_ATOMIC
+--let SEARCH_ABORT=NOT FOUND
+--source include/search_pattern_in_file.inc
+
+# Test failure on the real system tablespace fd when the vardir lacks support.
+if ($MTR_RWF_ATOMIC_UNSUPPORTED)
+{
+  --error 1
+  --exec $cmd --innodb-page-size=16384 --innodb-flush-method=O_DIRECT --innodb-data-file-buffering=OFF < $MYSQL_TMP_DIR/rwf_atomic.sql > $MYSQL_TMP_DIR/rwf_atomic.err 2>&1
+  --let SEARCH_FILE=$MYSQL_TMP_DIR/rwf_atomic.err
+  --let SEARCH_PATTERN=requires a writable O_DIRECT file advertising 16 KiB atomic writes: .*ibdata1
+  --let SEARCH_ABORT=NOT FOUND
+  --source include/search_pattern_in_file.inc
+}
+--enable_result_log
+--remove_file $MYSQL_TMP_DIR/rwf_atomic.sql
+--remove_file $MYSQL_TMP_DIR/rwf_atomic.err
+--source include/start_mysqld.inc
+--echo Incompatible strict startup rejected
