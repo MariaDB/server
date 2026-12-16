@@ -492,6 +492,13 @@ public:
   }
 
 
+  bool fix_fields(THD *thd, Item **ref) override
+  {
+    m_thd= thd;
+    return T::fix_fields(thd, ref);
+  }
+
+
   Rewritable_query_parameter *get_rewritable_query_parameter() override
   { return this; }
 
@@ -797,7 +804,7 @@ public:
     auto *array= get_composite_field();
     DBUG_ASSERT(array);
 
-    return array->element_by_key(current_thd, str) != NULL;
+    return array->element_by_key(m_thd, str) != NULL;
   }
   LEX_CSTRING func_name_cstring() const override
   {
