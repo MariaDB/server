@@ -1,9 +1,17 @@
 #
-# GCF-360, MDEV-36621: inconsistency voting on a DDL that fails everywhere
+# GCF-360, MDEV-36621, MDEV-41925: inconsistency voting on DDLs
 #
-# Every node runs the same failing DROP TABLE at the same time, 133 times,
-# 399 DDLs in total. Each DDL fails on every node with the same error, so
-# inconsistency voting agrees and no node may leave the cluster.
+# Part 1: every node runs the same failing DROP TABLE at the same time,
+# 133 times, 399 DDLs in total. Each DDL fails on every node with the same
+# error, so inconsistency voting agrees and no node may leave the cluster.
+#
+# Part 2 (MDEV-41925): three DDLs (CREATE SCHEMA, DROP TABLE, ALTER TABLE),
+# each made to give a different result on node_3 than on node_1 and
+# node_2. In round 1 node_3 is the only node where the DDL succeeds, in
+# rounds 2 and 3 the only node where it fails. Inconsistency voting
+# ejects node_3 every time. A node that loses a vote marks its state as
+# corrupt and its Galera instance as inconsistent, so it rejoins the
+# cluster only after a restart of the server, and by SST.
 #
 # MDEV-36621: galera.GCF-360, now galera.galera_inconsistency_vote_ddl_4nodes,
 # failed at server start, before the DDLs, with "IST didn't contain all
@@ -119,6 +127,88 @@ CALL mtr.add_suppression("Slave SQL: Error 'Unknown table");
 SELECT VARIABLE_VALUE AS expect_3 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_size';
 SELECT VARIABLE_VALUE AS expect_Primary FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cluster_status';
 CALL mtr.add_suppression("Slave SQL: Error 'Unknown table");
+
+
+--echo #
+--echo # MDEV-41925 Part 2: node_3 gives a different result and leaves the
+--echo # cluster.
+--echo #
+# Each view change can give every node a new auto_increment_offset.
+--let $node_1 = node_1
+--let $node_2 = node_2
+--let $node_3 = node_3
+--source ../galera/include/auto_increment_offset_save.inc
+
+--echo #
+--echo # Round 1: CREATE SCHEMA fails on node_1 and node_2 (the schema exists
+--echo # there) and succeeds on node_3 (the schema was dropped there only).
+--echo #
+--connection node_3
+SET SESSION wsrep_on=OFF;
+DROP SCHEMA test;
+SET SESSION wsrep_on=ON;
+
+--connection node_1
+--error ER_DB_CREATE_EXISTS
+CREATE SCHEMA test;
+
+--source galera_inconsistency_vote_ddl.inc
+
+--echo #
+--echo # Round 2: DROP TABLE succeeds on node_1 and node_2 (the table exists
+--echo # there) and fails on node_3 (the table was dropped there only).
+--echo #
+--connection node_1
+CREATE TABLE test.t1 (f1 INTEGER) ENGINE=InnoDB;
+
+--connection node_3
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't1'
+--source include/wait_condition.inc
+if (!$success)
+{
+  --die Table test.t1 was not replicated to node_3
+}
+SET SESSION wsrep_on=OFF;
+DROP TABLE test.t1;
+SET SESSION wsrep_on=ON;
+
+--connection node_1
+DROP TABLE test.t1;
+
+--source galera_inconsistency_vote_ddl.inc
+
+--echo #
+--echo # Round 3: ALTER TABLE succeeds on node_1 and node_2 (the column does
+--echo # not exist there) and fails on node_3 (the column was added there
+--echo # only).
+--echo #
+--connection node_1
+CREATE TABLE test.t2 (f1 INTEGER) ENGINE=InnoDB;
+
+--connection node_3
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 't2'
+--source include/wait_condition.inc
+if (!$success)
+{
+  --die Table test.t2 was not replicated to node_3
+}
+SET SESSION wsrep_on=OFF;
+ALTER TABLE test.t2 ADD COLUMN f2 INTEGER;
+SET SESSION wsrep_on=ON;
+
+--connection node_1
+ALTER TABLE test.t2 ADD COLUMN f2 INTEGER;
+
+--source galera_inconsistency_vote_ddl.inc
+
+--connection node_1
+DROP TABLE test.t2;
+
+--connection node_3
+CALL mtr.add_suppression("WSREP: Vote 0 \\(success\\) on (.*) is inconsistent with group\\. Leaving cluster\\.");
+CALL mtr.add_suppression("WSREP: Inconsistency detected: Inconsistent by consensus on ");
+
+--source ../galera/include/auto_increment_offset_restore.inc
 
 --disconnect node_3
 --source include/galera_end.inc
