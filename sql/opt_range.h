@@ -1430,14 +1430,14 @@ bool quick_range_seq_next(range_seq_t rseq, KEY_MULTI_RANGE *range);
 
 
 /*
-  Base class for quick selects that read rows using a single index:
+  Base class for quick selects that can be merged by index_merge
+  (QUICK_INDEX_MERGE_SELECT and QUICK_INDEX_INTERSECT_SELECT):
   QUICK_RANGE_SELECT (and its descendants) and QUICK_JSON_INDEX_SELECT.
 
-  These are the quick selects that can be merged by index_merge
-  (QUICK_INDEX_MERGE_SELECT and QUICK_INDEX_INTERSECT_SELECT). get_type()
-  returns QS_TYPE_RANGE for them (unless a descendant overrides it).
+  Each reads rows using a single index. get_type() returns QS_TYPE_RANGE
+  for them (unless a descendant overrides it).
 */
-class QUICK_SINGLE_INDEX_SELECT : public QUICK_SELECT_I
+class QUICK_MERGEABLE_SELECT : public QUICK_SELECT_I
 {
 protected:
   THD *thd;
@@ -1453,9 +1453,9 @@ public:
   handler *file;
   MEM_ROOT alloc;
 
-  QUICK_SINGLE_INDEX_SELECT(THD *thd, TABLE *table, uint index_arg,
-                            bool no_alloc, MEM_ROOT *parent_alloc);
-  ~QUICK_SINGLE_INDEX_SELECT();
+  QUICK_MERGEABLE_SELECT(THD *thd, TABLE *table, uint index_arg,
+                         bool no_alloc, MEM_ROOT *parent_alloc);
+  ~QUICK_MERGEABLE_SELECT();
 
   bool reverse_sorted() override { return 0; }
   int get_type() override { return QS_TYPE_RANGE; }
@@ -1474,7 +1474,7 @@ public:
   Quick select that does a range scan on a single key. The records are
   returned in key order.
 */
-class QUICK_RANGE_SELECT : public QUICK_SINGLE_INDEX_SELECT
+class QUICK_RANGE_SELECT : public QUICK_MERGEABLE_SELECT
 {
 protected:
   /* Members to deal with case when this quick select is a ROR-merged scan */
@@ -1556,7 +1556,7 @@ private:
                                           uint n_ranges, uint flags);
   friend 
   int read_keys_and_merge_scans(THD *thd, TABLE *head,
-                                List<QUICK_SINGLE_INDEX_SELECT> quick_selects,
+                                List<QUICK_MERGEABLE_SELECT> quick_selects,
                                 QUICK_RANGE_SELECT *pk_quick_select,
                                 READ_RECORD *read_record,
                                 bool intersection,
@@ -1590,7 +1590,7 @@ public:
   and de-duplicates them, like QUICK_INDEX_MERGE_SELECT does), and the
   base table rows are read from it through read_record.
 */
-class QUICK_JSON_INDEX_SELECT: public QUICK_SINGLE_INDEX_SELECT
+class QUICK_JSON_INDEX_SELECT: public QUICK_MERGEABLE_SELECT
 {
   Unique *unique;
   /* used to get rows collected in Unique */
@@ -1614,7 +1614,7 @@ public:
 
   QUICK_JSON_INDEX_SELECT(THD *thd, TABLE *table, uint index_arg,
                           bool no_alloc, MEM_ROOT *parent_alloc)
-    :QUICK_SINGLE_INDEX_SELECT(thd, table, index_arg, no_alloc, parent_alloc),
+    :QUICK_MERGEABLE_SELECT(thd, table, index_arg, no_alloc, parent_alloc),
      unique(0), reading_from_unique(false), scan_started(false),
      points(0), points_length(0), n_points(0)
     {};
@@ -1643,7 +1643,7 @@ QUICK_JSON_INDEX_SELECT *get_quick_select_json_index(PARAM *param, uint idx,
     
 
     QUICK_INDEX_SORT_SELECT uses
-     * QUICK_SINGLE_INDEX_SELECTs to get rows
+     * QUICK_MERGEABLE_SELECTs to get rows
      * Unique class
        - to remove duplicate rows for QUICK_INDEX_MERGE_SELECT
        - to intersect rows for QUICK_INDEX_INTERSECT_SELECT
@@ -1719,10 +1719,10 @@ public:
 #endif
   Explain_quick_select *get_explain(MEM_ROOT *alloc) override;
 
-  bool push_quick_back(QUICK_SINGLE_INDEX_SELECT *quick_sel_range);
+  bool push_quick_back(QUICK_MERGEABLE_SELECT *quick_sel_range);
 
   /* range quick selects this index merge/intersect consists of */
-  List<QUICK_SINGLE_INDEX_SELECT> quick_selects;
+  List<QUICK_MERGEABLE_SELECT> quick_selects;
 
   /* quick select that uses clustered primary key (NULL if none) */
   QUICK_RANGE_SELECT* pk_quick_select;
@@ -1731,8 +1731,8 @@ public:
   THD *thd;
   bool is_valid() override
   {
-    List_iterator_fast<QUICK_SINGLE_INDEX_SELECT> it(quick_selects);
-    QUICK_SINGLE_INDEX_SELECT *quick;
+    List_iterator_fast<QUICK_MERGEABLE_SELECT> it(quick_selects);
+    QUICK_MERGEABLE_SELECT *quick;
     bool valid= true;
     while ((quick= it++))
     {

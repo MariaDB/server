@@ -206,7 +206,7 @@ bool Update_plan::save_explain_data_intern(THD *thd,
   if (select && select->quick && 
       select->quick->get_type() == QUICK_SELECT_I::QS_TYPE_RANGE)
   {
-    static_cast<QUICK_SINGLE_INDEX_SELECT*>(select->quick)->
+    static_cast<QUICK_MERGEABLE_SELECT*>(select->quick)->
       append_mrr_info(&explain->mrr_type);
   }
 
