@@ -4764,9 +4764,8 @@ innodb_binlog_get_init_state(rpl_binlog_state_base *out_state)
 
 
 bool
-innodb_reset_binlogs()
+innodb_reset_binlogs(rpl_gtid *init_state, uint32 init_state_len)
 {
-  bool err= false;
   LF_PINS *lf_pins= lf_hash_get_pins(&ibb_file_hash.hash);
   ut_a(lf_pins);
   ut_a(innodb_binlog_inited >= 2);
@@ -4799,12 +4798,12 @@ innodb_reset_binlogs()
   ibb_file_hash.remove_up_to(last_created_binlog_file_no, lf_pins);
 
   /* Delete all binlog files in the directory. */
-  MY_DIR *dir= my_dir(innodb_binlog_directory, MYF(MY_WME));
+  MY_DIR *dir= my_dir(innodb_binlog_directory, MYF(0));
   if (!dir)
   {
-    sql_print_error("Could not read the binlog directory '%s', error code %d",
-                    innodb_binlog_directory, my_errno);
-    err= true;
+    sql_print_warning("InnoDB: Could not read the binlog directory '%s', "
+                      "error code %d. Old binlog files will remain despite "
+                      "RESET MASTER", innodb_binlog_directory, my_errno);
   }
   else
   {
@@ -4817,8 +4816,10 @@ innodb_reset_binlogs()
         continue;
       char full_path[OS_FILE_MAX_PATH];
       binlog_name_make(full_path, file_no);
-      if (my_delete(full_path, MYF(MY_WME)))
-        err= true;
+      if (my_delete(full_path, MYF(0)))
+        sql_print_warning("InnoDB: Could not remove the file '%s', error "
+                          "code %d. Old binlog file will remain despite "
+                          "RESET MASTER", full_path, my_errno);
       /*
         Just as defensive coding, also remove any entry from the file hash
         with this file_no. We would expect to have already deleted everything
@@ -4830,20 +4831,23 @@ innodb_reset_binlogs()
   }
   /*
     If we get an error deleting any of the existing files, we report the error
-    back up. But we still try to initialize an empty binlog state, better than
-    leaving a non-functional binlog with corrupt internal state.
+    in the error log above. But we still try to initialize an empty binlog state,
+    better than leaving a non-functional binlog with corrupt internal state.
+    Thus we do not return an error code, so server layer will also proceed to
+    reset the internal binlog state, as much as is possible.
   */
 
   /* Re-initialize empty binlog state and start the pre-alloc thread. */
   innodb_binlog_init_state();
-  load_global_binlog_state(&binlog_full_state);
+  if (init_state)
+    binlog_full_state.load_nolock(init_state, init_state_len);
   ibb_pending_lsn_fifo.init(0);
   binlog_page_fifo->unlock_with_delayed_free();
   start_binlog_prealloc_thread();
   binlog_sync_initial();
 
   lf_hash_put_pins(lf_pins);
-  return err;
+  return false;
 }
 
 

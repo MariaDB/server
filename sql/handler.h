@@ -1735,8 +1735,8 @@ struct handlerton : public transaction_participant
     Returns true on error, false on ok.
   */
   bool (*binlog_get_init_state)(rpl_binlog_state_base *out_state);
-  /* Engine implementation of RESET MASTER. */
-  bool (*reset_binlogs)();
+  /* Engine implementation of RESET MASTER and SET GLOBAL gtid_binlog_state. */
+  bool (*reset_binlogs)(rpl_gtid *init_state, uint32 init_state_len);
   /*
     Engine implementation of PURGE BINARY LOGS.
     Return 0 for ok or one of LOG_INFO_* errors.

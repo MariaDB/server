@@ -17,8 +17,16 @@ PURGE BINARY LOGS TO 'binlog-000001.ibb';
 ERROR HY000: A purgeable log is in use, will not purge
 RESET MASTER;
 ERROR HY000: Cannot execute RESET MASTER as the binlog is in use by an active transaction
+*** A failed RESET MASTER must preserve the @@gtid_binlog_pos.
+SELECT @@gtid_binlog_pos;
+@@gtid_binlog_pos
+0-1-4
 connection con1;
 COMMIT;
+*** The failed RESET MASTER must not reset the GTID counter to 0-1-1.
+SELECT @@last_gtid;
+@@last_gtid
+0-1-5
 disconnect con1;
 connection default;
 FLUSH BINARY LOGS;

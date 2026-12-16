@@ -309,7 +309,7 @@ extern void ibb_binlog_unlog(const XID *xid, void **engine_data);
 extern bool innodb_find_binlogs(uint64_t *out_first, uint64_t *out_last);
 extern void innodb_binlog_status(uint64_t *out_file_no, uint64_t *out_pos);
 extern bool innodb_binlog_get_init_state(rpl_binlog_state_base *out_state);
-extern bool innodb_reset_binlogs();
+extern bool innodb_reset_binlogs(rpl_gtid *init_state, uint32 init_state_len);
 extern int innodb_binlog_purge(handler_binlog_purge_info *purge_info);
 extern bool binlog_recover_write_data(bool space_id, uint32_t page_no,
                                       uint16_t offset,

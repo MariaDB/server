@@ -5748,11 +5748,14 @@ MYSQL_BIN_LOG::reset_engine_binlogs(THD *thd, rpl_gtid *init_state,
   mysql_mutex_lock(&LOCK_commit_ordered);
   mysql_mutex_unlock(&LOCK_after_binlog_sync);
 
-  if (init_state)
-    rpl_global_gtid_binlog_state.load(init_state, init_state_len);
-  else
-    rpl_global_gtid_binlog_state.reset();
-  err= (*opt_binlog_engine_hton->reset_binlogs)();
+  err= (*opt_binlog_engine_hton->reset_binlogs)(init_state, init_state_len);
+  if (likely(!err))
+  {
+    if (init_state)
+      rpl_global_gtid_binlog_state.load(init_state, init_state_len);
+    else
+      rpl_global_gtid_binlog_state.reset();
+  }
 
   mysql_mutex_unlock(&LOCK_commit_ordered);
   mysql_mutex_unlock(&LOCK_index);
