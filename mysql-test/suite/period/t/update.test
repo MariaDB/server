@@ -297,4 +297,23 @@ update t1 for portion of app from '2000-01-05' to '2000-01-20' set id= 2
 select * from t1;
 drop table t1, t2;
 
+--echo #
+--echo # MDEV-43439 Debug assertion status_var.local_memory_used == 0 in THD::~THD()
+--echo #            after UPDATE ... FOR PORTION OF with recursive CTE in IN subquery
+--echo #
+CREATE TABLE t1 (a INT, s DATE, e DATE, PERIOD FOR p(s,e));
+INSERT INTO t1 VALUES (1,'1999-01-01','2002-01-01');
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 FOR PORTION OF p FROM '2000-01-01' TO '2001-01-01' SET a=2
+WHERE a IN (WITH RECURSIVE r(n) AS
+            (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3)
+            SELECT n FROM r)
+  AND a=(SELECT MAX(a) FROM t1);
+--error ER_NOT_SUPPORTED_YET
+UPDATE t1 FOR PORTION OF p FROM (SELECT '2000-01-01' FROM t1) TO '2001-01-01' SET a=2
+WHERE a IN (WITH RECURSIVE r(n) AS
+            (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3)
+            SELECT n FROM r);
+DROP TABLE t1;
+
 --echo # End of 11.4 tests
