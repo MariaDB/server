@@ -839,6 +839,13 @@ struct rpl_group_info
     counting one event group twice.
   */
   bool did_mark_start_commit;
+  /*
+    Set at the group-ending event of a wsrep worker in place of the early
+    mark_start_commit(). wsrep_before_commit() marks when the commit order
+    is entered: from then on the transaction is not BF aborted and has
+    passed certification.
+  */
+  bool wsrep_defer_mark_start_commit;
   /* Copy of flags2 from GTID event. */
   uchar gtid_ev_flags2;
   /* Copy of flags3 from GTID event. */

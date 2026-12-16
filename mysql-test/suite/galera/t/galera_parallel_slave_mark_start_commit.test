@@ -1,0 +1,135 @@
+#
+# MDEV-41658: a parallel slave worker of a cluster node calls
+# mark_start_commit() when its transaction enters the commit order. The
+# next group commit orderer (gco) can then start before the commit ends.
+#
+# The async master commits A and then B, in two binlog group commits. A
+# updates row 1, B updates row 2. In conservative mode B is in the next gco
+# and waits until A calls mark_start_commit(). A stops after the mark,
+# inside the commit order. B must then start, apply its update and wait for
+# the commit of A.
+#
+# Gate: a local transaction of node 2 holds the lock of row 1, so that A
+# cannot reach its commit until B waits in the gco.
+#
+# Node 3 is a native MariaDB server and the async master. Node 2 is a
+# cluster node and the slave, with binary log, slave_parallel_threads=2 and
+# slave_parallel_mode=conservative.
+#
+
+--source include/have_innodb.inc
+--source include/have_debug.inc
+--source include/have_debug_sync.inc
+--source include/force_restart.inc
+
+--connect node_2a, 127.0.0.1, root, , test, $NODE_MYPORT_2
+
+--connection node_2a
+--source include/galera_cluster.inc
+
+--connection node_2a
+SELECT @@log_bin;
+
+--connection node_1
+ALTER TABLE mysql.gtid_slave_pos ENGINE=InnoDB;
+
+--connect node_3, 127.0.0.1, root, , test, $NODE_MYPORT_3
+--connection node_3
+RESET MASTER;
+
+--connection node_2a
+--disable_query_log
+--eval CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_USER='root', MASTER_SSL_VERIFY_SERVER_CERT=0, MASTER_PORT=$NODE_MYPORT_3;
+--enable_query_log
+START SLAVE;
+
+--connection node_3
+CREATE TABLE t1 (f1 INTEGER PRIMARY KEY, f2 CHAR(1)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES (1, 'a'), (2, 'a');
+
+--connection node_2a
+--let $wait_condition = SELECT COUNT(*) = 2 FROM test.t1;
+--source include/wait_condition.inc
+
+--connection node_1
+--let $wait_condition = SELECT COUNT(*) = 2 FROM test.t1;
+--source include/wait_condition.inc
+
+#
+# Gate: a local transaction of node 2 holds the lock of row 1.
+#
+--connect node_2b, 127.0.0.1, root, , test, $NODE_MYPORT_2
+--connection node_2b
+SET SESSION wsrep_sync_wait = 0;
+START TRANSACTION;
+UPDATE t1 SET f2 = 'z' WHERE f1 = 1;
+
+--connection node_2a
+SET SESSION wsrep_sync_wait = 0;
+SET GLOBAL debug_dbug = "d,sync.wsrep_parallel_slave_after_mark";
+
+#
+# A and B commit one after the other, so they are in two binlog group
+# commits.
+#
+--connection node_3
+UPDATE t1 SET f2 = 'x' WHERE f1 = 1;
+UPDATE t1 SET f2 = 'y' WHERE f1 = 2;
+
+#
+# A waits for the gate. B waits in the gco until A calls
+# mark_start_commit().
+#
+--connection node_2a
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE COMMAND = 'Slave_worker' AND STATE = 'Waiting for prior transaction to start commit'
+--source include/wait_condition.inc
+
+--connection node_2b
+ROLLBACK;
+--disconnect node_2b
+
+#
+# A enters the commit order, calls mark_start_commit() and stops.
+#
+--connection node_2a
+SET DEBUG_SYNC = "now WAIT_FOR sync.wsrep_parallel_slave_after_mark_reached";
+SET GLOBAL debug_dbug = "";
+
+#
+# B leaves the gco, applies its update and waits for the commit of A.
+#
+--let $wait_condition = SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST WHERE COMMAND = 'Slave_worker' AND STATE = 'Waiting for prior transaction to commit'
+--source include/wait_condition.inc
+if (!$success)
+{
+  --die B did not leave the gco while A was in the commit order
+}
+
+SET DEBUG_SYNC = "now SIGNAL signal.wsrep_parallel_slave_after_mark";
+
+#
+# A and B commit. Both nodes end with the values of the async master.
+#
+--let $wait_condition = SELECT COUNT(*) = 2 FROM test.t1 WHERE (f1 = 1 AND f2 = 'x') OR (f1 = 2 AND f2 = 'y');
+--source include/wait_condition.inc
+
+--connection node_1
+SET SESSION wsrep_sync_wait = 15;
+SELECT * FROM t1;
+
+--connection node_2a
+SET DEBUG_SYNC = "RESET";
+STOP SLAVE;
+RESET SLAVE;
+SET GLOBAL gtid_slave_pos = "";
+
+DROP TABLE t1;
+
+--connection node_3
+DROP TABLE t1;
+--source include/kill_binlog_dump_threads.inc
+--source include/reset_master_slave.inc
+
+--connection node_1
+--disconnect node_2a
+--disconnect node_3

@@ -883,19 +883,15 @@ static void
 mark_start_commit_unless_wsrep(rpl_group_info *rgi)
 {
   /*
-    Galera can rollback and retry any transaction during commit if
-    it conflicts with eg. another node. Thus it is not safe to allow
-    following gco to start here when using Galera.
-
-    Trade-off: for a Galera worker this delays the next group-commit-order
-    wave's start until this transaction's own commit has fully finished
-    (finish_event_group()'s post-commit mark_start_commit()), instead of
-    letting it start optimistically while this transaction is still
-    mid-commit, as a non-Galera worker does. Lower parallel-replication
-    throughput on a Galera node, traded for correctness.
+    A Galera transaction can still be rolled back here: certification can
+    fail, or a conflicting write set can BF abort it. The following gco can
+    start after mark_start_commit(), so wsrep_before_commit() marks instead,
+    when the commit order is entered.
   */
   if (likely(!WSREP(rgi->thd)))
     rgi->mark_start_commit();
+  else
+    rgi->wsrep_defer_mark_start_commit= true;
 }
 
 
@@ -957,6 +953,7 @@ do_retry:
   */
   DBUG_EXECUTE_IF("inject_mdev8302", { my_sleep(20000);});
   rgi->unmark_start_commit();
+  rgi->wsrep_defer_mark_start_commit= false;
   DEBUG_SYNC(thd, "rpl_parallel_retry_after_unmark");
 
   /*
