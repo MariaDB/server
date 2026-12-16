@@ -27,6 +27,42 @@ connection slave;
 drop database db1;
 drop user my@localhost;
 
+--echo #
+--echo # MDEV-40735 UPDATE/DELETE IGNORE ... FOR PORTION OF silently drops the
+--echo #            part of the row outside the portion
+--echo #
+create table federated.t1 (id int primary key, f int, s date, e date,
+                           period for p(s, e));
+connection master;
+evalp create table federated.t1 (id int primary key, f int, s date, e date,
+                                 period for p(s, e)) engine=federated
+  connection='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t1';
+insert into federated.t1 values (1, 0, '2000-01-01', '2010-01-01');
+--error ER_DUP_KEY
+update ignore federated.t1 for portion of p
+  from '2002-01-01' to '2003-01-01' set f= 1;
+select * from federated.t1;
+drop table federated.t1;
+connection slave;
+drop table federated.t1;
+
+--echo # The row that the remote server does not update gets no parts.
+create table federated.t1 (id int, f int, s date, e date, period for p(s, e),
+                           primary key (id, s), unique (f, s));
+connection master;
+evalp create table federated.t1 (id int, f int, s date, e date,
+                                 period for p(s, e), primary key (id, s),
+                                 unique (f, s)) engine=federated
+  connection='mysql://root@127.0.0.1:$SLAVE_MYPORT/federated/t1';
+insert into federated.t1 values (1, 0, '2000-01-01', '2010-01-01'),
+                                (2, 1, '2000-01-01', '2001-01-01');
+update ignore federated.t1 for portion of p
+  from '2000-01-01' to '2003-01-01' set f= 1 where id = 1;
+select * from federated.t1 order by id, s;
+drop table federated.t1;
+connection slave;
+drop table federated.t1;
+
 source include/federated_cleanup.inc;
 
 

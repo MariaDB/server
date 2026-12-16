@@ -992,7 +992,12 @@ int mysql_update(THD *thd,
   }
 
 update_begin:
-  if (ignore)
+  /*
+    In FOR PORTION OF the engine must not skip the duplicates on its own:
+    the parts outside the portion would be inserted next to the row that
+    was not cut, or would be lost. The error is handled here instead.
+  */
+  if (ignore && !table_list->has_period())
     table->file->extra(HA_EXTRA_IGNORE_DUP_KEY);
   
   if (select && select->quick && select->quick->reset())
@@ -1157,9 +1162,16 @@ update_begin:
         {
           store_record(table, record[2]);
           restore_record(table, record[1]);
+          /*
+            The row is already cut to the portion. IGNORE cannot skip it
+            anymore: that would lose the part of the row outside the portion.
+          */
           error= table->insert_portion_of_time(thd,
                                                table_list->period_conditions,
                                                &rows_inserted);
+          /* record[0] holds the part that failed, for the error message. */
+          if (error)
+            goto error;
           restore_record(table, record[2]);
         }
 

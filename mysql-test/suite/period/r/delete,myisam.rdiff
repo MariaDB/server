@@ -1,6 +1,6 @@
 --- suite/period/r/delete.result
 +++ suite/period/r/delete.reject
-@@ -250,7 +250,6 @@
+@@ -304,7 +304,6 @@
  ERROR 22003: Out of range value for column 'id' at row 1
  select * from t;
  id	s	e
@@ -8,7 +8,7 @@
  # same for trigger case
  create or replace table log_tbl(id int auto_increment primary key, log text) engine=myisam;
  create or replace procedure log(s text)
-@@ -277,7 +276,6 @@
+@@ -331,7 +330,6 @@
  ERROR 22003: Out of range value for column 'id' at row 1
  select * from t;
  id	s	e
@@ -16,3 +16,11 @@
  select * from log_tbl order by id;
  id	log
  1	>DEL: 1999-01-01, 2018-12-12
+@@ -391,6 +389,7 @@
+ ERROR 22003: Out of range value for column 'f' at row ROW
+ delete ignore from t
+ for portion of app from '2015-07-07 00:00:00' to '2020-03-11 08:48:52';
++ERROR 22003: Out of range value for column 'f' at row ROW
+ drop table t;
+ create table t1 (pk int, s date, e date,  period for se (s,e), primary key (pk,se without overlaps));
+ insert into t1 values (1,'2020-01-01','2020-02-20');

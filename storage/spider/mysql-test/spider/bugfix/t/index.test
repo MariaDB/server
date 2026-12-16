@@ -47,6 +47,41 @@ engine=spider comment='wrapper "mysql", srv "s_1", table "t"';
 select a, b from ts where a > 0 and b = 'g' order by a;
 drop table ts, auto_test_local.t;
 
+--echo #
+--echo # MDEV-40735 UPDATE/DELETE IGNORE ... FOR PORTION OF silently drops the
+--echo #            part of the row outside the portion
+--echo #
+create table auto_test_local.t (id int primary key, f int, s date, e date,
+                                period for p(s, e));
+create table ts (id int primary key, f int, s date, e date, period for p(s, e))
+engine=spider comment='wrapper "mysql", srv "s_1", table "t"';
+insert into ts values (1, 0, '2000-01-01', '2010-01-01');
+--error ER_DUP_ENTRY
+update ignore ts for portion of p from '2002-01-01' to '2003-01-01' set f= 1;
+select * from ts;
+delete from ts;
+insert into ts values (1, 0, '2000-01-01', '2010-01-01');
+--error ER_DUP_ENTRY
+delete ignore from ts for portion of p from '2002-01-01' to '2003-01-01';
+select * from ts;
+drop table ts, auto_test_local.t;
+
+--echo # The row that the remote server does not update gets no parts: the
+--echo # statement fails with the error of the remote server.
+create table auto_test_local.t (id int, f int, s date, e date,
+                                period for p(s, e), primary key (id, s),
+                                unique (f, s));
+create table ts (id int, f int, s date, e date, period for p(s, e),
+                 primary key (id, s), unique (f, s))
+engine=spider comment='wrapper "mysql", srv "s_1", table "t"';
+insert into ts values (1, 0, '2000-01-01', '2010-01-01'),
+                      (2, 1, '2000-01-01', '2001-01-01');
+--error ER_DUP_ENTRY
+update ignore ts for portion of p from '2000-01-01' to '2003-01-01'
+  set f= 1 where id = 1;
+select * from ts order by id, s;
+drop table ts, auto_test_local.t;
+
 drop database auto_test_local;
 --disable_query_log
 --disable_result_log
