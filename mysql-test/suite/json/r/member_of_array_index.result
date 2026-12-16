@@ -1405,6 +1405,25 @@ WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
 COUNT(*)	SUM(id)
 51	23554
 SET optimizer_switch=DEFAULT;
+SET optimizer_switch='index_merge=on,index_merge_sort_union=on';
+# the array part only returns rowids, which are deduplicated by
+# index_merge and each row is read once
+FLUSH STATUS;
+SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)  WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
+COUNT(*)
+51
+SHOW STATUS LIKE 'Handler_read_rnd';
+Variable_name	Value
+Handler_read_rnd	51
+# same with a one-point array part (no second Unique, still read twice)
+FLUSH STATUS;
+SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)  WHERE JSON_OVERLAPS(j, '[50]') OR c < 5;
+COUNT(*)
+24
+SHOW STATUS LIKE 'Handler_read_rnd';
+Variable_name	Value
+Handler_read_rnd	24
+SET optimizer_switch=DEFAULT;
 # The subquery is re-executed for each row of t26o, and LIMIT 1 stops
 # the one-point array index scan before its end each time
 CREATE TABLE t26o (x INT);
@@ -1438,4 +1457,71 @@ x	r
 300	304
 SET optimizer_switch= @save_optimizer_switch;
 DROP TABLE t26, t26o;
+#
+# 27. With innodb sort_union of an array index and a clustered
+# PRIMARY KEY range: array rows inside the PK range are
+# filtered out with pk_quick_select->row_in_ranges(), which
+# reads record[0]
+#
+CREATE TABLE t27 (
+pk INT PRIMARY KEY,
+j JSON NOT NULL,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t27 SELECT seq, JSON_ARRAY(seq % 100) FROM seq_1_to_1000;
+SET optimizer_switch='index_merge=on,index_merge_sort_union=on';
+EXPLAIN SELECT COUNT(*) FROM t27 FORCE INDEX (arr_idx, PRIMARY)
+WHERE JSON_OVERLAPS(j, '[1, 5]') OR pk < 3;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t27	index_merge	PRIMARY,arr_idx	arr_idx,PRIMARY	19,4	NULL	#	Using sort_union(arr_idx,PRIMARY); Using where
+SELECT COUNT(*), COUNT(DISTINCT pk), SUM(pk) FROM t27
+FORCE INDEX (arr_idx, PRIMARY)
+WHERE JSON_OVERLAPS(j, '[1, 5]') OR pk < 3;
+COUNT(*)	COUNT(DISTINCT pk)	SUM(pk)
+21	21	9062
+SELECT COUNT(*), COUNT(DISTINCT pk), SUM(pk) FROM t27
+IGNORE INDEX (arr_idx, PRIMARY)
+WHERE JSON_OVERLAPS(j, '[1, 5]') OR pk < 3;
+COUNT(*)	COUNT(DISTINCT pk)	SUM(pk)
+21	21	9062
+SET optimizer_switch=DEFAULT;
+DROP TABLE t27;
+#
+# 28. sort_intersect with a several-point array part whose rows can
+# match two points. The WHERE is re-checked after index_merge, so
+# a row added twice by the array part is at worst a wasted read.
+#
+CREATE TABLE t28 (
+id INT PRIMARY KEY,
+j JSON NOT NULL,
+c INT,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY)),
+INDEX cidx (c)
+);
+INSERT INTO t28 SELECT seq, JSON_ARRAY(seq % 10, seq % 10 + 1), seq
+FROM seq_1_to_1000;
+ANALYZE TABLE t28;
+Table	Op	Msg_type	Msg_text
+test.t28	analyze	status	Engine-independent statistics collected
+test.t28	analyze	Warning	Engine-independent statistics are not collected for column 'j'
+test.t28	analyze	status	OK
+SET optimizer_switch='index_merge=on,index_merge_sort_intersection=on';
+EXPLAIN SELECT COUNT(*) FROM t28 FORCE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t28	range	cidx,arr_idx	cidx	5	NULL	#	Using index condition; Using where
+FLUSH STATUS;
+SELECT COUNT(*), SUM(id) FROM t28 FORCE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+COUNT(*)	SUM(id)
+30	1500
+SHOW STATUS LIKE 'Handler_read_rnd';
+Variable_name	Value
+Handler_read_rnd	0
+SELECT COUNT(*), SUM(id) FROM t28 IGNORE INDEX (arr_idx, cidx)
+WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+COUNT(*)	SUM(id)
+30	1500
+SET optimizer_switch=DEFAULT;
+DROP TABLE t28;
 # End of 13.3 tests
