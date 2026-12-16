@@ -1,3 +1,5 @@
+# wsrep_ignore_apply_errors=0 makes a DDL that fails on an applier go to
+# inconsistency voting.
 !include ../galera_3nodes.cnf
 
 [mysqld]
