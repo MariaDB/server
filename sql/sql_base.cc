@@ -9259,9 +9259,13 @@ fill_record(THD *thd, TABLE *table_arg, List<Item> &fields, List<Item> &values,
     const bool skip_sys_field= rfield->vers_sys_field() &&
                        (update || !thd->vers_insert_history_fast(table));
 
+    /*
+      Fields of an internal temporary table may keep vcol_info of the
+      source columns, and their values are always written explicitly.
+    */
     if ((rfield->vcol_info || skip_sys_field) &&
         !value->vcol_assignment_allowed_value() &&
-        table->s->table_category != TABLE_CATEGORY_TEMPORARY)
+        table->s->tmp_table != INTERNAL_TMP_TABLE)
     {
       push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
                           ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
@@ -9544,9 +9548,10 @@ fill_record(THD *thd, TABLE *table, Field **ptr, List<Item> &values,
 
     if (field->field_index == autoinc_index)
       table->auto_increment_field_not_null= TRUE;
+    /* See the comment in the other fill_record() */
     if ((unlikely(field->vcol_info) || (skip_sys_field && !ignore_errors)) &&
         !value->vcol_assignment_allowed_value() &&
-        table->s->table_category != TABLE_CATEGORY_TEMPORARY)
+        table->s->tmp_table != INTERNAL_TMP_TABLE)
     {
       push_warning_printf(thd, Sql_condition::WARN_LEVEL_WARN,
                           ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,

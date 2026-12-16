@@ -779,4 +779,45 @@ drop table t;
 --let $datadir= `select @@datadir`
 --remove_file $datadir/test/load_40480
 
+--echo #
+--echo # MDEV-40162 Server silently accepts explicit inserts into generated
+--echo #            columns of temporary tables instead of returning an error
+--echo #
+create temporary table t1 (a int, v int as (a+1) virtual, s int as (a+2) stored);
+--error ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+insert into t1 (a, v) values (1, 99);
+--error ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+insert into t1 (a, s) values (1, 99);
+--error ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+insert into t1 set a= 1, v= 99;
+--error ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+insert into t1 (a, v) select 1, 99;
+--error ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+replace into t1 (a, s) values (1, 99);
+insert into t1 (a, v, s) values (1, default, default);
+--error ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+update t1 set v= 99;
+--error ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+update t1 set s= 99;
+set @save_sql_mode= @@sql_mode;
+set sql_mode= '';
+insert into t1 (a, v, s) values (2, 99, 99);
+insert into t1 values (4, 99, 99);
+update t1 set v= 99, s= 99 where a = 1;
+set sql_mode= @save_sql_mode;
+select * from t1;
+--echo # Internal temporary tables accept values of generated columns
+select * from t1 union select * from t1;
+select * from (select * from t1 limit 10) dt;
+--echo # IGNORE gives a warning
+insert ignore into t1 (a, v) values (3, 99);
+--echo # A copy of the table gets plain columns
+create temporary table t3 select * from t1;
+show create table t3;
+select * from t3 order by a;
+drop temporary table t3;
+drop temporary table t1;
+--error ER_WARNING_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+create temporary table t1 (a int, v int as (a+1) virtual) select 1 as a, 99 as v;
+
 --echo # End of 10.11 tests
