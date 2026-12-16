@@ -857,13 +857,13 @@ bool Optimizer_context_recorder::dump_sql_script(THD* thd, String &sql_script)
   }
 
   if (my_hash_init(key_memory_trace_ddl_info, &table_name_hash,
-                   system_charset_info, 16, 0, 0, get_hash_key, NULL,
+                   table_alias_charset, 16, 0, 0, get_hash_key, NULL,
                    HASH_UNIQUE) ||
       my_hash_init(key_memory_trace_ddl_info, &used_storage_engines,
                    system_charset_info, 16, 0, 0, get_hash_key, NULL,
                    HASH_UNIQUE) ||
       my_hash_init(key_memory_trace_ddl_info, &db_name_hash,
-                   system_charset_info, 16, 0, 0, get_hash_key, NULL,
+                   table_alias_charset, 16, 0, 0, get_hash_key, NULL,
                    HASH_UNIQUE) ||
       my_hash_init(key_memory_trace_ddl_info, &dep_seq_hash,
                    system_charset_info, 16, 0, 0, get_hash_key, NULL,
@@ -1136,7 +1136,7 @@ Optimizer_context_recorder::get_table_context(const TABLE *table)
 Optimizer_context_recorder::Optimizer_context_recorder(MEM_ROOT *mem_root_arg)
     : subquery_runs(mem_root_arg), mem_root(mem_root_arg)
 {
-  my_hash_init(key_memory_trace_ddl_info, &tbl_ctx_hash, system_charset_info,
+  my_hash_init(key_memory_trace_ddl_info, &tbl_ctx_hash, table_alias_charset,
                16, 0, 0, &Optimizer_context_recorder::get_tbl_ctx_key, 0,
                HASH_UNIQUE);
 }
