@@ -2300,6 +2300,17 @@ public:
   virtual bool register_field_in_write_map(void *arg) { return 0; }
   virtual bool register_field_in_bitmap(void *arg) { return 0; }
   virtual bool update_table_bitmaps_processor(void *arg) { return 0; }
+  /*
+    Find an item that makes a string with the connection collation (a
+    string literal or a function with a string result), unlike a column,
+    which has its own collation. Used for generated column expressions,
+    which are parsed with the collation of the table as the connection
+    collation. Any item with a string result other than a column counts,
+    also one that takes the collation of a column, as CONCAT(c), so the
+    check may find more than needed.
+  */
+  virtual bool makes_string_processor(void *arg)
+  { return cmp_type() == STRING_RESULT; }
 
   virtual bool enumerate_field_refs_processor(void *arg) { return 0; }
   virtual bool mark_as_eliminated_processor(void *arg) { return 0; }
@@ -3897,6 +3908,7 @@ public:
   bool register_field_in_read_map(void *arg) override;
   bool register_field_in_write_map(void *arg) override;
   bool register_field_in_bitmap(void *arg) override;
+  bool makes_string_processor(void *arg) override { return false; }
   bool check_partition_func_processor(void *) override {return false;}
   bool post_fix_fields_part_expr_processor(void *bool_arg) override;
   bool check_valid_arguments_processor(void *bool_arg) override;

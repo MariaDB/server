@@ -7098,6 +7098,7 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
         }
       }
 
+      bool field_value_changes= false;
       if (!is_equal)
       {
         if (field->table->file->can_convert_nocopy(*field, *new_field))
@@ -7151,6 +7152,8 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
           }
         }
       }
+      else if ((field_value_changes= field->value_changes(*new_field)))
+        bitmap_set_bit(&changed_cols, field->field_index);
 
       if (field->vcol_info || new_field->vcol_info)
       {
@@ -7160,7 +7163,7 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
                                            ALTER_VIRTUAL_COLUMN_TYPE);
         if (field->vcol_info && new_field->vcol_info)
         {
-          bool value_changes= !is_equal;
+          bool value_changes= !is_equal || field_value_changes;
           alter_table_operations alter_expr;
           if (field->stored_in_db())
             alter_expr= ALTER_STORED_GCOL_EXPR;
@@ -7302,8 +7305,19 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
     change too, so they are added to changed_cols, and the loop repeats
     until no more such columns are found. A stored or indexed one, or one
     used in partitioning, must be computed again.
+
+    The expressions of generated columns are parsed with the collation of
+    the table as the connection collation (see parse_vcol_defs()). String
+    literals and strings made from numbers get this collation, so with
+    another collation of the table a generated column whose expression
+    makes a string may give another result.
   */
-  if (table->vfield && !bitmap_is_clear_all(&changed_cols))
+  const bool table_cs_changed=
+    ha_alter_info->create_info->default_table_charset &&
+    ha_alter_info->create_info->default_table_charset !=
+    table->s->table_charset;
+  if (table->vfield &&
+      (table_cs_changed || !bitmap_is_clear_all(&changed_cols)))
   {
     MY_BITMAP vcol_deps;
     my_bitmap_map deps_buf[bitmap_buffer_size(MAX_FIELDS) /
@@ -7318,11 +7332,15 @@ static bool fill_alter_inplace_info(THD *thd, TABLE *table,
         Field *vf= *vf_ptr;
         if (bitmap_is_set(&changed_cols, vf->field_index))
           continue;
-        bitmap_clear_all(&vcol_deps);
-        vf->vcol_info->expr->walk(&Item::register_field_in_bitmap, 1,
-                                  &vcol_deps);
-        if (!bitmap_is_overlapping(&vcol_deps, &changed_cols))
-          continue;
+        if (!table_cs_changed ||
+            !vf->vcol_info->expr->walk(&Item::makes_string_processor, 0, 0))
+        {
+          bitmap_clear_all(&vcol_deps);
+          vf->vcol_info->expr->walk(&Item::register_field_in_bitmap, 1,
+                                    &vcol_deps);
+          if (!bitmap_is_overlapping(&vcol_deps, &changed_cols))
+            continue;
+        }
         bitmap_set_bit(&changed_cols, vf->field_index);
         found= true;
         if (vf->vcol_info->is_in_partitioning_expr() ||
