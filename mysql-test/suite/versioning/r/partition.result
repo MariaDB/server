@@ -3977,5 +3977,120 @@ a
 2
 drop table t1;
 set timestamp= default;
+#
+# MDEV-42206 UPDATE on a SYSTEM_TIME ... AUTO table under LOCK TABLES
+#            READ never returns when it needs a new history partition
+#
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t1 (a int) engine=innodb with system versioning
+partition by system_time interval 1 hour auto;
+insert into t1 values (1);
+set timestamp= unix_timestamp('2000-01-01 05:00:00');
+lock tables t1 read;
+update t1 set a= 2;
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+delete from t1;
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+replace into t1 values (3);
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+insert into t1 values (3) on duplicate key update a= 4;
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+select * from t1 for update;
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+unlock tables;
+flush tables t1 for export;
+update t1 set a= 2;
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+unlock tables;
+# The statement that only reads the table locked for read works.
+create table t2 (a int);
+insert into t2 values (0);
+lock tables t1 read, t2 write;
+update t2, t1 set t2.a= t1.a;
+Warnings:
+Warning	4114	Versioned table `test`.`t1`: last HISTORY partition (`p0`) is out of INTERVAL, need more HISTORY partitions
+select * from t2;
+a
+1
+unlock tables;
+drop table t2;
+# The partitions are added when the table is not locked for read.
+update t1 set a= 2;
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci WITH SYSTEM VERSIONING
+ PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR STARTS TIMESTAMP'2000-01-01 00:00:00' AUTO
+PARTITIONS 7
+drop table t1;
+# The table stays locked after it is reopened under LOCK TABLES WRITE.
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t1 (a int) engine=innodb with system versioning
+partition by system_time interval 1 hour auto;
+create table t2 (a int);
+insert into t1 values (1);
+lock tables t1 write, t2 write;
+set timestamp= unix_timestamp('2000-01-01 05:00:00');
+alter table t1 add partition (partition px history);
+select * from t1;
+a
+1
+alter table t1 drop partition p_none;
+ERROR HY000: Wrong partition name or partition list
+select * from t1;
+a
+1
+create trigger tr before insert on t1 for each row set @a= 1;
+select * from t1;
+a
+1
+flush tables t1;
+select * from t1;
+a
+1
+# The partitions are added by DML.
+update t1 set a= 2;
+show create table t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` int(11) DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci WITH SYSTEM VERSIONING
+ PARTITION BY SYSTEM_TIME INTERVAL 1 HOUR STARTS TIMESTAMP'2000-01-01 00:00:00' AUTO
+(PARTITION `p0` HISTORY ENGINE = InnoDB,
+ PARTITION `px` HISTORY ENGINE = InnoDB,
+ PARTITION `p2` HISTORY ENGINE = InnoDB,
+ PARTITION `p3` HISTORY ENGINE = InnoDB,
+ PARTITION `p4` HISTORY ENGINE = InnoDB,
+ PARTITION `p5` HISTORY ENGINE = InnoDB,
+ PARTITION `pn` CURRENT ENGINE = InnoDB)
+unlock tables;
+drop table t1, t2;
+# The next statement does not hang after the partitions could not be
+# added.
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t1 (a int) engine=memory with system versioning
+partition by system_time interval 1 hour auto partitions 8190;
+insert into t1 values (1);
+lock tables t1 write;
+set timestamp= unix_timestamp('2001-01-01 00:00:00');
+update t1 set a= 2;
+ERROR HY000: Too many partitions (including subpartitions) were defined
+update t1 set a= 2;
+ERROR HY000: Too many partitions (including subpartitions) were defined
+unlock tables;
+update t1 set a= 2;
+ERROR HY000: Too many partitions (including subpartitions) were defined
+update t1 set a= 2;
+ERROR HY000: Too many partitions (including subpartitions) were defined
+lock tables t1 write;
+ERROR HY000: Too many partitions (including subpartitions) were defined
+delete from t1;
+ERROR HY000: Too many partitions (including subpartitions) were defined
+select * from t1;
+a
+1
+drop table t1;
+set timestamp= default;
 # End of 10.11 tests
 set global innodb_stats_persistent= @save_persistent;
