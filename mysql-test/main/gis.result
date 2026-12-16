@@ -5797,6 +5797,26 @@ CREATE TABLE t2 (g POINT NOT NULL);
 INSERT INTO t2 SELECT b FROM t1 WHERE id=2;
 ERROR 23000: Column 'g' cannot be null
 DROP TABLE t2;
+# Check invalid geometry introduced through UPDATE
+UPDATE t1 SET a='test' WHERE id=1;
+SELECT id, b IS NULL, c IS NULL FROM t1 WHERE id=1;
+id	b IS NULL	c IS NULL
+1	1	1
+Warnings:
+Warning	1416	Cannot get geometry object from data you send to the GEOMETRY field
+Warning	1416	Cannot get geometry object from data you send to the GEOMETRY field
+Warning	1416	Cannot get geometry object from data you send to the GEOMETRY field
+Warning	1416	Cannot get geometry object from data you send to the GEOMETRY field
+Warning	1366	Incorrect POINT value: 'LINESTRING(0 0,1 1)' for column `test`.`t1`.`b` at row 3
+CREATE TABLE t2 AS SELECT b FROM t1 WHERE id=1;
+Warnings:
+Warning	1416	Cannot get geometry object from data you send to the GEOMETRY field
+Warning	1416	Cannot get geometry object from data you send to the GEOMETRY field
+Warning	1366	Incorrect POINT value: 'LINESTRING(0 0,1 1)' for column `test`.`t1`.`b` at row 3
+SELECT b IS NULL FROM t2;
+b IS NULL
+1
+DROP TABLE t2;
 DROP TABLE t1;
 # Ordinary geometry columns still reject wrong values
 CREATE TABLE t1 (g POINT NULL);
