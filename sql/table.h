@@ -1636,6 +1636,14 @@ public:
   bool vers_write;                      // For versioning
 
   List<Virtual_column_info> vcol_refix_list;
+  /*
+    Number of read calls of a handler that took care of the virtual
+    columns of the row read into record[0] (computed them, or skipped them
+    under keyread). The ha_*() read calls save it before the read, and
+    handler::update_vcols_after_read() compares the saved value with it
+    and increments it.
+  */
+  ulonglong vcol_read_count;
   REGINFO reginfo;			/* field connections */
   MEM_ROOT mem_root;
   /* this is for temporary tables created inside Item_func_group_concat */

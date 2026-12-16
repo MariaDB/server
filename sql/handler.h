@@ -4842,6 +4842,7 @@ private:
   }
 
 private:
+  inline void update_vcols_after_read(const uchar *buf, ulonglong vcol_reads);
   bool check_old_types() const;
   void mark_trx_read_write_internal();
   bool check_table_binlog_row_based_internal();
