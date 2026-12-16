@@ -82,6 +82,7 @@ sub skip_combinations {
   # --ssl-cert-add/--ssl-key-add are only available with OpenSSL
   $skip{'main/ssl_multi_cert.test'} =
   $skip{'main/ssl_multi_cert_tlsv13.test'} =
+  $skip{'main/ssl_multi_cert_chain.test'} =
   $skip{'main/ssl_multi_cert_errors.test'} = 'Requires OpenSSL'
     unless $openssl_ver;
 

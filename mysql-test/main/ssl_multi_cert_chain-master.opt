@@ -1,0 +1,3 @@
+--ssl-cert-add=$MYSQL_TEST_DIR/std_data/ecdsa-chain-server-cert.pem
+--ssl-key-add=$MYSQL_TEST_DIR/std_data/ecdsa-chain-server-key.pem
+--tls-version=TLSv1.2
