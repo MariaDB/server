@@ -1026,6 +1026,8 @@ void log_t::set_archive(my_bool archive, THD *thd) noexcept
       ut_ad(get_sequence_bit(checkpoint));
       ut_ad(get_sequence_bit(get_lsn()));
       header_rewrite(0);
+      srv_log_file_size= file_size;
+      set_capacity();
       IF_WIN(DeleteFile(spare.c_str()), unlink(spare.c_str()));
     }
 #if defined HAVE_PMEM && !defined _WIN32
