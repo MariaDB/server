@@ -2023,6 +2023,11 @@ done:
   mysql_mutex_assert_not_owner(mysql_bin_log.get_log_lock());
   mysql_mutex_assert_not_owner(&LOCK_after_binlog_sync);
   mysql_mutex_assert_not_owner(&LOCK_commit_ordered);
+  /*
+    The engine commits are fully done. Notify the group commit leader
+    if it needs to wait for the slowest worker.
+  */
+  binlog_backup_commit_done(thd);
 #ifdef HAVE_REPLICATION
   repl_semisync_master.wait_after_commit(thd, all);
   DEBUG_SYNC(thd, "after_group_after_commit");
@@ -2077,6 +2082,8 @@ end:
       thd->mdl_context.release_lock(mdl_backup.ticket);
     thd->backup_commit_lock= 0;
   }
+  /* a possible error branch of the full commit */
+  binlog_backup_commit_done(thd);
 #ifdef WITH_WSREP
   if (wsrep_is_active(thd) && is_real_trans && !error &&
       (rw_ha_count == 0 || all) &&
@@ -2211,7 +2218,8 @@ commit_one_phase_2(THD *thd, bool all, THD_TRANS *trans, bool is_real_trans)
       Acquire the MDL_BACKUP_COMMIT now, if we did not already (ie. if we did
       not go through the binlog or TC log_and_order()).
     */
-    if (thd->backup_commit_lock && !thd->backup_commit_lock->ticket)
+    if (thd->backup_commit_lock && !thd->backup_commit_lock->ticket &&
+        !binlog_backup_commit_covered(thd))
     {
       DBUG_ASSERT(thd->backup_commit_lock->type == MDL_BACKUP_COMMIT);
       if (thd->mdl_context.acquire_lock(thd->backup_commit_lock,
@@ -2411,6 +2419,7 @@ int ha_rollback_trans(THD *thd, bool all)
         thd->mdl_context.release_lock(mdl_backup.ticket);
       thd->backup_commit_lock= 0;
     }
+    binlog_backup_commit_done(thd);
   }
 
 #ifdef WITH_WSREP

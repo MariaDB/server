@@ -33,6 +33,9 @@ bool ending_trans(THD* thd, const bool all);
 bool ending_single_stmt_trans(THD* thd, const bool all);
 bool trans_has_updated_non_trans_table(const THD* thd);
 bool stmt_has_updated_non_trans_table(const THD* thd);
+/* See MYSQL_BIN_LOG::group_participants_backup_cover(). */
+bool binlog_backup_commit_covered(THD *thd);
+void binlog_backup_commit_done(THD *thd);
 
 /*
   Transaction Coordinator log - a base abstract class
@@ -585,7 +588,7 @@ class MYSQL_BIN_LOG: public TC_LOG, private MYSQL_LOG
   int queue_for_group_commit(group_commit_entry *entry);
   bool write_transaction_to_binlog_events(group_commit_entry *entry);
   bool trx_group_commit_backup_lock(group_commit_entry *leader);
-  static void group_participants_backup_lock(group_commit_entry *queue);
+  static void group_participants_backup_cover(group_commit_entry *queue);
   void trx_group_commit_leader(group_commit_entry *leader);
   bool is_xidlist_idle_nolock();
 public:

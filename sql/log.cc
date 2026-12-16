@@ -516,13 +516,57 @@ void Log_event_writer::set_incident()
 
 class binlog_cache_mngr {
 public:
+  /*
+    The leader of a group commit waits here for the participants that do
+    the entire commit in their own threads, see
+    MYSQL_BIN_LOG::group_participants_backup_cover().
+    The last of them wakes the leader up.
+  */
+  struct backup_commit_group
+  {
+    THD *leader;                        /* Set only if there is a participant */
+    std::atomic<uint> pending;          /* participants not done yet */
+
+    backup_commit_group() : leader(NULL), pending(0) {}
+
+    /* Called by the leader, before any participant is woken up. */
+    void init(THD *leader_thd, uint participants)
+    {
+      leader= leader_thd;
+      pending.store(participants, std::memory_order_relaxed);
+      /* Nobody can signal the leader before it wakes up the participants. */
+      leader_thd->clear_wakeup_ready();
+    }
+
+    /* Called by a participant, when its commit is complete. */
+    void member_done()
+    {
+      /* Only the last one uses the group after this, the leader waits. */
+      THD *leader_thd= leader;
+      uint old= pending.fetch_sub(1);
+      DBUG_ASSERT(old > 0);
+      if (old == 1)
+        leader_thd->signal_wakeup_ready();
+    }
+
+    /* Called by the leader. */
+    void wait_for_members()
+    {
+      if (!leader)
+        return;
+      leader->wait_for_wakeup_ready();
+      leader= NULL;
+    }
+  };
+
   binlog_cache_mngr(my_off_t param_max_binlog_stmt_cache_size,
                     my_off_t param_max_binlog_cache_size,
                     ulong *param_ptr_binlog_stmt_cache_use,
                     ulong *param_ptr_binlog_stmt_cache_disk_use,
                     ulong *param_ptr_binlog_cache_use,
                     ulong *param_ptr_binlog_cache_disk_use)
-    : last_commit_pos_offset(0), using_xa(FALSE), xa_xid(0)
+    : last_commit_pos_offset(0), using_xa(FALSE), xa_xid(0),
+      backup_covered_by(NULL), backup_counted(FALSE)
   {
      stmt_cache.set_binlog_cache_info(param_max_binlog_stmt_cache_size,
                                       param_ptr_binlog_stmt_cache_use,
@@ -587,6 +631,15 @@ public:
   //Will be reset when gtid is written into binlog
   uchar  gtid_flags3;
   decltype (rpl_gtid::seq_no) sa_seq_no;
+  /*
+    Set by the leader for a participant covered by its MDL_BACKUP_COMMIT;
+    backup_counted if the leader waits for it. Not reset by reset() (that is
+    before the engines commit) but by binlog_backup_commit_done().
+  */
+  backup_commit_group *backup_covered_by;
+  bool backup_counted;
+  /* Used when this thread leads a group commit. */
+  backup_commit_group backup_group;
 private:
 
   binlog_cache_mngr& operator=(const binlog_cache_mngr& info);
@@ -8152,18 +8205,23 @@ MYSQL_BIN_LOG::write_transaction_to_binlog(THD *thd,
       entry.need_unlog= true;
   }
 
+  bool res;
   if (cache_mngr->stmt_cache.has_incident() ||
       cache_mngr->trx_cache.has_incident())
   {
     Incident_log_event inc_ev(thd, INCIDENT_LOST_EVENTS, &write_error_msg);
     entry.incident_event= &inc_ev;
-    DBUG_RETURN(write_transaction_to_binlog_events(&entry));
+    res= write_transaction_to_binlog_events(&entry);
   }
   else
   {
     entry.incident_event= NULL;
-    DBUG_RETURN(write_transaction_to_binlog_events(&entry));
+    res= write_transaction_to_binlog_events(&entry);
   }
+
+  /* Wait for the participants counted in group_participants_backup_cover(). */
+  cache_mngr->backup_group.wait_for_members();
+  DBUG_RETURN(res);
 }
 
 
@@ -8658,13 +8716,8 @@ MYSQL_BIN_LOG::write_transaction_to_binlog_events(group_commit_entry *entry)
   which ensures that no transactions can be partially committed while the
   COMMIT stage of backup runs.
 
-  Only the leader takes the MDL_BACKUP_COMMIT. The other group commit
-  participants instead have the MDL_BACKUP_COMMIT_HIGH_PRIO taken on their
-  behalf by the leader; this MDL request will not wait once the leader holds
-  MDL_BACKUP_COMMIT. This avoids a deadlock if some of the participants in the
-  group commit would hold the MDL blocking BACKUP STAGE BLOCK_COMMIT from
-  running, with that in turn blocking the remaining participants from
-  obtaining their MDL.
+  Only the leader takes the MDL_BACKUP_COMMIT, it covers the other
+  participants, see group_participants_backup_cover().
 
   @param leader  the group commit leader
 
@@ -8730,40 +8783,75 @@ MYSQL_BIN_LOG::trx_group_commit_backup_lock(group_commit_entry *leader)
 
 
 /**
-  Take MDL_BACKUP_COMMIT_HIGH_PRIO for all non-leader participants in the
-  binlog group commit. This is called from the leader thread on behalf of
-  each participant, it will be released later after each individual thread
-  completes its commit. This ensures that all participating commits have
-  completed before BACKUP STAGE BLOCK_COMMIT can run.
-
-  Note that the MDL_BACKUP_COMMIT_HIGH_PRIO will never need to wait, as the
-  leader is already holding an MDL_BACKUP_COMMIT at this point.
+  Cover the participants of a binlog group commit with the leader's
+  MDL_BACKUP_COMMIT: one that has not taken the lock itself does not request
+  it after the wakeup (see commit_one_phase_2()).
+  Participants that fully commit on their own (using_xa not
+  set, or engine w/o ordered_commit) are counted and
+  write_transaction_to_binlog() waits for all of them.
+  Nothing is done if the leader holds no lock.
+  Called by the leader before any participant is woken up.
 */
 void
-MYSQL_BIN_LOG::group_participants_backup_lock(group_commit_entry *queue)
+MYSQL_BIN_LOG::group_participants_backup_cover(group_commit_entry *queue)
 {
-  group_commit_entry *p= queue;
-  /* First is the leader. */
+  group_commit_entry *leader= queue;            /* First is the leader. */
+  group_commit_entry *p= leader;
+  MDL_request *lock= leader->thd->backup_commit_lock;
+  binlog_cache_mngr::backup_commit_group *group=
+    &leader->cache_mngr->backup_group;
+  uint pending= 0;
+
+  if (!lock || !lock->ticket)
+    return;
 
   while ((p= p->next))
   {
     THD *thd= p->thd;
-    if (unlikely(!thd->backup_commit_lock ||
-                 thd->backup_commit_lock->ticket))
+    /* Not covered: no lock request, or the lock is held by the thread. */
+    if (!thd->backup_commit_lock || thd->backup_commit_lock->ticket)
       continue;
-    DBUG_ASSERT(thd->backup_commit_lock->type == MDL_BACKUP_COMMIT);
-    thd->backup_commit_lock->type= MDL_BACKUP_COMMIT_HIGH_PRIO;
-    if (unlikely(thd->mdl_context.acquire_lock(thd->backup_commit_lock,
-                                           thd->variables.lock_wait_timeout)))
+    p->cache_mngr->backup_covered_by= group;
+    /* Counted if its full commit() runs in its own thread. */
+    bool own_thread= !p->cache_mngr->using_xa;
+    Ha_trx_info *hi= p->all ? thd->transaction->all.ha_list :
+                              thd->transaction->stmt.ha_list;
+    for (; !own_thread && hi; hi= hi->next())
+      own_thread= hi->is_trx_read_write() && hi->ht() != binlog_hton &&
+                  !hi->ht()->commit_ordered;
+    if (unlikely(own_thread))
     {
-      /*
-        Should not be possbile.
-        The leader is already holding MDL_BACKUP_COMMIT, and no pending request
-        can block MDL_BACKUP_COMMIT_HIGH_PRIO.
-      */
-      DBUG_ASSERT(0);
+      p->cache_mngr->backup_counted= true;
+      pending++;
     }
   }
+  if (pending)
+    group->init(leader->thd, pending);
+}
+
+
+/** Whether the MDL_BACKUP_COMMIT of a group commit leader covers thd */
+bool binlog_backup_commit_covered(THD *thd)
+{
+  binlog_cache_mngr *cache_mngr=
+    (binlog_cache_mngr*) thd_get_ha_data(thd, binlog_hton);
+  return cache_mngr && cache_mngr->backup_covered_by;
+}
+
+
+/** The commit of thd is complete: notify the leader, if it waits. */
+void binlog_backup_commit_done(THD *thd)
+{
+  binlog_cache_mngr *cache_mngr=
+    (binlog_cache_mngr*) thd_get_ha_data(thd, binlog_hton);
+  if (likely(!cache_mngr || !cache_mngr->backup_covered_by))
+    return;
+  binlog_cache_mngr::backup_commit_group *group= cache_mngr->backup_covered_by;
+  bool counted= cache_mngr->backup_counted;
+  cache_mngr->backup_covered_by= NULL;
+  cache_mngr->backup_counted= FALSE;
+  if (counted)
+    group->member_done();
 }
 
 
@@ -8841,7 +8929,7 @@ MYSQL_BIN_LOG::trx_group_commit_leader(group_commit_entry *leader)
   DBUG_ASSERT(is_open());
   if (likely(is_open()))                       // Should always be true
   {
-    group_participants_backup_lock(queue);
+    group_participants_backup_cover(queue);
     commit_id= (last_in_queue == leader ? 0 : (uint64)leader->thd->query_id);
     DBUG_EXECUTE_IF("binlog_force_commit_id",
       {
