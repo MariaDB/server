@@ -883,5 +883,34 @@ SELECT SQL_BIG_RESULT g, HEX(BIT_AND(a)) FROM t GROUP BY g;
 ERROR HY000: Mismatched length of operands for bitwise operator: 1 and 4
 DROP TABLE t;
 #
+# MDEV-42956 BIT_AND/BIT_OR/BIT_XOR over binary strings treat an empty string as "no value": result depends on row order and on the plan
+#
+CREATE TABLE t (id INT, g INT, a VARBINARY(4));
+INSERT INTO t VALUES (1,1,NULL),(2,1,x'0102');
+SELECT HEX(BIT_OR(a)) FROM t;
+HEX(BIT_OR(a))
+0102
+DELETE FROM t;
+INSERT INTO t VALUES (1,1,x'0102'),(2,1,NULL);
+# BUG if the result differs from the first one
+SELECT HEX(BIT_OR(a)) FROM t;
+HEX(BIT_OR(a))
+0102
+DELETE FROM t;
+INSERT INTO t VALUES (1,1,NULL),(2,1,NULL), (3,1,x'0102');
+# BUG if the three results differ
+SELECT HEX(BIT_AND(a)) FROM t;
+HEX(BIT_AND(a))
+0102
+SELECT HEX(BIT_AND(a)) FROM t GROUP BY g;
+HEX(BIT_AND(a))
+0102
+SELECT HEX(BIT_AND(a) OVER ()) FROM t;
+HEX(BIT_AND(a) OVER ())
+0102
+0102
+0102
+DROP TABLE t;
+#
 # End of 13.3 tests
 #
