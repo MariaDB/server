@@ -67,6 +67,10 @@ set session wsrep_retry_autocommit=0;
 SET DEBUG_SYNC = "now SIGNAL signal.wsrep_apply_cb";
 
 SET GLOBAL debug_dbug = "";
+
+# Wait until the applier has consumed the signal before RESET, otherwise the
+# local UPDATE below can get stuck behind it.
+--source include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = "RESET";
 
 --connection node_2
@@ -82,3 +86,5 @@ select * from t1;
 --connection node_1
 DROP TABLE t1;
 
+--connection node_2
+CALL mtr.add_suppression("WSREP: Refusing exit for the last slave thread");

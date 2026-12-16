@@ -74,6 +74,7 @@ SET DEBUG_SYNC = 'ib_after_row_insert SIGNAL signal.wsrep_after_write_row';
 # The insert should pass the sync point, as otherwise if the applied insert
 # grabs table-level X-lock, they'll both deadlock forever.
 INSERT INTO child VALUES (2, 2);
+--source ../galera/include/galera_debug_sync_wait_resumed.inc
 SET DEBUG_SYNC = 'RESET';
 # Child row insert is applied even though there's no parent row.
 --echo Server 3

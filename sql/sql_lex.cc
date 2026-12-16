@@ -8224,9 +8224,7 @@ sp_head *LEX::make_sp_head(THD *thd, const sp_name *name,
                                       package->m_name, name->m_name);
       else
         sp->init_sp_name(name);
-      if (!(sp->m_qname=
-              sp->to_identifier_chain2().
-                 make_qname_casedn_part1(sp->get_main_mem_root())).str)
+      if (sp->init_qname())
         return NULL;
     }
     sphead= sp;
@@ -10736,8 +10734,7 @@ sp_package *LEX::create_package_start(THD *thd,
     return NULL;
   pkg->reset_thd_mem_root(thd);
   pkg->init(this);
-  if (!(pkg->m_qname= pkg->to_identifier_chain2().
-                        make_qname_casedn_part1(pkg->get_main_mem_root())).str)
+  if (pkg->init_qname())
     return NULL;
   pkg->set_c_chistics(chistics);
   sphead= pkg;

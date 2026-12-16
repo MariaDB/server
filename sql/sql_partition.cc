@@ -7737,6 +7737,17 @@ uint fast_alter_partition_table(THD *thd, TABLE *table,
     bzero(&chain_drop_backup, sizeof(chain_drop_backup));
     TABLE *table_from= table_list->next_local->table;
 
+    /*
+      A temporary table has no metadata lock to upgrade, and partitions
+      cannot be temporary. Reject it as EXCHANGE PARTITION does.
+    */
+    if (unlikely(table_from->s->tmp_table != NO_TMP_TABLE))
+    {
+      my_error(ER_PARTITION_EXCHANGE_TEMP_TABLE, MYF(0),
+               table_from->s->table_name.str);
+      goto err;
+    }
+
     if (wait_while_table_is_used(thd, table, HA_EXTRA_NOT_USED) ||
         wait_while_table_is_used(thd, table_from, HA_EXTRA_PREPARE_FOR_RENAME) ||
         ERROR_INJECT("convert_partition_1") ||

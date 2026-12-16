@@ -66,12 +66,12 @@ SET SESSION DEBUG_SYNC = "now WAIT_FOR sync.wsrep_donor_state_reached";
 --echo Tables on server 1 flushed and locked for SST to server 4
 SET SESSION DEBUG_SYNC = "now SIGNAL signal.wsrep_donor_state";
 SET GLOBAL debug = "";
-SET DEBUG_SYNC='RESET';
 
 --echo Wait for the state snapshot to be copied to server 4
 --source include/galera_wait_ready.inc
 --echo SST script unlocked server 1
 
+SET DEBUG_SYNC='RESET';
 #
 # At this point state snapshot has been copied, node 1 is operational and
 # we have about 20 seconds while everything we do will go into the replication
