@@ -2424,6 +2424,37 @@ void change_double_for_sort(double nr,uchar *to)
   }
 }
 
+/*
+  Inverse of change_double_for_sort.
+*/
+double change_sort_key_to_double(const uchar *from)
+{
+  static const uchar zero_pattern[8]= {128, 0, 0, 0, 0, 0, 0, 0};
+  if (!memcmp(from, zero_pattern, 8))
+    return 0.0;
+
+  uchar tmp[8];
+  memcpy(tmp, from, 8);
+  if (tmp[0] & 128)
+  {
+    /* Was positive: clear the high bit and move the exponent back down */
+    ushort exp_part= (((ushort) tmp[0] << 8) | (ushort) tmp[1]) & 0x7FFF;
+    exp_part-= (ushort) 1 << (16-1-DBL_EXP_DIG);
+    tmp[0]= (uchar) (exp_part >> 8);
+    tmp[1]= (uchar) exp_part;
+  }
+  else
+  {
+    /* Was negative: undo the complement */
+    for (uint i= 0; i < 8; i++)
+      tmp[i]^= (uchar) 255;
+  }
+  double nr;
+  mi_float8get(nr, tmp);   /* the encoder used mi_float8store */
+  return nr;
+}
+
+
 bool SORT_INFO::using_packed_addons()
 {
   return addon_fields != NULL && addon_fields->using_packed_addons();
