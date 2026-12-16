@@ -313,16 +313,16 @@ ha_rows check_quick_select_array(PARAM *param, uint keynr, SEL_ARG *tree,
 
 
 /*
-  Create a QUICK_RANGE_SELECT_ARRAY for the points in a SEL_ARG_ARRAY.
+  Create a QUICK_JSON_INDEX_SELECT for the points in a SEL_ARG_ARRAY.
   This is the HA_KEY_ALG_ARRAY counterpart of get_quick_select().
 
   @return NULL on error
 */
-QUICK_RANGE_SELECT_ARRAY *get_quick_select_array(PARAM *param, uint idx,
-                                                 SEL_ARG *key_tree,
-                                                 MEM_ROOT *parent_alloc)
+QUICK_JSON_INDEX_SELECT *get_quick_select_array(PARAM *param, uint idx,
+                                                SEL_ARG *key_tree,
+                                                MEM_ROOT *parent_alloc)
 {
-  QUICK_RANGE_SELECT_ARRAY *quick;
+  QUICK_JSON_INDEX_SELECT *quick;
   DBUG_ENTER("get_quick_select_array");
   DBUG_ASSERT(param->table->key_info[param->real_keynr[idx]].algorithm ==
               HA_KEY_ALG_ARRAY);
@@ -333,10 +333,10 @@ QUICK_RANGE_SELECT_ARRAY *get_quick_select_array(PARAM *param, uint idx,
     DBUG_RETURN(NULL);
   }
 
-  if (!(quick= new QUICK_RANGE_SELECT_ARRAY(param->thd, param->table,
-                                            param->real_keynr[idx],
-                                            MY_TEST(parent_alloc),
-                                            parent_alloc)))
+  if (!(quick= new QUICK_JSON_INDEX_SELECT(param->thd, param->table,
+                                           param->real_keynr[idx],
+                                           MY_TEST(parent_alloc),
+                                           parent_alloc)))
     DBUG_RETURN(NULL);
 
   SEL_ARG_ARRAY *array= static_cast<SEL_ARG_ARRAY*>(key_tree);
@@ -377,7 +377,7 @@ QUICK_RANGE_SELECT_ARRAY *get_quick_select_array(PARAM *param, uint idx,
   A previous scan may have been stopped before the end (e.g. by LIMIT),
   so end it first.
 */
-int QUICK_RANGE_SELECT_ARRAY::reset()
+int QUICK_JSON_INDEX_SELECT::reset()
 {
   range_end();
   return 0;
@@ -388,7 +388,7 @@ int QUICK_RANGE_SELECT_ARRAY::reset()
   End the current scan, if any: stop reading rows from the Unique and/or
   from the hlindex.
 */
-void QUICK_RANGE_SELECT_ARRAY::range_end()
+void QUICK_JSON_INDEX_SELECT::range_end()
 {
   end_unique_read();
   if (head->hli && head->hli->reading())
@@ -398,7 +398,7 @@ void QUICK_RANGE_SELECT_ARRAY::range_end()
 
 
 /* Stop reading rows from the Unique, if we are doing that */
-void QUICK_RANGE_SELECT_ARRAY::end_unique_read()
+void QUICK_JSON_INDEX_SELECT::end_unique_read()
 {
   if (reading_from_unique)
   {
@@ -418,11 +418,11 @@ void QUICK_RANGE_SELECT_ARRAY::end_unique_read()
   The hlindex scan is finished before any base table row is returned, so
   the hlindex is not being read when the caller updates/deletes the rows.
 */
-int QUICK_RANGE_SELECT_ARRAY::collect_rowids()
+int QUICK_JSON_INDEX_SELECT::collect_rowids()
 {
   handler *file= head->file;
   int err;
-  DBUG_ENTER("QUICK_RANGE_SELECT_ARRAY::collect_rowids");
+  DBUG_ENTER("QUICK_JSON_INDEX_SELECT::collect_rowids");
 
   if (!unique)
   {
@@ -482,10 +482,10 @@ int QUICK_RANGE_SELECT_ARRAY::collect_rowids()
   row may match more than one of them, so the rowids are first collected
   and de-duplicated in collect_rowids().
 */
-int QUICK_RANGE_SELECT_ARRAY::get_next()
+int QUICK_JSON_INDEX_SELECT::get_next()
 {
   int result;
-  DBUG_ENTER("QUICK_RANGE_SELECT_ARRAY::get_next");
+  DBUG_ENTER("QUICK_JSON_INDEX_SELECT::get_next");
   DBUG_ASSERT(n_points >= 1 && points);
 
   if (n_points > 1)
@@ -526,7 +526,7 @@ int QUICK_RANGE_SELECT_ARRAY::get_next()
 }
 
 
-void QUICK_RANGE_SELECT_ARRAY::add_used_key_part_to_set()
+void QUICK_JSON_INDEX_SELECT::add_used_key_part_to_set()
 {
   /* The only key part is the indexed JSON column */
   Field *field= head->field[head->key_info[index].key_part->field->field_index];
@@ -535,7 +535,7 @@ void QUICK_RANGE_SELECT_ARRAY::add_used_key_part_to_set()
 
 
 #ifndef DBUG_OFF
-void QUICK_RANGE_SELECT_ARRAY::dbug_dump(int indent, bool verbose)
+void QUICK_JSON_INDEX_SELECT::dbug_dump(int indent, bool verbose)
 {
   fprintf(DBUG_FILE, "%*squick range array select, key %s, length: %d, "
           "points: %u\n", indent, "", head->key_info[index].name.str,
@@ -544,7 +544,7 @@ void QUICK_RANGE_SELECT_ARRAY::dbug_dump(int indent, bool verbose)
 #endif
 
 
-QUICK_RANGE_SELECT_ARRAY::~QUICK_RANGE_SELECT_ARRAY()
+QUICK_JSON_INDEX_SELECT::~QUICK_JSON_INDEX_SELECT()
 {
   range_end();
   delete unique;

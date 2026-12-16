@@ -271,7 +271,7 @@ id	other
 5	0
 # (b) DELETE always removes every indexed element of the row -- this
 # is the one case that genuinely interleaves the read scan
-# (QUICK_RANGE_SELECT_ARRAY::get_next(), via ha_index_next_same())
+# (QUICK_JSON_INDEX_SELECT::get_next(), via ha_index_next_same())
 # with the per-row delete_row() (via hlindexes_on_delete()) on the
 # very same hlindex handler, row by row: delete_row() must not
 # disturb the read scan's position, or later matches get silently
@@ -1373,7 +1373,7 @@ COUNT(*)
 2100
 DROP TABLE t25;
 #
-# 26. QUICK_RANGE_SELECT_ARRAY as part of index_merge, and re-execution
+# 26. QUICK_JSON_INDEX_SELECT as part of index_merge, and re-execution
 # of a scan that was stopped before its end
 #
 CREATE TABLE t26 (

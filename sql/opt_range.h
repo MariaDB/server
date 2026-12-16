@@ -1431,7 +1431,7 @@ bool quick_range_seq_next(range_seq_t rseq, KEY_MULTI_RANGE *range);
 
 /*
   Base class for quick selects that read rows using a single index:
-  QUICK_RANGE_SELECT (and its descendants) and QUICK_RANGE_SELECT_ARRAY.
+  QUICK_RANGE_SELECT (and its descendants) and QUICK_JSON_INDEX_SELECT.
 
   These are the quick selects that can be merged by index_merge
   (QUICK_INDEX_MERGE_SELECT and QUICK_INDEX_INTERSECT_SELECT). get_type()
@@ -1590,7 +1590,7 @@ public:
   and de-duplicates them, like QUICK_INDEX_MERGE_SELECT does), and the
   base table rows are read from it through read_record.
 */
-class QUICK_RANGE_SELECT_ARRAY: public QUICK_SINGLE_INDEX_SELECT
+class QUICK_JSON_INDEX_SELECT: public QUICK_SINGLE_INDEX_SELECT
 {
   Unique *unique;
   /* used to get rows collected in Unique */
@@ -1612,13 +1612,13 @@ public:
   /* Number of elements in points */
   uint n_points;
 
-  QUICK_RANGE_SELECT_ARRAY(THD *thd, TABLE *table, uint index_arg,
-                           bool no_alloc, MEM_ROOT *parent_alloc)
+  QUICK_JSON_INDEX_SELECT(THD *thd, TABLE *table, uint index_arg,
+                          bool no_alloc, MEM_ROOT *parent_alloc)
     :QUICK_SINGLE_INDEX_SELECT(thd, table, index_arg, no_alloc, parent_alloc),
      unique(0), reading_from_unique(false), scan_started(false),
      points(0), points_length(0), n_points(0)
     {};
-  ~QUICK_RANGE_SELECT_ARRAY();
+  ~QUICK_JSON_INDEX_SELECT();
   int init() override { return 0; }
   int reset() override;
   int get_next() override;
@@ -1631,9 +1631,9 @@ public:
 #endif
 };
 
-QUICK_RANGE_SELECT_ARRAY *get_quick_select_array(PARAM *param, uint idx,
-                                                 SEL_ARG *key_tree,
-                                                 MEM_ROOT *parent_alloc);
+QUICK_JSON_INDEX_SELECT *get_quick_select_array(PARAM *param, uint idx,
+                                                SEL_ARG *key_tree,
+                                                MEM_ROOT *parent_alloc);
 
 
 /*
