@@ -1,0 +1,54 @@
+--source include/not_embedded.inc
+--source include/have_lowercase0.inc
+--source include/have_case_sensitive_file_system.inc
+--source include/no_view_protocol.inc
+
+--echo #
+--echo # MDEV-41974: context doesn't store all the case distinct tables
+--echo # context should contain 2 ddls
+--echo #
+CREATE TABLE t1 (a INT, KEY(a));
+CREATE TABLE T1 (b INT, KEY(b));
+INSERT INTO t1 VALUES (1),(2),(3),(4),(5),(6);
+INSERT INTO T1 VALUES (3),(4),(5),(6),(7),(8);
+SET optimizer_record_context=1;
+SELECT l.a + r.b AS joined_value FROM t1 AS l JOIN T1 AS r ON l.a=r.b
+WHERE l.a > 2 AND r.b > 3;
+--source include/opt_context_list_tables_ddls.inc
+--echo # each table must keep its own recorded index calls
+SELECT jt.name, JSON_EXTRACT(jt.calls, '$[*].index_name') AS mrr_indexes
+FROM JSON_TABLE(@opt_context, '$.tables[*]'
+       COLUMNS (name TEXT PATH '$.name',
+                calls JSON PATH '$.multi_range_read_info_const_calls')) AS jt
+ORDER BY jt.name;
+SET optimizer_record_context=DEFAULT;
+DROP TABLE t1, T1;
+
+--echo #
+--echo # Databases and tables that differ only by case, in different databases
+--echo #
+CREATE DATABASE db1;
+CREATE DATABASE DB1;
+CREATE TABLE db1.t1 (a INT, KEY(a));
+CREATE TABLE DB1.t1 (b INT, KEY(b));
+INSERT INTO db1.t1 VALUES (1),(2),(3),(4),(5),(6);
+INSERT INTO DB1.t1 VALUES (3),(4),(5),(6),(7),(8);
+SET optimizer_record_context=1;
+SELECT l.a + r.b AS joined_value FROM db1.t1 AS l JOIN DB1.t1 AS r ON l.a=r.b
+WHERE l.a > 2 AND r.b > 3;
+SET @ctx= (SELECT context FROM information_schema.optimizer_context);
+--source include/opt_context_list_tables_ddls.inc
+--echo # both databases must be present in the context
+SELECT @ctx LIKE '%CREATE DATABASE IF NOT EXISTS db1;%' AS has_db1,
+       @ctx LIKE '%CREATE DATABASE IF NOT EXISTS DB1;%' AS has_DB1;
+--echo # each table must keep its own recorded index calls
+SELECT jt.name, JSON_EXTRACT(jt.calls, '$[*].index_name') AS mrr_indexes
+FROM JSON_TABLE(@opt_context, '$.tables[*]'
+       COLUMNS (name TEXT PATH '$.name',
+                calls JSON PATH '$.multi_range_read_info_const_calls')) AS jt
+ORDER BY jt.name;
+SET optimizer_record_context=DEFAULT;
+DROP DATABASE db1;
+DROP DATABASE DB1;
+
+--echo # End of 13.1 tests
