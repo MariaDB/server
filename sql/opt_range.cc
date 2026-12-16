@@ -2363,7 +2363,7 @@ public:
     QUICK_SINGLE_INDEX_SELECT *quick;
     const KEY &keyinfo= param->table->key_info[param->real_keynr[key_idx]];
     if (keyinfo.algorithm == HA_KEY_ALG_ARRAY)
-      quick= get_quick_select_array(param, key_idx, key, parent_alloc);
+      quick= get_quick_select_json_index(param, key_idx, key, parent_alloc);
     else
       quick= get_quick_select(param, key_idx, key, mrr_flags, mrr_buf_size,
                               parent_alloc);
@@ -13012,7 +13012,7 @@ get_quick_select(PARAM *param,uint idx,SEL_ARG *key_tree, uint mrr_flags,
     param->table->key_info[param->real_keynr[idx]].algorithm;
   DBUG_ENTER("get_quick_select");
 
-  /* JSON array indexes use get_quick_select_array() instead */
+  /* JSON array indexes use get_quick_select_json_index() instead */
   DBUG_ASSERT(algo != HA_KEY_ALG_ARRAY);
 
   if (algo == HA_KEY_ALG_RTREE)

@@ -1631,9 +1631,9 @@ public:
 #endif
 };
 
-QUICK_JSON_INDEX_SELECT *get_quick_select_array(PARAM *param, uint idx,
-                                                SEL_ARG *key_tree,
-                                                MEM_ROOT *parent_alloc);
+QUICK_JSON_INDEX_SELECT *get_quick_select_json_index(PARAM *param, uint idx,
+                                                     SEL_ARG *key_tree,
+                                                     MEM_ROOT *parent_alloc);
 
 
 /*
