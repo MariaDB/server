@@ -1,0 +1,322 @@
+#
+# MDEV-36641 Oracle Compatibility - INITCAP function
+#
+SET NAMES utf8mb4;
+#
+# Examples in various character sets
+#
+SELECT INITCAP(CONVERT('élan VITAL ÿb µx ßa ªa ºb' USING latin1)) AS latin1;
+latin1
+Élan Vital ÿb µx ßa ªA ºB
+SELECT HEX(INITCAP(CONVERT('ÿb' USING latin1))) AS latin1_y_has_no_upper;
+latin1_y_has_no_upper
+FF62
+SELECT INITCAP(CONVERT('źdźbło ŁÓDŹ żółw' USING latin2)) AS latin2;
+latin2
+Źdźbło Łódź Żółw
+SELECT INITCAP(CONVERT('istanbul ılık IŞIK' USING latin5)) AS latin5_turkish;
+latin5_turkish
+İstanbul Ilık Işık
+SELECT INITCAP(CONVERT('мОСКВА привет' USING cp1251)) AS cp1251,
+INITCAP(CONVERT('мОСКВА привет' USING koi8r)) AS koi8r;
+cp1251	koi8r
+Москва Привет	Москва Привет
+SELECT INITCAP(CONVERT('ΑΘΗΝΑ γεια' USING greek)) AS greek;
+greek
+Αθηνα Γεια
+SELECT INITCAP(CONVERT('שלום world' USING hebrew)) AS hebrew,
+INITCAP(CONVERT('สวัสดี world' USING tis620)) AS tis620;
+hebrew	tis620
+שלום World	สวัสดี World
+SELECT INITCAP(CONVERT('hELLO wORLD ǆemal ΟΔΟΣ' USING utf8mb3)) AS utf8mb3;
+utf8mb3
+Hello World Ǆemal Οδοσ
+SELECT CONVERT(INITCAP(CONVERT('hELLO wORLD ǆemal ΟΔΟΣ' USING ucs2))
+USING utf8mb4) AS ucs2;
+ucs2
+Hello World Ǆemal Οδοσ
+SELECT CONVERT(INITCAP(CONVERT('hELLO wORLD ǆemal 𐐨𐐨 𐐨' USING utf16))
+USING utf8mb4) AS utf16;
+utf16
+Hello World Ǆemal 𐐀𐐨 𐐀
+# utf16le_general_ci does not convert supplementary characters,
+# the same as UPPER() and LOWER()
+SELECT CONVERT(INITCAP(CONVERT('hELLO wORLD ǆemal 𐐨𐐨 𐐨' USING utf16le))
+USING utf8mb4) AS utf16le;
+utf16le
+Hello World Ǆemal 𐐨𐐨 𐐨
+SELECT CONVERT(INITCAP(CONVERT('hELLO wORLD ǆemal 𐐨𐐨 𐐨' USING utf32))
+USING utf8mb4) AS utf32;
+utf32
+Hello World Ǆemal 𐐀𐐨 𐐀
+SELECT CONVERT(INITCAP(CONVERT('tokyo 東京abc ａｂｃ ｄＥＦ αβγ АБВ' USING sjis))
+USING utf8mb4) AS sjis;
+sjis
+Tokyo 東京Abc Ａｂｃ Ｄｅｆ Αβγ Абв
+SELECT CONVERT(INITCAP(CONVERT('tokyo 東京abc ａｂｃ ｄＥＦ αβγ АБВ' USING cp932))
+USING utf8mb4) AS cp932;
+cp932
+Tokyo 東京Abc Ａｂｃ Ｄｅｆ Αβγ Абв
+SELECT CONVERT(INITCAP(CONVERT('tokyo 東京abc ａｂｃ ｄＥＦ αβγ АБВ' USING ujis))
+USING utf8mb4) AS ujis;
+ujis
+Tokyo 東京Abc Ａｂｃ Ｄｅｆ Αβγ Абв
+SELECT CONVERT(INITCAP(CONVERT('tokyo 東京abc ａｂｃ ｄＥＦ αβγ АБВ' USING eucjpms))
+USING utf8mb4) AS eucjpms;
+eucjpms
+Tokyo 東京Abc Ａｂｃ Ｄｅｆ Αβγ Абв
+SELECT CONVERT(INITCAP(CONVERT('seoul 서울abc ａｂｃ αβγ АБВ' USING euckr))
+USING utf8mb4) AS euckr;
+euckr
+Seoul 서울Abc Ａｂｃ Αβγ Абв
+SELECT CONVERT(INITCAP(CONVERT('beijing 北京abc ａｂｃ αβγ АБВ' USING gbk))
+USING utf8mb4) AS gbk;
+gbk
+Beijing 北京Abc Ａｂｃ Αβγ Абв
+SELECT CONVERT(INITCAP(CONVERT('beijing 北京abc ａｂｃ αβγ АБВ' USING gb2312))
+USING utf8mb4) AS gb2312;
+gb2312
+Beijing 北京Abc Ａｂｃ Αβγ Абв
+SELECT CONVERT(INITCAP(CONVERT('taipei 台北abc ａｂｃ αβγ' USING big5))
+USING utf8mb4) AS big5;
+big5
+Taipei 台北Abc Ａｂｃ Αβγ
+# Bytes which are not mapped to Unicode are not changed
+# and start a new word
+SELECT HEX(INITCAP(_cp1250 x'618162')) AS c1,
+HEX(INITCAP(_cp1250 x'6181816162')) AS c2,
+HEX(INITCAP(_cp1250 x'81')) AS c3;
+c1	c2	c3
+418142	4181814162	81
+# So are multi-byte characters which are not mapped to Unicode
+SELECT HEX(INITCAP(_big5 x'C86162')) AS big5,
+HEX(INITCAP(_sjis x'EB6162')) AS sjis,
+HEX(INITCAP(_cp932 x'EB6162')) AS cp932,
+HEX(INITCAP(_gbk x'FE6162')) AS gbk,
+HEX(INITCAP(_euckr x'A5AB6162')) AS euckr;
+big5	sjis	cp932	gbk	euckr
+C86142	EB6142	EB6142	FE6142	A5AB4162
+SELECT HEX(INITCAP(_ujis x'8FA3E16162')) AS ujis,
+HEX(INITCAP(_eucjpms x'8FA3E16162')) AS eucjpms,
+HEX(INITCAP(_gb2312 x'A2A1A3E162')) AS gb2312;
+ujis	eucjpms	gb2312
+8FA3E14162	8FA3E14162	A2A1A3C162
+#
+# INITCAP() can convert ASCII letters to non-ASCII ones in Turkish
+# collations (i -> dotted I, I -> dotless i), so its result is not
+# ASCII-only and is converted to latin5 when mixed with a latin1
+# string, rather than the other way round (as for UPPER() and LOWER())
+#
+SELECT HEX(INITCAP(_latin5'i')) AS c1, INITCAP(_latin5'i') = _latin1'I' AS c2;
+c1	c2
+DD	0
+SELECT HEX(INITCAP(_latin5'istanbul')) AS c1,
+INITCAP(_latin5'istanbul') = _latin1'Istanbul' AS c2,
+_latin1'Istanbul' = INITCAP(_latin5'istanbul') AS c3;
+c1	c2	c3
+DD7374616E62756C	0	0
+SELECT HEX(INITCAP(_latin5'IZMIR')) AS c1,
+INITCAP(_latin5'IZMIR') = _latin1'Izmir' AS c2;
+c1	c2
+497A6DFD72	0
+SELECT HEX(UPPER(_latin5'i')) AS c1, UPPER(_latin5'i') = _latin1'I' AS c2;
+c1	c2
+DD	0
+#
+# Every byte of every 8-bit character set:
+# - word characters are the same as in utf8mb4
+# - a word character is converted to UPPER() at the start of a word
+#   and to LOWER() inside a word, other characters are not changed
+# - bytes not mapped to Unicode are not word characters
+#
+CREATE TABLE t1 (
+cs VARCHAR(32) PRIMARY KEY, chars INT, unmapped INT, words INT,
+err_class INT, err_start INT, err_inner INT, err_delim INT,
+err_unmapped INT
+);
+CREATE TEMPORARY TABLE cs8 (cs VARCHAR(32));
+INSERT INTO cs8 VALUES
+('armscii8'), ('ascii'), ('cp1250'), ('cp1251'), ('cp1256'), ('cp1257'),
+('cp850'), ('cp852'), ('cp866'), ('dec8'), ('geostd8'), ('greek'),
+('hebrew'), ('hp8'), ('keybcs2'), ('koi8r'), ('koi8u'), ('latin1'),
+('latin2'), ('latin5'), ('latin7'), ('macce'), ('macroman'), ('swe7'),
+('tis620');
+DROP TEMPORARY TABLE cs8;
+SELECT * FROM t1 ORDER BY cs;
+cs	chars	unmapped	words	err_class	err_start	err_inner	err_delim	err_unmapped
+armscii8	256	0	138	0	0	0	0	0
+ascii	128	128	62	0	0	0	0	0
+cp1250	251	5	144	0	0	0	0	0
+cp1251	255	1	157	0	0	0	0	0
+cp1256	248	8	79	0	0	0	0	0
+cp1257	244	12	130	0	0	0	0	0
+cp850	256	0	127	0	0	0	0	0
+cp852	256	0	143	0	0	0	0	0
+cp866	256	0	134	0	0	0	0	0
+dec8	242	14	122	0	0	0	0	0
+geostd8	215	41	101	0	0	0	0	0
+greek	250	6	131	0	0	0	0	0
+hebrew	220	36	63	0	0	0	0	0
+hp8	255	1	129	0	0	0	0	0
+keybcs2	256	0	120	0	0	0	0	0
+koi8r	256	0	128	0	0	0	0	0
+koi8u	256	0	136	0	0	0	0	0
+latin1	256	0	133	0	0	0	0	0
+latin2	256	0	143	0	0	0	0	0
+latin5	256	0	125	0	0	0	0	0
+latin7	256	0	130	0	0	0	0	0
+macce	256	0	155	0	0	0	0	0
+macroman	256	0	128	0	0	0	0	0
+swe7	127	129	72	0	0	0	0	0
+tis620	256	0	72	0	0	0	0	0
+DROP TABLE t1;
+#
+# Every character U+0000..U+FFFF (utf8mb3, ucs2)
+# and U+0000..U+1FFFF (utf16, utf16le, utf32), checked as above
+#
+CREATE TABLE t1 (code INT PRIMARY KEY, c VARCHAR(1) CHARACTER SET utf32);
+INSERT INTO t1 SELECT seq, CHAR(seq USING utf32) FROM seq_0_to_131071
+WHERE seq NOT BETWEEN 0xD800 AND 0xDFFF;
+CREATE TABLE t2 (
+cs VARCHAR(32) PRIMARY KEY, chars INT, words INT, words_md5 VARCHAR(32),
+err_class INT, err_start INT, err_inner INT, err_delim INT
+);
+SELECT * FROM t2 ORDER BY cs;
+cs	chars	words	words_md5	err_class	err_start	err_inner	err_delim
+ucs2	63488	3091	e2dd13ac82bc21cde42755c6f7a8c6dc	0	0	0	0
+utf16	129024	5038	e75efbe9d3229e7043b8952a84f5f053	0	0	0	0
+utf16le	129024	5038	e75efbe9d3229e7043b8952a84f5f053	0	0	0	0
+utf32	129024	5038	e75efbe9d3229e7043b8952a84f5f053	0	0	0	0
+utf8mb3	63488	3091	e2dd13ac82bc21cde42755c6f7a8c6dc	0	0	0	0
+DROP TABLE t2;
+#
+# Multi-byte Asian character sets: all characters of the blocks
+# U+0000..U+04FF, U+1E00..U+1FFF, U+2100..U+24FF, U+3000..U+30FF,
+# U+4E00..U+4EFF, U+FF00..U+FFEF which exist in the character set,
+# checked as above
+#
+CREATE TABLE t2 (
+cs VARCHAR(32) PRIMARY KEY, chars INT, words INT,
+err_class INT, err_start INT, err_inner INT, err_delim INT
+);
+CREATE TEMPORARY TABLE csmb (id INT, cs VARCHAR(32));
+INSERT INTO csmb VALUES (1,'big5'), (2,'cp932'), (3,'eucjpms'), (4,'euckr'),
+(5,'gb2312'), (6,'gbk'), (7,'sjis'), (8,'ujis');
+DROP TEMPORARY TABLE csmb;
+SELECT * FROM t2 ORDER BY cs;
+cs	chars	words	err_class	err_start	err_inner	err_delim
+big5	723	247	0	0	0	0
+cp932	818	260	0	0	0	0
+eucjpms	1128	505	0	0	0	0
+euckr	840	314	0	0	0	0
+gb2312	813	276	0	0	0	0
+gbk	974	300	0	0	0	0
+sjis	762	240	0	0	0	0
+ujis	1076	485	0	0	0	0
+DROP TABLE t1, t2;
+#
+# Multi-byte Asian character sets: every 2-byte code 0x8100..0xFFFF
+# (and every 3-byte code 0x8FA1A1..0x8FFEFE in ujis and eucjpms)
+# which is a correct character, but is not mapped to Unicode,
+# is not changed and starts a new word
+#
+CREATE TABLE t1 (
+cs VARCHAR(32), bytes INT, chars INT, unmapped INT, err_unmapped INT,
+PRIMARY KEY (cs, bytes)
+);
+CREATE TEMPORARY TABLE csmb (id INT, cs VARCHAR(32), bytes INT);
+INSERT INTO csmb VALUES (1,'big5',2), (2,'cp932',2), (3,'eucjpms',2),
+(4,'euckr',2), (5,'gb2312',2), (6,'gbk',2),
+(7,'sjis',2), (8,'ujis',2),
+(9,'eucjpms',3), (10,'ujis',3);
+DROP TEMPORARY TABLE csmb;
+SELECT * FROM t1 ORDER BY cs, bytes;
+cs	bytes	chars	unmapped	err_unmapped
+big5	2	13973	256	0
+cp932	2	23313	1676	0
+eucjpms	2	8899	934	0
+eucjpms	3	8836	1723	0
+euckr	2	22428	5380	0
+gb2312	2	8178	733	0
+gbk	2	23940	2149	0
+sjis	2	23313	4401	0
+ujis	2	8899	1017	0
+ujis	3	8836	1829	0
+DROP TABLE t1;
+#
+# Data types
+#
+CREATE TABLE t1 (
+c_latin5 VARCHAR(10) CHARACTER SET latin5,
+c_ucs2 VARCHAR(10) CHARACTER SET ucs2,
+c_utf16 VARCHAR(10) CHARACTER SET utf16,
+c_utf16le VARCHAR(10) CHARACTER SET utf16le,
+c_utf32 VARCHAR(10) CHARACTER SET utf32,
+c_sjis VARCHAR(10) CHARACTER SET sjis,
+c_ujis VARCHAR(10) CHARACTER SET ujis,
+c_eucjpms VARCHAR(10) CHARACTER SET eucjpms
+);
+CREATE TABLE t2 AS SELECT
+INITCAP(c_latin5) AS c_latin5, INITCAP(c_ucs2) AS c_ucs2,
+INITCAP(c_utf16) AS c_utf16, INITCAP(c_utf16le) AS c_utf16le,
+INITCAP(c_utf32) AS c_utf32, INITCAP(c_sjis) AS c_sjis,
+INITCAP(c_ujis) AS c_ujis, INITCAP(c_eucjpms) AS c_eucjpms
+FROM t1;
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `c_latin5` varchar(10) CHARACTER SET latin5 COLLATE latin5_turkish_ci DEFAULT NULL,
+  `c_ucs2` varchar(10) CHARACTER SET ucs2 COLLATE ucs2_uca1400_ai_ci DEFAULT NULL,
+  `c_utf16` varchar(10) CHARACTER SET utf16 COLLATE utf16_uca1400_ai_ci DEFAULT NULL,
+  `c_utf16le` varchar(10) CHARACTER SET utf16le COLLATE utf16le_general_ci DEFAULT NULL,
+  `c_utf32` varchar(10) CHARACTER SET utf32 COLLATE utf32_uca1400_ai_ci DEFAULT NULL,
+  `c_sjis` varchar(10) CHARACTER SET sjis COLLATE sjis_japanese_ci DEFAULT NULL,
+  `c_ujis` varchar(20) CHARACTER SET ujis COLLATE ujis_japanese_ci DEFAULT NULL,
+  `c_eucjpms` varchar(20) CHARACTER SET eucjpms COLLATE eucjpms_japanese_ci DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+# ujis and eucjpms: the result length is the length of LOWER(),
+# which is longer than the length of UPPER()
+CREATE TABLE t3 AS SELECT
+UPPER(c_ujis) AS upper_ujis, LOWER(c_ujis) AS lower_ujis,
+UPPER(c_eucjpms) AS upper_eucjpms, LOWER(c_eucjpms) AS lower_eucjpms
+FROM t1;
+SHOW CREATE TABLE t3;
+Table	Create Table
+t3	CREATE TABLE `t3` (
+  `upper_ujis` varchar(10) CHARACTER SET ujis COLLATE ujis_japanese_ci DEFAULT NULL,
+  `lower_ujis` varchar(20) CHARACTER SET ujis COLLATE ujis_japanese_ci DEFAULT NULL,
+  `upper_eucjpms` varchar(10) CHARACTER SET eucjpms COLLATE eucjpms_japanese_ci DEFAULT NULL,
+  `lower_eucjpms` varchar(20) CHARACTER SET eucjpms COLLATE eucjpms_japanese_ci DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP TABLE t1, t2, t3;
+#
+# Numbers and temporal values with a ucs2 connection: the result is
+# in the connection character set, like for UPPER() and LOWER()
+#
+SET character_set_connection=ucs2, collation_connection=ucs2_general_ci;
+CREATE TEMPORARY TABLE t1 AS SELECT
+INITCAP(123) AS c1, UPPER(123) AS c2, INITCAP(-1.5) AS c3,
+INITCAP(1.5e0) AS c4, INITCAP(DATE'2024-01-15') AS c5,
+INITCAP(TIME'10:20:30') AS c6, INITCAP(TIMESTAMP'2024-01-15 10:20:30') AS c7;
+SET NAMES utf8mb4;
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TEMPORARY TABLE `t1` (
+  `c1` varchar(3) CHARACTER SET ucs2 COLLATE ucs2_general_ci DEFAULT NULL,
+  `c2` varchar(3) CHARACTER SET ucs2 COLLATE ucs2_general_ci DEFAULT NULL,
+  `c3` varchar(4) CHARACTER SET ucs2 COLLATE ucs2_general_ci DEFAULT NULL,
+  `c4` varchar(5) CHARACTER SET ucs2 COLLATE ucs2_general_ci DEFAULT NULL,
+  `c5` varchar(10) CHARACTER SET ucs2 COLLATE ucs2_general_ci DEFAULT NULL,
+  `c6` varchar(10) CHARACTER SET ucs2 COLLATE ucs2_general_ci DEFAULT NULL,
+  `c7` varchar(19) CHARACTER SET ucs2 COLLATE ucs2_general_ci DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+SELECT HEX(c1), HEX(c2), HEX(c3), HEX(c4) FROM t1;
+HEX(c1)	HEX(c2)	HEX(c3)	HEX(c4)
+003100320033	003100320033	002D0031002E0035	0031002E0035
+SELECT HEX(c5), HEX(c6), HEX(c7) FROM t1;
+HEX(c5)	HEX(c6)	HEX(c7)
+0032003000320034002D00300031002D00310035	00310030003A00320030003A00330030	0032003000320034002D00300031002D00310035002000310030003A00320030003A00330030
+DROP TEMPORARY TABLE t1;
+#
+# End of 13.3 tests
+#

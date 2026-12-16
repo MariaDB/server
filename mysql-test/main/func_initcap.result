@@ -1,0 +1,761 @@
+#
+# MDEV-36641 Oracle Compatibility - INITCAP function
+#
+SET NAMES utf8mb4;
+#
+# Words: the first character of a word is converted to upper case,
+# the other characters of the word are converted to lower case
+#
+SELECT INITCAP('the soap') AS c1, INITCAP('THE SOAP') AS c2,
+INITCAP('hELLO wORLD') AS c3, INITCAP('mIxEd CaSe WoRdS') AS c4;
+c1	c2	c3	c4
+The Soap	The Soap	Hello World	Mixed Case Words
+SELECT INITCAP('a') AS c1, INITCAP('A') AS c2, INITCAP('ab') AS c3,
+INITCAP('AB') AS c4, INITCAP('a b c') AS c5;
+c1	c2	c3	c4	c5
+A	A	Ab	Ab	A B C
+SELECT QUOTE(INITCAP('  leading and trailing  ')) AS c1,
+INITCAP('many    spaces') AS c2;
+c1	c2
+'  Leading And Trailing  '	Many    Spaces
+SELECT HEX(INITCAP('a\tb\nc\rd\0e')) AS c1;
+c1
+4109420A430D440045
+# Every ASCII character between two letters:
+# digits and letters belong to the word, other characters do not
+SELECT
+GROUP_CONCAT(IF(RIGHT(HEX(INITCAP(CONCAT('a', CHAR(seq USING utf8mb4), 'B'))),
+2)='62', HEX(seq), NULL) ORDER BY seq) AS word,
+GROUP_CONCAT(IF(RIGHT(HEX(INITCAP(CONCAT('a', CHAR(seq USING utf8mb4), 'B'))),
+2)='42', HEX(seq), NULL) ORDER BY seq) AS not_word
+FROM seq_0_to_127;
+word	not_word
+30,31,32,33,34,35,36,37,38,39,41,42,43,44,45,46,47,48,49,4A,4B,4C,4D,4E,4F,50,51,52,53,54,55,56,57,58,59,5A,61,62,63,64,65,66,67,68,69,6A,6B,6C,6D,6E,6F,70,71,72,73,74,75,76,77,78,79,7A	0,1,2,3,4,5,6,7,8,9,A,B,C,D,E,F,10,11,12,13,14,15,16,17,18,19,1A,1B,1C,1D,1E,1F,20,21,22,23,24,25,26,27,28,29,2A,2B,2C,2D,2E,2F,3A,3B,3C,3D,3E,3F,40,5B,5C,5D,5E,5F,60,7B,7C,7D,7E,7F
+SELECT INITCAP(GROUP_CONCAT(CONCAT('x', CHAR(seq USING utf8mb4), 'x')
+ORDER BY seq SEPARATOR ' ')) AS c1
+FROM seq_33_to_126;
+c1
+X!X X"X X#X X$X X%X X&X X'X X(X X)X X*X X+X X,X X-X X.X X/X X0x X1x X2x X3x X4x X5x X6x X7x X8x X9x X:X X;X X<X X=X X>X X?X X@X Xax Xbx Xcx Xdx Xex Xfx Xgx Xhx Xix Xjx Xkx Xlx Xmx Xnx Xox Xpx Xqx Xrx Xsx Xtx Xux Xvx Xwx Xxx Xyx Xzx X[X X\X X]X X^X X_X X`X Xax Xbx Xcx Xdx Xex Xfx Xgx Xhx Xix Xjx Xkx Xlx Xmx Xnx Xox Xpx Xqx Xrx Xsx Xtx Xux Xvx Xwx Xxx Xyx Xzx X{X X|X X}X X~X
+# Digits are word characters and are not changed
+SELECT INITCAP('123hello') AS c1, INITCAP('1A 1a') AS c2,
+INITCAP('12-ab') AS c3, INITCAP('ab12CD34ef') AS c4,
+INITCAP('3rd 4TH 21ST') AS c5;
+c1	c2	c3	c4	c5
+123hello	1a 1a	12-Ab	Ab12cd34ef	3rd 4th 21st
+SELECT INITCAP('0x1f 1e10 v2.0 mp3 4x4') AS c1, INITCAP('123 456') AS c2;
+c1	c2
+0x1f 1e10 V2.0 Mp3 4x4	123 456
+# Typical strings
+SELECT INITCAP('o''neil') AS c1, INITCAP('mary-ann') AS c2,
+INITCAP('mcdonald') AS c3, INITCAP('van der berg') AS c4,
+INITCAP('don''t stop') AS c5;
+c1	c2	c3	c4	c5
+O'Neil	Mary-Ann	Mcdonald	Van Der Berg	Don'T Stop
+SELECT INITCAP('user@example.com') AS c1,
+INITCAP('https://www.mariadb.org/path?q=a&r=b') AS c2;
+c1	c2
+User@Example.Com	Https://Www.Mariadb.Org/Path?Q=A&R=B
+SELECT INITCAP('/usr/local/bin') AS c1, INITCAP('snake_case_name') AS c2,
+INITCAP('camelCaseName') AS c3, INITCAP('"quoted" (paren) [br]') AS c4;
+c1	c2	c3	c4
+/Usr/Local/Bin	Snake_Case_Name	Camelcasename	"Quoted" (Paren) [Br]
+#
+# NULL and empty string
+#
+SELECT INITCAP(NULL) AS c1, INITCAP(@unset_variable) AS c2,
+INITCAP(NULLIF('a','a')) AS c3, INITCAP(NULL) IS NULL AS c4;
+c1	c2	c3	c4
+NULL	NULL	NULL	1
+SELECT QUOTE(INITCAP('')) AS c1, INITCAP('') IS NULL AS c2,
+QUOTE(INITCAP(' ')) AS c3, QUOTE(INITCAP('   ')) AS c4;
+c1	c2	c3	c4
+''	0	' '	'   '
+#
+# Arguments of other data types are converted to strings first
+#
+SELECT INITCAP(1234) AS c1, INITCAP(-12.5) AS c2, INITCAP(1e3) AS c3,
+INITCAP(TRUE) AS c4, INITCAP(18446744073709551615) AS c5;
+c1	c2	c3	c4	c5
+1234	-12.5	1000	1	18446744073709551615
+SELECT INITCAP(DATE'2024-01-15') AS c1,
+INITCAP(TIMESTAMP'2024-01-15 10:20:30.123456') AS c2,
+INITCAP(TIME'10:20:30') AS c3;
+c1	c2	c3
+2024-01-15	2024-01-15 10:20:30.123456	10:20:30
+CREATE TABLE t1 (
+c_tinyint TINYINT, c_bigint BIGINT UNSIGNED, c_decimal DECIMAL(10,3),
+c_float FLOAT, c_double DOUBLE, c_bit BIT(8), c_year YEAR,
+c_date DATE, c_time TIME(3), c_datetime DATETIME(6),
+c_enum ENUM('xy','zw'), c_set SET('ab','cd'), c_json JSON,
+c_inet6 INET6, c_uuid UUID, c_point POINT
+);
+INSERT INTO t1 VALUES (
+-5, 18446744073709551615, 12.5, 1.5, -2.25e10, b'01100001', 2024,
+'2024-01-15', '10:20:30.5', '2024-01-15 10:20:30.123456',
+'zw', 'ab,cd', '{"kEy":"vAL"}',
+'ABCD::EF', '6ccd780c-baba-1026-9564-5b8c656024db', POINT(1,2)
+);
+SELECT INITCAP(c_tinyint), INITCAP(c_bigint), INITCAP(c_decimal),
+INITCAP(c_float), INITCAP(c_double), HEX(INITCAP(c_bit)),
+INITCAP(c_year), INITCAP(c_date), INITCAP(c_time),
+INITCAP(c_datetime)
+FROM t1;
+INITCAP(c_tinyint)	INITCAP(c_bigint)	INITCAP(c_decimal)	INITCAP(c_float)	INITCAP(c_double)	HEX(INITCAP(c_bit))	INITCAP(c_year)	INITCAP(c_date)	INITCAP(c_time)	INITCAP(c_datetime)
+-5	18446744073709551615	12.500	1.5	-22500000000	61	2024	2024-01-15	10:20:30.500	2024-01-15 10:20:30.123456
+SELECT INITCAP(c_enum), INITCAP(c_set), INITCAP(c_json), INITCAP(c_inet6),
+INITCAP(c_uuid), INITCAP(c_point) = c_point AS point_not_changed
+FROM t1;
+INITCAP(c_enum)	INITCAP(c_set)	INITCAP(c_json)	INITCAP(c_inet6)	INITCAP(c_uuid)	point_not_changed
+Zw	Ab,Cd	{"Key":"Val"}	Abcd::Ef	6ccd780c-Baba-1026-9564-5b8c656024db	1
+DROP TABLE t1;
+# Binary strings are returned as is
+SELECT HEX(INITCAP(_binary'hello WORLD')) AS c1, HEX(INITCAP(0x61)) AS c2,
+HEX(INITCAP(X'68656C6C6F')) AS c3, HEX(INITCAP(b'01100001')) AS c4,
+HEX(INITCAP(CAST('hello' AS BINARY))) AS c5,
+HEX(INITCAP(BINARY 'hello')) AS c6;
+c1	c2	c3	c4	c5	c6
+68656C6C6F20574F524C44	61	68656C6C6F	61	68656C6C6F	68656C6C6F
+CREATE TABLE t1 (a VARBINARY(20), b BLOB);
+INSERT INTO t1 VALUES ('hello WORLD', 'hello WORLD');
+SELECT INITCAP(a), INITCAP(b) FROM t1;
+INITCAP(a)	INITCAP(b)
+hello WORLD	hello WORLD
+DROP TABLE t1;
+#
+# Errors
+#
+SELECT INITCAP();
+ERROR 42000: Incorrect parameter count in the call to native function 'INITCAP'
+SELECT INITCAP('a', 'b');
+ERROR 42000: Incorrect parameter count in the call to native function 'INITCAP'
+SELECT INITCAP('a' AS x);
+ERROR 42000: Incorrect parameters in the call to native function 'INITCAP'
+SELECT INITCAP(ROW(1,2));
+ERROR 21000: Operand should contain 1 column(s)
+SELECT INITCAP((SELECT 1, 2));
+ERROR 21000: Operand should contain 1 column(s)
+SELECT INITCAP((SELECT 'a' UNION SELECT 'b'));
+ERROR 21000: Subquery returns more than 1 row
+SELECT INITCAP(_latin1'a' COLLATE latin1_bin) =
+_latin1'A' COLLATE latin1_general_ci;
+ERROR HY000: Illegal mix of collations (latin1_bin,EXPLICIT) and (latin1_general_ci,EXPLICIT) for operation '='
+#
+# Result data type: the same as for UPPER() and LOWER()
+#
+CREATE TABLE t1 (
+c_varchar VARCHAR(10),
+c_varchar_nn VARCHAR(10) NOT NULL,
+c_char CHAR(10),
+c_latin1 VARCHAR(10) CHARACTER SET latin1,
+c_general VARCHAR(10) COLLATE utf8mb4_general_ci,
+c_tinytext TINYTEXT,
+c_text TEXT,
+c_mediumtext MEDIUMTEXT,
+c_longtext LONGTEXT,
+c_varbinary VARBINARY(10),
+c_blob BLOB,
+c_int INT,
+c_double DOUBLE,
+c_date DATE,
+c_datetime DATETIME(6),
+c_enum ENUM('a','bb'),
+c_json JSON,
+c_inet6 INET6,
+c_point POINT
+);
+CREATE TABLE t2 AS SELECT
+INITCAP(c_varchar) AS c_varchar, INITCAP(c_varchar_nn) AS c_varchar_nn,
+INITCAP(c_char) AS c_char, INITCAP(c_latin1) AS c_latin1,
+INITCAP(c_general) AS c_general, INITCAP(c_tinytext) AS c_tinytext,
+INITCAP(c_text) AS c_text, INITCAP(c_mediumtext) AS c_mediumtext,
+INITCAP(c_longtext) AS c_longtext, INITCAP(c_varbinary) AS c_varbinary,
+INITCAP(c_blob) AS c_blob, INITCAP(c_int) AS c_int,
+INITCAP(c_double) AS c_double, INITCAP(c_date) AS c_date,
+INITCAP(c_datetime) AS c_datetime, INITCAP(c_enum) AS c_enum,
+INITCAP(c_json) AS c_json, INITCAP(c_inet6) AS c_inet6,
+INITCAP(c_point) AS c_point,
+INITCAP(NULL) AS c_null, INITCAP('abc') AS c_literal,
+INITCAP(_latin1'abc') AS c_literal_latin1
+FROM t1;
+SHOW CREATE TABLE t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `c_varchar` varchar(20) DEFAULT NULL,
+  `c_varchar_nn` varchar(20) DEFAULT NULL,
+  `c_char` varchar(20) DEFAULT NULL,
+  `c_latin1` varchar(10) CHARACTER SET latin1 COLLATE latin1_swedish_ci DEFAULT NULL,
+  `c_general` varchar(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci DEFAULT NULL,
+  `c_tinytext` varchar(510) DEFAULT NULL,
+  `c_text` mediumtext DEFAULT NULL,
+  `c_mediumtext` longtext DEFAULT NULL,
+  `c_longtext` longtext DEFAULT NULL,
+  `c_varbinary` varbinary(10) DEFAULT NULL,
+  `c_blob` blob DEFAULT NULL,
+  `c_int` varchar(22) DEFAULT NULL,
+  `c_double` varchar(44) DEFAULT NULL,
+  `c_date` varchar(20) DEFAULT NULL,
+  `c_datetime` varchar(52) DEFAULT NULL,
+  `c_enum` varchar(4) DEFAULT NULL,
+  `c_json` longtext CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT NULL,
+  `c_inet6` varchar(78) DEFAULT NULL,
+  `c_point` longblob DEFAULT NULL,
+  `c_null` binary(0) DEFAULT NULL,
+  `c_literal` varchar(6) DEFAULT NULL,
+  `c_literal_latin1` varchar(3) CHARACTER SET latin1 COLLATE latin1_swedish_ci DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+CREATE TABLE t3 AS SELECT
+UPPER(c_varchar) AS c_varchar, UPPER(c_varchar_nn) AS c_varchar_nn,
+UPPER(c_char) AS c_char, UPPER(c_latin1) AS c_latin1,
+UPPER(c_general) AS c_general, UPPER(c_tinytext) AS c_tinytext,
+UPPER(c_text) AS c_text, UPPER(c_mediumtext) AS c_mediumtext,
+UPPER(c_longtext) AS c_longtext, UPPER(c_varbinary) AS c_varbinary,
+UPPER(c_blob) AS c_blob, UPPER(c_int) AS c_int,
+UPPER(c_double) AS c_double, UPPER(c_date) AS c_date,
+UPPER(c_datetime) AS c_datetime, UPPER(c_enum) AS c_enum,
+UPPER(c_json) AS c_json, UPPER(c_inet6) AS c_inet6,
+UPPER(c_point) AS c_point,
+UPPER(NULL) AS c_null, UPPER('abc') AS c_literal,
+UPPER(_latin1'abc') AS c_literal_latin1
+FROM t1;
+# Columns where INITCAP() and UPPER() differ (expect none)
+SELECT a.column_name, a.column_type, b.column_type
+FROM information_schema.columns a
+JOIN information_schema.columns b
+ON b.table_schema='test' AND b.table_name='t3'
+  AND b.column_name=a.column_name
+WHERE a.table_schema='test' AND a.table_name='t2'
+  AND (a.column_type<>b.column_type OR a.is_nullable<>b.is_nullable
+OR NOT a.collation_name<=>b.collation_name)
+ORDER BY a.ordinal_position;
+column_name	column_type	column_type
+DROP TABLE t1, t2, t3;
+SELECT CHARSET(INITCAP('a')) AS c1, COLLATION(INITCAP('a')) AS c2,
+COERCIBILITY(INITCAP('a')) AS c3;
+c1	c2	c3
+utf8mb4	utf8mb4_uca1400_ai_ci	6
+SELECT CHARSET(INITCAP(_latin1'a')) AS c1,
+COLLATION(INITCAP(_latin1'a' COLLATE latin1_bin)) AS c2,
+COERCIBILITY(INITCAP(_latin1'a' COLLATE latin1_bin)) AS c3;
+c1	c2	c3
+latin1	latin1_bin	0
+SELECT CHARSET(INITCAP(_binary'a')) AS c1, CHARSET(INITCAP(1)) AS c2,
+COERCIBILITY(INITCAP(1)) AS c3;
+c1	c2	c3
+binary	utf8mb4	6
+SELECT INITCAP('abc') AS c1, INITCAP(_latin1'abc') AS c2,
+INITCAP(_binary'abc') AS c3, INITCAP(123) AS c4, INITCAP(NULL) AS c5;
+Catalog	Database	Table	Table_alias	Column	Column_alias	Type	Length	Max length	Is_null	Flags	Decimals	Charsetnr
+def					c1	253	24	3	Y	0	39	224
+def					c2	253	12	3	Y	0	39	224
+def					c3	253	3	3	Y	128	39	63
+def					c4	253	24	3	Y	0	39	224
+def					c5	253	0	0	Y	128	39	63
+c1	c2	c3	c4	c5
+Abc	Abc	abc	123	NULL
+#
+# Function name
+#
+SELECT initcap('ab cd') AS c1, INITCAP('ab cd') AS c2, InitCap('ab cd') AS c3;
+c1	c2	c3
+Ab Cd	Ab Cd	Ab Cd
+SELECT INITCAP ('ab cd') AS c1;
+c1
+Ab Cd
+SET sql_mode=CONCAT(@@sql_mode, ',IGNORE_SPACE');
+SELECT INITCAP ('ab cd') AS c1;
+c1
+Ab Cd
+SET sql_mode=DEFAULT;
+SELECT mariadb_schema.initcap('ab cd') AS c1,
+oracle_schema.initcap('ab cd') AS c2,
+maxdb_schema.initcap('ab cd') AS c3;
+c1	c2	c3
+Ab Cd	Ab Cd	Ab Cd
+SELECT * FROM information_schema.sql_functions WHERE function='INITCAP';
+FUNCTION
+INITCAP
+# A stored function with the same name is called only when qualified
+CREATE FUNCTION initcap(a VARCHAR(30)) RETURNS VARCHAR(30) RETURN 'stored';
+Warnings:
+Note	1585	This function 'initcap' has the same name as a native function
+SELECT initcap('ab cd') AS c1, test.initcap('ab cd') AS c2;
+c1	c2
+Ab Cd	stored
+Warnings:
+Note	1585	This function 'initcap' has the same name as a native function
+DROP FUNCTION initcap;
+CREATE DATABASE db1;
+CREATE FUNCTION db1.initcap(a VARCHAR(30)) RETURNS VARCHAR(30) RETURN 'db1';
+Warnings:
+Note	1585	This function 'initcap' has the same name as a native function
+SELECT initcap('ab cd') AS c1, db1.initcap('ab cd') AS c2;
+c1	c2
+Ab Cd	db1
+Warnings:
+Note	1585	This function 'initcap' has the same name as a native function
+DROP DATABASE db1;
+# INITCAP is not a reserved word
+CREATE TABLE initcap (initcap VARCHAR(30));
+INSERT INTO initcap VALUES ('ab cd');
+SELECT initcap, INITCAP(initcap) AS c1 FROM initcap AS initcap;
+initcap	c1
+ab cd	Ab Cd
+SELECT initcap.initcap, initcap(initcap.initcap) AS c1 FROM initcap;
+initcap	c1
+ab cd	Ab Cd
+DROP TABLE initcap;
+CREATE PROCEDURE p1()
+BEGIN
+DECLARE initcap VARCHAR(30) DEFAULT 'ab cd';
+SELECT initcap, INITCAP(initcap) AS c1;
+END;
+$$
+CALL p1();
+initcap	c1
+ab cd	Ab Cd
+DROP PROCEDURE p1;
+#
+# Expressions and query clauses
+#
+CREATE TABLE t1 (id INT, a VARCHAR(30));
+INSERT INTO t1 VALUES (1, 'hello world'), (2, 'HELLO WORLD'), (3, 'o''neil'),
+(4, NULL), (5, 'hello  world'), (6, '');
+SELECT id, a, INITCAP(a) FROM t1 ORDER BY id;
+id	a	INITCAP(a)
+1	hello world	Hello World
+2	HELLO WORLD	Hello World
+3	o'neil	O'Neil
+4	NULL	NULL
+5	hello  world	Hello  World
+6		
+SELECT id FROM t1 WHERE INITCAP(a)='Hello World' ORDER BY id;
+id
+1
+2
+SELECT id FROM t1 WHERE INITCAP(a) IN ('O''Neil', 'Hello  World') ORDER BY id;
+id
+3
+5
+SELECT id FROM t1 WHERE INITCAP(a) IS NULL ORDER BY id;
+id
+4
+SELECT id FROM t1 WHERE INITCAP(a) = BINARY 'Hello World' ORDER BY id;
+id
+1
+2
+SELECT INITCAP(a) AS c, COUNT(*) FROM t1 GROUP BY INITCAP(a) ORDER BY c;
+c	COUNT(*)
+NULL	1
+	1
+Hello  World	1
+Hello World	2
+O'Neil	1
+SELECT INITCAP(a) AS c FROM t1 GROUP BY c HAVING COUNT(*) > 1 ORDER BY c;
+c
+Hello World
+SELECT DISTINCT INITCAP(a) AS c FROM t1 ORDER BY c;
+c
+NULL
+
+Hello  World
+Hello World
+O'Neil
+SELECT id FROM t1 ORDER BY INITCAP(a), id;
+id
+4
+6
+5
+1
+2
+3
+SELECT id, CASE INITCAP(a) WHEN 'Hello World' THEN 'yes' ELSE 'no' END AS c
+FROM t1 ORDER BY id;
+id	c
+1	yes
+2	yes
+3	no
+4	no
+5	no
+6	no
+SELECT GROUP_CONCAT(INITCAP(a) ORDER BY id SEPARATOR '|') AS c1,
+INITCAP(GROUP_CONCAT(a ORDER BY id SEPARATOR '|')) AS c2
+FROM t1;
+c1	c2
+Hello World|Hello World|O'Neil|Hello  World|	Hello World|Hello World|O'Neil|Hello  World|
+SELECT id, INITCAP(a) AS c, COUNT(*) OVER (PARTITION BY INITCAP(a)) AS cnt
+FROM t1 ORDER BY id;
+id	c	cnt
+1	Hello World	2
+2	Hello World	2
+3	O'Neil	1
+4	NULL	1
+5	Hello  World	1
+6		1
+SELECT t1.id, t2.id FROM t1 JOIN t1 AS t2 ON INITCAP(t1.a)=INITCAP(t2.a)
+WHERE t1.id < t2.id ORDER BY t1.id, t2.id;
+id	id
+1	2
+SELECT INITCAP(a) AS c FROM t1 WHERE id=1
+UNION SELECT INITCAP('abc def') ORDER BY c;
+c
+Abc Def
+Hello World
+WITH cte AS (SELECT id, INITCAP(a) AS c FROM t1)
+SELECT id, c FROM cte WHERE c LIKE 'Hello%' ORDER BY id;
+id	c
+1	Hello World
+2	Hello World
+5	Hello  World
+SELECT id, (SELECT INITCAP(t2.a) FROM t1 t2 WHERE t2.id=t1.id+1) AS next_c
+FROM t1 ORDER BY id;
+id	next_c
+1	Hello World
+2	O'Neil
+3	NULL
+4	Hello  World
+5	
+6	NULL
+# INITCAP() of UPPER() and LOWER(), INITCAP() of INITCAP()
+SELECT id FROM t1
+WHERE NOT INITCAP(UPPER(a)) <=> INITCAP(a) COLLATE utf8mb4_bin
+OR NOT INITCAP(LOWER(a)) <=> INITCAP(a) COLLATE utf8mb4_bin
+OR NOT INITCAP(INITCAP(a)) <=> INITCAP(a) COLLATE utf8mb4_bin;
+id
+SELECT INITCAP(INITCAP('aBC dEF')) AS c1, UPPER(INITCAP('aBC dEF')) AS c2,
+LOWER(INITCAP('aBC dEF')) AS c3,
+INITCAP(CONCAT('aBC', ' ', 'dEF')) AS c4;
+c1	c2	c3	c4
+Abc Def	ABC DEF	abc def	Abc Def
+# Condition pushdown: derived table, HAVING to WHERE,
+# materialized IN subquery
+SELECT * FROM (SELECT a, INITCAP(a) AS b FROM t1 GROUP BY a) dt
+WHERE b='Hello World' ORDER BY a;
+a	b
+hello world	Hello World
+EXPLAIN FORMAT=JSON
+SELECT * FROM (SELECT a, INITCAP(a) AS b FROM t1 GROUP BY a) dt
+WHERE b='Hello World';
+EXPLAIN
+{
+  "query_block": {
+    "select_id": 1,
+    "cost": "COST_REPLACED",
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "<derived2>",
+          "access_type": "ALL",
+          "loops": 1,
+          "rows": 6,
+          "cost": "COST_REPLACED",
+          "filtered": 100,
+          "attached_condition": "dt.b = 'Hello World'",
+          "materialized": {
+            "query_block": {
+              "select_id": 2,
+              "cost": "COST_REPLACED",
+              "filesort": {
+                "sort_key": "t1.a",
+                "temporary_table": {
+                  "nested_loop": [
+                    {
+                      "table": {
+                        "table_name": "t1",
+                        "access_type": "ALL",
+                        "loops": 1,
+                        "rows": 6,
+                        "cost": "COST_REPLACED",
+                        "filtered": 100,
+                        "attached_condition": "initcap(t1.a) = 'Hello World'"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}
+SELECT a, COUNT(*) FROM t1 GROUP BY a HAVING INITCAP(a)='Hello World';
+a	COUNT(*)
+hello world	2
+EXPLAIN EXTENDED
+SELECT a, COUNT(*) FROM t1 GROUP BY a HAVING INITCAP(a)='Hello World';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	6	100.00	Using where; Using temporary; Using filesort
+Warnings:
+Note	1003	select `test`.`t1`.`a` AS `a`,count(0) AS `COUNT(*)` from `test`.`t1` where initcap(`test`.`t1`.`a`) = 'Hello World' group by `test`.`t1`.`a` having 1
+CREATE TABLE t2 (a VARCHAR(30));
+INSERT INTO t2 SELECT a FROM t1;
+INSERT INTO t2 VALUES ('foo bar');
+SELECT id, a FROM t1
+WHERE a IN (SELECT t2.a FROM t2 GROUP BY t2.a HAVING COUNT(*) >= 1)
+AND INITCAP(a)='Hello World'
+ORDER BY id;
+id	a
+1	hello world
+2	HELLO WORLD
+EXPLAIN EXTENDED
+SELECT id, a FROM t1
+WHERE a IN (SELECT t2.a FROM t2 GROUP BY t2.a HAVING COUNT(*) >= 1)
+AND INITCAP(a)='Hello World';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	PRIMARY	t1	ALL	NULL	NULL	NULL	NULL	6	100.00	Using where
+1	PRIMARY	<subquery2>	eq_ref	distinct_key	distinct_key	123	test.t1.a	1	100.00	
+2	MATERIALIZED	t2	ALL	NULL	NULL	NULL	NULL	7	100.00	Using where; Using temporary
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`id` AS `id`,`test`.`t1`.`a` AS `a` from  <materialize> (/* select#2 */ select `test`.`t2`.`a` from `test`.`t2` where initcap(`test`.`t2`.`a`) = 'Hello World' group by `test`.`t2`.`a` having count(0) >= 1) join `test`.`t1` where `<subquery2>`.`a` = `test`.`t1`.`a` and initcap(`test`.`t1`.`a`) = 'Hello World'
+DROP TABLE t2;
+# Data change statements
+CREATE TABLE t2 (id INT, a VARCHAR(30));
+INSERT INTO t2 SELECT id, INITCAP(a) FROM t1;
+INSERT INTO t2 VALUES (10, INITCAP('inserted value'));
+SELECT * FROM t2 ORDER BY id;
+id	a
+1	Hello World
+2	Hello World
+3	O'Neil
+4	NULL
+5	Hello  World
+6	
+10	Inserted Value
+UPDATE t2 SET a=INITCAP(LOWER(a)) WHERE id=10;
+UPDATE t1 SET a=INITCAP(a) WHERE id IN (1, 2);
+SELECT * FROM t1 WHERE id IN (1, 2) ORDER BY id;
+id	a
+1	Hello World
+2	Hello World
+DELETE FROM t2 WHERE INITCAP(a)='Hello World';
+SELECT * FROM t2 ORDER BY id;
+id	a
+3	O'Neil
+4	NULL
+5	Hello  World
+6	
+10	Inserted Value
+DROP TABLE t2;
+#
+# Views and EXPLAIN EXTENDED
+#
+CREATE VIEW v1 AS SELECT id, INITCAP(a) AS c, INITCAP('abc') AS c_const
+FROM t1;
+SHOW CREATE VIEW v1;
+View	Create View	character_set_client	collation_connection
+v1	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`localhost` SQL SECURITY DEFINER VIEW `v1` AS select `t1`.`id` AS `id`,initcap(`t1`.`a`) AS `c`,initcap('abc') AS `c_const` from `t1`	utf8mb4	utf8mb4_uca1400_ai_ci
+SELECT view_definition FROM information_schema.views
+WHERE table_schema='test' AND table_name='v1';
+view_definition
+select `test`.`t1`.`id` AS `id`,initcap(`test`.`t1`.`a`) AS `c`,initcap('abc') AS `c_const` from `test`.`t1`
+SELECT * FROM v1 ORDER BY id;
+id	c	c_const
+1	Hello World	Abc
+2	Hello World	Abc
+3	O'Neil	Abc
+4	NULL	Abc
+5	Hello  World	Abc
+6		Abc
+CREATE VIEW v2 AS SELECT id, INITCAP(c) AS c2 FROM v1;
+SELECT * FROM v2 ORDER BY id;
+id	c2
+1	Hello World
+2	Hello World
+3	O'Neil
+4	NULL
+5	Hello  World
+6	
+DROP VIEW v2, v1;
+EXPLAIN EXTENDED SELECT INITCAP(a), INITCAP('abc'),
+INITCAP(_latin1'abc' COLLATE latin1_bin) FROM t1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	6	100.00	
+Warnings:
+Note	1003	select initcap(`test`.`t1`.`a`) AS `INITCAP(a)`,initcap('abc') AS `INITCAP('abc')`,initcap(_latin1'abc' collate latin1_bin) AS `INITCAP(_latin1'abc' COLLATE latin1_bin)` from `test`.`t1`
+DROP TABLE t1;
+#
+# Prepared statements
+#
+PREPARE stmt FROM 'SELECT INITCAP(?) AS c';
+EXECUTE stmt USING 'hELLO wORLD';
+c
+Hello World
+EXECUTE stmt USING NULL;
+c
+NULL
+EXECUTE stmt USING 123;
+c
+123
+EXECUTE stmt USING 1.5e0;
+c
+1.5
+EXECUTE stmt USING DATE'2024-01-15';
+c
+2024-01-15
+EXECUTE stmt USING _latin1'abc def';
+c
+Abc Def
+DEALLOCATE PREPARE stmt;
+CREATE TABLE t1 (a VARCHAR(30));
+INSERT INTO t1 VALUES ('ab cd');
+PREPARE stmt FROM 'SELECT INITCAP(a) AS c, COLLATION(INITCAP(a)) AS cl FROM t1';
+EXECUTE stmt;
+c	cl
+Ab Cd	utf8mb4_uca1400_ai_ci
+ALTER TABLE t1 MODIFY a VARCHAR(30) CHARACTER SET latin1;
+EXECUTE stmt;
+c	cl
+Ab Cd	latin1_swedish_ci
+DEALLOCATE PREPARE stmt;
+DROP TABLE t1;
+#
+# Stored routines and triggers
+#
+CREATE FUNCTION f1(a VARCHAR(30)) RETURNS VARCHAR(60)
+BEGIN
+RETURN INITCAP(a);
+END;
+$$
+CREATE PROCEDURE p1(a VARCHAR(30))
+BEGIN
+DECLARE v VARCHAR(30) DEFAULT INITCAP(a);
+SELECT v, INITCAP(CONCAT(v, ' and more')) AS c;
+END;
+$$
+SELECT f1('ab cd') AS c1, f1(NULL) AS c2;
+c1	c2
+Ab Cd	NULL
+CALL p1('mY nAME');
+v	c
+My Name	My Name And More
+CALL p1('sECOND cALL');
+v	c
+Second Call	Second Call And More
+DROP FUNCTION f1;
+DROP PROCEDURE p1;
+CREATE TABLE t1 (a VARCHAR(30));
+CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET NEW.a=INITCAP(NEW.a);
+CREATE TRIGGER tr2 BEFORE UPDATE ON t1 FOR EACH ROW SET NEW.a=INITCAP(NEW.a);
+INSERT INTO t1 VALUES ('jOHN sMITH');
+UPDATE t1 SET a='mARY aNN';
+SELECT * FROM t1;
+a
+Mary Ann
+DROP TABLE t1;
+#
+# Virtual and stored columns, DEFAULT, CHECK
+#
+CREATE TABLE t1 (
+a VARCHAR(20),
+b VARCHAR(40) AS (INITCAP(a)) VIRTUAL,
+c VARCHAR(40) AS (INITCAP(a)) STORED,
+d VARCHAR(40) DEFAULT (INITCAP('default value')),
+CHECK (INITCAP(a) <> 'Bad'),
+INDEX(b)
+);
+SHOW CREATE TABLE t1;
+Table	Create Table
+t1	CREATE TABLE `t1` (
+  `a` varchar(20) DEFAULT NULL,
+  `b` varchar(40) GENERATED ALWAYS AS (initcap(`a`)) VIRTUAL,
+  `c` varchar(40) GENERATED ALWAYS AS (initcap(`a`)) STORED,
+  `d` varchar(40) DEFAULT initcap('default value'),
+  KEY `b` (`b`),
+  CONSTRAINT `CONSTRAINT_1` CHECK (initcap(`a`) <> 'Bad')
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+INSERT INTO t1 (a) VALUES ('mary ann'), ('JOHN-PAUL'), ('hello world'),
+('o''neil');
+FLUSH TABLES;
+INSERT INTO t1 (a) VALUES ('bAD');
+ERROR 23000: CONSTRAINT `CONSTRAINT_1` failed for `test`.`t1`
+SELECT * FROM t1 ORDER BY a;
+a	b	c	d
+hello world	Hello World	Hello World	Default Value
+JOHN-PAUL	John-Paul	John-Paul	Default Value
+mary ann	Mary Ann	Mary Ann	Default Value
+o'neil	O'Neil	O'Neil	Default Value
+SELECT a FROM t1 FORCE INDEX(b) WHERE b='Mary Ann';
+a
+mary ann
+# Index on virtual column b is used for WHERE INITCAP(a)=...
+EXPLAIN EXTENDED SELECT a FROM t1 WHERE INITCAP(a)='Mary Ann';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	ref	b	b	163	const	1	100.00	Using index condition
+Warnings:
+Note	1003	select `test`.`t1`.`a` AS `a` from `test`.`t1` where `test`.`t1`.`b` = 'Mary Ann'
+SELECT a FROM t1 WHERE INITCAP(a)='Mary Ann';
+a
+mary ann
+EXPLAIN EXTENDED SELECT a FROM t1 WHERE UPPER(a)='MARY ANN';
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	filtered	Extra
+1	SIMPLE	t1	ALL	NULL	NULL	NULL	NULL	4	100.00	Using where
+Warnings:
+Note	1003	select `test`.`t1`.`a` AS `a` from `test`.`t1` where ucase(`test`.`t1`.`a`) = 'MARY ANN'
+UPDATE t1 SET a='mARY aNN' WHERE a='mary ann';
+SELECT * FROM t1 ORDER BY a;
+a	b	c	d
+hello world	Hello World	Hello World	Default Value
+JOHN-PAUL	John-Paul	John-Paul	Default Value
+mARY aNN	Mary Ann	Mary Ann	Default Value
+o'neil	O'Neil	O'Neil	Default Value
+DROP TABLE t1;
+CREATE TABLE t1 (
+a VARCHAR(20),
+b VARCHAR(40) AS (INITCAP(a)) VIRTUAL,
+UNIQUE(b)
+) ENGINE=InnoDB;
+INSERT INTO t1 (a) VALUES ('hello world');
+INSERT INTO t1 (a) VALUES ('HELLO WORLD');
+ERROR 23000: Duplicate entry 'Hello World' for key 'b'
+INSERT INTO t1 (a) VALUES ('hello there');
+SELECT a, b FROM t1 FORCE INDEX(b) WHERE b LIKE 'Hello%' ORDER BY b;
+a	b
+hello there	Hello There
+hello world	Hello World
+CHECK TABLE t1;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+DROP TABLE t1;
+CREATE TABLE t1 (a VARCHAR(20)) ENGINE=InnoDB;
+INSERT INTO t1 VALUES ('first row'), ('SECOND ROW');
+ALTER TABLE t1 ADD b VARCHAR(40) AS (INITCAP(a)) STORED,
+ADD c VARCHAR(40) AS (INITCAP(a)) VIRTUAL, ADD INDEX(c);
+SELECT * FROM t1 ORDER BY a;
+a	b	c
+first row	First Row	First Row
+SECOND ROW	Second Row	Second Row
+DROP TABLE t1;
+#
+# CHAR columns: trailing spaces are removed when the value is read,
+# unless sql_mode has PAD_CHAR_TO_FULL_LENGTH
+#
+CREATE TABLE t1 (a CHAR(10));
+INSERT INTO t1 VALUES ('ab cd');
+SELECT QUOTE(INITCAP(a)) AS c FROM t1;
+c
+'Ab Cd'
+SET STATEMENT sql_mode='PAD_CHAR_TO_FULL_LENGTH' FOR
+SELECT QUOTE(INITCAP(a)) AS c FROM t1;
+c
+'Ab Cd     '
+DROP TABLE t1;
+#
+# Long strings
+#
+SELECT LENGTH(INITCAP(REPEAT('aB ', 10000))) AS c1,
+LEFT(INITCAP(REPEAT('aB ', 10000)), 11) AS c2,
+INITCAP(REPEAT('aB ', 10000)) = BINARY REPEAT('Ab ', 10000) AS c3;
+c1	c2	c3
+30000	Ab Ab Ab Ab	1
+CREATE TABLE t1 (a LONGTEXT);
+INSERT INTO t1 VALUES (REPEAT('wORD ', 400000));
+SELECT LENGTH(a) AS c1, LENGTH(INITCAP(a)) AS c2,
+INITCAP(a) = BINARY REPEAT('Word ', 400000) AS c3
+FROM t1;
+c1	c2	c3
+2000000	2000000	1
+DROP TABLE t1;
+#
+# End of 13.3 tests
+#
