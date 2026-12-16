@@ -1817,6 +1817,14 @@ public:
     Used by the ALTER TABLE
   */
   virtual bool is_equal(const Column_definition &new_field) const= 0;
+  /**
+    Whether the value of the column, as an expression reads it, changes
+    with a new definition that is_equal() calls equal. Used by ALTER TABLE
+    for the generated columns that read the column, and for the column
+    itself when it is generated.
+  */
+  virtual bool value_changes(const Column_definition &new_field) const
+  { return false; }
   /* convert decimal to longlong with overflow check */
   longlong convert_decimal2longlong(const my_decimal *val, bool unsigned_flag,
                                     int *err);
@@ -2141,6 +2149,7 @@ public:
     return to->store(val_int(), MY_TEST(flags & UNSIGNED_FLAG));
   }
   bool is_equal(const Column_definition &new_field) const override;
+  bool value_changes(const Column_definition &new_field) const override;
   uint row_pack_length() const override { return pack_length(); }
   uint32 pack_length_from_metadata(uint field_metadata) const override
   {
@@ -2353,6 +2362,7 @@ public:
                   Information_schema_numeric_attributes(field_length, dec);
   }
   void sql_type(String &str) const override;
+  bool value_changes(const Column_definition &new_field) const override;
   int save_in_field(Field *to) override { return to->store(val_real()); }
   bool memcpy_field_possible(const Field *from) const override
   {
@@ -4948,6 +4958,7 @@ public:
     return can_optimize_range_or_keypart_ref(cond, item);
   }
   Binlog_type_info binlog_type_info() const override;
+  bool value_changes(const Column_definition &new_field) const override;
 private:
   bool is_equal(const Column_definition &new_field) const override;
 };

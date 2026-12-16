@@ -143,3 +143,169 @@ select a, v2 from t1 force index(v2) where v2=30;
 a	v2
 1	30
 drop table t1;
+#
+# MDEV-43418 Generated columns keep their old values after ALTER TABLE
+#            changes the collation of the table, the letter case of an
+#            ENUM value, ZEROFILL, or the decimals of a FLOAT column:
+#            the index on a VIRTUAL column is corrupt, and a STORED
+#            column is wrong
+#
+# Collation change of the table
+create table t1 (i int, v int as (hex(i) = 'a') virtual,
+s int as (hex(i) = 'a') stored, key(v))
+engine=innodb default charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into t1 (i) values (10),(11);
+select i, v, s from t1 force index(v) where v=1;
+i	v	s
+10	1	1
+alter table t1 collate utf8mb4_bin, algorithm=inplace;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+alter table t1 collate utf8mb4_bin;
+select i, v, s from t1 force index(v) where v=1;
+i	v	s
+select i, v, s from t1 ignore index(v) order by i;
+i	v	s
+10	0	0
+11	0	0
+check table t1 extended;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+drop table t1;
+# No generated column has a string literal or a function with a
+# string result: the change is in place
+create table t1 (a int, c varchar(10),
+v int as (a * 2) virtual, s int as (a + 1) stored,
+sc varchar(10) as (c) stored, key(v))
+engine=innodb default charset=utf8mb4 collate=utf8mb4_general_ci;
+insert into t1 (a, c) values (1, 'x');
+alter table t1 collate utf8mb4_bin, algorithm=inplace;
+select a, c, v, s, sc from t1 force index(v) where v=2;
+a	c	v	s	sc
+1	x	2	2	x
+check table t1 extended;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+drop table t1;
+# Letter case change of an ENUM value
+create table t1 (e enum('a','b') character set utf8mb4 collate utf8mb4_general_ci,
+v varchar(10) as (hex(e)) virtual,
+s varchar(10) as (hex(e)) stored, key(v)) engine=innodb;
+insert into t1 (e) values ('a'),('b');
+# A new value at the end is added in place
+alter table t1 modify e enum('a','b','c') character set utf8mb4
+collate utf8mb4_general_ci, algorithm=inplace;
+alter table t1 modify e enum('A','b','c') character set utf8mb4
+collate utf8mb4_general_ci, algorithm=inplace;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+alter table t1 modify e enum('A','b','c') character set utf8mb4
+collate utf8mb4_general_ci;
+select e, v, s from t1 ignore index(v) order by e;
+e	v	s
+A	41	41
+b	62	62
+select e from t1 force index(v) where v='41';
+e
+A
+check table t1 extended;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+drop table t1;
+# Letter case change of a SET value and the decimals of DOUBLE
+create table t1 (st set('a','b') character set utf8mb4 collate utf8mb4_general_ci,
+d double(10,2),
+v varchar(30) as (concat(hex(st), ' ', d)) virtual,
+s varchar(30) as (concat(hex(st), ' ', d)) stored, key(v))
+engine=innodb;
+insert into t1 (st, d) values ('a', 1.5);
+alter table t1 modify st set('A','b') character set utf8mb4
+collate utf8mb4_general_ci, algorithm=inplace;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+alter table t1 modify d double(10,4), algorithm=inplace;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+alter table t1 modify st set('A','b') character set utf8mb4
+collate utf8mb4_general_ci, modify d double(10,4);
+select st, d, v, s from t1 ignore index(v);
+st	d	v	s
+A	1.5000	41 1.5000	41 1.5000
+select st from t1 force index(v) where v='41 1.5000';
+st
+A
+check table t1 extended;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+drop table t1;
+# ZEROFILL and the decimals of FLOAT
+create table t1 (a int unsigned, f float(10,2),
+v varchar(30) as (concat(a, ' ', f)) virtual,
+s varchar(30) as (concat(a, ' ', f)) stored, key(v))
+engine=innodb;
+insert into t1 (a, f) values (7, 1.5);
+alter table t1 modify a int(5) unsigned zerofill, algorithm=inplace;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+alter table t1 modify a int(5) unsigned zerofill;
+select a, f, v, s from t1 ignore index(v);
+a	f	v	s
+00007	1.50	00007 1.50	00007 1.50
+select a from t1 force index(v) where v='00007 1.50';
+a
+00007
+check table t1 extended;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+alter table t1 modify a int(6) unsigned zerofill, algorithm=inplace;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+alter table t1 modify a int(6) unsigned zerofill;
+select a, f, v, s from t1 ignore index(v);
+a	f	v	s
+000007	1.50	000007 1.50	000007 1.50
+alter table t1 modify f float(10,4), algorithm=inplace;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+alter table t1 modify f float(10,4);
+select a, f, v, s from t1 ignore index(v);
+a	f	v	s
+000007	1.5000	000007 1.5000	000007 1.5000
+select a from t1 force index(v) where v='000007 1.5000';
+a
+000007
+check table t1 extended;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+drop table t1;
+# Decimals of a generated FLOAT column
+create table t1 (a int, f float(10,2) as (a / 3) virtual,
+s float(10,2) as (a / 3) stored, key(f)) engine=innodb;
+insert into t1 (a) values (1), (2);
+alter table t1 modify f float(10,4) as (a / 3) virtual, algorithm=inplace;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+alter table t1 modify s float(10,4) as (a / 3) stored, algorithm=inplace;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+alter table t1 modify f float(10,4) as (a / 3) virtual,
+modify s float(10,4) as (a / 3) stored;
+select a, f, s from t1 ignore index(f) order by a;
+a	f	s
+1	0.3333	0.3333
+2	0.6667	0.6667
+select a, f from t1 force index(f) where f between 0.3332 and 0.3334;
+a	f
+1	0.3333
+check table t1 extended;
+Table	Op	Msg_type	Msg_text
+test.t1	check	status	OK
+drop table t1;
+# ENUM letter case and ZEROFILL with MyISAM
+create table t1 (e enum('a','b') character set utf8mb4 collate utf8mb4_general_ci,
+a int unsigned,
+s varchar(30) as (concat(hex(e), ' ', a)) stored)
+engine=myisam;
+insert into t1 (e, a) values ('a', 7);
+alter table t1 modify e enum('A','b') character set utf8mb4
+collate utf8mb4_general_ci;
+select e, a, s from t1;
+e	a	s
+A	7	41 7
+alter table t1 modify a int(5) unsigned zerofill;
+select e, a, s from t1;
+e	a	s
+A	00007	41 00007
+drop table t1;
+# End of 10.11 tests
