@@ -1,0 +1,6 @@
+!include ../galera_3nodes.cnf
+
+[mysqld]
+wsrep_ignore_apply_errors=0
+wsrep-debug=1
+loose-galera-inconsistency-vote-ddl=1
