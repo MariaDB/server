@@ -7535,8 +7535,22 @@ int handler::check_duplicate_long_entry_key(const uchar *new_rec, uint key_no)
   result= lookup_handler->ha_index_init(key_no, 0);
   if (result)
     DBUG_RETURN(result);
-  auto blob_storage= (String*)alloca(sizeof(String)*table->s->virtual_not_stored_blob_fields);
+  const uint blobs= table->s->virtual_not_stored_blob_fields;
+  const size_t storage_size= sizeof(String) * blobs * 2;
+  String *blob_storage= static_cast<String *>(my_safe_alloca(storage_size));
+  if (storage_size && !blob_storage)
+  {
+    lookup_handler->ha_index_end();
+    /* my_malloc() has reported the out of memory error */
+    DBUG_RETURN(HA_ERR_GENERIC);
+  }
+  /*
+    Keep the buffers of virtual blobs of the new row ('value') and of the
+    row read before the lookup ('read_value', record[1] in UPDATE) away
+    from the lookup reads.
+  */
   table->remember_blob_values(blob_storage);
+  table->remember_blob_read_values(blob_storage + blobs);
   store_record(table, file->lookup_buffer);
   result= lookup_handler->ha_index_read_map(table->record[0], ptr,
                                             HA_WHOLE_KEY, HA_READ_KEY_EXACT);
@@ -7545,16 +7559,6 @@ int handler::check_duplicate_long_entry_key(const uchar *new_rec, uint key_no)
 
   do
   {
-    /*
-      Undo the VCOL_UPDATE_FOR_READ swap after each lookup read, so that the
-      next read does not compute into the buffer record[1] points to.
-    */
-    for (Field **vf= table->vfield; *vf; vf++)
-    {
-      if (!(*vf)->stored_in_db() && (*vf)->flags & BLOB_FLAG &&
-          bitmap_is_set(table->read_set, (*vf)->field_index))
-        ((Field_blob*)*vf)->swap_value_and_read_value();
-    }
     if (!long_unique_fields_differ(key_info, lookup_buffer))
     {
       lookup_handler->position(table->record[0]);
@@ -7578,6 +7582,8 @@ end:
 
   restore_record(table, file->lookup_buffer);
   table->restore_blob_values(blob_storage);
+  table->restore_blob_read_values(blob_storage + blobs);
+  my_safe_afree(blob_storage, storage_size);
   lookup_handler->ha_index_end();
   DBUG_RETURN(result);
 }

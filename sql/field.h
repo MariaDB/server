@@ -4718,11 +4718,12 @@ public:
     when a BEFORE INSERT trigger can assign any blob while a saved record
     points into 'value'.
 
-    handler::check_duplicate_long_entry_key() reads rows in between, and
-    each read swaps, so it swaps back after each read: 'read_value' keeps
-    the buffer of the row read before the lookup (the one record[1] points
-    to in UPDATE), and the buffer of the lookup read stays in 'value' for
-    restore_blob_values() to free.
+    handler::check_duplicate_long_entry_key() reads rows in between. So
+    that it does not depend on how many times a read swaps, it moves both
+    'value' and 'read_value' aside, with TABLE::remember_blob_values() and
+    TABLE::remember_blob_read_values(): the buffer of the row read before
+    the lookup (the one record[1] points to in UPDATE) is not touched by
+    the lookup reads, and the buffers of these reads are freed after it.
   */
   inline void swap_value_and_read_value()
   {
@@ -4771,6 +4772,8 @@ public:
                                            bool with_stored);
   friend void TABLE::restore_blob_values(String *blob_storage,
                                           bool with_stored);
+  friend void TABLE::remember_blob_read_values(String *blob_storage);
+  friend void TABLE::restore_blob_read_values(String *blob_storage);
   friend void TABLE::remember_all_blob_values(String *blob_storage);
   friend void TABLE::restore_all_blob_values(String *blob_storage);
 };
