@@ -3654,6 +3654,7 @@ int handler::ha_rnd_next(uchar *buf)
               m_lock_type != F_UNLCK);
   DBUG_ASSERT(inited == RND);
 
+  const ulonglong vcol_reads= table->vcol_read_count;
   do
   {
     TABLE_IO_WAIT(tracker, PSI_TABLE_FETCH_ROW, MAX_KEY, result,
@@ -3670,8 +3671,7 @@ int handler::ha_rnd_next(uchar *buf)
     if (!result)
     {
       update_rows_read();
-      if (table->vfield && buf == table->record[0])
-        table->update_virtual_fields(this, VCOL_UPDATE_FOR_READ);
+      update_vcols_after_read(buf, vcol_reads);
     }
     increment_statistics(&SSV::ha_read_rnd_next_count);
   }
@@ -3688,6 +3688,7 @@ int handler::ha_rnd_pos(uchar *buf, uchar *pos)
               m_lock_type != F_UNLCK);
   DBUG_ASSERT(inited == RND);
 
+  const ulonglong vcol_reads= table->vcol_read_count;
   TABLE_IO_WAIT(tracker, PSI_TABLE_FETCH_ROW, MAX_KEY, result,
     { result= rnd_pos(buf, pos); })
   increment_statistics(&SSV::ha_read_rnd_count);
@@ -3696,8 +3697,7 @@ int handler::ha_rnd_pos(uchar *buf, uchar *pos)
   else if (!result)
   {
     update_rows_read();
-    if (table->vfield && buf == table->record[0])
-      table->update_virtual_fields(this, VCOL_UPDATE_FOR_READ);
+    update_vcols_after_read(buf, vcol_reads);
   }
   table->status=result ? STATUS_NOT_FOUND: 0;
   DBUG_RETURN(result);
@@ -3713,14 +3713,14 @@ int handler::ha_index_read_map(uchar *buf, const uchar *key,
               m_lock_type != F_UNLCK);
   DBUG_ASSERT(inited==INDEX);
 
+  const ulonglong vcol_reads= table->vcol_read_count;
   TABLE_IO_WAIT(tracker, PSI_TABLE_FETCH_ROW, active_index, result,
     { result= index_read_map(buf, key, keypart_map, find_flag); })
   increment_statistics(&SSV::ha_read_key_count);
   if (!result)
   {
     update_index_statistics();
-    if (table->vfield && buf == table->record[0])
-      table->update_virtual_fields(this, VCOL_UPDATE_FOR_READ);
+    update_vcols_after_read(buf, vcol_reads);
   }
   table->status=result ? STATUS_NOT_FOUND: 0;
   DBUG_RETURN(result);
@@ -3741,6 +3741,7 @@ int handler::ha_index_read_idx_map(uchar *buf, uint index, const uchar *key,
   DBUG_ASSERT(table_share->tmp_table != NO_TMP_TABLE ||
               m_lock_type != F_UNLCK);
   DBUG_ASSERT(end_range == NULL);
+  const ulonglong vcol_reads= table->vcol_read_count;
   TABLE_IO_WAIT(tracker, PSI_TABLE_FETCH_ROW, index, result,
     { result= index_read_idx_map(buf, index, key, keypart_map, find_flag); })
   increment_statistics(&SSV::ha_read_key_count);
@@ -3748,8 +3749,7 @@ int handler::ha_index_read_idx_map(uchar *buf, uint index, const uchar *key,
   {
     update_rows_read();
     index_rows_read[index]++;
-    if (table->vfield && buf == table->record[0])
-      table->update_virtual_fields(this, VCOL_UPDATE_FOR_READ);
+    update_vcols_after_read(buf, vcol_reads);
   }
   table->status=result ? STATUS_NOT_FOUND: 0;
   return result;
@@ -3763,14 +3763,14 @@ int handler::ha_index_next(uchar * buf)
               m_lock_type != F_UNLCK);
   DBUG_ASSERT(inited==INDEX);
 
+  const ulonglong vcol_reads= table->vcol_read_count;
   TABLE_IO_WAIT(tracker, PSI_TABLE_FETCH_ROW, active_index, result,
     { result= index_next(buf); })
   increment_statistics(&SSV::ha_read_next_count);
   if (!result)
   {
     update_index_statistics();
-    if (table->vfield && buf == table->record[0])
-      table->update_virtual_fields(this, VCOL_UPDATE_FOR_READ);
+    update_vcols_after_read(buf, vcol_reads);
   }
   table->status=result ? STATUS_NOT_FOUND: 0;
 
@@ -3787,14 +3787,14 @@ int handler::ha_index_prev(uchar * buf)
               m_lock_type != F_UNLCK);
   DBUG_ASSERT(inited==INDEX);
 
+  const ulonglong vcol_reads= table->vcol_read_count;
   TABLE_IO_WAIT(tracker, PSI_TABLE_FETCH_ROW, active_index, result,
     { result= index_prev(buf); })
   increment_statistics(&SSV::ha_read_prev_count);
   if (!result)
   {
     update_index_statistics();
-    if (table->vfield && buf == table->record[0])
-      table->update_virtual_fields(this, VCOL_UPDATE_FOR_READ);
+    update_vcols_after_read(buf, vcol_reads);
   }
   table->status=result ? STATUS_NOT_FOUND: 0;
   DBUG_RETURN(result);
@@ -3807,14 +3807,14 @@ int handler::ha_index_first(uchar * buf)
               m_lock_type != F_UNLCK);
   DBUG_ASSERT(inited==INDEX);
 
+  const ulonglong vcol_reads= table->vcol_read_count;
   TABLE_IO_WAIT(tracker, PSI_TABLE_FETCH_ROW, active_index, result,
     { result= index_first(buf); })
   increment_statistics(&SSV::ha_read_first_count);
   if (!result)
   {
     update_index_statistics();
-    if (table->vfield && buf == table->record[0])
-      table->update_virtual_fields(this, VCOL_UPDATE_FOR_READ);
+    update_vcols_after_read(buf, vcol_reads);
   }
   table->status=result ? STATUS_NOT_FOUND: 0;
   return result;
@@ -3827,14 +3827,14 @@ int handler::ha_index_last(uchar * buf)
               m_lock_type != F_UNLCK);
   DBUG_ASSERT(inited==INDEX);
 
+  const ulonglong vcol_reads= table->vcol_read_count;
   TABLE_IO_WAIT(tracker, PSI_TABLE_FETCH_ROW, active_index, result,
     { result= index_last(buf); })
   increment_statistics(&SSV::ha_read_last_count);
   if (!result)
   {
     update_index_statistics();
-    if (table->vfield && buf == table->record[0])
-      table->update_virtual_fields(this, VCOL_UPDATE_FOR_READ);
+    update_vcols_after_read(buf, vcol_reads);
   }
   table->status=result ? STATUS_NOT_FOUND: 0;
   return result;
@@ -3847,14 +3847,14 @@ int handler::ha_index_next_same(uchar *buf, const uchar *key, uint keylen)
               m_lock_type != F_UNLCK);
   DBUG_ASSERT(inited==INDEX);
 
+  const ulonglong vcol_reads= table->vcol_read_count;
   TABLE_IO_WAIT(tracker, PSI_TABLE_FETCH_ROW, active_index, result,
     { result= index_next_same(buf, key, keylen); })
   increment_statistics(&SSV::ha_read_next_count);
   if (!result)
   {
     update_index_statistics();
-    if (table->vfield && buf == table->record[0])
-      table->update_virtual_fields(this, VCOL_UPDATE_FOR_READ);
+    update_vcols_after_read(buf, vcol_reads);
   }
   table->status=result ? STATUS_NOT_FOUND: 0;
   return result;
