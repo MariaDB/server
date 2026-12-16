@@ -9309,6 +9309,7 @@ void do_connect(struct st_command *command)
                                 con_ssl == USE_SSL_REQUIRED ? 1 : opt_use_ssl,
                                 ssl_cipher ? ssl_cipher : opt_ssl_cipher);
 #endif
+  set_common_cli_net_addr_type(con_slot->mysql);
 
   if (protocol)
     mysql_options(con_slot->mysql, MYSQL_OPT_PROTOCOL, (char*) &protocol);
@@ -10615,6 +10616,7 @@ get_one_option(const struct my_option *opt, const char *argument, const char *)
     else
       tty_password= 1;
     break;
+#include <common-cli-case.h>
 #include <sslopt-case.h>
   case 't':
     strnmov(TMPDIR, argument, sizeof(TMPDIR));

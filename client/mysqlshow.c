@@ -310,6 +310,7 @@ get_one_option(const struct my_option *opt, const char *argument,
     DBUG_PUSH(argument ? argument : "d:t:o");
     debug_check_flag= 1;
     break;
+#include <common-cli-case.h>
 #include <sslopt-case.h>
   case 'V':
     print_version();

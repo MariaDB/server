@@ -328,6 +328,7 @@ get_one_option(const struct my_option *opt,
     DBUG_PUSH(argument ? argument : "d:t:o");
     debug_check_flag= 1;
     break;
+#include <common-cli-case.h>
 #include <sslopt-case.h>
   case OPT_TABLES:
     opt_databases = 0;

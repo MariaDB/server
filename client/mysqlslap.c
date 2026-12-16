@@ -752,6 +752,7 @@ get_one_option(const struct my_option *opt, const char *argument,
       argument= (char *)"-"; /* use stdout */
     opt_csv_str= argument;
     break;
+#include <common-cli-case.h>
 #include <sslopt-case.h>
   case 'V':
     print_version();

@@ -232,6 +232,7 @@ get_one_option(const struct my_option *opt, const char *argument,
   case '#':
     DBUG_PUSH(argument ? argument : "d:t:o,/tmp/mysqladmin.trace");
     break;
+#include <common-cli-case.h>
 #include <sslopt-case.h>
   case 'V':
     print_version();

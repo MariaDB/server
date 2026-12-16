@@ -2151,6 +2151,7 @@ get_one_option(const struct my_option *opt, const char *argument,
     opt_protocol_type= "pipe";
 #endif
     break;
+#include <common-cli-case.h>
 #include <sslopt-case.h>
   case 'f':
     batch_abort_on_error= 0;

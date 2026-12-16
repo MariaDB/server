@@ -5,10 +5,11 @@
   Connection options shared by the client programs.
 
   Include this file where the option variables are declared,
-  common-cli-longopts.h in the my_option array, and call
-  set_common_cli_vars() and set_common_cli_init_command() on every
-  MYSQL handle before connecting. Define COMMON_CLI_NO_INIT_COMMAND
-  before including common-cli-longopts.h to leave out --init-command.
+  common-cli-longopts.h in the my_option array, common-cli-case.h in
+  the switch of get_one_option(), and call set_common_cli_vars() and
+  set_common_cli_init_command() on every MYSQL handle before connecting.
+  Define COMMON_CLI_NO_INIT_COMMAND before including
+  common-cli-longopts.h to leave out --init-command.
 */
 
 static char *opt_host, *opt_user, *opt_mysql_unix_port;
@@ -17,6 +18,7 @@ static uint opt_protocol;
 static const char *opt_protocol_type= "";
 static char *opt_client_plugin_dir, *opt_default_auth;
 static char *opt_init_command;
+static uint opt_ip_version;                     /* 4, 6 or 0 for any */
 
 /* $MARIADB_HOST is preferred over $MYSQL_HOST */
 static inline void set_common_cli_host_from_env(void)
@@ -31,6 +33,19 @@ static inline void set_common_cli_host_from_env(void)
   }
 }
 
+/* The embedded library has no network connections */
+static inline void set_common_cli_net_addr_type(MYSQL *mysql)
+{
+#ifndef EMBEDDED_LIBRARY
+  if (opt_ip_version)
+  {
+    int type= opt_ip_version == 4 ? MARIADB_NET_ADDR_IPV4
+                                  : MARIADB_NET_ADDR_IPV6;
+    mysql_options(mysql, MARIADB_OPT_NET_ADDR_TYPE, (char*) &type);
+  }
+#endif
+}
+
 static inline void set_common_cli_vars(MYSQL *mysql)
 {
   if (opt_protocol)
@@ -39,6 +54,7 @@ static inline void set_common_cli_vars(MYSQL *mysql)
     mysql_options(mysql, MYSQL_PLUGIN_DIR, opt_client_plugin_dir);
   if (opt_default_auth && *opt_default_auth)
     mysql_options(mysql, MYSQL_DEFAULT_AUTH, opt_default_auth);
+  set_common_cli_net_addr_type(mysql);
 }
 
 /*

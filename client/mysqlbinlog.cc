@@ -2786,6 +2786,7 @@ get_one_option(const struct my_option *opt, const char *argument,
     DBUG_PUSH(argument);
     break;
 #endif
+#include <common-cli-case.h>
 #include <sslopt-case.h>
   case 'B':
     opt_flashback= 1;

@@ -16,6 +16,10 @@
    &opt_init_command, &opt_init_command, 0, GET_STR, REQUIRED_ARG,
    0, 0, 0, 0, 0, 0},
 #endif
+  {"ipv4", '4', "Resolve the host name to IPv4 addresses only.",
+   0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
+  {"ipv6", '6', "Resolve the host name to IPv6 addresses only.",
+   0, 0, 0, GET_NO_ARG, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"plugin-dir", 0, "Directory for client-side plugins. Defaults to, in the "
    "order of preference, $MARIADB_PLUGIN_DIR, built-in default"
 #ifdef PLUGINDIR
