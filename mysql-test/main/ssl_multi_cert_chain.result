@@ -1,0 +1,10 @@
+# Both the RSA primary and the added ECDSA chain are loaded
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+Variable_name	Value
+Ssl_server_cert_types	RSA, ECDSA
+# The served ECDSA certificate (leaf + intermediate) verifies against the chain root CA
+Variable_name	Value
+Ssl_server_cert_type	ECDSA
+# The served RSA primary still verifies against the regular test CA
+Variable_name	Value
+Ssl_server_cert_type	RSA
