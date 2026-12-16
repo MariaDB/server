@@ -1,0 +1,59 @@
+*** Test that GTID state records are written correctly for various values
+*** of --innodb-binlog-state-interval and --max-binlog-size.
+include/reset_master.inc
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT, c LONGBLOB) ENGINE=InnoDB;
+*** Default: size=16 interval=8 pages
+include/show_gtid_state_records.inc
+GTID state record in binlog-000000.ibb page_no=1
+GTID state record in binlog-000000.ibb page_no=8
+End-of-file in binlog-000000.ibb page_no=16
+*** With 25 page binlog, we don't write a state record in the last page_no=24,
+*** as it leaves no more following pages to speed up gtid search for.
+SET GLOBAL max_binlog_size= 16384 * 25;
+FLUSH BINARY LOGS;
+FLUSH BINARY LOGS;
+include/show_gtid_state_records.inc
+GTID state record in binlog-000003.ibb page_no=1
+GTID state record in binlog-000003.ibb page_no=8
+GTID state record in binlog-000003.ibb page_no=16
+End-of-file in binlog-000003.ibb page_no=25
+*** With 26 page binlog, there is room to put a GTID state record in page 24.
+SET GLOBAL max_binlog_size= 16384 * 26;
+FLUSH BINARY LOGS;
+FLUSH BINARY LOGS;
+include/show_gtid_state_records.inc
+GTID state record in binlog-000006.ibb page_no=1
+GTID state record in binlog-000006.ibb page_no=8
+GTID state record in binlog-000006.ibb page_no=16
+GTID state record in binlog-000006.ibb page_no=24
+End-of-file in binlog-000006.ibb page_no=26
+*** Test with innodb_binlog_state_interval=2 pages
+*** And with starting from empty (no existing binlogs).
+# restart: --innodb-binlog-state-interval=32768
+include/show_gtid_state_records.inc
+GTID state record in binlog-000000.ibb page_no=1
+GTID state record in binlog-000000.ibb page_no=2
+GTID state record in binlog-000000.ibb page_no=4
+GTID state record in binlog-000000.ibb page_no=6
+GTID state record in binlog-000000.ibb page_no=8
+GTID state record in binlog-000000.ibb page_no=10
+GTID state record in binlog-000000.ibb page_no=12
+GTID state record in binlog-000000.ibb page_no=14
+End-of-file in binlog-000000.ibb page_no=16
+*** Test with innodb_binlog_state_interval=2**32
+*** And with starting from empty (no existing binlogs).
+# restart: --innodb-binlog-state-interval=4294967296
+include/show_gtid_state_records.inc
+GTID state record in binlog-000000.ibb page_no=1
+End-of-file in binlog-000000.ibb page_no=16
+*** Test with too large innodb_binlog_state_interval=16384*2**32
+CALL mtr.add_suppression("option 'innodb-binlog-state-interval': unsigned value 70368744177664 adjusted to 8796093022208");
+# restart: --innodb-binlog-state-interval=70368744177664
+SELECT @@GLOBAL.innodb_binlog_state_interval;
+@@GLOBAL.innodb_binlog_state_interval
+8796093022208
+include/show_gtid_state_records.inc
+GTID state record in binlog-000001.ibb page_no=1
+End-of-file in binlog-000001.ibb page_no=16
+# restart
+DROP TABLE t1;

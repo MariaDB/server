@@ -1,0 +1,118 @@
+--source include/have_binlog_format_row.inc
+--source include/have_innodb_binlog.inc
+
+--echo *** Test that GTID state records are written correctly for various values
+--echo *** of --innodb-binlog-state-interval and --max-binlog-size.
+
+--let $MYSQLD_DATADIR= `SELECT @@datadir`
+--source include/reset_master.inc
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT, c LONGBLOB) ENGINE=InnoDB;
+
+--let $page_size= 16384
+--let $interval= `SELECT @@GLOBAL.innodb_binlog_state_interval DIV $page_size`
+--let $size= `SELECT @@GLOBAL.max_binlog_size DIV $page_size`
+--echo *** Default: size=$size interval=$interval pages
+
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+--let $file= $binlog_file
+--let $pk= 0
+--disable_query_log
+while ($file == $binlog_file) {
+  eval INSERT INTO t1 VALUES ($pk, 0, REPEAT('a', 20000));
+  inc $pk;
+  --let $file= query_get_value(SHOW MASTER STATUS, File, 1)
+}
+--enable_query_log
+--source include/show_gtid_state_records.inc
+
+
+--echo *** With 25 page binlog, we don't write a state record in the last page_no=24,
+--echo *** as it leaves no more following pages to speed up gtid search for.
+eval SET GLOBAL max_binlog_size= $page_size * 25;
+FLUSH BINARY LOGS;
+FLUSH BINARY LOGS;
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+--let $file= $binlog_file
+--disable_query_log
+while ($file == $binlog_file) {
+  eval INSERT INTO t1 VALUES ($pk, 1, REPEAT('b', 20000));
+  inc $pk;
+  --let $file= query_get_value(SHOW MASTER STATUS, File, 1)
+}
+--enable_query_log
+--source include/show_gtid_state_records.inc
+
+
+--echo *** With 26 page binlog, there is room to put a GTID state record in page 24.
+eval SET GLOBAL max_binlog_size= $page_size * 26;
+FLUSH BINARY LOGS;
+FLUSH BINARY LOGS;
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+--let $file= $binlog_file
+--disable_query_log
+while ($file == $binlog_file) {
+  eval INSERT INTO t1 VALUES ($pk, 2, REPEAT('c', 20000));
+  inc $pk;
+  --let $file= query_get_value(SHOW MASTER STATUS, File, 1)
+}
+--enable_query_log
+--source include/show_gtid_state_records.inc
+
+
+--echo *** Test with innodb_binlog_state_interval=2 pages
+--echo *** And with starting from empty (no existing binlogs).
+--source include/shutdown_mysqld.inc
+--remove_files_wildcard $MYSQLD_DATADIR binlog-000*.ibb
+--let $restart_parameters= --innodb-binlog-state-interval=32768
+--source include/start_mysqld.inc
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+--let $file= $binlog_file
+--disable_query_log
+while ($file == $binlog_file) {
+  eval INSERT INTO t1 VALUES ($pk, 3, REPEAT('a', 20000));
+  inc $pk;
+  --let $file= query_get_value(SHOW MASTER STATUS, File, 1)
+}
+--enable_query_log
+--source include/show_gtid_state_records.inc
+
+
+--echo *** Test with innodb_binlog_state_interval=2**32
+--echo *** And with starting from empty (no existing binlogs).
+--source include/shutdown_mysqld.inc
+--remove_files_wildcard $MYSQLD_DATADIR binlog-000*.ibb
+--let $restart_parameters= --innodb-binlog-state-interval=4294967296
+--source include/start_mysqld.inc
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+--let $file= $binlog_file
+--disable_query_log
+while ($file == $binlog_file) {
+  eval INSERT INTO t1 VALUES ($pk, 4, REPEAT('a', 20000));
+  inc $pk;
+  --let $file= query_get_value(SHOW MASTER STATUS, File, 1)
+}
+--enable_query_log
+--source include/show_gtid_state_records.inc
+
+--echo *** Test with too large innodb_binlog_state_interval=16384*2**32
+CALL mtr.add_suppression("option 'innodb-binlog-state-interval': unsigned value 70368744177664 adjusted to 8796093022208");
+--source include/shutdown_mysqld.inc
+--let $restart_parameters= --innodb-binlog-state-interval=70368744177664
+--source include/start_mysqld.inc
+SELECT @@GLOBAL.innodb_binlog_state_interval;
+--let $binlog_file= query_get_value(SHOW MASTER STATUS, File, 1)
+--let $file= $binlog_file
+--disable_query_log
+while ($file == $binlog_file) {
+  eval INSERT INTO t1 VALUES ($pk, 5, REPEAT('a', 20000));
+  inc $pk;
+  --let $file= query_get_value(SHOW MASTER STATUS, File, 1)
+}
+--enable_query_log
+--source include/show_gtid_state_records.inc
+
+
+# Clean up.
+--let $restart_parameters=
+--source include/restart_mysqld.inc
+DROP TABLE t1;

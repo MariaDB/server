@@ -2034,7 +2034,8 @@ innodb_binlog_discover()
       file_no= binlog_files.last_file_no;
       if (ibb_record_in_file_hash(file_no, ~(uint64_t)0, ~(uint64_t)0))
         return -1;
-      binlog_discover_init(file_no, innodb_binlog_state_interval);
+      binlog_discover_init(file_no, innodb_binlog_state_interval >>
+                           ibb_page_size_shift);
       sql_print_warning("Binlog number " UINT64PF " could no be opened. "
                         "Starting a new binlog file from number " UINT64PF,
                         binlog_files.last_file_no, (file_no + 1));
@@ -2070,7 +2071,8 @@ innodb_binlog_discover()
                               &header);
       if (res < 0) {
         file_no= binlog_files.last_file_no;
-        binlog_discover_init(file_no, innodb_binlog_state_interval);
+        binlog_discover_init(file_no, innodb_binlog_state_interval >>
+                             ibb_page_size_shift);
         binlog_cur_page_no= page_no;
         binlog_cur_page_offset= pos_in_page;
         sql_print_warning("Binlog number " UINT64PF " could not be opened, "
@@ -2094,7 +2096,8 @@ innodb_binlog_discover()
 
     /* Just one empty binlog file found. */
     file_no= binlog_files.last_file_no;
-    binlog_discover_init(file_no, innodb_binlog_state_interval);
+    binlog_discover_init(file_no, innodb_binlog_state_interval >>
+                         ibb_page_size_shift);
     binlog_cur_page_no= page_no;
     binlog_cur_page_offset= pos_in_page;
     sql_print_information("InnoDB: Continuing binlog number %" PRIu64 " from "
@@ -2108,7 +2111,8 @@ innodb_binlog_discover()
   ibb_file_hash.earliest_oob_ref.store(0, std::memory_order_relaxed);
   total_binlog_used_size= 0;
   ibb_pending_lsn_fifo.init(0);
-  current_binlog_state_interval= innodb_binlog_state_interval;
+  current_binlog_state_interval=
+    innodb_binlog_state_interval >> ibb_page_size_shift;
   sql_print_information("InnoDB: Starting a new binlog from file number %"
                         PRIu64 ".", file_no);
   return 0;

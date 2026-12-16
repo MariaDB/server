@@ -20436,7 +20436,10 @@ static MYSQL_SYSVAR_ULONGLONG(binlog_state_interval,
   "files to speed up GTID lookups. Must be a power-of-two multiple of the "
   "binlog page size (16384 bytes)",
   NULL, NULL, 2*1024*1024,
-  32768, ULONGLONG_MAX, 0);
+  32768,
+  /* Maxvalue ensures a value less than 2**32 pages. */
+  0x100000000ULL*2048,
+  0);
 
 static struct st_mysql_sys_var* innobase_system_variables[]= {
   MYSQL_SYSVAR(autoextend_increment),
