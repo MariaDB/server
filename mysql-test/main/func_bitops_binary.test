@@ -657,5 +657,21 @@ SELECT BIT_OR(a) FROM t;
 DROP TABLE t;
 
 --echo #
+--echo # MDEV-42957 BIT_AND over binary strings of different lengths returns a value instead of an error with SQL_SMALL_RESULT GROUP BY
+--echo #
+
+CREATE TABLE t (g INT, a VARBINARY(4));
+INSERT INTO t VALUES (1,x'FFFFFFFF'),(1,x'FF');
+
+--echo # BUG if the results differ
+
+--error ER_INVALID_BITWISE_OPERANDS_SIZE
+SELECT SQL_SMALL_RESULT g, HEX(BIT_AND(a)) FROM t GROUP BY g;
+--error ER_INVALID_BITWISE_OPERANDS_SIZE
+SELECT SQL_BIG_RESULT g, HEX(BIT_AND(a)) FROM t GROUP BY g;
+
+DROP TABLE t;
+
+--echo #
 --echo # End of 13.3 tests
 --echo #

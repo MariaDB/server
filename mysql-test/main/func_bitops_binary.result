@@ -872,5 +872,16 @@ SELECT BIT_OR(a) FROM t;
 ERROR HY000: Operand size 4294967295 exceeds maximum limit of 512 bytes for bitwise aggregate function
 DROP TABLE t;
 #
+# MDEV-42957 BIT_AND over binary strings of different lengths returns a value instead of an error with SQL_SMALL_RESULT GROUP BY
+#
+CREATE TABLE t (g INT, a VARBINARY(4));
+INSERT INTO t VALUES (1,x'FFFFFFFF'),(1,x'FF');
+# BUG if the results differ
+SELECT SQL_SMALL_RESULT g, HEX(BIT_AND(a)) FROM t GROUP BY g;
+ERROR HY000: Mismatched length of operands for bitwise operator: 1 and 4
+SELECT SQL_BIG_RESULT g, HEX(BIT_AND(a)) FROM t GROUP BY g;
+ERROR HY000: Mismatched length of operands for bitwise operator: 1 and 4
+DROP TABLE t;
+#
 # End of 13.3 tests
 #
