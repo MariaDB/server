@@ -30,3 +30,79 @@ alter table t1 add column sha varchar(32) as (sha1(handle)) persistent, algorith
 alter table t1 add column sha varchar(32), algorithm=inplace;
 alter table t1 drop column hash, algorithm=inplace;
 drop table t1;
+
+--echo #
+--echo # MDEV-43294 Generated columns keep their old values after ALTER TABLE
+--echo #            changes the collation of the column they read, or
+--echo #            replaces that column: the index on a VIRTUAL column is
+--echo #            corrupt, and a STORED column is wrong
+--echo #
+--echo # Collation change of the column
+create table t1 (c varchar(10) character set utf8mb4 collate utf8mb4_general_ci,
+                 v int as (c='a') virtual, s int as (c='a') stored, key(v))
+engine=innodb;
+insert into t1 (c) values ('A'),('a');
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify c varchar(10) character set utf8mb4 collate utf8mb4_bin,
+  algorithm=inplace;
+alter table t1 modify c varchar(10) character set utf8mb4 collate utf8mb4_bin;
+select c, v, s from t1 force index(v) where v=1;
+select c, v, s from t1 ignore index(v) order by c;
+check table t1 extended;
+--echo # Longer column with the same collation is changed in place
+alter table t1 modify c varchar(20) character set utf8mb4 collate utf8mb4_bin,
+  algorithm=inplace;
+select c, v, s from t1 force index(v) where v=1;
+check table t1 extended;
+drop table t1;
+
+--echo # Column is dropped and added again
+create table t1 (a int, v int as (a+1) stored) engine=innodb;
+insert into t1 (a) values (3);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 drop a, add a int default 10, algorithm=inplace;
+alter table t1 drop a, add a int default 10;
+select a, v from t1;
+drop table t1;
+
+--echo # Column is dropped and another one gets its name
+create table t1 (a int, b int, v int as (a+1) stored) engine=innodb;
+insert into t1 (a, b) values (3, 30);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 drop a, change b a int, algorithm=inplace;
+alter table t1 drop a, change b a int;
+select a, v from t1;
+drop table t1;
+
+--echo # Collation change of a column that an unchanged virtual column reads,
+--echo # which a stored column reads
+create table t1 (c varchar(10) character set utf8mb4 collate utf8mb4_general_ci,
+                 v1 int as (c='a') virtual, s int as (v1) stored)
+engine=innodb;
+insert into t1 (c) values ('A'),('a');
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify c varchar(10) character set utf8mb4 collate utf8mb4_bin,
+  algorithm=inplace;
+alter table t1 modify c varchar(10) character set utf8mb4 collate utf8mb4_bin;
+select c, v1, s from t1 order by c;
+drop table t1;
+
+--echo # Expression change of a virtual column that other generated columns read
+create table t1 (a int, v1 int as (a+1) virtual, v2 int as (v1*10) virtual,
+                 s int as (v1*10) stored, key(v2)) engine=innodb;
+insert into t1 (a) values (1),(2);
+--error ER_ALTER_OPERATION_NOT_SUPPORTED
+alter table t1 modify v1 int as (a+2) virtual, algorithm=inplace;
+alter table t1 modify v1 int as (a+2) virtual;
+select a, v1, v2, s from t1 ignore index(v2) order by a;
+select a, v2 from t1 force index(v2) where v2=30;
+check table t1 extended;
+drop table t1;
+
+create table t1 (a int, v1 int as (a+1) virtual, v2 int as (v1*10) virtual,
+                 s int as (v1*10) stored, key(v2)) engine=myisam;
+insert into t1 (a) values (1),(2);
+alter table t1 modify v1 int as (a+2) virtual;
+select a, v1, v2, s from t1 ignore index(v2) order by a;
+select a, v2 from t1 force index(v2) where v2=30;
+drop table t1;

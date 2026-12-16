@@ -55,6 +55,9 @@ c char(150) as (a) persistent
 alter table various_cases
 change a a char(150) charset ascii collate ascii_bin,
 algorithm=inplace;
+ERROR 0A000: ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY
+alter table various_cases
+change a a char(150) charset ascii collate ascii_bin;
 alter table various_cases
 change a a varchar(222),
 algorithm=inplace;
