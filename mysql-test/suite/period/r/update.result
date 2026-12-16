@@ -424,4 +424,22 @@ id	s	e
 1	2000-01-01	2000-01-05
 2	2000-01-05	2000-01-10
 drop table t1, t2;
+#
+# MDEV-43439 Debug assertion status_var.local_memory_used == 0 in THD::~THD()
+#            after UPDATE ... FOR PORTION OF with recursive CTE in IN subquery
+#
+CREATE TABLE t1 (a INT, s DATE, e DATE, PERIOD FOR p(s,e));
+INSERT INTO t1 VALUES (1,'1999-01-01','2002-01-01');
+UPDATE t1 FOR PORTION OF p FROM '2000-01-01' TO '2001-01-01' SET a=2
+WHERE a IN (WITH RECURSIVE r(n) AS
+(SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3)
+SELECT n FROM r)
+AND a=(SELECT MAX(a) FROM t1);
+ERROR 42000: This version of MariaDB doesn't yet support 'updating and querying the same temporal periods table'
+UPDATE t1 FOR PORTION OF p FROM (SELECT '2000-01-01' FROM t1) TO '2001-01-01' SET a=2
+WHERE a IN (WITH RECURSIVE r(n) AS
+(SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3)
+SELECT n FROM r);
+ERROR 42000: This version of MariaDB doesn't yet support 'updating and querying the same temporal periods table'
+DROP TABLE t1;
 # End of 11.4 tests

@@ -2979,6 +2979,22 @@ static void cleanup_window_funcs(List<Item_window_func> &win_funcs)
 }
 
 
+static bool cleanup_recursive_with_table(TABLE_LIST *tbl)
+{
+  if (tbl->is_recursive_with_table() &&
+      !tbl->is_with_table_recursive_reference())
+  {
+    /*
+      If query is killed before open_and_process_table() for tbl
+      is called then 'with' is already set, but 'derived' is not.
+    */
+    st_select_lex_unit *unit= tbl->with->spec;
+    return unit->cleanup();
+  }
+  return false;
+}
+
+
 bool st_select_lex::cleanup()
 {
   bool error= FALSE;
@@ -2994,26 +3010,22 @@ bool st_select_lex::cleanup()
 
   /*
     In UPDATE/DELETE, it can be that leaf_tables has tables while the JOIN
-    object is not created yet (and then some error occurs and we get here).
-    In leaf_tables, recursive CTE references need cleanup.
+    object is not created yet (and then some error occurs and we get here),
+    or that an early error (e.g. in Sql_cmd_update::prepare_inner()) happens
+    before setup_tables() populates leaf_tables in subqueries.
+    In either case, recursive CTE references need cleanup.
   */
   if (leaf_tables.elements)
   {
     List_iterator<TABLE_LIST> ti(leaf_tables);
     TABLE_LIST *tbl;
     while ((tbl= ti++))
-    {
-      if (tbl->is_recursive_with_table() &&
-          !tbl->is_with_table_recursive_reference())
-      {
-        /*
-          If query is killed before open_and_process_table() for tbl
-          is called then 'with' is already set, but 'derived' is not.
-        */
-        st_select_lex_unit *unit= tbl->with->spec;
-        error|= (bool) error | (uint) unit->cleanup();
-      }
-    }
+      error|= cleanup_recursive_with_table(tbl);
+  }
+  else
+  {
+    for (TABLE_LIST *tbl= table_list.first; tbl; tbl= tbl->next_local)
+      error|= cleanup_recursive_with_table(tbl);
   }
 
   if (join)
