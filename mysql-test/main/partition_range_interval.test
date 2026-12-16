@@ -1108,3 +1108,40 @@ INTERVAL (1 + 1) DAY
 (PARTITION p0 VALUES LESS THAN ('2000-01-01'));
 SHOW CREATE TABLE t1;
 DROP TABLE t1;
+
+--echo #
+--echo # MDEV-42206 UPDATE on a SYSTEM_TIME ... AUTO table under LOCK TABLES
+--echo #            READ never returns when it needs a new history partition
+--echo #
+set timestamp= unix_timestamp('2026-04-15 00:00:00');
+create table t1 (c date) engine=innodb
+partition by range columns (c) interval 1 day
+(partition p0 values less than ('2026-04-30'));
+insert into t1 values ('2026-04-01');
+create table t2 (c date);
+insert into t2 values ('2000-01-01');
+set timestamp= unix_timestamp('2026-05-02 00:00:00');
+lock tables t1 read;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+insert into t1 values ('2026-05-01');
+unlock tables;
+flush tables t1 for export;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+insert into t1 values ('2026-05-01');
+unlock tables;
+--echo # The statement that only reads the table locked for read works.
+lock tables t1 read, t2 write;
+# With --ps-protocol t1 is already known as read only when it is opened.
+--disable_ps_protocol
+update t2, t1 set t2.c= t1.c;
+--enable_ps_protocol
+select * from t2;
+unlock tables;
+select partition_name from information_schema.partitions
+where table_schema = 'test' and table_name = 't1';
+--echo # The next statement that can add the partitions adds them.
+insert into t1 values ('2026-05-01');
+select partition_name from information_schema.partitions
+where table_schema = 'test' and table_name = 't1';
+drop table t1, t2;
+set timestamp= default;

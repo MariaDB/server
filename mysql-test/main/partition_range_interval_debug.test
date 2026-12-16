@@ -1,5 +1,6 @@
 --source include/have_partition.inc
 --source include/have_innodb.inc
+--source include/have_debug.inc
 --source include/have_debug_sync.inc
 
 --echo # Concurrency test: if two threads T1 and T2 both try to insert
@@ -72,3 +73,45 @@ show create table t1;
 select * from t1;
 
 drop table t1;
+
+--echo #
+--echo # MDEV-42206 UPDATE on a SYSTEM_TIME ... AUTO table under LOCK TABLES
+--echo #            READ never returns when it needs a new history partition
+--echo #
+set timestamp= unix_timestamp('2026-05-02 00:00:00');
+create table t1 (c date) engine=innodb
+partition by range columns (c) interval 1 day
+(partition p0 values less than ('2026-04-30'));
+create table t2 (y int);
+--echo # The table cannot be opened for adding the partitions.
+set @old_dbug= @@debug_dbug;
+set debug_dbug= '+d,vers_auto_create_open_fail';
+--error ER_UNKNOWN_ERROR
+insert into t1 values ('2026-05-01');
+set debug_dbug= @old_dbug;
+--echo # The next statement adds them.
+insert into t1 values ('2026-05-01');
+select partition_name from information_schema.partitions
+where table_schema = 'test' and table_name = 't1';
+--echo # Same under LOCK TABLES
+lock tables t1 write, t2 write;
+set timestamp= unix_timestamp('2026-05-04 00:00:00');
+set debug_dbug= '+d,vers_auto_create_open_fail';
+--error ER_UNKNOWN_ERROR
+insert into t1 values ('2026-05-03');
+set debug_dbug= @old_dbug;
+select * from t1;
+insert into t1 values ('2026-05-03');
+--echo # Adding the partitions fails: the table stays locked.
+set timestamp= unix_timestamp('2026-05-06 00:00:00');
+set debug_dbug= '+d,fail_add_partition_5';
+--error ER_UNKNOWN_ERROR
+insert into t1 values ('2026-05-05');
+set debug_dbug= @old_dbug;
+select * from t1;
+insert into t1 values ('2026-05-05');
+select partition_name from information_schema.partitions
+where table_schema = 'test' and table_name = 't1';
+unlock tables;
+drop table t1, t2;
+set timestamp= default;

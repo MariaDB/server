@@ -88,7 +88,13 @@ bool TABLE::range_interval_check_partition(THD *thd, TABLE_LIST *table_list,
                                            Open_table_context *ot_ctx)
 {
   rpl_group_info *rgi= thd->rgi_slave ? thd->rgi_slave : thd->rgi_fake;
+  /*
+    Reopen of the table (MYSQL_OPEN_REOPEN), like the one of the tables
+    locked by LOCK TABLES, does not add partitions: its caller cannot do
+    the requested action. See TABLE::vers_switch_partition().
+  */
   if (!part_info || !part_info->is_range_interval() ||
+      (ot_ctx->get_flags() & MYSQL_OPEN_REOPEN) == MYSQL_OPEN_REOPEN ||
       table_list->lock_type < TL_WRITE_ALLOW_WRITE ||
       table_list->mdl_request.type == MDL_EXCLUSIVE ||
       ot_ctx->range_interval_create_count > 0)

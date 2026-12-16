@@ -2618,3 +2618,45 @@ t1	CREATE TABLE `t1` (
  PARTITION BY RANGE  COLUMNS(`c`) INTERVAL 2 DAY
 (PARTITION `p0` VALUES LESS THAN ('2000-01-01') ENGINE = MyISAM)
 DROP TABLE t1;
+#
+# MDEV-42206 UPDATE on a SYSTEM_TIME ... AUTO table under LOCK TABLES
+#            READ never returns when it needs a new history partition
+#
+set timestamp= unix_timestamp('2026-04-15 00:00:00');
+create table t1 (c date) engine=innodb
+partition by range columns (c) interval 1 day
+(partition p0 values less than ('2026-04-30'));
+insert into t1 values ('2026-04-01');
+create table t2 (c date);
+insert into t2 values ('2000-01-01');
+set timestamp= unix_timestamp('2026-05-02 00:00:00');
+lock tables t1 read;
+insert into t1 values ('2026-05-01');
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+unlock tables;
+flush tables t1 for export;
+insert into t1 values ('2026-05-01');
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+unlock tables;
+# The statement that only reads the table locked for read works.
+lock tables t1 read, t2 write;
+update t2, t1 set t2.c= t1.c;
+select * from t2;
+c
+2026-04-01
+unlock tables;
+select partition_name from information_schema.partitions
+where table_schema = 'test' and table_name = 't1';
+partition_name
+p0
+# The next statement that can add the partitions adds them.
+insert into t1 values ('2026-05-01');
+select partition_name from information_schema.partitions
+where table_schema = 'test' and table_name = 't1';
+partition_name
+p0
+p1
+p2
+p3
+drop table t1, t2;
+set timestamp= default;

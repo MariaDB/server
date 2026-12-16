@@ -623,6 +623,7 @@ public:
   }
 
 private:
+  void vers_auto_create_failed();
   /* THD for which tables are opened. */
   THD *m_thd;
   /**
