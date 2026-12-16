@@ -3555,6 +3555,12 @@ public:
   void adjust_next_insert_id_after_explicit_value(ulonglong nr);
   int update_auto_increment();
   virtual void print_error(int error, myf errflag);
+  /*
+    Report the error, unless it is HA_ERR_GENERIC and an error is already
+    in the diagnostics area, as after an error of the expression of a
+    generated column in TABLE::vers_update_end()
+  */
+  void print_error_if_not_reported(int error, myf errflag);
   virtual bool get_error_message(int error, String *buf);
   uint get_dup_key(int error);
   /**

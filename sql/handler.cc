@@ -4537,6 +4537,15 @@ void print_keydup_error(TABLE *table, KEY *key, myf errflag)
                      errflag);
 }
 
+void handler::print_error_if_not_reported(int error, myf errflag)
+{
+  /* A more specific error was already reported */
+  if (error == HA_ERR_GENERIC && ha_thd()->is_error())
+    return;
+  print_error(error, errflag);
+}
+
+
 /**
   Print error that we got from handler function.
 
