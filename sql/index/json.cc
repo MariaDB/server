@@ -527,7 +527,7 @@ int json_index::delete_all(TABLE *tbl, KEY *keyinfo, bool truncate)
 
   With several points, the same base table row may be returned more than
   once (if it matches several points); removing the duplicates is up to the
-  caller (see QUICK_RANGE_SELECT_ARRAY, which uses ref_only=true for this).
+  caller (see QUICK_JSON_INDEX_SELECT, which uses ref_only=true for this).
 */
 int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
                            size_t value_len, ulonglong limit, bool ref_only_arg)
@@ -543,7 +543,7 @@ int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
     "value" is already the key_copy()-formatted lookup points -- built
     once by json_array_point_leaf() (sql/item_jsonfunc.cc) via
     make_key(), and carried here as
-    QUICK_RANGE_SELECT_ARRAY::points/points_length -- so there is
+    QUICK_JSON_INDEX_SELECT::points/points_length -- so there is
     nothing left to encode.
   */
   match_keys= value;
