@@ -177,4 +177,53 @@ count(*)
 unlock tables;
 drop table t1;
 set timestamp= default;
+#
+# MDEV-41733 A consistent snapshot transaction, and so mariadb-dump
+#            --single-transaction, fails with ERROR 1412 after DML in
+#            another session adds SYSTEM_TIME AUTO or INTERVAL partitions
+#
+# The new partition is evicted from InnoDB dictionary cache before the
+# read.
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t1 (a int, key (a)) engine innodb with system versioning
+partition by system_time interval 1 hour auto;
+insert into t1 values (1);
+start transaction with consistent snapshot;
+connect  con1,localhost,root,,;
+set timestamp= unix_timestamp('2000-01-01 05:00:00');
+xa start 'x';
+update t1 set a= 2;
+xa end 'x';
+xa prepare 'x';
+connect  con2,localhost,root,,;
+# Partitions added to another table do not make InnoDB forget the ones
+# of t1 while the snapshot is open.
+set timestamp= unix_timestamp('2000-01-01 00:00:00');
+create table t2 (a int) engine innodb with system versioning
+partition by system_time interval 1 hour auto;
+insert into t2 values (1);
+set timestamp= unix_timestamp('2000-01-01 05:00:00');
+update t2 set a= 2;
+flush tables;
+disconnect con2;
+connection con1;
+set @save_evict= @@global.innodb_evict_tables_on_commit_debug;
+set global innodb_evict_tables_on_commit_debug= on;
+xa commit 'x';
+set global innodb_evict_tables_on_commit_debug= @save_evict;
+disconnect con1;
+connection default;
+select a from t1 for system_time all;
+a
+1
+select a from t1 for system_time all force index (a) where a > 0;
+a
+1
+commit;
+select a from t1 for system_time all order by a;
+a
+1
+2
+drop table t1, t2;
+set timestamp= default;
 # End of 10.11 tests

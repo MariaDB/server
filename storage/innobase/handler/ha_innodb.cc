@@ -13623,6 +13623,15 @@ ha_innobase::create(const char *name, TABLE *form, HA_CREATE_INFO *create_info,
       info.table()->acquire();
       info.create_table_update_dict(info.table(), info.thd(),
                                     *create_info, *form);
+      if (auto_hist && own_trx)
+      {
+        /*
+          No rows are copied into the history partition that DML adds, so no
+          history is missing in it for older read views. Let them use its
+          indexes, also after the table definition is loaded again.
+        */
+        dict_sys.set_autohist(info.table());
+      }
     }
 
     if (own_trx)
