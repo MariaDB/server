@@ -1416,6 +1416,25 @@ std::string wsrep_sst_prepare()
     return WSREP_STATE_TRANSFER_TRIVIAL;
   }
 
+#ifndef DBUG_OFF
+  /*
+    Hold the state transfer request of this joiner until the file
+    wsrep_sst_joiner_continue exists in the tmpdir of the server. A test
+    uses it to have the request sent after a later configuration change.
+    The server accepts no client connections yet, so a debug sync point
+    cannot release it.
+  */
+  DBUG_EXECUTE_IF("wsrep_sst_joiner_wait", {
+    char path[FN_REFLEN];
+    fn_format(path, "wsrep_sst_joiner_continue", mysql_tmpdir, "", MYF(0));
+    WSREP_INFO("Waiting for %s before the state transfer request", path);
+    while (my_access(path, F_OK))
+      my_sleep(100000);
+    my_delete(path, MYF(0));
+    WSREP_INFO("Sending the state transfer request");
+  });
+#endif /* DBUG_OFF */
+
   /*
     Figure out SST receive address. Common for all SST methods.
   */
