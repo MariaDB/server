@@ -15800,11 +15800,13 @@ flush_option:
             LEX *lex= Lex;
             if (unlikely(lex->type & REFRESH_SLAVE))
               my_yyabort_error((ER_WRONG_USAGE, MYF(0), "FLUSH","SLAVE"));
+            warn_deprecated<1303>(thd, "FLUSH SLAVE", "RESET SLAVE");
             lex->type|= REFRESH_SLAVE;
             lex->reset_slave_info.all= false;
           }
         | MASTER_SYM
           {
+            warn_deprecated<1303>(thd, "FLUSH MASTER", "RESET MASTER");
             Lex->type|= REFRESH_MASTER;
             Lex->next_binlog_file_number= 0;
           }

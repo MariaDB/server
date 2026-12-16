@@ -776,4 +776,33 @@ DROP VIEW v2, v1, v0;
 --echo # End of 10.6 tests
 --echo #
 
+--echo #
+--echo # MDEV-43268 Formally deprecate FLUSH MASTER/SLAVE
+--echo #
+
+PREPARE stmt FROM 'FLUSH MASTER';
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM 'FLUSH SLAVE';
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM 'FLUSH NO_WRITE_TO_BINLOG MASTER';
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM "FLUSH LOCAL SLAVE 'conn'";
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM 'FLUSH REPLICA';
+DEALLOCATE PREPARE stmt;
+
+--echo # One warning per deprecated option
+PREPARE stmt FROM 'FLUSH SLAVE, MASTER, STATUS';
+DEALLOCATE PREPARE stmt;
+
+--echo # The replacements must not warn
+PREPARE stmt FROM 'RESET MASTER';
+DEALLOCATE PREPARE stmt;
+PREPARE stmt FROM 'RESET SLAVE';
+DEALLOCATE PREPARE stmt;
+
+--echo #
+--echo # End of 13.3 tests
+--echo #
+
 --enable_service_connection
