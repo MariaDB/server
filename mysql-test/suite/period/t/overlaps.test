@@ -1,4 +1,5 @@
 --source include/have_partition.inc
+--source include/have_sequence.inc
 
 # Test both myisam and innodb
 --source suite/period/engines.inc
@@ -531,3 +532,49 @@ insert cars(price, s, e) values (1000, '2018-01-01', '2020-01-01');
 delete from cars for portion of p from '2019-12-10' to '2019-12-20';
 
 drop table cars;
+
+--echo #
+--echo # MDEV-42835 Partitioning changes the result of an INSERT: a WITHOUT
+--echo #            OVERLAPS key accepts a period that overlaps a row with the
+--echo #            same key value
+--echo #
+create table t1 (a int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by hash (a) partitions 2;
+insert into t1 values (1, '2020-01-01', '2020-12-31'),
+                      (2, '2020-01-01', '2020-12-31');
+--error ER_DUP_ENTRY
+insert into t1 values (1, '2020-06-01', '2020-07-01');
+insert ignore into t1 values (1, '2020-06-01', '2020-07-01');
+--sorted_result
+select * from t1;
+drop table t1;
+
+create table t1 (a int, s date, e date, period for p(s, e),
+                 primary key (a, p without overlaps))
+partition by key (a) partitions 3;
+insert into t1 select seq, '2020-01-01', '2020-12-31' from seq_1_to_20;
+--disable_warnings
+insert ignore into t1 select seq, '2020-06-01', '2020-07-01' from seq_1_to_20;
+--enable_warnings
+select count(*) from t1;
+drop table t1;
+
+--echo # UPDATE, the next row in the partition has another key value.
+create table t1 (a int, s date, e date, period for p(s, e),
+                 unique (a, p without overlaps))
+partition by range columns (s) (
+  partition p0 values less than ('2021-01-01'),
+  partition p1 values less than (maxvalue));
+insert into t1 values (1, '2020-01-01', '2020-06-01'),
+                      (2, '2020-01-01', '2020-06-01'),
+                      (1, '2021-02-01', '2021-12-01');
+# WHERE on the partitioning column would prune the partitions, that is
+# another bug: MDEV-41578.
+--error ER_DUP_ENTRY
+update t1 set e= '2021-06-01' where a = 1 and e = '2020-06-01';
+--sorted_result
+select * from t1;
+drop table t1;
+
+--echo # End of 10.11 tests

@@ -7685,7 +7685,13 @@ int handler::ha_check_overlaps(const uchar *old_data, const uchar* new_data)
         continue;
     }
 
-    error= lookup_handler->ha_index_init(key_nr, 0);
+    /*
+      The index must be read in key order: the check below looks only at the
+      nearest neighbour of the new row. Partitioned table reads unsorted index
+      partition by partition and returns the first row found, which is the
+      neighbour only inside of its partition.
+    */
+    error= lookup_handler->ha_index_init(key_nr, 1);
     if (error)
       return error;
 
