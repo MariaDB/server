@@ -1173,3 +1173,38 @@ ST_GEOMFROMTEXT('POINT(0 0)', 4326)
 ) c;
 c
 1
+#
+# MDEV-42447 MBRCoveredBy on SPATIAL-indexed column hits
+#            DBUG_ASSERT(0) in range optimizer
+#
+CREATE TABLE t1 (g GEOMETRY NOT NULL, SPATIAL INDEX(g));
+INSERT INTO t1 VALUES
+(ST_GeomFromText('POINT(0 0)')),
+(ST_GeomFromText('POINT(5 5)')),
+(ST_GeomFromText('LINESTRING(1 -1,1 1)')),
+(ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))')),
+(ST_GeomFromText('POLYGON((-2 -2,2 -2,2 2,-2 2,-2 -2))'));
+SELECT ST_AsText(g) FROM t1 FORCE INDEX(g) WHERE
+MBRCoveredBy(g, ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))'))
+ORDER BY 1;
+ST_AsText(g)
+LINESTRING(1 -1,1 1)
+POINT(0 0)
+POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))
+SELECT ST_AsText(g) FROM t1 FORCE INDEX(g) WHERE
+MBRCoveredBy(ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))'), g)
+ORDER BY 1;
+ST_AsText(g)
+POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))
+POLYGON((-2 -2,2 -2,2 2,-2 2,-2 -2))
+SELECT ST_AsText(g) FROM t1 FORCE INDEX(g) WHERE
+ST_CoveredBy(g, ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))'))
+ORDER BY 1;
+ST_AsText(g)
+POINT(0 0)
+SELECT ST_AsText(g) FROM t1 FORCE INDEX(g) WHERE
+ST_CoveredBy(ST_GeomFromText('POLYGON((-1 -1,1 -1,1 1,-1 1,-1 -1))'), g)
+ORDER BY 1;
+ST_AsText(g)
+POLYGON((-2 -2,2 -2,2 2,-2 2,-2 -2))
+DROP TABLE t1;
