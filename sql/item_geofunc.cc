@@ -2433,6 +2433,7 @@ double Item_func_distance::val_real()
       goto mem_error;
     ex= x2 - x1;
     ey= y2 - y1;
+    null_value= 0;
     DBUG_RETURN(sqrt(ex * ex + ey * ey));
   }
 
@@ -2452,6 +2453,7 @@ double Item_func_distance::val_real()
     null_value= 1;
     goto exit;
   }
+  null_value= 0;
 
 
   collector.prepare_operation();
