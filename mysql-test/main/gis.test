@@ -3698,6 +3698,13 @@ CREATE TABLE t2 (g POINT NOT NULL);
 --error ER_BAD_NULL_ERROR
 INSERT INTO t2 SELECT b FROM t1 WHERE id=2;
 DROP TABLE t2;
+
+--echo # Check invalid geometry introduced through UPDATE
+UPDATE t1 SET a='test' WHERE id=1;
+SELECT id, b IS NULL, c IS NULL FROM t1 WHERE id=1;
+CREATE TABLE t2 AS SELECT b FROM t1 WHERE id=1;
+SELECT b IS NULL FROM t2;
+DROP TABLE t2;
 DROP TABLE t1;
 
 --echo # Ordinary geometry columns still reject wrong values
