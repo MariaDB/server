@@ -7641,6 +7641,79 @@ int handler::ha_check_long_uniques(const uchar *old_rec, const uchar *new_rec)
 }
 
 
+#ifdef WITH_PARTITION_STORAGE_ENGINE
+/**
+  Makes the lookup of WITHOUT OVERLAPS key read only the partition of the new
+  row while the object lives, when that is enough.
+
+  That is enough when all partitioning columns are in the part of the key
+  before the period, as whole columns: the rows with the key value of the new
+  row are then all in its partition. The partitions the statement uses are
+  only narrowed, a partition it does not use is never added. That is the
+  bitmap of the statement itself, which the scan of UPDATE reads too, so it
+  is put back when the object dies.
+
+  SYSTEM_TIME partitioning is left alone: the partition of the row there
+  does not depend on its columns only.
+*/
+class Overlaps_one_partition
+{
+  MY_BITMAP *m_read_partitions;
+  my_bitmap_map m_saved[bitmap_buffer_size(MAX_PARTITIONS) /
+                        sizeof(my_bitmap_map)];
+
+  static bool key_covers_partitioning(const partition_info *part_info,
+                                      const KEY &key)
+  {
+    const uint base_parts= key.user_defined_key_parts - 2;
+    for (Field **field= part_info->full_part_field_array; *field; field++)
+    {
+      uint k;
+      for (k= 0; k < base_parts; k++)
+      {
+        const KEY_PART_INFO &key_part= key.key_part[k];
+        if (key_part.fieldnr - 1 == (*field)->field_index &&
+            !(key_part.key_part_flag & HA_PART_KEY_SEG))
+          break;
+      }
+      if (k == base_parts)
+        return false;
+    }
+    return true;
+  }
+
+public:
+  Overlaps_one_partition(TABLE *table, const KEY &key, const uchar *new_data)
+    : m_read_partitions(NULL)
+  {
+    partition_info *part_info= table->part_info;
+    if (!part_info || part_info->part_type == VERSIONING_PARTITION ||
+        !key_covers_partitioning(part_info, key))
+      return;
+    uint32 part_id;
+    MY_BITMAP *old_map= dbug_tmp_use_all_columns(table, &table->read_set);
+    int error= get_part_for_buf(new_data, table->record[0], part_info,
+                                &part_id);
+    dbug_tmp_restore_column_map(&table->read_set, old_map);
+    if (error || !bitmap_is_set(&part_info->read_partitions, part_id))
+      return;
+    m_read_partitions= &part_info->read_partitions;
+    DBUG_ASSERT(my_bitmap_buffer_size(m_read_partitions) <= sizeof(m_saved));
+    memcpy(m_saved, m_read_partitions->bitmap,
+           my_bitmap_buffer_size(m_read_partitions));
+    bitmap_clear_all(m_read_partitions);
+    bitmap_set_bit(m_read_partitions, part_id);
+  }
+  ~Overlaps_one_partition()
+  {
+    if (m_read_partitions)
+      memcpy(m_read_partitions->bitmap, m_saved,
+             my_bitmap_buffer_size(m_read_partitions));
+  }
+};
+#endif /* WITH_PARTITION_STORAGE_ENGINE */
+
+
 int handler::ha_check_overlaps(const uchar *old_data, const uchar* new_data)
 {
   DBUG_ASSERT(new_data);
@@ -7685,6 +7758,9 @@ int handler::ha_check_overlaps(const uchar *old_data, const uchar* new_data)
         continue;
     }
 
+#ifdef WITH_PARTITION_STORAGE_ENGINE
+    Overlaps_one_partition one_partition(table, key_info, new_data);
+#endif
     /*
       The index must be read in key order: the check below looks only at the
       nearest neighbour of the new row. Partitioned table reads unsorted index

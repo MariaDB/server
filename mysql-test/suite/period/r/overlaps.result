@@ -577,4 +577,184 @@ a	s	e
 1	2021-02-01	2021-12-01
 2	2020-01-01	2020-06-01
 drop table t1;
+# Only the partition of the new row is read when the table is
+# partitioned by the columns of the key before the period.
+create table t1 (a int, s date, e date, period for p(s, e),
+unique (a, p without overlaps))
+partition by hash (a) partitions 4;
+insert into t1 values (1, '2020-01-01', '2020-12-31'),
+(2, '2020-01-01', '2020-12-31'),
+(3, '2020-01-01', '2020-12-31'),
+(4, '2020-01-01', '2020-12-31');
+flush status;
+insert into t1 values (1, '2021-01-01', '2021-12-31');
+show status like 'Handler_read_key';
+Variable_name	Value
+Handler_read_key	1
+insert into t1 values (1, '2020-06-01', '2020-07-01');
+ERROR 23000: Duplicate entry '1-2020-07-01-2020-06-01' for key 'a'
+drop table t1;
+# All partitions are read when it is partitioned by another column.
+create table t1 (a int, s date, e date, period for p(s, e),
+unique (a, p without overlaps))
+partition by range columns (s) (
+partition p0 values less than ('2021-01-01'),
+partition p1 values less than ('2022-01-01'),
+partition p2 values less than ('2023-01-01'),
+partition p3 values less than (maxvalue));
+insert into t1 values (1, '2020-01-01', '2020-12-31'),
+(1, '2021-01-01', '2021-12-31'),
+(1, '2022-01-01', '2022-12-31'),
+(1, '2023-01-01', '2023-12-31');
+flush status;
+insert into t1 values (1, '2024-01-01', '2024-12-31');
+show status like 'Handler_read_key';
+Variable_name	Value
+Handler_read_key	4
+drop table t1;
+# UPDATE goes on with the next partitions after the check of the row.
+create table t1 (a int, f int, s date, e date, period for p(s, e),
+unique (a, p without overlaps))
+partition by hash (a) partitions 4;
+insert into t1 values (1, 0, '2020-01-01', '2020-12-31'),
+(2, 0, '2020-01-01', '2020-12-31'),
+(3, 0, '2020-01-01', '2020-12-31'),
+(4, 0, '2020-01-01', '2020-12-31'),
+(4, 0, '2021-01-01', '2021-12-31');
+update t1 set s= s + interval 1 day;
+select * from t1 order by a, s;
+a	f	s	e
+1	0	2020-01-02	2020-12-31
+2	0	2020-01-02	2020-12-31
+3	0	2020-01-02	2020-12-31
+4	0	2020-01-02	2020-12-31
+4	0	2021-01-02	2021-12-31
+update t1 for portion of p from '2020-03-01' to '2020-04-01' set f= 1;
+select * from t1 order by a, s;
+a	f	s	e
+1	0	2020-01-02	2020-03-01
+1	1	2020-03-01	2020-04-01
+1	0	2020-04-01	2020-12-31
+2	0	2020-01-02	2020-03-01
+2	1	2020-03-01	2020-04-01
+2	0	2020-04-01	2020-12-31
+3	0	2020-01-02	2020-03-01
+3	1	2020-03-01	2020-04-01
+3	0	2020-04-01	2020-12-31
+4	0	2020-01-02	2020-03-01
+4	1	2020-03-01	2020-04-01
+4	0	2020-04-01	2020-12-31
+4	0	2021-01-02	2021-12-31
+delete from t1 for portion of p from '2020-06-01' to '2020-07-01';
+select * from t1 order by a, s;
+a	f	s	e
+1	0	2020-01-02	2020-03-01
+1	1	2020-03-01	2020-04-01
+1	0	2020-04-01	2020-06-01
+1	0	2020-07-01	2020-12-31
+2	0	2020-01-02	2020-03-01
+2	1	2020-03-01	2020-04-01
+2	0	2020-04-01	2020-06-01
+2	0	2020-07-01	2020-12-31
+3	0	2020-01-02	2020-03-01
+3	1	2020-03-01	2020-04-01
+3	0	2020-04-01	2020-06-01
+3	0	2020-07-01	2020-12-31
+4	0	2020-01-02	2020-03-01
+4	1	2020-03-01	2020-04-01
+4	0	2020-04-01	2020-06-01
+4	0	2020-07-01	2020-12-31
+4	0	2021-01-02	2021-12-31
+update t1 set e= e + interval 6 month;
+ERROR 23000: Duplicate entry '4-2020-10-01-2020-03-01' for key 'a'
+select count(*) from t1;
+count(*)
+17
+drop table t1;
+# All subpartitions are read when the subpartitioning column is the
+# period column.
+create table t1 (a int, s date, e date, period for p(s, e),
+unique (a, p without overlaps))
+partition by range (a) subpartition by hash (to_days(s)) subpartitions 4
+(partition p0 values less than (10), partition p1 values less than (maxvalue));
+insert into t1 values (1, '2020-01-01', '2020-12-31'),
+(20, '2020-01-01', '2020-12-31');
+insert into t1 values (1, '2020-06-01', '2020-07-01');
+ERROR 23000: Duplicate entry '1-2020-07-01-2020-06-01' for key 'a'
+insert into t1 values (1, '2020-06-02', '2020-07-01');
+ERROR 23000: Duplicate entry '1-2020-07-01-2020-06-02' for key 'a'
+insert into t1 values (1, '2020-06-03', '2020-07-01');
+ERROR 23000: Duplicate entry '1-2020-07-01-2020-06-03' for key 'a'
+insert into t1 values (1, '2020-06-04', '2020-07-01');
+ERROR 23000: Duplicate entry '1-2020-07-01-2020-06-04' for key 'a'
+insert into t1 values (20, '2021-01-01', '2021-12-31');
+update t1 set s= '2020-06-01' where e = '2021-12-31';
+ERROR 23000: Duplicate entry '20-2021-12-31-2020-06-01' for key 'a'
+select * from t1 order by a, s;
+a	s	e
+1	2020-01-01	2020-12-31
+20	2020-01-01	2020-12-31
+20	2021-01-01	2021-12-31
+drop table t1;
+# The row of another key value in the first partition does not hide the
+# overlap in the next one.
+create table t1 (a int, s date, e date, period for p(s, e),
+unique (a, p without overlaps))
+partition by range columns (s) (
+partition p0 values less than ('2021-01-01'),
+partition p1 values less than (maxvalue));
+insert into t1 values (2, '2020-01-01', '2020-12-31'),
+(1, '2021-01-01', '2021-12-31');
+insert into t1 values (1, '2021-06-01', '2021-07-01');
+ERROR 23000: Duplicate entry '1-2021-07-01-2021-06-01' for key 'a'
+select * from t1 order by a, s;
+a	s	e
+1	2021-01-01	2021-12-31
+2	2020-01-01	2020-12-31
+drop table t1;
+# The row that does not match the partitions of the statement, or has
+# no partition.
+create table t1 (a int, s date, e date, period for p(s, e),
+unique (a, p without overlaps))
+partition by hash (a) partitions 2;
+insert into t1 values (1, '2020-01-01', '2020-12-31');
+insert into t1 partition (p0) values (1, '2020-06-01', '2020-07-01');
+ERROR HY000: Found a row not matching the given partition set
+insert into t1 partition (p1) values (1, '2021-01-01', '2021-12-31');
+insert into t1 partition (p1) values (1, '2021-06-01', '2021-07-01');
+ERROR 23000: Duplicate entry '1-2021-07-01-2021-06-01' for key 'a'
+select * from t1 order by a, s;
+a	s	e
+1	2020-01-01	2020-12-31
+1	2021-01-01	2021-12-31
+drop table t1;
+create table t1 (a int, s date, e date, period for p(s, e),
+unique (a, p without overlaps))
+partition by list (a) (partition p0 values in (1), partition p1 values in (2));
+insert into t1 values (1, '2020-01-01', '2020-12-31');
+insert into t1 values (3, '2020-01-01', '2020-12-31');
+ERROR HY000: Table has no partition for value 3
+update t1 set a= 3;
+ERROR HY000: Table has no partition for value 3
+select * from t1;
+a	s	e
+1	2020-01-01	2020-12-31
+drop table t1;
+# UPDATE moves the row into another partition: the partition of the new
+# row is checked.
+create table t1 (a int, f int, s date, e date, period for p(s, e),
+unique (a, p without overlaps))
+partition by hash (a) partitions 2;
+insert into t1 values (1, 1, '2020-01-01', '2020-12-31'),
+(2, 2, '2020-01-01', '2020-12-31'),
+(3, 3, '2021-01-01', '2021-12-31');
+update t1 set a= 2 where f = 1;
+ERROR 23000: Duplicate entry '2-2020-12-31-2020-01-01' for key 'a'
+update t1 set a= 2 where f = 3;
+select * from t1 order by f;
+a	f	s	e
+1	1	2020-01-01	2020-12-31
+2	2	2020-01-01	2020-12-31
+2	3	2021-01-01	2021-12-31
+drop table t1;
 # End of 10.11 tests
