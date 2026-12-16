@@ -108,6 +108,34 @@ openssl req -new -key server-eddsa-key.pem -out server-eddsa.csr -subj '/CN=loca
 openssl x509 -req -in server-eddsa.csr -CA cacert.pem -CAkey cakey.pem -CAcreateserial -out server-eddsa-cert.pem -days 7300
 rm -f server-eddsa.csr cacert.srl
 
+# ECDSA server certificate with an intermediate CA chain, for testing that
+# --ssl-cert-add loads the whole chain (SSL_CTX_use_certificate_chain_file).
+# ecdsa-chain-server-cert.pem contains the leaf and the intermediate.
+openssl ecparam -genkey -name prime256v1 -out ecdsa-chain-root-key.pem
+openssl req -x509 -key ecdsa-chain-root-key.pem -out ecdsa-chain-ca.pem -days 7300 -subj '/CN=ecdsa-chain-ca' -batch
+openssl ecparam -genkey -name prime256v1 -out ecdsa-chain-int-key.pem
+openssl req -new -key ecdsa-chain-int-key.pem -out ecdsa-chain-int.csr -subj '/CN=ecdsa-chain-intermediate' -batch
+cat > ecdsa-chain-int-ext.cnf <<EOF
+basicConstraints=critical,CA:TRUE,pathlen:0
+keyUsage=critical,keyCertSign,cRLSign
+EOF
+openssl x509 -req -in ecdsa-chain-int.csr -CA ecdsa-chain-ca.pem -CAkey ecdsa-chain-root-key.pem -CAcreateserial -extfile ecdsa-chain-int-ext.cnf -out ecdsa-chain-int-cert.pem -days 7300
+openssl ecparam -genkey -name prime256v1 -out ecdsa-chain-server-key.pem
+openssl req -new -key ecdsa-chain-server-key.pem -out ecdsa-chain-leaf.csr -subj '/CN=localhost' -batch
+cat > ecdsa-chain-leaf-ext.cnf <<EOF
+subjectAltName=IP:127.0.0.1,DNS:localhost
+EOF
+openssl x509 -req -in ecdsa-chain-leaf.csr -CA ecdsa-chain-int-cert.pem -CAkey ecdsa-chain-int-key.pem -CAcreateserial -extfile ecdsa-chain-leaf-ext.cnf -out ecdsa-chain-leaf-cert.pem -days 7300
+cat ecdsa-chain-leaf-cert.pem ecdsa-chain-int-cert.pem > ecdsa-chain-server-cert.pem
+rm -f ecdsa-chain-root-key.pem ecdsa-chain-int-key.pem ecdsa-chain-int.csr ecdsa-chain-int-ext.cnf ecdsa-chain-int-cert.pem ecdsa-chain-leaf.csr ecdsa-chain-leaf-ext.cnf ecdsa-chain-leaf-cert.pem ecdsa-chain-ca.srl ecdsa-chain-int-cert.srl
+
+# Self-signed RSA and ECDSA server certificates, for testing the
+# MDEV-31855 after-auth validation with multiple certificates
+openssl req -x509 -newkey rsa:2048 -keyout selfsigned-rsa-key.pem -out selfsigned-rsa-cert.pem -days 7300 -nodes -subj '/CN=localhost' -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' -batch
+openssl rsa -in selfsigned-rsa-key.pem -out selfsigned-rsa-key.pem
+openssl ecparam -genkey -name prime256v1 -out selfsigned-ecdsa-key.pem
+openssl req -x509 -key selfsigned-ecdsa-key.pem -out selfsigned-ecdsa-cert.pem -days 7300 -subj '/CN=localhost' -addext 'subjectAltName=IP:127.0.0.1,DNS:localhost' -batch
+
 # --- Certificate Chain ---
 # These tests are inspired from the following commit from MySQL Server
 # https://github.com/mysql/mysql-server/commit/969afef933f1872c5f38ea93047ef05c4509c335
