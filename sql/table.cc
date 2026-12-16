@@ -8517,13 +8517,59 @@ void TABLE::move_fields(Field **ptr, const uchar *to, const uchar *from)
 
 /*
   Generated blob fields handled by remember_blob_values(),
-  restore_blob_values() and free_blob_values()
+  restore_blob_values(), remember_blob_read_values(),
+  restore_blob_read_values() and free_blob_values()
 */
 
 static inline bool is_remembered_blob(const Field *field, bool with_stored)
 {
   return field->flags & BLOB_FLAG &&
          (with_stored || !field->vcol_info->stored_in_db);
+}
+
+
+/*
+  Move the buffer 'buf' (Field_blob::value or Field_blob::read_value) of
+  generated blob fields into blob_storage, leaving it empty.
+
+  @return  Number of values moved into blob_storage
+*/
+
+static uint remember_blob_buffers(Field **vfield, String *blob_storage,
+                                  bool with_stored, String Field_blob::*buf)
+{
+  uint count= 0;
+  for (Field **vfield_ptr= vfield; *vfield_ptr; vfield_ptr++)
+  {
+    if (is_remembered_blob(*vfield_ptr, with_stored))
+    {
+      String &str= static_cast<Field_blob*>(*vfield_ptr)->*buf;
+      memcpy((void*) &blob_storage[count++], (void*) &str, sizeof(str));
+      str.release();
+    }
+  }
+  return count;
+}
+
+
+/*
+  Free what was stored into the buffer 'buf' of generated blob fields since
+  remember_blob_buffers() and move the stored values back.
+*/
+
+static void restore_blob_buffers(Field **vfield, String *blob_storage,
+                                 bool with_stored, String Field_blob::*buf)
+{
+  for (Field **vfield_ptr= vfield; *vfield_ptr; vfield_ptr++)
+  {
+    if (is_remembered_blob(*vfield_ptr, with_stored))
+    {
+      String &str= static_cast<Field_blob*>(*vfield_ptr)->*buf;
+      str.free();
+      memcpy((void*) &str, (void*) blob_storage, sizeof(str));
+      blob_storage++;
+    }
+  }
 }
 
 
@@ -8543,17 +8589,12 @@ static inline bool is_remembered_blob(const Field *field, bool with_stored)
 
 void TABLE::remember_blob_values(String *blob_storage, bool with_stored)
 {
-  Field **vfield_ptr;
-  for (vfield_ptr= vfield; *vfield_ptr; vfield_ptr++)
-  {
-    if (is_remembered_blob(*vfield_ptr, with_stored))
-    {
-      Field_blob *blob= ((Field_blob*) *vfield_ptr);
-      memcpy((void*) blob_storage, (void*) &blob->value, sizeof(blob->value));
-      blob_storage++;
-      blob->value.release();
-    }
-  }
+  uint count= remember_blob_buffers(vfield, blob_storage, with_stored,
+                                    &Field_blob::value);
+  /* The caller sized blob_storage by these counts. */
+  DBUG_ASSERT(with_stored ? count <= s->virtual_fields :
+                            count == s->virtual_not_stored_blob_fields);
+  (void) count;
 }
 
 
@@ -8566,17 +8607,37 @@ void TABLE::remember_blob_values(String *blob_storage, bool with_stored)
 
 void TABLE::restore_blob_values(String *blob_storage, bool with_stored)
 {
-  Field **vfield_ptr;
-  for (vfield_ptr= vfield; *vfield_ptr; vfield_ptr++)
-  {
-    if (is_remembered_blob(*vfield_ptr, with_stored))
-    {
-      Field_blob *blob= ((Field_blob*) *vfield_ptr);
-      blob->value.free();
-      memcpy((void*) &blob->value, (void*) blob_storage, sizeof(blob->value));
-      blob_storage++;
-    }
-  }
+  restore_blob_buffers(vfield, blob_storage, with_stored, &Field_blob::value);
+}
+
+
+/*
+  Move Field_blob::read_value of virtual blob fields into blob_storage,
+  leaving read_value empty. Reading other rows then does not overwrite the
+  buffers that a saved record points to, however many times a read swaps
+  value and read_value.
+
+  @param blob_storage  must hold s->virtual_not_stored_blob_fields values
+*/
+
+void TABLE::remember_blob_read_values(String *blob_storage)
+{
+  uint count= remember_blob_buffers(vfield, blob_storage, false,
+                                    &Field_blob::read_value);
+  /* The caller sized blob_storage by this count. */
+  DBUG_ASSERT(count == s->virtual_not_stored_blob_fields);
+  (void) count;
+}
+
+
+/*
+  Free what was read into Field_blob::read_value since
+  remember_blob_read_values() and move the stored values back
+*/
+
+void TABLE::restore_blob_read_values(String *blob_storage)
+{
+  restore_blob_buffers(vfield, blob_storage, false, &Field_blob::read_value);
 }
 
 

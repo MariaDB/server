@@ -1816,6 +1816,8 @@ public:
   void move_fields(Field **ptr, const uchar *to, const uchar *from);
   void remember_blob_values(String *blob_storage, bool with_stored= false);
   void restore_blob_values(String *blob_storage, bool with_stored= false);
+  void remember_blob_read_values(String *blob_storage);
+  void restore_blob_read_values(String *blob_storage);
   void remember_all_blob_values(String *blob_storage);
   void restore_all_blob_values(String *blob_storage);
   void free_blob_values(String *blob_storage, bool with_stored);
