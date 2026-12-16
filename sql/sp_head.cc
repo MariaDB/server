@@ -5318,6 +5318,26 @@ sp_head::add_used_tables_to_table_list(THD *thd,
 }
 
 
+#ifdef WITH_WSREP
+bool sp_head::wsrep_for_each_table(wsrep_table_fn fn, void *arg) const
+{
+  for (uint i= 0; i < m_sptabs.records; i++)
+  {
+    const SP_TABLE *stab= (const SP_TABLE*) my_hash_element(
+                            const_cast<HASH*>(&m_sptabs), i);
+    if (stab->temp)
+      continue;
+    LEX_CSTRING db= { stab->qname.str, stab->db_length };
+    LEX_CSTRING table= { stab->qname.str + stab->db_length + 1,
+                         stab->table_name_length };
+    if (fn(arg, &db, &table, stab->lock_type >= TL_FIRST_WRITE))
+      return true;
+  }
+  return false;
+}
+#endif
+
+
 /**
   Simple function for adding an explicitly named (systems) table to
   the global table list, e.g. "mysql", "proc".

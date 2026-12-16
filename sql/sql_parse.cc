@@ -3555,6 +3555,60 @@ bool run_set_statement_if_requested(THD *thd, LEX *lex)
 }
 
 
+#if defined(WITH_WSREP) && !defined(NO_EMBEDDED_ACCESS_CHECKS)
+/*
+  TOI applier: run a DML statement as the account that sent it, so the usual
+  privilege checks apply. An event without the sender comes from an older
+  node: no checks. The context is heap allocated, only on the applier path,
+  to keep the mysql_execute_command() frame small.
+*/
+class Wsrep_toi_user_context
+{
+  THD *m_thd;
+  Security_context *m_ctx= nullptr;
+  Security_context *m_backup= nullptr;
+  bool apply();
+public:
+  bool failed= false;
+  Wsrep_toi_user_context(THD *thd) : m_thd(thd)
+  {
+    if (thd->wsrep_applier && thd->wsrep_invoker_enforced &&
+        !thd->in_sub_stmt &&
+        (sql_command_flags[thd->lex->sql_command] & CF_WSREP_BASIC_DML))
+      failed= apply();
+  }
+  ~Wsrep_toi_user_context()
+  {
+    if (m_backup)
+      m_ctx->restore_security_context(m_thd, m_backup);
+    delete m_ctx;
+  }
+};
+
+bool Wsrep_toi_user_context::apply()
+{
+  if (!(m_ctx= new (std::nothrow) Security_context))
+    return true;
+  m_ctx->init();
+  LEX_CSTRING db= m_thd->db.str ? m_thd->db : empty_clex_str;
+  if (m_ctx->change_security_context(m_thd, &m_thd->wsrep_invoker_user,
+                                     &m_thd->wsrep_invoker_host, &db,
+                                     &m_backup))
+    return true;
+  if (m_thd->wsrep_invoker_role.length)
+  {
+    privilege_t access(NO_ACL);
+    /* Refuse if the role is gone or no longer granted on this node */
+    if (acl_check_setrole(m_thd, m_thd->wsrep_invoker_role.str, &access) ||
+        acl_setrole(m_thd, m_thd->wsrep_invoker_role.str, access))
+      return true;
+  }
+  /* The applier replays what a writable node accepted */
+  m_ctx->master_access|= PRIV_IGNORE_READ_ONLY;
+  return false;
+}
+#endif /* WITH_WSREP && !NO_EMBEDDED_ACCESS_CHECKS */
+
 /**
   Execute command saved in thd and lex->sql_command.
 
@@ -3594,6 +3648,12 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
   Rpl_filter *rpl_filter;
 #endif
   DBUG_ENTER("mysql_execute_command");
+
+#if defined(WITH_WSREP) && !defined(NO_EMBEDDED_ACCESS_CHECKS)
+  Wsrep_toi_user_context wsrep_user_ctx(thd);
+  if (wsrep_user_ctx.failed)
+    DBUG_RETURN(1);
+#endif
 
   // check that we correctly marked first table for data insertion
   DBUG_ASSERT(!(sql_command_flags[lex->sql_command] & CF_INSERTS_DATA) ||
@@ -4766,15 +4826,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
       break;
 
 #ifdef WITH_WSREP
-    bool wsrep_toi= false;
     const bool wsrep= WSREP(thd);
-
-    if (wsrep && thd->wsrep_consistency_check == CONSISTENCY_CHECK_DECLARED)
-    {
-      thd->wsrep_consistency_check = CONSISTENCY_CHECK_RUNNING;
-      wsrep_toi= true;
-      WSREP_TO_ISOLATION_BEGIN(first_table->db.str, first_table->table_name.str, NULL);
-    }
 #endif /* WITH_WSREP */
 
     /*
@@ -4837,16 +4889,7 @@ mysql_execute_command(THD *thd, bool is_called_from_prepared_stmt)
                                 " for InnoDB tables.");
             thd->wsrep_consistency_check= NO_CONSISTENCY_CHECK;
           }
-          // For !InnoDB we start TOI if it is not yet started and hope for the best
-          if (!wsrep_toi)
-          {
-            /* Currently we support TOI for MyISAM && Aria only. */
-            if ((db_type == DB_TYPE_MYISAM && wsrep_check_mode(WSREP_MODE_REPLICATE_MYISAM)) ||
-                (db_type == DB_TYPE_ARIA   && wsrep_check_mode(WSREP_MODE_REPLICATE_ARIA)))
-            {
-              WSREP_TO_ISOLATION_BEGIN(first_table->db.str, first_table->table_name.str, NULL);
-            }
-          }
+          /* MyISAM and Aria TOI started in lock_tables() */
         }
       }
 #endif /* WITH_WSREP */
@@ -6374,6 +6417,10 @@ finish:
 
 #ifdef WITH_WSREP
   thd->wsrep_consistency_check= NO_CONSISTENCY_CHECK;
+  /* A statement that ran must have started its TOI in lock_tables() */
+  DBUG_ASSERT(!thd->wsrep_toi_pending || thd->is_error() || thd->killed);
+  thd->wsrep_toi_pending= false;
+  thd->wsrep_toi_tables= NULL;
 
   if (wsrep_thd_is_toi(thd) || wsrep_thd_is_in_rsu(thd))
   {

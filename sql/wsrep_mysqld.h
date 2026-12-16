@@ -130,7 +130,8 @@ enum enum_wsrep_mode {
   WSREP_MODE_REPLICATE_MYISAM= (1ULL << 3),
   WSREP_MODE_REPLICATE_ARIA= (1ULL << 4),
   WSREP_MODE_DISALLOW_LOCAL_GTID= (1ULL << 5),
-  WSREP_MODE_BF_MARIABACKUP= (1ULL << 6)
+  WSREP_MODE_BF_MARIABACKUP= (1ULL << 6),
+  WSREP_MODE_STRICT_DML_PRIVILEGES= (1ULL << 7)
 };
 
 // Streaming Replication
@@ -212,6 +213,8 @@ extern void wsrep_shutdown();
 extern bool wsrep_check_mode (enum_wsrep_mode mask);
 extern bool wsrep_check_mode_after_open_table (THD *thd, const handlerton *hton,
                                                TABLE_LIST *tables);
+extern bool wsrep_start_pending_toi (THD *thd, TABLE_LIST *tables);
+extern bool wsrep_check_dml_functions (THD *thd);
 extern bool wsrep_check_mode_before_cmd_execute (THD *thd);
 extern bool wsrep_must_sync_wait (THD* thd, uint mask= WSREP_SYNC_WAIT_BEFORE_READ);
 extern bool wsrep_sync_wait (THD* thd, uint mask= WSREP_SYNC_WAIT_BEFORE_READ);
@@ -236,6 +239,10 @@ void WSREP_LOG(void (*fun)(const char* fmt, ...), const char* fmt, ...);
           wsrep_sync_wait(thd_, before_)) goto wsrep_error_label; }
 
 #define WSREP_MYSQL_DB (char *)"mysql"
+
+/* Galera DML TOI, after the tables are open and before they are locked */
+#define WSREP_START_PENDING_TOI(thd_, tables_)                          \
+  ((thd_)->wsrep_toi_pending && wsrep_start_pending_toi(thd_, tables_))
 
 #define WSREP_TO_ISOLATION_BEGIN(db_, table_, table_list_)              \
   if (WSREP_ON && WSREP(thd) && wsrep_to_isolation_begin(thd, db_, table_, table_list_)) \
@@ -653,6 +660,7 @@ const std::string wsrep_get_checkpoint();
 #define wsrep_create_appliers(X) do {} while(0)
 #define wsrep_cluster_address_exists() (false)
 #define WSREP_MYSQL_DB (0)
+#define WSREP_START_PENDING_TOI(thd_, tables_) false
 #define WSREP_TO_ISOLATION_BEGIN(db_, table_, table_list_) do { } while(0)
 #define WSREP_TO_ISOLATION_BEGIN_ALTER(db_, table_, table_list_, alter_info_, fk_tables_)
 #define WSREP_TO_ISOLATION_END
