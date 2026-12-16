@@ -6317,6 +6317,7 @@ static const char *wsrep_mode_names[]=
   "REPLICATE_ARIA",
   "DISALLOW_LOCAL_GTID",
   "BF_ABORT_MARIABACKUP",
+  "STRICT_DML_PRIVILEGES",
   NullS
 };
 static Sys_var_set Sys_wsrep_mode(

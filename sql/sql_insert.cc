@@ -4325,6 +4325,18 @@ select_insert::prepare(List<Item> &values, SELECT_LEX_UNIT *u)
   lex->current_select= lex_current_select_save;
   if (res)
     DBUG_RETURN(1);
+#ifdef WITH_WSREP
+  /* Privilege checks are done, start the deferred consistency check TOI */
+  if (thd->wsrep_consistency_check == CONSISTENCY_CHECK_DECLARED &&
+      WSREP(thd) && wsrep_thd_is_local(thd))
+  {
+    thd->wsrep_consistency_check= CONSISTENCY_CHECK_RUNNING;
+    if (wsrep_check_dml_functions(thd) ||
+        wsrep_to_isolation_begin(thd, table_list->db.str,
+                                 table_list->table_name.str, NULL))
+      DBUG_RETURN(1);
+  }
+#endif
   /*
     if it is INSERT into join view then check_insert_fields already found
     real table for insert

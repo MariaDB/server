@@ -5858,6 +5858,10 @@ bool open_and_lock_tables(THD *thd, const DDL_options_st &options,
                   my_sleep(6000000);
                   thd->proc_info= old_proc_info;});
 
+  /* Galera DML TOI: all tables are open, none is locked yet */
+  if (WSREP_START_PENDING_TOI(thd, tables))
+    goto err;
+
   if (lock_tables(thd, tables, counter, flags))
     goto err;
 

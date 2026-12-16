@@ -46,8 +46,8 @@
 #include "sql_insert.h"  // For vers_insert_history_row() that may be
                          //   needed for System Versioning.
 
-#ifdef WITH_WSREP
 #include "wsrep_mysqld.h" // wsrep_max_ws_rows, wsrep_max_ws_size
+#ifdef WITH_WSREP
 #include "wsrep_binlog.h" // WSREP_MAX_WS_SIZE
 #endif
 
@@ -450,6 +450,9 @@ int mysql_update(THD *thd,
     /* convert to multiupdate */
     DBUG_RETURN(2);
   }
+  if (WSREP_START_PENDING_TOI(thd, table_list))
+    DBUG_RETURN(1);
+
   if (lock_tables(thd, table_list, table_count, 0))
     DBUG_RETURN(1);
 
@@ -1959,7 +1962,8 @@ int mysql_multi_update_prepare(THD *thd)
 
   /* now lock and fill tables */
   if (!thd->stmt_arena->is_stmt_prepare() &&
-      lock_tables(thd, table_list, table_count, 0))
+      (WSREP_START_PENDING_TOI(thd, table_list) ||
+       lock_tables(thd, table_list, table_count, 0)))
     DBUG_RETURN(TRUE);
 
   lex->context_analysis_only&= ~CONTEXT_ANALYSIS_ONLY_DERIVED;

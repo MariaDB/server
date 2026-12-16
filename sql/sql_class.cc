@@ -758,6 +758,8 @@ THD::THD(my_thread_id id, bool is_wsrep_applier)
    wsrep_retry_query_len(0),
    wsrep_retry_command(COM_CONNECT),
    wsrep_consistency_check(NO_CONSISTENCY_CHECK),
+   wsrep_toi_pending(false),
+   wsrep_toi_tables(NULL),
    wsrep_mysql_replicated(0),
    wsrep_TOI_pre_query(NULL),
    wsrep_TOI_pre_query_len(0),
@@ -1362,6 +1364,8 @@ void THD::init()
   wsrep_rgi= NULL;
   wsrep_PA_safe= true;
   wsrep_consistency_check = NO_CONSISTENCY_CHECK;
+  wsrep_toi_pending       = false;
+  wsrep_toi_tables        = NULL;
   wsrep_mysql_replicated  = 0;
   wsrep_TOI_pre_query     = NULL;
   wsrep_TOI_pre_query_len = 0;
