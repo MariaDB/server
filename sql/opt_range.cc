@@ -11253,6 +11253,9 @@ key_or(RANGE_OPT_PARAM *param, SEL_ARG *key1,SEL_ARG *key2)
       but possible for ARRAY
     */
     DBUG_ASSERT((key1->min_flag ^ key2->min_flag) & GEOM_FLAG);
+
+    // TODO: this is not used anymore
+    DBUG_ASSERT(0);
     key1->free_tree();
     key2->free_tree();
     return 0;                                   // Can't optimize this
