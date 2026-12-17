@@ -83,6 +83,7 @@ sub skip_combinations {
   $skip{'main/ssl_multi_cert.test'} =
   $skip{'main/ssl_multi_cert_tlsv13.test'} =
   $skip{'main/ssl_multi_cert_chain.test'} =
+  $skip{'main/ssl_multi_cert_selfsigned.test'} =
   $skip{'main/ssl_multi_cert_errors.test'} = 'Requires OpenSSL'
     unless $openssl_ver;
 

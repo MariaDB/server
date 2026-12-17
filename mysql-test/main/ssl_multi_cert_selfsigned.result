@@ -1,0 +1,6 @@
+# RSA self-signed certificate, validated through the password signature
+Variable_name	Value
+Ssl_server_cert_type	RSA
+# ECDSA self-signed certificate, validated through the password signature
+Variable_name	Value
+Ssl_server_cert_type	ECDSA
