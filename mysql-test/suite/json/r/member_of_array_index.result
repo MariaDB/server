@@ -1415,7 +1415,7 @@ COUNT(*)
 SHOW STATUS LIKE 'Handler_read_rnd';
 Variable_name	Value
 Handler_read_rnd	51
-# same with a one-point array part (no second Unique, still read twice)
+# same with a one-point array part
 FLUSH STATUS;
 SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)  WHERE JSON_OVERLAPS(j, '[50]') OR c < 5;
 COUNT(*)
@@ -1499,7 +1499,7 @@ INDEX arr_idx (CAST(j AS UNSIGNED ARRAY)),
 INDEX cidx (c)
 );
 INSERT INTO t28 SELECT seq, JSON_ARRAY(seq % 10, seq % 10 + 1), seq
-FROM seq_1_to_1000;
+FROM seq_1_to_10000;
 ANALYZE TABLE t28;
 Table	Op	Msg_type	Msg_text
 test.t28	analyze	status	Engine-independent statistics collected
@@ -1507,21 +1507,21 @@ test.t28	analyze	Warning	Engine-independent statistics are not collected for col
 test.t28	analyze	status	OK
 SET optimizer_switch='index_merge=on,index_merge_sort_intersection=on';
 EXPLAIN SELECT COUNT(*) FROM t28 FORCE INDEX (arr_idx, cidx)
-WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 3000;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	SIMPLE	t28	index_merge	cidx,arr_idx	cidx,arr_idx	5,19	NULL	#	Using sort_intersect(cidx,arr_idx); Using where
 FLUSH STATUS;
 SELECT COUNT(*), SUM(id) FROM t28 FORCE INDEX (arr_idx, cidx)
-WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 3000;
 COUNT(*)	SUM(id)
-30	1500
+900	1350000
 SHOW STATUS LIKE 'Handler_read_rnd';
 Variable_name	Value
-Handler_read_rnd	30
+Handler_read_rnd	900
 SELECT COUNT(*), SUM(id) FROM t28 IGNORE INDEX (arr_idx, cidx)
-WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 3000;
 COUNT(*)	SUM(id)
-30	1500
+900	1350000
 SET optimizer_switch=DEFAULT;
 DROP TABLE t28;
 # End of 13.3 tests
