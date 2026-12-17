@@ -3594,7 +3594,9 @@ static int get_table_structure(const char *table, const char *db, char *table_ty
       bool is_row_end= row[2] && strcmp(row[2], "ROW END") == 0;
 
       is_generated= 0;
-      if (strstr(row[1], "GENERATED") && !is_row_start && !is_row_end)
+      /* not MySQL's DEFAULT_GENERATED, a column with a DEFAULT expression */
+      if ((strstr(row[1], "VIRTUAL GENERATED") ||
+           strstr(row[1], "STORED GENERATED")) && !is_row_start && !is_row_end)
         is_generated= 1;
       if (strstr(row[1], "INVISIBLE"))
         complete_insert= 1;
