@@ -328,4 +328,128 @@ id	a	v
 3	{"bbox": [1, 2, 3, 4], "type": "LineString", "coordinates": [[1, 2], [3, 4]]}	1
 4	NULL	NULL
 DROP TABLE t1;
+#
+# MDEV-42668 ST_GeomFromGeoJSON returns a non-NULL value for input that is not JSON
+#
+SELECT ST_GEOMFROMGEOJSON('x') IS NULL AS a, HEX(ST_GEOMFROMGEOJSON('x')) AS b;
+a	b
+1	NULL
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+SELECT ST_GEOMFROMGEOJSON('') IS NULL AS a;
+a
+1
+Warnings:
+Warning	4037	Unexpected end of JSON text in argument 1 to function 'st_geomfromgeojson'
+SELECT ST_GEOMFROMGEOJSON('  ') IS NULL AS a;
+a
+1
+Warnings:
+Warning	4037	Unexpected end of JSON text in argument 1 to function 'st_geomfromgeojson'
+SELECT ST_GEOMFROMGEOJSON('x', 1) IS NULL AS a;
+a
+1
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+SELECT ST_GEOMFROMGEOJSON('x', 2, 4326) IS NULL AS a;
+a
+1
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+# Controls: malformed JSON and a JSON scalar were NULL already
+SELECT ST_GEOMFROMGEOJSON('{') IS NULL AS a;
+a
+1
+Warnings:
+Warning	4037	Unexpected end of JSON text in argument 1 to function 'st_geomfromgeojson'
+SELECT ST_GEOMFROMGEOJSON('"abc"') IS NULL AS a;
+a
+1
+Warnings:
+Warning	4048	Incorrect GeoJSON format specified for st_geomfromgeojson function.
+# A bad row between valid rows must not affect them
+CREATE TABLE t1 (id INT, j TEXT);
+INSERT INTO t1 VALUES
+(1, '{"type":"Point","coordinates":[1,2]}'),
+(2, 'x'),
+(3, '{"type":"Point","coordinates":[3,4]}'),
+(4, '');
+SELECT id, ST_ASTEXT(ST_GEOMFROMGEOJSON(j)) AS g,
+ST_GEOMFROMGEOJSON(j) IS NULL AS n FROM t1 ORDER BY id;
+id	g	n
+1	POINT(1 2)	0
+2	NULL	1
+3	POINT(3 4)	0
+4	NULL	1
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 1
+Warning	4037	Unexpected end of JSON text in argument 1 to function 'st_geomfromgeojson'
+Warning	4037	Unexpected end of JSON text in argument 1 to function 'st_geomfromgeojson'
+DROP TABLE t1;
+# The whole input must be one JSON value: nothing may follow it
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1,2]}x')) AS a;
+a
+NULL
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 37
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1,2]} }')) AS a;
+a
+NULL
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 38
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1,2]},')) AS a;
+a
+NULL
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 37
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1,2]}{"type":"Point","coordinates":[3,4]}')) AS a;
+a
+NULL
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 37
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1,2]}x', 2, 4326)) AS a;
+a
+NULL
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 37
+# The part of the object after the geometry must be valid JSON too
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1,2],"x":}')) AS a;
+a
+NULL
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 41
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{]}')) AS a;
+a
+NULL
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 81
+# Controls: white space after the object and extra members are fine
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON(' {"type":"Point","coordinates":[1,2]} \n ')) AS a;
+a
+POINT(1 2)
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Point","coordinates":[1,2],"bbox":[1,2,1,2]}')) AS a;
+a
+POINT(1 2)
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":{"a":[1,{"b":2}]}}')) AS a;
+a
+POINT(1 2)
+SELECT ST_ASTEXT(ST_GEOMFROMGEOJSON('{"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[1,2]},"properties":null}]}')) AS a;
+a
+GEOMETRYCOLLECTION(POINT(1 2))
+# A row with trailing characters between valid rows
+CREATE TABLE t1 (id INT, j TEXT);
+INSERT INTO t1 VALUES
+(1, '{"type":"Point","coordinates":[1,2]}'),
+(2, '{"type":"Point","coordinates":[5,6]} junk'),
+(3, '{"type":"Point","coordinates":[3,4]}');
+SELECT id, ST_ASTEXT(ST_GEOMFROMGEOJSON(j)) AS g FROM t1 ORDER BY id;
+id	g
+1	POINT(1 2)
+2	NULL
+3	POINT(3 4)
+Warnings:
+Warning	4038	Syntax error in JSON text in argument 1 to function 'st_geomfromgeojson' at position 38
+DROP TABLE t1;
 # End of 10.11 tests
