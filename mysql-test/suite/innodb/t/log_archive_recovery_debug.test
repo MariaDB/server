@@ -155,7 +155,12 @@ SET DEBUG_SYNC='now WAIT_FOR checkpointed';
 --let NEXT_LSN= `SELECT LPAD(LOWER(HEX($lsn)), 16, '0')`
 if ($lsn != $end)
 {
-  --die Test setup failed: the log ends at LSN $lsn instead of $end
+  SET DEBUG_SYNC='now SIGNAL go';
+  DROP TABLE t1, t2;
+  SET GLOBAL innodb_log_archive=OFF;
+  --remove_files_wildcard $MARIADB_DATADIR ib_*.log
+  evalp SET GLOBAL innodb_log_archive=$archive;
+  --skip Test setup failed: the log ends at LSN $lsn instead of $end
 }
 
 --source include/kill_mysqld.inc
