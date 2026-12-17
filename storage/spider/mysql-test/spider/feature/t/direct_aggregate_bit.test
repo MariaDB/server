@@ -179,15 +179,20 @@ let $query_group=
 SELECT grp, HEX(BIT_OR(val_bin)), HEX(BIT_AND(val_bin)),
   HEX(BIT_XOR(val_bin))
 FROM t6_s WHERE grp < 4 GROUP BY grp;
+let $query_window=
+SELECT grp, HEX(BIT_OR(val_bin) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW)) v FROM t6_s
+ORDER BY grp, v;
 --error ER_INVALID_BITWISE_OPERANDS_SIZE
 eval $query_scalar;
 --error ER_INVALID_BITWISE_OPERANDS_SIZE
 eval $query_group;
+eval $query_window;
 SET spider_direct_aggregate= 0;
 --error ER_INVALID_BITWISE_OPERANDS_SIZE
 eval $query_scalar;
 --error ER_INVALID_BITWISE_OPERANDS_SIZE
 eval $query_group;
+eval $query_window;
 SET spider_direct_aggregate= DEFAULT;
 
 --echo # Known difference: a partial result that equals the neutral value of
