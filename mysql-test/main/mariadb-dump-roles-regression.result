@@ -19,4 +19,152 @@ CURRENT_USER()
 test_restore@%
 DROP USER test_restore;
 DROP USER test_other@localhost, Test_restore;
+# MDEV-43843 mariadb-dump --system=users loses a role whose admin was dropped
+# Hierarchy:
+#   admin_role  -- admin of mid_role
+#   mid_role    -- admin of leaf_role
+#   leaf_role   -- granted to test_user (default); administered by
+#                  both a role (mid_role) and a user (test_user)
+#   plain_role  -- granted to test_user (non-default), administered by
+#                  test_user and root: two admin rows for one role
+CREATE USER test_user@localhost IDENTIFIED BY 'pw';
+CREATE ROLE admin_role;
+CREATE ROLE mid_role  WITH ADMIN admin_role;
+CREATE ROLE leaf_role WITH ADMIN mid_role;
+CREATE ROLE plain_role;
+GRANT SELECT             ON *.* TO admin_role;
+GRANT INSERT, UPDATE     ON *.* TO mid_role;
+GRANT SHOW DATABASES     ON *.* TO leaf_role;
+GRANT PROCESS            ON *.* TO plain_role;
+GRANT leaf_role  TO test_user@localhost WITH ADMIN OPTION;
+GRANT plain_role TO test_user@localhost WITH ADMIN OPTION;
+SET DEFAULT ROLE leaf_role FOR test_user@localhost;
+DROP USER test_user@localhost;
+DROP ROLE plain_role;
+DROP ROLE leaf_role;
+DROP ROLE mid_role;
+DROP ROLE admin_role;
+CREATE USER test_restore IDENTIFIED BY 'r';
+GRANT ALL ON *.* TO test_restore WITH GRANT OPTION;
+GRANT PROXY ON ''@'%' TO test_restore WITH GRANT OPTION;
+# The import role is gone and the restoring user is not left as admin:
+SELECT User, Role FROM mysql.roles_mapping
+WHERE User='test_restore' OR Role='mariadb_dump_import_role';
+User	Role
+DROP USER test_restore;
+# A second dump is identical: users, grants, roles, admin options and
+# default roles survived.
+# The restored state is the hierarchy above, so an omission cannot pass:
+SELECT User, Host, Role, Admin_option FROM mysql.roles_mapping
+WHERE Role LIKE '%\\_role' ORDER BY Role, User, Host;
+User	Host	Role	Admin_option
+root	localhost	admin_role	Y
+mid_role		leaf_role	Y
+test_user	localhost	leaf_role	Y
+admin_role		mid_role	Y
+root	localhost	plain_role	Y
+test_user	localhost	plain_role	Y
+SELECT User, Host, default_role FROM mysql.user WHERE User='test_user';
+User	Host	default_role
+test_user	localhost	leaf_role
+DROP USER test_user@localhost;
+DROP ROLE plain_role, leaf_role, mid_role, admin_role;
+# a role whose admin was dropped is dumped, with its grants
+CREATE USER adm@localhost;
+GRANT CREATE USER ON *.* TO adm@localhost;
+connect  c_adm,localhost,adm,,;
+CREATE ROLE r_orphan;
+disconnect c_adm;
+connection default;
+DROP USER adm@localhost;
+GRANT SELECT ON test.* TO r_orphan;
+SELECT COUNT(*) FROM mysql.roles_mapping WHERE Role='r_orphan';
+COUNT(*)
+0
+DROP ROLE r_orphan;
+CREATE USER test_restore IDENTIFIED BY 'r';
+GRANT ALL ON *.* TO test_restore WITH GRANT OPTION;
+GRANT PROXY ON ''@'%' TO test_restore WITH GRANT OPTION;
+DROP USER test_restore;
+SHOW GRANTS FOR r_orphan;
+Grants for r_orphan
+GRANT USAGE ON *.* TO `r_orphan`
+GRANT SELECT ON `test`.* TO `r_orphan`
+DROP ROLE r_orphan;
+# A name with a comment end is emitted with the slash escaped in a
+# literal, not unescaped inside a /*M!...*/ comment.
+CREATE USER test_ss@localhost IDENTIFIED BY 'pw';
+CREATE USER `u_ss*/x`@localhost IDENTIFIED BY 'pw';
+CREATE ROLE `r_ss*/x`;
+CREATE ROLE r_admin;
+GRANT SELECT ON *.* TO `r_ss*/x`;
+GRANT `r_ss*/x` TO r_admin WITH ADMIN OPTION;
+GRANT `r_ss*/x` TO test_ss@localhost WITH ADMIN OPTION;
+# also with a newline, a quote and a backslash
+CREATE ROLE `r_nl*/
+INJECTED_NL_MARKER'\`;
+# no version comment line holds a comment end before its own (expect NOT FOUND):
+NOT FOUND /(?:\A|\n)/\*M![^\n]*\*/[^\n]*\*// in dump_starslash.sql
+# role and guard emitted with the slash escaped (expect FOUND):
+FOUND 1 /(?:\A|\n)/\*M!100103 CREATE OR REPLACE ROLE 'r_ss\*\\/x' WITH ADMIN/ in dump_starslash.sql
+FOUND 1 /CAST\(CURRENT_USER\(\) AS BINARY\)='u_ss\*\\/x@localhost'/ in dump_starslash.sql
+# the dump imports and recreates the names intact:
+DROP USER test_ss@localhost;
+DROP USER `u_ss*/x`@localhost;
+DROP ROLE `r_ss*/x`;
+DROP ROLE r_admin;
+DROP ROLE `r_nl*/
+INJECTED_NL_MARKER'\`;
+CREATE USER test_restore IDENTIFIED BY 'r';
+GRANT ALL ON *.* TO test_restore WITH GRANT OPTION;
+GRANT PROXY ON ''@'%' TO test_restore WITH GRANT OPTION;
+DROP USER test_restore;
+SELECT user AS User, host AS Host, is_role FROM mysql.user
+WHERE user LIKE 'u\_ss%' OR user LIKE 'r\_ss%' OR user LIKE 'r\_nl%'
+  ORDER BY user;
+User	Host	is_role
+r_nl*/
+INJECTED_NL_MARKER'\		Y
+r_ss*/x		Y
+u_ss*/x	localhost	N
+SHOW GRANTS FOR `r_ss*/x`;
+Grants for r_ss*/x
+GRANT SELECT ON *.* TO `r_ss*/x`
+SHOW GRANTS FOR test_ss@localhost;
+Grants for test_ss@localhost
+GRANT `r_ss*/x` TO `test_ss`@`localhost` WITH ADMIN OPTION
+GRANT USAGE ON *.* TO `test_ss`@`localhost` IDENTIFIED BY PASSWORD '*D821809F681A40A6E379B50D0463EFAE20BDD122'
+DROP USER test_ss@localhost;
+DROP USER `u_ss*/x`@localhost;
+DROP ROLE `r_ss*/x`;
+DROP ROLE r_admin;
+DROP ROLE `r_nl*/
+INJECTED_NL_MARKER'\`;
+# PUBLIC is not created as a role; its grants are restored
+CREATE ROLE r_pub;
+GRANT r_pub TO PUBLIC;
+GRANT SELECT ON test.* TO PUBLIC;
+SHOW GRANTS FOR PUBLIC;
+Grants for PUBLIC
+GRANT `r_pub` TO PUBLIC
+GRANT SELECT ON `test`.* TO PUBLIC
+GRANT USAGE ON *.* TO `r_pub`
+NOT FOUND /CREATE (?:OR REPLACE )?ROLE 'PUBLIC'/ in dump_public.sql
+REVOKE r_pub FROM PUBLIC;
+REVOKE SELECT ON test.* FROM PUBLIC;
+DROP ROLE r_pub;
+SHOW GRANTS FOR PUBLIC;
+Grants for PUBLIC
+CREATE USER test_restore IDENTIFIED BY 'r';
+GRANT ALL ON *.* TO test_restore WITH GRANT OPTION;
+GRANT PROXY ON ''@'%' TO test_restore WITH GRANT OPTION;
+DROP USER test_restore;
+SHOW GRANTS FOR PUBLIC;
+Grants for PUBLIC
+GRANT `r_pub` TO PUBLIC
+GRANT SELECT ON `test`.* TO PUBLIC
+GRANT USAGE ON *.* TO `r_pub`
+REVOKE r_pub FROM PUBLIC;
+REVOKE SELECT ON test.* FROM PUBLIC;
+DROP ROLE r_pub;
 # End of 11.8 tests

@@ -21,6 +21,163 @@ ALTER USER Test_restore IDENTIFIED BY 'new';
 DROP USER test_other@localhost, Test_restore;
 --remove_file $selfdump
 
+--echo # MDEV-43843 mariadb-dump --system=users loses a role whose admin was dropped
+--echo # Hierarchy:
+--echo #   admin_role  -- admin of mid_role
+--echo #   mid_role    -- admin of leaf_role
+--echo #   leaf_role   -- granted to test_user (default); administered by
+--echo #                  both a role (mid_role) and a user (test_user)
+--echo #   plain_role  -- granted to test_user (non-default), administered by
+--echo #                  test_user and root: two admin rows for one role
+CREATE USER test_user@localhost IDENTIFIED BY 'pw';
+CREATE ROLE admin_role;
+CREATE ROLE mid_role  WITH ADMIN admin_role;
+CREATE ROLE leaf_role WITH ADMIN mid_role;
+CREATE ROLE plain_role;
+GRANT SELECT             ON *.* TO admin_role;
+GRANT INSERT, UPDATE     ON *.* TO mid_role;
+GRANT SHOW DATABASES     ON *.* TO leaf_role;
+GRANT PROCESS            ON *.* TO plain_role;
+GRANT leaf_role  TO test_user@localhost WITH ADMIN OPTION;
+GRANT plain_role TO test_user@localhost WITH ADMIN OPTION;
+SET DEFAULT ROLE leaf_role FOR test_user@localhost;
+
+--exec $MYSQL_DUMP --system=users --replace --skip-dump-date > $MYSQLTEST_VARDIR/tmp/dump_roles.sql
+
+DROP USER test_user@localhost;
+DROP ROLE plain_role;
+DROP ROLE leaf_role;
+DROP ROLE mid_role;
+DROP ROLE admin_role;
+
+--source include/create_dump_importer.inc
+
+--exec $MYSQL --user=test_restore --password=r --show-warnings < $MYSQLTEST_VARDIR/tmp/dump_roles.sql
+
+--echo # The import role is gone and the restoring user is not left as admin:
+SELECT User, Role FROM mysql.roles_mapping
+  WHERE User='test_restore' OR Role='mariadb_dump_import_role';
+
+--source include/drop_dump_importer.inc
+
+--echo # A second dump is identical: users, grants, roles, admin options and
+--echo # default roles survived.
+--exec $MYSQL_DUMP --system=users --replace --skip-dump-date > $MYSQLTEST_VARDIR/tmp/dump_roles2.sql
+--diff_files $MYSQLTEST_VARDIR/tmp/dump_roles.sql $MYSQLTEST_VARDIR/tmp/dump_roles2.sql
+
+--echo # The restored state is the hierarchy above, so an omission cannot pass:
+SELECT User, Host, Role, Admin_option FROM mysql.roles_mapping
+  WHERE Role LIKE '%\\_role' ORDER BY Role, User, Host;
+SELECT User, Host, default_role FROM mysql.user WHERE User='test_user';
+DROP USER test_user@localhost;
+DROP ROLE plain_role, leaf_role, mid_role, admin_role;
+--remove_file $MYSQLTEST_VARDIR/tmp/dump_roles.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/dump_roles2.sql
+
+
+--echo # a role whose admin was dropped is dumped, with its grants
+CREATE USER adm@localhost;
+GRANT CREATE USER ON *.* TO adm@localhost;
+connect (c_adm,localhost,adm,,);
+CREATE ROLE r_orphan;
+disconnect c_adm;
+connection default;
+DROP USER adm@localhost;
+GRANT SELECT ON test.* TO r_orphan;
+SELECT COUNT(*) FROM mysql.roles_mapping WHERE Role='r_orphan';
+--let $orphandump= $MYSQLTEST_VARDIR/tmp/dump_orphan.sql
+--exec $MYSQL_DUMP --system=users --insert-ignore --skip-dump-date > $orphandump
+DROP ROLE r_orphan;
+--source include/create_dump_importer.inc
+--exec $MYSQL --user=test_restore --password=r < $orphandump
+--source include/drop_dump_importer.inc
+SHOW GRANTS FOR r_orphan;
+DROP ROLE r_orphan;
+--remove_file $orphandump
+
+--echo # A name with a comment end is emitted with the slash escaped in a
+--echo # literal, not unescaped inside a /*M!...*/ comment.
+CREATE USER test_ss@localhost IDENTIFIED BY 'pw';
+CREATE USER `u_ss*/x`@localhost IDENTIFIED BY 'pw';
+CREATE ROLE `r_ss*/x`;
+CREATE ROLE r_admin;
+GRANT SELECT ON *.* TO `r_ss*/x`;
+GRANT `r_ss*/x` TO r_admin WITH ADMIN OPTION;
+GRANT `r_ss*/x` TO test_ss@localhost WITH ADMIN OPTION;
+--echo # also with a newline, a quote and a backslash
+CREATE ROLE `r_nl*/
+INJECTED_NL_MARKER'\`;
+
+--let $ssdump = $MYSQLTEST_VARDIR/tmp/dump_starslash.sql
+--exec $MYSQL_DUMP --system=users --replace --skip-dump-date > $ssdump
+--let SEARCH_FILE = $ssdump
+
+--echo # no version comment line holds a comment end before its own (expect NOT FOUND):
+--let SEARCH_PATTERN = (?:\A|\n)/\*M![^\n]*\*/[^\n]*\*/
+--let SEARCH_ABORT = FOUND
+--source include/search_pattern_in_file.inc
+
+--echo # role and guard emitted with the slash escaped (expect FOUND):
+--let SEARCH_ABORT = NOT FOUND
+--let SEARCH_PATTERN = (?:\A|\n)/\*M!100103 CREATE OR REPLACE ROLE 'r_ss\*\\\\/x' WITH ADMIN
+--source include/search_pattern_in_file.inc
+--let SEARCH_PATTERN = CAST\(CURRENT_USER\(\) AS BINARY\)='u_ss\*\\\\/x@localhost'
+--source include/search_pattern_in_file.inc
+
+--let SEARCH_ABORT =
+
+--echo # the dump imports and recreates the names intact:
+DROP USER test_ss@localhost;
+DROP USER `u_ss*/x`@localhost;
+DROP ROLE `r_ss*/x`;
+DROP ROLE r_admin;
+DROP ROLE `r_nl*/
+INJECTED_NL_MARKER'\`;
+--source include/create_dump_importer.inc
+--exec $MYSQL --user=test_restore --password=r < $ssdump
+--source include/drop_dump_importer.inc
+SELECT user AS User, host AS Host, is_role FROM mysql.user
+  WHERE user LIKE 'u\_ss%' OR user LIKE 'r\_ss%' OR user LIKE 'r\_nl%'
+  ORDER BY user;
+SHOW GRANTS FOR `r_ss*/x`;
+SHOW GRANTS FOR test_ss@localhost;
+DROP USER test_ss@localhost;
+DROP USER `u_ss*/x`@localhost;
+DROP ROLE `r_ss*/x`;
+DROP ROLE r_admin;
+DROP ROLE `r_nl*/
+INJECTED_NL_MARKER'\`;
+--remove_file $ssdump
+
+--echo # PUBLIC is not created as a role; its grants are restored
+CREATE ROLE r_pub;
+GRANT r_pub TO PUBLIC;
+GRANT SELECT ON test.* TO PUBLIC;
+SHOW GRANTS FOR PUBLIC;
+
+--let $pubdump= $MYSQLTEST_VARDIR/tmp/dump_public.sql
+--exec $MYSQL_DUMP --system=users --replace --skip-dump-date > $pubdump
+--let SEARCH_FILE= $pubdump
+--let SEARCH_PATTERN= CREATE (?:OR REPLACE )?ROLE 'PUBLIC'
+--let SEARCH_ABORT= FOUND
+--source include/search_pattern_in_file.inc
+--let SEARCH_ABORT=
+
+REVOKE r_pub FROM PUBLIC;
+REVOKE SELECT ON test.* FROM PUBLIC;
+DROP ROLE r_pub;
+SHOW GRANTS FOR PUBLIC;
+
+--source include/create_dump_importer.inc
+--exec $MYSQL --user=test_restore --password=r < $pubdump
+--source include/drop_dump_importer.inc
+
+SHOW GRANTS FOR PUBLIC;
+REVOKE r_pub FROM PUBLIC;
+REVOKE SELECT ON test.* FROM PUBLIC;
+DROP ROLE r_pub;
+--remove_file $pubdump
+
 --source include/restore_priv_tables.inc
 
 --echo # End of 11.8 tests
