@@ -4877,9 +4877,14 @@ static int dump_create_user(const char *user)
   }
   while ((row= mysql_fetch_row(tableres)))
   {
-    fprintf(md_result_file, "CREATE %sUSER %s%s;\n", opt_replace_into ? "/*M!100103 OR REPLACE */ ": "",
-            opt_ignore ? "IF NOT EXISTS " : "",
-            row[0] + sizeof("CREATE USER"));
+    /* An expired account with PASSWORD EXPIRE INTERVAL has an ALTER USER row */
+    if (strncmp(row[0], STRING_WITH_LEN("ALTER USER ")) == 0)
+      fprintf(md_result_file, "%s;\n", row[0]);
+    else
+      fprintf(md_result_file, "CREATE %sUSER %s%s;\n",
+              opt_replace_into ? "/*M!100103 OR REPLACE */ ": "",
+              opt_ignore ? "IF NOT EXISTS " : "",
+              row[0] + sizeof("CREATE USER"));
   }
   mysql_free_result(tableres);
   dynstr_free(&sqlbuf);
