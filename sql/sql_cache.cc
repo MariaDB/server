@@ -1447,30 +1447,30 @@ void Query_cache::store_query(THD *thd, TABLE_LIST *tables_used)
     flags.group_concat_max_len= thd->variables.group_concat_max_len;
     flags.div_precision_increment= thd->variables.div_precincrement;
     flags.default_week_format= thd->variables.default_week_format;
-    DBUG_PRINT("qcache", ("\
-long %d, 4.1: %d, ex metadata: %d, eof: %d, bin_proto: %d, more results %d, pkt_nr: %d, \
-CS client: %u, CS result: %u, CS conn: %u, limit: %llu, TZ: %p, \
-sql mode: 0x%llx, sort len: %llu, concat len: %u, div_precision: %zu, \
-def_week_frmt: %zu, in_trans: %d, autocommit: %d",
-                          (int)flags.client_long_flag,
-                          (int)flags.client_protocol_41,
-                          (int)flags.client_extended_metadata,
-                          (int)flags.client_depr_eof,
-                          (int)flags.protocol_type,
-                          (int)flags.more_results_exists,
-                          flags.pkt_nr,
-                          flags.character_set_client_num,
-                          flags.character_set_results_num,
-                          flags.collation_connection_num,
-                          (ulonglong)flags.limit,
-                          flags.time_zone,
-                          flags.sql_mode,
-                          flags.max_sort_length,
-                          flags.group_concat_max_len,
-                          flags.div_precision_increment,
-                          flags.default_week_format,
-                          (int)flags.in_trans,
-                          (int)flags.autocommit));
+    DBUG_PRINT("qcache", ("long %d, 4.1: %d, ex metadata: %d, eof: %d, "
+      "bin_proto: %d, more results %d, pkt_nr: %d, CS client: %u, "
+      "CS result: %u, CS conn: %u, limit: %llu, TZ: %p, sql mode: 0x%llx, "
+      "sort len: %llu, concat len: %u, div_precision: %zu, "
+      "def_week_frmt: %zu, in_trans: %d, autocommit: %d",
+                            (int)flags.client_long_flag,
+                            (int)flags.client_protocol_41,
+                            (int)flags.client_extended_metadata,
+                            (int)flags.client_depr_eof,
+                            (int)flags.protocol_type,
+                            (int)flags.more_results_exists,
+                            flags.pkt_nr,
+                            flags.character_set_client_num,
+                            flags.character_set_results_num,
+                            flags.collation_connection_num,
+                            (ulonglong) flags.limit,
+                            flags.time_zone,
+                            flags.sql_mode,
+                            flags.max_sort_length,
+                            flags.group_concat_max_len,
+                            flags.div_precision_increment,
+                            flags.default_week_format,
+                            (int)flags.in_trans,
+                            (int)flags.autocommit));
 
     /*
       A table- or a full flush operation can potentially take a long time to
@@ -1949,11 +1949,11 @@ Query_cache::send_result_to_client(THD *thd, char *org_sql, uint query_length)
   flags.div_precision_increment= thd->variables.div_precincrement;
   flags.default_week_format= thd->variables.default_week_format;
   flags.lc_time_names= thd->variables.lc_time_names;
-  DBUG_PRINT("qcache", ("\
-long %d, 4.1: %d, ex metadata: %d, eof: %d, bin_proto: %d, more results %d, pkt_nr: %d, \
-CS client: %u, CS result: %u, CS conn: %u, limit: %llu, TZ: %p, \
-sql mode: 0x%llx, sort len: %llu, concat len: %u, div_precision: %zu, \
-def_week_frmt: %zu, in_trans: %d, autocommit: %d",
+  DBUG_PRINT("qcache", ("long %d, 4.1: %d, ex metadata: %d, eof: %d, "
+    "bin_proto: %d, more results %d, pkt_nr: %d, CS client: %u, "
+    "CS result: %u, CS conn: %u, limit: %llu, TZ: %p, sql mode: 0x%llx, "
+    "sort len: %llu, concat len: %u, div_precision: %zu, "
+    "def_week_frmt: %zu, in_trans: %d, autocommit: %d",
                           (int)flags.client_long_flag,
                           (int)flags.client_protocol_41,
                           (int)flags.client_extended_metadata,
