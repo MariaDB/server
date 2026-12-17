@@ -234,6 +234,17 @@ source include/wait_until_count_sessions.inc;
 
 drop user user1@localhost;
 
+
+# MDEV-43496 Server audit: QUERY_DCL events for Alter User
+set global server_audit_events='query_dcl';
+set global server_audit_incl_users='root';
+
+create user u identified by 'pw-123';
+alter user u account lock;
+alter user u identified by 'pw-1234' account unlock;
+drop user u;
+
+
 set global server_audit_events='';
 set global server_audit_incl_users='root, plug_dest';
 
