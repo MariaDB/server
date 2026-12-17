@@ -94,7 +94,16 @@ EOF
 --remove_file $MYSQL_TMP_DIR/not-a-cert.pem
 
 --echo #
---echo # Test 8: add an ECDSA pair alongside the default RSA one
+--echo # Test 8: valid cert-add paired with a valid key that does not match it
+--echo #
+--error 1
+--exec $MYSQLD_CMD --ssl-cert-add=$rsa_cert --ssl-key-add=$ecdsa_key --log-error=$errorlog
+--let SEARCH_PATTERN=\[ERROR\] SSL error: Private key does not match the certificate public key
+--source include/search_pattern_in_file.inc
+--remove_file $SEARCH_FILE
+
+--echo #
+--echo # Test 9: add an ECDSA pair alongside the default RSA one
 --echo #
 --let $restart_parameters=--ssl-cert-add=$ecdsa_cert --ssl-key-add=$ecdsa_key
 --source include/start_mysqld.inc
@@ -102,7 +111,7 @@ SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
 --source include/shutdown_mysqld.inc
 
 --echo #
---echo # Test 9: FLUSH SSL picks up certificate files changed on disk
+--echo # Test 10: FLUSH SSL picks up certificate files changed on disk
 --echo # (the added pair is copied into vardir, then replaced by an ECDSA pair)
 --echo #
 --copy_file $rsa_cert $MYSQLTEST_VARDIR/tmp-cert.pem
@@ -119,7 +128,7 @@ SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
 --source include/shutdown_mysqld.inc
 
 --echo #
---echo # Test 10: --ssl-cert override + --ssl-cert-add (no interference)
+--echo # Test 11: --ssl-cert override + --ssl-cert-add (no interference)
 --echo #
 --let $restart_parameters=--ssl-cert=$rsa_cert --ssl-key=$rsa_key --ssl-cert-add=$ecdsa_cert --ssl-key-add=$ecdsa_key
 --source include/start_mysqld.inc
@@ -127,7 +136,7 @@ SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
 --source include/shutdown_mysqld.inc
 
 --echo #
---echo # Test 11: --ssl-cert-add then --ssl-cert resets the added certs
+--echo # Test 12: --ssl-cert-add then --ssl-cert resets the added certs
 --echo # (like --plugin-load resets --plugin-load-add)
 --echo #
 --let $restart_parameters=--ssl-cert-add=$ecdsa_cert --ssl-key-add=$ecdsa_key --ssl-cert=$rsa_cert --ssl-key=$rsa_key
@@ -136,7 +145,7 @@ SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
 --source include/shutdown_mysqld.inc
 
 --echo #
---echo # Test 12: --ssl-cert=/--ssl-key= (empty) + adds, the first add
+--echo # Test 13: --ssl-cert=/--ssl-key= (empty) + adds, the first add
 --echo # becomes the primary
 --echo #
 --let $restart_parameters=--ssl-cert= --ssl-key= --ssl-cert-add=$ecdsa_cert --ssl-key-add=$ecdsa_key
@@ -145,7 +154,7 @@ SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
 --source include/shutdown_mysqld.inc
 
 --echo #
---echo # Test 13: all --ssl-cert-add before all --ssl-key-add
+--echo # Test 14: all --ssl-cert-add before all --ssl-key-add
 --echo # (only the position within each list matters, not the interleaving)
 --echo #
 --let $restart_parameters=--ssl-cert-add=$ecdsa_cert --ssl-cert-add=$rsa2_cert --ssl-key-add=$ecdsa_key --ssl-key-add=$rsa2_key
