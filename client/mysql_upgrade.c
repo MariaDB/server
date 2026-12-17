@@ -116,11 +116,15 @@ static struct my_option my_long_options[]=
    &opt_default_auth, &opt_default_auth, 0,
    GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
   {"check-if-upgrade-is-needed", OPT_CHECK_IF_UPGRADE_NEEDED,
-   "Exits with status 0 if an upgrades is required, 1 otherwise.",
+    "Exits with status 0 if an upgrades is required, 1 otherwise. "
+   "The check runs FLUSH PRIVILEGES, see --force.",
    &opt_check_upgrade, &opt_check_upgrade,
    0, GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"force", 'f', "Force execution of mysqlcheck even if mysql_upgrade "
-   "has already been executed for the current version of MariaDB.",
+   "has already been executed for the current version of MariaDB. "
+   "Without this option, checking whether mysql_upgrade has already been "
+   "executed runs FLUSH PRIVILEGES, which enables privilege checks again "
+   "on a server started with --skip-grant-tables.",
    &opt_not_used, &opt_not_used, 0 , GET_BOOL, NO_ARG, 0, 0, 0, 0, 0, 0},
   {"host", 'h', "Connect to host.", 0,
    0, 0, GET_STR, REQUIRED_ARG, 0, 0, 0, 0, 0, 0},
@@ -701,8 +705,9 @@ static int get_upgrade_info_file_name(char* name)
                 &ds_datadir, FALSE) ||
       extract_variable_from_show(&ds_datadir, name))
   {
-    print_error("Reading datadir from the MariaDB server failed. Got the "
-                "following error when executing the 'mysql' command line client",
+    print_error("Reading datadir from the MariaDB server failed. "
+                "Got the following error when executing the 'mysql' "
+                "command line client",
                 &ds_datadir);
     dynstr_free(&ds_datadir);
     DBUG_RETURN(1); /* Query failed */
@@ -793,25 +798,54 @@ static int faulty_server_versions(const char *version)
   return 0;
 }
 
+/* Read System_tables_out_of_date ("ON" or "OFF") using "mysql" */
+
+static my_bool system_tables_are_out_of_date(void)
+{
+  DYNAMIC_STRING ds_status;
+  char value[NAME_CHAR_LEN + 1];
+  my_bool out_of_date= TRUE;
+
+  if (init_dynamic_string(&ds_status, NULL, NAME_CHAR_LEN, NAME_CHAR_LEN))
+    die("Out of memory");
+
+  if (run_query("show status like 'System_tables_out_of_date'",
+                &ds_status, FALSE) ||
+      extract_variable_from_show(&ds_status, value))
+  {
+    if (opt_verbose)
+      verbose("Could not read System_tables_out_of_date. Assuming the "
+              "system tables need checking.");
+  }
+  else
+    out_of_date= (strcmp(value, "OFF") != 0);
+
+  dynstr_free(&ds_status);
+  return out_of_date;
+}
+
+
 /*
   Read the content of mysql_upgrade_info file and
   compare the version number form file against
   version number which mysql_upgrade was compiled for
 
-  NOTE
-  This is an optimization to avoid running mysql_upgrade
-  when it's already been performed for the particular
-  version of MariaDB.
+  This is also used, with silent=1, just to verify that
+  finish_mysql_upgrade_info_file() successfully wrote the file - so it must
+  depend only on the file's content, never on live server state, and must
+  not print the "already upgraded" success message itself (that belongs to
+  upgrade_already_done(), once it has also checked
+  System_tables_out_of_date).
 
   In case the MariaDBL server can't return the upgrade info
   file it's always better to report that the upgrade hasn't
   been performed.
 
-  @return 0   Upgrade has already been run on this version
-  @return > 0 Upgrade has to be run
+  @return 0    File's recorded version matches the current version
+  @return > 0  Upgrade has to be run
 */
 
-static int upgrade_already_done(int silent)
+static int version_file_matches(int silent)
 {
   const char *version = MYSQL_SERVER_VERSION;
   const char *s;
@@ -835,7 +869,8 @@ static int upgrade_already_done(int silent)
   if (!length)
   {
     if (opt_verbose)
-      verbose("Empty or non existent %s. Assuming mysql_upgrade has to be run!",
+      verbose("Empty or non existent %s. "
+              "Assuming mysql_upgrade has to be run!",
               upgrade_info_file);
     return 1;
   }
@@ -867,6 +902,74 @@ static int upgrade_already_done(int silent)
         "lower version is not supported!",
         upgrade_from_version, version);
   }
+  return 0;
+}
+
+static int flush_privileges(my_bool print_phase)
+{
+  if (print_phase)
+    verbose("Phase %d/%d: Running 'FLUSH PRIVILEGES'",
+            ++phase, phases_total);
+  return run_query("FLUSH PRIVILEGES", NULL, TRUE);
+}
+
+/*
+  Decide whether mysql_upgrade has to be run: the recorded version in
+  mysql_upgrade_info must match the version mysql_upgrade was compiled for,
+  AND the privilege tables' structure must match what this server expects
+  (System_tables_out_of_date is OFF) - e.g. a dump or restore may have
+  replaced them with an older version's, independently of what the version
+  file says.
+
+  NOTE
+  This is an optimization to avoid running mysql_upgrade
+  when it's already been performed for the particular
+  version of MariaDB.
+
+  @return 0   Upgrade has already been run on this version
+  @return > 0 Upgrade has to be run
+*/
+
+static int upgrade_already_done(int silent)
+{
+  const char *version = MYSQL_SERVER_VERSION;
+  const char *s;
+  int file_result= version_file_matches(silent);
+
+  if (file_result)
+    return file_result;
+
+  /*
+    The recorded version matches, so the only thing that could still
+    require an upgrade is the privilege tables' live structure - e.g. a
+    dump restore may have just replaced them with an older version's,
+    without a server restart or an explicit FLUSH PRIVILEGES to refresh
+    System_tables_out_of_date. Only now, when that's the deciding factor,
+    force a FLUSH PRIVILEGES so the check below reflects the privilege
+    tables' current on-disk structure rather than a value cached since
+    the last startup or flush.
+
+    NOTE
+    FLUSH PRIVILEGES enables privilege checks again on a server started
+    with --skip-grant-tables. This is documented in the help text of
+    --force and --check-if-upgrade-is-needed. --force skips this check.
+  */
+  flush_privileges(FALSE);
+
+  if (system_tables_are_out_of_date())
+  {
+    if (opt_verbose)
+      verbose("The recorded version (%s) matches, but the privilege "
+              "tables' structure doesn't match what this server expects - "
+              "a dump or restore likely replaced them with an older "
+              "version's. "
+              "Check required!", upgrade_from_version);
+    return 4;
+  }
+
+  s= strchr(version, '.');
+  s= strchr(s + 1, '.');
+
   if (!silent)
   {
     if (strcmp(upgrade_from_version, version))
@@ -901,7 +1004,7 @@ static void finish_mysql_upgrade_info_file(void)
     Check if the upgrade_info_file was properly created/updated
     It's not a fatal error -> just print a message if it fails
   */
-  if (upgrade_already_done(1))
+  if (version_file_matches(1))
     fprintf(stderr,
             "Could not write to the upgrade info file '%s' in "
             "the MariaDB Servers datadir, errno: %d\n",
@@ -1396,14 +1499,6 @@ static int run_sql_fix_privilege_tables(void)
   DBUG_RETURN(found_real_errors);
 }
 
-
-static int flush_privileges(void)
-{
-  verbose("Phase %d/%d: Running 'FLUSH PRIVILEGES'", ++phase, phases_total);
-  return run_query("FLUSH PRIVILEGES", NULL, TRUE);
-}
-
-
 /**
   Check if the server version matches with the server version mysql_upgrade
   was compiled with.
@@ -1513,8 +1608,9 @@ int main(int argc, char **argv)
     printf("The --upgrade-system-tables option was used, user tables won't be touched.\n");
 
   /*
-    Read the mysql_upgrade_info file to check if mysql_upgrade
-    already has been run for this installation of MariaDB
+    Read the mysql_upgrade_info file (and System_tables_out_of_date) to
+    check if mysql_upgrade already has been run for this installation of
+    MariaDB
   */
   if (!opt_force && !upgrade_already_done(0))
     goto end;                                   /* Upgrade already done */
@@ -1536,7 +1632,7 @@ int main(int argc, char **argv)
       run_mysqlcheck_upgrade(FALSE) ||
       check_slave_repositories() ||
       uninstall_plugins() ||
-      flush_privileges())
+      flush_privileges(TRUE))
     die("Upgrade failed" );
   verbose("OK");
 
