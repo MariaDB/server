@@ -208,6 +208,45 @@ SELECT COUNT(*) FROM mysql.user WHERE User='ghost';
 --remove_file $ghostdump
 --remove_file $MYSQLTEST_VARDIR/tmp/dump_ghost.err
 
+--echo # MDEV-43845 mariadb-dump --system=users repeats the grants of a role included by several roles
+CREATE ROLE lat_a;
+CREATE ROLE lat_b;
+CREATE ROLE lat_c;
+CREATE ROLE lat_d;
+CREATE ROLE lat_e;
+GRANT SELECT ON test.* TO lat_d;
+GRANT INSERT ON test.* TO lat_b;
+GRANT UPDATE ON test.* TO lat_c;
+GRANT SELECT ON *.* TO lat_b;
+DENY UPDATE ON test.* TO lat_b;
+GRANT lat_d TO lat_b;
+GRANT lat_d TO lat_c;
+GRANT lat_b TO lat_a;
+GRANT lat_c TO lat_a;
+GRANT lat_e TO lat_a;
+--sorted_result
+SHOW GRANTS FOR lat_a;
+
+--let $latdump= $MYSQLTEST_VARDIR/tmp/dump_lattice.sql
+--exec $MYSQL_DUMP --system=users --replace --skip-dump-date > $latdump
+--perl
+my %seen;
+my $repeated= 0;
+open(F, "$ENV{MYSQLTEST_VARDIR}/tmp/dump_lattice.sql") or die "$!";
+while (<F>) { $repeated++ if /^(?:GRANT|DENY) / && $seen{$_}++; }
+print "repeated statements: $repeated\n";
+EOF
+
+DROP ROLE lat_a, lat_b, lat_c, lat_d, lat_e;
+--source include/create_dump_importer.inc
+--exec $MYSQL --user=test_restore --password=r < $latdump
+--source include/drop_dump_importer.inc
+--echo # nothing was lost: the same grants as before
+--sorted_result
+SHOW GRANTS FOR lat_a;
+DROP ROLE lat_a, lat_b, lat_c, lat_d, lat_e;
+--remove_file $latdump
+
 --source include/restore_priv_tables.inc
 
 --echo # End of 13.1 tests
