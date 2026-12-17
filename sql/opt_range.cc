@@ -276,9 +276,9 @@ public:
     merit in range analyzer functions (e.g. get_mm_parts) returning a
     pointer to such SEL_TREE instead of NULL)
 
-    keys is always sized to MAX_KEY because one key of GEOM_FLAG can generate
-    many ranges (more than number of keys in a table), they cannot be combined.
-    See get_claimed_key_part().
+    SEL_ARG range graphs, keys[i] is for the index listed in
+    param->real_keynr[i]. Note that the same GIS index may have multiple
+    entries there, see get_claimed_key_part().
   */
   Mem_root_array<SEL_ARG *, true> keys;
   key_map keys_map;        /* bitmask of non-NULL elements in keys */
@@ -321,8 +321,7 @@ public:
     Keys for which check_quick_select()/check_quick_select_array() has
     already stored a candidate within this test_quick_select() call.
     get_claimed_key_part() can give several idx the same real keynr
-    (RTREE: independent predicates sharing one spatial field; ARRAY:
-    independent MEMBER OF predicates against the same array field), so
+    (RTREE: independent predicates sharing one spatial field), so
     more than one such call can reach the same keynr within one pass --
     among those, only the cheapest is kept. A later, unrelated
     test_quick_select() call (different PARAM, e.g. one built by
@@ -857,10 +856,6 @@ int SEL_IMERGE::or_sel_imerge_with_checks(RANGE_OPT_PARAM *param,
     The constructor creates a full copy of the SEL_TREE arg if
     the prameter without_merges==FALSE. Otherwise a tree is created
     that contains the copy only of the range part of the tree arg.
-
-  NOTE
-    keys is sized to MAX_KEY because one key of GEOM_FLAG can generate many
-    ranges, they cannot be combined algebraically. See get_claimed_key_part().
 */
 
 SEL_TREE::SEL_TREE(SEL_TREE *arg, bool without_merges, RANGE_OPT_PARAM *param)
@@ -2973,8 +2968,10 @@ SQL_SELECT::test_quick_select(THD *thd,
   }
 
   if (head->s->hlindexes() && key_info->algorithm == HA_KEY_ALG_ARRAY)
+  {
     add_json_index_key_part(thd, &param, key_info, keys_to_use,
                             &key_parts, &max_key_len);
+  }
   trace_idx.end();
 
   param.max_keys= can_clone ? MAX_KEY : param.keys;
@@ -9548,10 +9545,10 @@ get_mm_leaf_for_LIKE(Item_bool_func *item, RANGE_OPT_PARAM *param,
 
 
 /*
-  For a predicate matching an RTREE/ARRAY key part (image_type != itRAW),
+  For a predicate matching an RTREE key part (image_type != itRAW),
   return the key part to actually build a range against.
 
-  Two independent predicates against the same spatial/array field can't be
+  Two independent predicates against the same spatial field can't be
   combined into one range tree (see key_and()/key_or()'s GEOM_FLAG checks):
   each one needs its own key part/idx, so that tree_and()/tree_or() see
   them as if they were different indexes and combine them the way they

@@ -1218,13 +1218,8 @@ class Item_func_member_of : public Item_func_opt_neg
   Item_func_json_contains *json_contains_item;
 protected:
   /*
-    Range-optimizer hooks: let "value MEMBER OF (json_array_column)" use a
-    JSON array (HA_KEY_ALG_ARRAY / hlindex) index on the array column, the
-    same way Item_func_spatial_rel::get_mm_leaf() hooks spatial predicates
-    onto RTREE indexes (see sql/item_geofunc.cc). args[1] (the array/field
-    side) is fixed -- unlike a reversible comparison, there is no "array
-    MEMBER OF value" form -- so this mirrors Item_func_between's shape
-    (get_mm_tree() + get_func_mm_tree()), not Item_bool_func2_with_rev's.
+    Range optimizer hooks: "value MEMBER OF (json_array_column)" can use
+    JSON ARRAY index to read matching rows.
   */
   SEL_TREE *get_mm_tree(RANGE_OPT_PARAM *param, Item **cond_ptr) override;
   SEL_TREE *get_func_mm_tree(RANGE_OPT_PARAM *param, Field *field,
@@ -1261,19 +1256,6 @@ public:
     return Item_func::propagate_equal_fields(thd, ctx, cond);
   }
   void update_used_tables() override;
-  /*
-    Registers args[1] (the array column) as a sargable field for args[0]
-    (the value), the same way Item_func_spatial_rel does for its field/value
-    pair (see item_geofunc.h) -- implemented in sql_select.cc because it
-    needs that file's private is_local_field()/add_key_equal_fields()
-    helpers, like every other non-Item_bool_func2 add_key_fields() override.
-    This is what lets a const (or otherwise already-available, e.g.
-    correlated) "value MEMBER OF (json_col)" populate const_keys/
-    cond_set/sargables for the ARRAY index on json_col, so
-    make_join_statistics() attempts range analysis for it at all -- without
-    this override, get_mm_leaf() below is unreachable for every query,
-    since nothing ever calls it.
-  */
   void add_key_fields(JOIN *join, KEY_FIELD **key_fields, uint *and_level,
                       table_map usable_tables, SARGABLE_PARAM **sargables)
                       override;
