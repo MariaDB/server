@@ -663,3 +663,386 @@ void translate_mysql_create_user(const char *user_str, FILE *out,
   if (ident_incompat && !account_emitted)
     append(stmt, " ACCOUNT LOCK");
 }
+
+
+/* Translation of MySQL SHOW CREATE TABLE output. */
+
+/* The end of the first token at p: a quoted name or a word */
+static const char *token_end(const char *p, const char *end)
+{
+  if (*p == '`' || *p == '"')
+    return skip_quoted(p);
+  while (p < end && ident_char(*p))
+    p++;
+  return p;
+}
+
+/* True if [start, end) has the top-level keyword kw, which begins with a space */
+static bool def_has(const char *start, const char *end, const char *kw)
+{
+  size_t len= strlen(kw);
+  return scan_top_level(start, end, [&](const char *p)
+  {
+    return size_t(end - p) >= len && !strncmp(p, kw, len) &&
+           (p + len == end || !ident_char(p[len]));
+  }) != NULL;
+}
+
+/*
+  If p is at a version comment (an executable comment with a 5-digit
+  version), set its body and the position after it.
+*/
+static bool version_comment(const char *p, const char *end, LEX_CSTRING *body,
+                            const char **after)
+{
+  if (end - p < 12 || strncmp(p, "/*!", 3) || p[8] != ' ')
+    return false;
+  for (int i= 3; i < 8; i++)
+    if (p[i] < '0' || p[i] > '9')
+      return false;
+  for (const char *c= p + 9; c + 3 <= end; c++)
+    if (!strncmp(c, " */", 3))
+    {
+      body->str= p + 9;
+      body->length= size_t(c - body->str);
+      *after= c + 3;
+      return true;
+    }
+  return false;
+}
+
+static bool lex_eq(const LEX_CSTRING &s, const char *str)
+{
+  return s.length == strlen(str) && !memcmp(s.str, str, s.length);
+}
+
+static bool lex_starts(const LEX_CSTRING &s, const char *prefix)
+{
+  return s.length > strlen(prefix) && !strncmp(s.str, prefix, strlen(prefix));
+}
+
+enum Def_kind { DEF_COLUMN, DEF_INDEX, DEF_CONSTRAINT };
+
+static Def_kind def_kind(const char *p, const char *end)
+{
+  static const char *const index_words[]=
+    {"PRIMARY", "UNIQUE", "KEY", "INDEX", "FULLTEXT", "SPATIAL"};
+  if (*p == '`' || *p == '"')
+    return DEF_COLUMN;
+  size_t len= size_t(token_end(p, end) - p);
+  for (const char *w : index_words)
+    if (len == strlen(w) && !strncmp(p, w, len))
+      return DEF_INDEX;
+  if ((len == 10 && !strncmp(p, "CONSTRAINT", len)) ||
+      (len == 5 && !strncmp(p, "CHECK", len)))
+    return DEF_CONSTRAINT;
+  return DEF_COLUMN;
+}
+
+/* The parser of a "WITH PARSER" comment body if MariaDB lacks it, else NULL */
+static const char *mysql_only_parser(const LEX_CSTRING &body)
+{
+  static const char *const parsers[]= {"ngram", "mecab"};
+  static const char with[]= "WITH PARSER ";
+  if (body.length <= sizeof(with) - 1 ||
+      strncmp(body.str, with, sizeof(with) - 1))
+    return NULL;
+  const char *n= body.str + sizeof(with) - 1;
+  size_t len= body.length - (sizeof(with) - 1);
+  if (len > 2 && (*n == '`' || *n == '"') && n[len - 1] == *n)
+  {
+    n++;
+    len-= 2;
+  }
+  for (const char *p : parsers)
+    if (len == strlen(p) && !strncmp(n, p, len))
+      return p;
+  return NULL;
+}
+
+/* The name of an index definition that starts at first */
+static std::string index_name(const char *first, const char *end)
+{
+  const char *p= token_end(first, end);
+  for (int i= 0; i < 2; i++)
+  {
+    while (p < end && *p == ' ')
+      p++;
+    const char *e= token_end(p, end);
+    if (!(e - p == 3 && !strncmp(p, "KEY", 3)) &&
+        !(e - p == 5 && !strncmp(p, "INDEX", 5)))
+      return std::string(p, e);
+    p= e;
+  }
+  return std::string();
+}
+
+static const LEX_CSTRING kw_srid= {STRING_WITH_LEN("SRID ")};
+
+/*
+  Translate one column, index or constraint definition into d. False if it
+  is dropped.
+*/
+static bool translate_definition(const char *start, const char *end,
+                                 const std::string &table, FILE *out,
+                                 std::string *d, bool (*lat_first)(ulong))
+{
+  const char *first= start;
+  while (first < end && my_isspace(&my_charset_latin1, *first))
+    first++;
+  Def_kind kind= def_kind(first, end);
+  std::string name(first, token_end(first, end));
+  std::string srid;
+  const char *cur= start;
+
+  for (const char *p= start; p < end; )
+  {
+    LEX_CSTRING body;
+    const char *after;
+    if (*p == '\'' || *p == '"' || *p == '`')
+    {
+      p= skip_quoted(p);
+      continue;
+    }
+    if (!version_comment(p, end, &body, &after))
+    {
+      p++;
+      continue;
+    }
+    const char *repl= NULL;               /* NULL: keep the comment */
+    if (kind == DEF_COLUMN && lex_eq(body, "INVISIBLE"))
+    {
+      /* MariaDB has no invisible NOT NULL column without a default */
+      if (def_has(start, end, " NOT NULL") &&
+          !def_has(start, end, " DEFAULT") &&
+          !def_has(start, end, " AUTO_INCREMENT") &&
+          !def_has(start, end, " GENERATED"))
+      {
+        dump_warning(out, "WARNING: column %s of table %s is visible: an "
+                     "invisible NOT NULL column needs a DEFAULT in MariaDB",
+                     name.c_str(), table.c_str());
+        repl= "";
+      }
+      else
+        repl= " INVISIBLE";
+    }
+    else if (kind == DEF_INDEX && lex_eq(body, "INVISIBLE"))
+      repl= " IGNORED";
+    else if (const char *parser= kind == DEF_INDEX ? mysql_only_parser(body)
+                                                   : NULL)
+    {
+      dump_warning(out, "WARNING: parser %s of FULLTEXT index %s of table %s "
+                   "dropped: MariaDB has no such parser", parser,
+                   index_name(first, end).c_str(), table.c_str());
+      repl= "";
+    }
+    else if (kind == DEF_CONSTRAINT && lex_eq(body, "NOT ENFORCED"))
+    {
+      if (name == "CONSTRAINT")
+      {
+        const char *n= first + name.size();
+        while (n < end && *n == ' ')
+          n++;
+        name.assign(n, token_end(n, end));
+      }
+      dump_warning(out, "WARNING: NOT ENFORCED CHECK constraint %s of table "
+                   "%s dropped: MariaDB enforces every CHECK constraint",
+                   name.c_str(), table.c_str());
+      return false;
+    }
+    else if (kind == DEF_COLUMN && body.length > kw_srid.length &&
+             !strncmp(body.str, kw_srid.str, kw_srid.length))
+    {
+      /* REF_SYSTEM_ID must follow the type, MySQL puts SRID after NOT NULL */
+      srid.assign(body.str + kw_srid.length, body.length - kw_srid.length);
+      repl= "";
+    }
+    else if (kind == DEF_COLUMN && (lex_starts(body, "STORAGE ") ||
+                                    lex_starts(body, "COLUMN_FORMAT ")))
+      repl= "";                     /* NDB only, MariaDB has no such syntax */
+    if (repl)
+    {
+      const char *from= p > start && p[-1] == ' ' ? p - 1 : p;
+      d->append(cur, from);
+      d->append(repl);
+      cur= after;
+      /* MySQL puts a space after a comment that ends a key */
+      if (!*repl && after + 1 == end && *after == ' ')
+        cur= end;
+    }
+    p= after;
+  }
+  d->append(cur, end);
+  const char *type= token_end(first, end);
+  while (type < end && *type == ' ')
+    type++;
+  size_t type_pos= size_t(type - start);
+  size_t pos= size_t(token_end(type, end) - start);
+  /* The edits below need the name and type where they were */
+  bool type_kept= pos <= d->size() && !d->compare(0, pos, start, pos);
+  if (!srid.empty())
+  {
+    /* MariaDB takes a signed INT, MySQL any 32-bit unsigned */
+    if (type_kept && srid.size() <= 10 &&
+        srid.find_first_not_of("0123456789") == std::string::npos &&
+        strtoull(srid.c_str(), NULL, 10) <= INT_MAX32)
+    {
+      d->insert(pos, " REF_SYSTEM_ID=" + srid);
+      if (lat_first && lat_first(strtoul(srid.c_str(), NULL, 10)))
+        dump_warning(out, "WARNING: SRID %s of column %s of table %s is "
+                     "latitude first in MySQL: ST_X(), ST_Y() and WKT give "
+                     "its coordinates the other way round in MariaDB",
+                     srid.c_str(), name.c_str(), table.c_str());
+    }
+    else
+      dump_warning(out, "WARNING: SRID %s of column %s of table %s dropped: "
+                   "MariaDB takes at most 2147483647", srid.c_str(),
+                   name.c_str(), table.c_str());
+  }
+  static const LEX_CSTRING gc= {STRING_WITH_LEN("geomcollection")};
+  if (kind == DEF_COLUMN && type_kept && pos - type_pos == gc.length &&
+      !d->compare(type_pos, gc.length, gc.str))
+    d->replace(type_pos, gc.length, "geometrycollection");
+  return true;
+}
+
+
+bool mysql_srs_lat_first(const char *definition)
+{
+  if (strncmp(definition, "GEOGCS[", 7))
+    return false;
+  const char *axis= strstr(definition, "AXIS[");
+  const char *axis_end= axis ? strchr(axis, ']') : NULL;
+  if (!axis_end)
+    return false;
+  std::string first(axis, axis_end);
+  return first.find(",NORTH") != std::string::npos ||
+         first.find(",SOUTH") != std::string::npos;
+}
+
+
+static bool eq_nocase(const LEX_CSTRING &s, const char *str)
+{
+  return s.length == strlen(str) &&
+         !my_strnncoll(&my_charset_latin1, (const uchar*) s.str, s.length,
+                       (const uchar*) str, s.length);
+}
+
+/*
+  Append close, the ")" that ends the definitions, and the table options
+  after it, the MySQL ones translated or dropped.
+*/
+static void translate_table_options(const char *close, const char *end,
+                                    const std::string &table, FILE *out,
+                                    DYNAMIC_STRING *res)
+{
+  static const LEX_CSTRING compression= {STRING_WITH_LEN(" COMPRESSION=")};
+  static const LEX_CSTRING encryption= {STRING_WITH_LEN(" ENCRYPTION=")};
+  const LEX_CSTRING *opt= NULL;
+  auto match= [&](const char *p)
+  {
+    for (const LEX_CSTRING *o : {&compression, &encryption})
+      if (!strncmp(p, o->str, o->length))
+      {
+        opt= o;
+        return true;
+      }
+    return false;
+  };
+  const char *cur= close;
+  for (const char *p= close + 1; (p= scan_top_level(p, end, match)); )
+  {
+    const char *q= p + opt->length;
+    const char *q_end= *q == '\'' || *q == '"' ? skip_quoted(q) : q;
+    if (q_end - q < 2 || q_end[-1] != *q)
+    {
+      p= q;
+      continue;
+    }
+    LEX_CSTRING val= {q + 1, size_t(q_end - q) - 2};
+    const char *repl= "";
+    if (opt == &compression)
+    {
+      if (!eq_nocase(val, "none"))
+        dump_warning(out, "WARNING: table option COMPRESSION=%.*s of table %s "
+                     "dropped: MariaDB has PAGE_COMPRESSED instead",
+                     int(q_end - q), q, table.c_str());
+    }
+    else if (eq_nocase(val, "Y"))
+    {
+      /* ENCRYPTED=YES fails without an encryption plugin: no plain restore */
+      dump_warning(out, "WARNING: table %s is encrypted: its restore needs "
+                   "an encryption plugin", table.c_str());
+      repl= " ENCRYPTED=YES";
+    }
+    append_mem(res, cur, size_t(p - cur));
+    append(res, repl);
+    cur= p= q_end;
+  }
+  append(res, cur);
+}
+
+
+void translate_mysql_create_table(const char *create, FILE *out,
+                                  DYNAMIC_STRING *res,
+                                  bool (*lat_first)(ulong))
+{
+  const char *end= create + strlen(create);
+  const char *open= NULL, *close= NULL;
+  int depth= 0;
+
+  for (const char *p= create; p < end && !close; )
+  {
+    if (*p == '\'' || *p == '"' || *p == '`')
+      p= skip_quoted(p);
+    else
+    {
+      if (*p == '(' && !depth++ && !open)
+        open= p;
+      else if (*p == ')' && open && !--depth)
+        close= p;
+      p++;
+    }
+  }
+  if (!close)
+  {
+    append(res, create);
+    return;
+  }
+
+  static const LEX_CSTRING create_table= {STRING_WITH_LEN("CREATE TABLE ")};
+  const char *name= create;
+  if (!strncmp(name, create_table.str, create_table.length))
+    name+= create_table.length;
+  std::string table(name, token_end(name, open));
+
+  /* The space before the ")" goes after the last kept definition */
+  const char *defs_end= close;
+  while (defs_end > open + 1 && my_isspace(&my_charset_latin1, defs_end[-1]))
+    defs_end--;
+
+  append_mem(res, create, size_t(open + 1 - create));
+  bool any= false;
+  for (const char *def= open + 1; def < defs_end; )
+  {
+    const char *def_end= scan_top_level(def, defs_end, [](const char *p)
+                                        { return *p == ','; });
+    if (!def_end)
+      def_end= defs_end;
+    std::string d;
+    if (translate_definition(def, def_end, table, out, &d, lat_first))
+    {
+      if (any)
+        append(res, ",");
+      append_mem(res, d.data(), d.size());
+      any= true;
+    }
+    def= def_end + (def_end < defs_end);
+  }
+  /* Without the space after a comment that ends the last key */
+  while (defs_end < close && *defs_end == ' ')
+    defs_end++;
+  append_mem(res, defs_end, size_t(close - defs_end));
+
+  translate_table_options(close, end, table, out, res);
+}

@@ -123,6 +123,20 @@ static void check_user(const char *name, const char *user_str,
   report(name, out == expected, out);
 }
 
+/* expected is the warnings, then the statement */
+static void check_table(const char *name, const char *create,
+                        const char *expected,
+                        bool (*lat_first)(ulong)= NULL)
+{
+  DYNAMIC_STRING res;
+  init_dynamic_string(&res, "", 256, 256);
+  std::string out= capture([&](FILE *f)
+    { translate_mysql_create_table(create, f, &res, lat_first); });
+  out+= res.str;
+  dynstr_free(&res);
+  report(name, out == expected, out);
+}
+
 #define DROPPED(priv) \
   "# WARNING: dropped MySQL privilege(s) " priv \
   " (no MariaDB equivalent):@CTX@\n"
@@ -681,6 +695,330 @@ static void test_emit()
   exit(error);
 }
 
+/* Inputs are SHOW CREATE TABLE output of MySQL 26.7.0, or hand-written */
+static void test_create_table()
+{
+  check_table("generated invisible primary key",
+    "CREATE TABLE `g` (\n"
+    "  `my_row_id` bigint unsigned NOT NULL AUTO_INCREMENT /*!80023 INVISIBLE */,\n"
+    "  `a` int DEFAULT NULL,\n"
+    "  PRIMARY KEY (`my_row_id`)\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE `g` (\n"
+    "  `my_row_id` bigint unsigned NOT NULL AUTO_INCREMENT INVISIBLE,\n"
+    "  `a` int DEFAULT NULL,\n"
+    "  PRIMARY KEY (`my_row_id`)\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci");
+
+  check_table("invisible columns",
+    "CREATE TABLE `iv` (\n"
+    "  `id` int NOT NULL,\n"
+    "  `a` int DEFAULT NULL /*!80023 INVISIBLE */,\n"
+    "  `b` int NOT NULL /*!80023 INVISIBLE */,\n"
+    "  `c` int NOT NULL DEFAULT '3' /*!80023 INVISIBLE */,\n"
+    "  `d` varchar(10) DEFAULT NULL /*!80023 INVISIBLE */ COMMENT 'x, INVISIBLE',\n"
+    "  `e` int GENERATED ALWAYS AS ((`id` + 1)) VIRTUAL /*!80023 INVISIBLE */,\n"
+    "  PRIMARY KEY (`id`)\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "# WARNING: column `b` of table `iv` is visible: an invisible NOT NULL "
+    "column needs a DEFAULT in MariaDB\n"
+    "CREATE TABLE `iv` (\n"
+    "  `id` int NOT NULL,\n"
+    "  `a` int DEFAULT NULL INVISIBLE,\n"
+    "  `b` int NOT NULL,\n"
+    "  `c` int NOT NULL DEFAULT '3' INVISIBLE,\n"
+    "  `d` varchar(10) DEFAULT NULL INVISIBLE COMMENT 'x, INVISIBLE',\n"
+    "  `e` int GENERATED ALWAYS AS ((`id` + 1)) VIRTUAL INVISIBLE,\n"
+    "  PRIMARY KEY (`id`)\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci");
+
+  check_table("invisible indexes",
+    "CREATE TABLE `ix` (\n"
+    "  `a` int DEFAULT NULL,\n"
+    "  `b` int DEFAULT NULL,\n"
+    "  `k,y` int DEFAULT NULL,\n"
+    "  UNIQUE KEY `i2` (`b`) COMMENT 'c' /*!80000 INVISIBLE */,\n"
+    "  KEY `i1` (`a`) /*!80000 INVISIBLE */,\n"
+    "  KEY `i3` (`k,y`) COMMENT 'INVISIBLE'\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE `ix` (\n"
+    "  `a` int DEFAULT NULL,\n"
+    "  `b` int DEFAULT NULL,\n"
+    "  `k,y` int DEFAULT NULL,\n"
+    "  UNIQUE KEY `i2` (`b`) COMMENT 'c' IGNORED,\n"
+    "  KEY `i1` (`a`) IGNORED,\n"
+    "  KEY `i3` (`k,y`) COMMENT 'INVISIBLE'\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci");
+
+  check_table("invisible FULLTEXT and SPATIAL indexes",
+    "CREATE TABLE `ixf` (\n"
+    "  `t` text,\n"
+    "  SPATIAL KEY `sp` (`p`) /*!80000 INVISIBLE */,\n"
+    "  FULLTEXT KEY `ft` (`t`) /*!80000 INVISIBLE */\n"
+    ") ENGINE=InnoDB",
+    "CREATE TABLE `ixf` (\n"
+    "  `t` text,\n"
+    "  SPATIAL KEY `sp` (`p`) IGNORED,\n"
+    "  FULLTEXT KEY `ft` (`t`) IGNORED\n"
+    ") ENGINE=InnoDB");
+
+  check_table("SRID",
+    "CREATE TABLE `sr` (\n"
+    "  `id` int NOT NULL,\n"
+    "  `p` point NOT NULL /*!80003 SRID 4326 */,\n"
+    "  `q` geometry /*!80003 SRID 0 */ DEFAULT NULL,\n"
+    "  `r` point /*!80003 SRID 4326 */ DEFAULT NULL COMMENT 'p',\n"
+    "  PRIMARY KEY (`id`),\n"
+    "  SPATIAL KEY `p` (`p`)\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "CREATE TABLE `sr` (\n"
+    "  `id` int NOT NULL,\n"
+    "  `p` point REF_SYSTEM_ID=4326 NOT NULL,\n"
+    "  `q` geometry REF_SYSTEM_ID=0 DEFAULT NULL,\n"
+    "  `r` point REF_SYSTEM_ID=4326 DEFAULT NULL COMMENT 'p',\n"
+    "  PRIMARY KEY (`id`),\n"
+    "  SPATIAL KEY `p` (`p`)\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci");
+
+  check_table("SRID of an invisible column",
+    "CREATE TABLE `a` (\n"
+    "  `p` point NOT NULL /*!80003 SRID 4326 */ DEFAULT (point(0,0)) /*!80023 INVISIBLE */\n"
+    ") ENGINE=InnoDB",
+    "CREATE TABLE `a` (\n"
+    "  `p` point REF_SYSTEM_ID=4326 NOT NULL DEFAULT (point(0,0)) INVISIBLE\n"
+    ") ENGINE=InnoDB");
+
+  check_table("SRID above INT_MAX32",
+    "CREATE TABLE `b` (\n"
+    "  `p` point /*!80003 SRID 2147483647 */ DEFAULT NULL,\n"
+    "  `q` point /*!80003 SRID 2147483648 */ DEFAULT NULL\n"
+    ") ENGINE=InnoDB",
+    "# WARNING: SRID 2147483648 of column `q` of table `b` dropped: "
+    "MariaDB takes at most 2147483647\n"
+    "CREATE TABLE `b` (\n"
+    "  `p` point REF_SYSTEM_ID=2147483647 DEFAULT NULL,\n"
+    "  `q` point DEFAULT NULL\n"
+    ") ENGINE=InnoDB");
+
+  check_table("SRID with no type before it",
+    "CREATE TABLE `m` (\n"
+    "  `p` /*!80003 SRID 1 */\n"
+    ") ENGINE=InnoDB",
+    "# WARNING: SRID 1 of column `p` of table `m` dropped: "
+    "MariaDB takes at most 2147483647\n"
+    "CREATE TABLE `m` (\n"
+    "  `p`\n"
+    ") ENGINE=InnoDB");
+
+  check_table("GEOMCOLLECTION",
+    "CREATE TABLE `gc` (\n"
+    "  `g` geomcollection DEFAULT NULL,\n"
+    "  `h` geomcollection NOT NULL /*!80003 SRID 0 */,\n"
+    "  `geomcollection` int DEFAULT NULL,\n"
+    "  `c` varchar(20) DEFAULT 'geomcollection'\n"
+    ") ENGINE=InnoDB",
+    "CREATE TABLE `gc` (\n"
+    "  `g` geometrycollection DEFAULT NULL,\n"
+    "  `h` geometrycollection REF_SYSTEM_ID=0 NOT NULL,\n"
+    "  `geomcollection` int DEFAULT NULL,\n"
+    "  `c` varchar(20) DEFAULT 'geomcollection'\n"
+    ") ENGINE=InnoDB");
+
+  check_table("FULLTEXT parsers MariaDB lacks",
+    "CREATE TABLE `ng` (\n"
+    "  `a` text,\n"
+    "  `b` text,\n"
+    "  `c` text,\n"
+    "  FULLTEXT KEY `fa` (`a`) /*!50100 WITH PARSER `ngram` */ ,\n"
+    "  FULLTEXT KEY `fb` (`b`) /*!50100 WITH PARSER \"mecab\" */ ,\n"
+    "  FULLTEXT KEY `fc` (`c`) /*!50100 WITH PARSER `my_parser` */ \n"
+    ") ENGINE=InnoDB",
+    "# WARNING: parser ngram of FULLTEXT index `fa` of table `ng` dropped: "
+    "MariaDB has no such parser\n"
+    "# WARNING: parser mecab of FULLTEXT index `fb` of table `ng` dropped: "
+    "MariaDB has no such parser\n"
+    "CREATE TABLE `ng` (\n"
+    "  `a` text,\n"
+    "  `b` text,\n"
+    "  `c` text,\n"
+    "  FULLTEXT KEY `fa` (`a`),\n"
+    "  FULLTEXT KEY `fb` (`b`),\n"
+    "  FULLTEXT KEY `fc` (`c`) /*!50100 WITH PARSER `my_parser` */\n"
+    ") ENGINE=InnoDB");
+
+  check_table("SRID read latitude first",
+    "CREATE TABLE `ax` (\n"
+    "  `p` point NOT NULL /*!80003 SRID 4326 */,\n"
+    "  `q` point /*!80003 SRID 3857 */ DEFAULT NULL\n"
+    ") ENGINE=InnoDB",
+    "# WARNING: SRID 4326 of column `p` of table `ax` is latitude first in "
+    "MySQL: ST_X(), ST_Y() and WKT give its coordinates the other way round "
+    "in MariaDB\n"
+    "CREATE TABLE `ax` (\n"
+    "  `p` point REF_SYSTEM_ID=4326 NOT NULL,\n"
+    "  `q` point REF_SYSTEM_ID=3857 DEFAULT NULL\n"
+    ") ENGINE=InnoDB",
+    [](ulong srid) { return srid == 4326; });
+
+  ok(mysql_srs_lat_first("GEOGCS[\"WGS 84\",DATUM[\"World Geodetic System "
+       "1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],PRIMEM["
+       "\"Greenwich\",0],UNIT[\"degree\",0.017453292519943278],AXIS["
+       "\"Lat\",NORTH],AXIS[\"Lon\",EAST],AUTHORITY[\"EPSG\",\"4326\"]]") &&
+     !mysql_srs_lat_first("GEOGCS[\"RGSPM06 (lon-lat)\",DATUM[\"x\"],AXIS["
+       "\"Lon\",EAST],AXIS[\"Lat\",NORTH]]") &&
+     !mysql_srs_lat_first("PROJCS[\"WGS 84 / Pseudo-Mercator\",GEOGCS["
+       "\"WGS 84\",AXIS[\"Lat\",NORTH],AXIS[\"Lon\",EAST]],AXIS["
+       "\"X\",EAST],AXIS[\"Y\",NORTH]]") &&
+     !mysql_srs_lat_first("GEOGCS[\"no axis\"]"),
+     "SRS definitions read latitude first");
+
+  check_table("NOT ENFORCED CHECK constraints",
+    "CREATE TABLE `ck` (\n"
+    "  `a` int DEFAULT NULL,\n"
+    "  `b` int DEFAULT NULL,\n"
+    "  `c` int DEFAULT NULL,\n"
+    "  CONSTRAINT `c1` CHECK ((`a` > 0)) /*!80016 NOT ENFORCED */,\n"
+    "  CONSTRAINT `c2` CHECK ((`b` > 0)),\n"
+    "  CONSTRAINT `c3` CHECK ((`b` < 100)) /*!80016 NOT ENFORCED */,\n"
+    "  CONSTRAINT `ck_chk_1` CHECK ((`c` <> _utf8mb4'NOT ENFORCED'))\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci",
+    "# WARNING: NOT ENFORCED CHECK constraint `c1` of table `ck` dropped: "
+    "MariaDB enforces every CHECK constraint\n"
+    "# WARNING: NOT ENFORCED CHECK constraint `c3` of table `ck` dropped: "
+    "MariaDB enforces every CHECK constraint\n"
+    "CREATE TABLE `ck` (\n"
+    "  `a` int DEFAULT NULL,\n"
+    "  `b` int DEFAULT NULL,\n"
+    "  `c` int DEFAULT NULL,\n"
+    "  CONSTRAINT `c2` CHECK ((`b` > 0)),\n"
+    "  CONSTRAINT `ck_chk_1` CHECK ((`c` <> _utf8mb4'NOT ENFORCED'))\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci");
+
+  check_table("the last definition dropped",
+    "CREATE TABLE `allx` (\n"
+    "  `id` int NOT NULL,\n"
+    "  PRIMARY KEY (`id`),\n"
+    "  KEY `id` (`id`) /*!80000 INVISIBLE */,\n"
+    "  CONSTRAINT `x` CHECK ((`id` > 0)) /*!80016 NOT ENFORCED */\n"
+    ") ENGINE=InnoDB",
+    "# WARNING: NOT ENFORCED CHECK constraint `x` of table `allx` dropped: "
+    "MariaDB enforces every CHECK constraint\n"
+    "CREATE TABLE `allx` (\n"
+    "  `id` int NOT NULL,\n"
+    "  PRIMARY KEY (`id`),\n"
+    "  KEY `id` (`id`) IGNORED\n"
+    ") ENGINE=InnoDB");
+
+  check_table("COMPRESSION",
+    "CREATE TABLE `cm2` (\n"
+    "  `a` int DEFAULT NULL\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci "
+    "ROW_FORMAT=DYNAMIC COMPRESSION='lz4' COMMENT='COMPRESSION=x'",
+    "# WARNING: table option COMPRESSION='lz4' of table `cm2` dropped: "
+    "MariaDB has PAGE_COMPRESSED instead\n"
+    "CREATE TABLE `cm2` (\n"
+    "  `a` int DEFAULT NULL\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci "
+    "ROW_FORMAT=DYNAMIC COMMENT='COMPRESSION=x'");
+
+  check_table("COMPRESSION='None'",
+    "CREATE TABLE `cm3` (\n"
+    "  `a` int DEFAULT NULL\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci "
+    "COMPRESSION='None'",
+    "CREATE TABLE `cm3` (\n"
+    "  `a` int DEFAULT NULL\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci");
+
+  static const char cmt[]=
+    "CREATE TABLE `t` (\n"
+    "  `a` int DEFAULT NULL\n"
+    ") ENGINE=InnoDB COMMENT=' COMPRESSION=''zlib'''";
+  check_table("COMPRESSION in a table comment is kept", cmt, cmt);
+
+  static const char plain[]=
+    "CREATE TABLE `plain` (\n"
+    "  `a` int DEFAULT NULL COMMENT '/*!80023 INVISIBLE */',\n"
+    "  `b` text\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
+  check_table("a version comment in a string is kept", plain, plain);
+
+  check_table("--skip-quote-names",
+    "CREATE TABLE g (\n"
+    "  my_row_id bigint unsigned NOT NULL AUTO_INCREMENT /*!80023 INVISIBLE */,\n"
+    "  PRIMARY KEY (my_row_id)\n"
+    ") ENGINE=InnoDB",
+    "CREATE TABLE g (\n"
+    "  my_row_id bigint unsigned NOT NULL AUTO_INCREMENT INVISIBLE,\n"
+    "  PRIMARY KEY (my_row_id)\n"
+    ") ENGINE=InnoDB");
+
+  check_table("--compatible=ansi, a name ending in a backslash",
+    "CREATE TABLE \"t\" (\n"
+    "  \"a\\\" int DEFAULT '1' /*!80023 INVISIBLE */,\n"
+    "  \"b\" int DEFAULT NULL /*!80023 INVISIBLE */\n"
+    ") ENGINE=InnoDB",
+    "CREATE TABLE \"t\" (\n"
+    "  \"a\\\" int DEFAULT '1' INVISIBLE,\n"
+    "  \"b\" int DEFAULT NULL INVISIBLE\n"
+    ") ENGINE=InnoDB");
+
+  static const char unbalanced[]= "CREATE TABLE `t` (`a` int /*!80023 INVISIBLE */";
+  check_table("unbalanced text is kept", unbalanced, unbalanced);
+
+  check_table("STORAGE and COLUMN_FORMAT",
+    "CREATE TABLE `c2` (\n"
+    "  `id` int NOT NULL /*!50606 COLUMN_FORMAT FIXED */,\n"
+    "  `j` json /*!50606 STORAGE MEMORY */ DEFAULT NULL /*!80023 INVISIBLE */,\n"
+    "  `g` point NOT NULL /*!80003 SRID 0 */ /*!50606 COLUMN_FORMAT DYNAMIC */,\n"
+    "  `t` text /*!50606 STORAGE DISK */ /*!50606 COLUMN_FORMAT DYNAMIC */,\n"
+    "  PRIMARY KEY (`id`)\n"
+    ") ENGINE=InnoDB",
+    "CREATE TABLE `c2` (\n"
+    "  `id` int NOT NULL,\n"
+    "  `j` json DEFAULT NULL INVISIBLE,\n"
+    "  `g` point REF_SYSTEM_ID=0 NOT NULL,\n"
+    "  `t` text,\n"
+    "  PRIMARY KEY (`id`)\n"
+    ") ENGINE=InnoDB");
+
+  check_table("ENCRYPTION='N' after COMPRESSION",
+    "CREATE TABLE `e5` (\n"
+    "  `a` int DEFAULT NULL\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci "
+    "COMPRESSION='zlib' ENCRYPTION='N' COMMENT='ENCRYPTION=''Y'''",
+    "# WARNING: table option COMPRESSION='zlib' of table `e5` dropped: "
+    "MariaDB has PAGE_COMPRESSED instead\n"
+    "CREATE TABLE `e5` (\n"
+    "  `a` int DEFAULT NULL\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci "
+    "COMMENT='ENCRYPTION=''Y'''");
+
+  check_table("ENCRYPTION='y' of MySQL 5.7",
+    "CREATE TABLE `u` (\n"
+    "  `a` int(11) DEFAULT NULL\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=latin1 ENCRYPTION='y'",
+    "# WARNING: table `u` is encrypted: its restore needs an encryption "
+    "plugin\n"
+    "CREATE TABLE `u` (\n"
+    "  `a` int(11) DEFAULT NULL\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=latin1 ENCRYPTED=YES");
+
+  check_table("ENCRYPTION='N' of a partitioned table",
+    "CREATE TABLE `p` (\n"
+    "  `a` int DEFAULT NULL\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci "
+    "ENCRYPTION='N'\n"
+    "/*!50100 PARTITION BY HASH (`a`)\n"
+    "PARTITIONS 2 */",
+    "CREATE TABLE `p` (\n"
+    "  `a` int DEFAULT NULL\n"
+    ") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n"
+    "/*!50100 PARTITION BY HASH (`a`)\n"
+    "PARTITIONS 2 */");
+}
+
+
 int main(int, char **argv)
 {
   MY_INIT(argv[0]);
@@ -693,6 +1031,7 @@ int main(int, char **argv)
   test_emit();
   test_role_names();
   test_roles();
+  test_create_table();
   my_end(0);
   return exit_status();
 }

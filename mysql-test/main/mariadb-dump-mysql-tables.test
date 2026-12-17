@@ -1,0 +1,51 @@
+# Restore of a mariadb-dump of a MySQL 26.7 server: std_data/mysql_tables_dump.sql
+--source include/have_innodb.inc
+--source include/not_embedded.inc
+
+--echo # MDEV-41696 mariadb-dump: INVISIBLE columns from MySQL become regular visible columns on MariaDB
+CREATE DATABASE cap;
+--exec $MYSQL cap < $MYSQL_TEST_DIR/std_data/mysql_tables_dump.sql
+SELECT TABLE_NAME, COLUMN_NAME, IS_NULLABLE, EXTRA FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA='cap' ORDER BY TABLE_NAME, ORDINAL_POSITION;
+SELECT * FROM cap.g;
+SELECT my_row_id, a FROM cap.g;
+SELECT id, a, b, c, d, e FROM cap.iv;
+
+--echo # MDEV-43851 mariadb-dump of a MySQL 8.0 or later server restores an INVISIBLE index as a visible one
+SELECT TABLE_NAME, INDEX_NAME, IGNORED FROM information_schema.STATISTICS
+  WHERE TABLE_SCHEMA='cap' AND TABLE_NAME LIKE 'ix%' ORDER BY TABLE_NAME, INDEX_NAME;
+SELECT * FROM cap.ix;
+
+--echo # MDEV-43852 mariadb-dump of a MySQL 8.0 or later server loses the SRID of a spatial column
+SELECT G_TABLE_NAME, G_GEOMETRY_COLUMN, SRID FROM information_schema.GEOMETRY_COLUMNS
+  WHERE G_TABLE_SCHEMA='cap' ORDER BY G_TABLE_NAME, G_GEOMETRY_COLUMN;
+SELECT id, ST_SRID(p), ST_SRID(q), r FROM cap.sr;
+--perl
+open(F, "$ENV{MYSQL_TEST_DIR}/std_data/mysql_tables_dump.sql") or die;
+print grep(/^# WARNING: SRID/, <F>);
+EOF
+SELECT ST_AsText(p), ST_AsText(q) FROM cap.ax;
+
+--echo # MDEV-43850 mariadb-dump of a MySQL 8.0 or later server writes a NOT ENFORCED CHECK constraint as enforced, so the restore rejects the rows
+SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS
+  WHERE CONSTRAINT_SCHEMA='cap' ORDER BY CONSTRAINT_NAME;
+SELECT * FROM cap.ck;
+
+--echo # MDEV-43855 mariadb-dump of a MySQL 8.0 or later server: a table with the COMPRESSION option is not restored, ERROR 1911 Unknown option 'COMPRESSION'
+SELECT * FROM cap.cm;
+SELECT * FROM cap.cm3;
+SHOW CREATE TABLE cap.allx;
+SELECT id, ST_AsText(p) FROM cap.allx;
+
+--echo # MDEV-43881 mariadb-dump of a MySQL 8.0 or later server: a table with a GEOMCOLLECTION column is not restored, ERROR 4161 Unknown data type
+SHOW CREATE TABLE cap.gc;
+SELECT ST_AsText(g), ST_AsText(h), ST_SRID(h) FROM cap.gc;
+
+--echo # MDEV-43882 mariadb-dump of a MySQL 8.0 or later server: a table with an ngram FULLTEXT index is not restored, ERROR 1128 Function 'ngram' is not defined
+SHOW CREATE TABLE cap.ng;
+SELECT * FROM cap.ng;
+
+--echo # MDEV-43890 mariadb-dump of a MySQL source: a table with a STORAGE or COLUMN_FORMAT column attribute is not restored, ERROR 1064
+SHOW CREATE TABLE cap.cf;
+SELECT * FROM cap.cf;
+DROP DATABASE cap;

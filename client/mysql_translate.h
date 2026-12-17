@@ -102,4 +102,18 @@ std::string quote_mysql_require(CHARSET_INFO *cs, const char *user_str,
 void translate_mysql_create_user(const char *user_str, FILE *out,
                                  DYNAMIC_STRING *stmt);
 
+/*
+  Translate the MySQL SHOW CREATE TABLE text create into res, and print a
+  "# WARNING" for each part that changes meaning. MariaDB skips the version
+  comments of MySQL 5.7+ and runs older ones: their attributes are translated
+  or dropped.
+  lat_first, if given, tells whether MySQL reads an SRID latitude first.
+*/
+void translate_mysql_create_table(const char *create, FILE *out,
+                                  DYNAMIC_STRING *res,
+                                  bool (*lat_first)(ulong srid)= NULL);
+
+/* True if a MySQL SRS definition is geographic with latitude first */
+bool mysql_srs_lat_first(const char *definition);
+
 #endif

@@ -1,0 +1,150 @@
+# MDEV-41696 mariadb-dump: INVISIBLE columns from MySQL become regular visible columns on MariaDB
+CREATE DATABASE cap;
+SELECT TABLE_NAME, COLUMN_NAME, IS_NULLABLE, EXTRA FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA='cap' ORDER BY TABLE_NAME, ORDINAL_POSITION;
+TABLE_NAME	COLUMN_NAME	IS_NULLABLE	EXTRA
+allx	id	NO	
+allx	p	NO	INVISIBLE
+ax	p	YES	
+ax	q	YES	
+cf	a	YES	
+cf	b	NO	
+cf	t	YES	
+ck	a	YES	
+ck	b	YES	
+ck	c	YES	
+cm	a	YES	
+cm3	a	YES	
+g	my_row_id	NO	auto_increment, INVISIBLE
+g	a	YES	
+gc	g	YES	
+gc	h	NO	
+iv	id	NO	
+iv	a	YES	INVISIBLE
+iv	b	NO	
+iv	c	NO	INVISIBLE
+iv	d	YES	INVISIBLE
+iv	e	YES	VIRTUAL GENERATED, INVISIBLE
+ix	a	YES	
+ix	b	YES	
+ix	k,y	YES	
+ixf	a	YES	
+ixf	t	YES	
+ixf	p	NO	
+ng	id	NO	
+ng	t	YES	
+plain	a	YES	
+plain	b	YES	
+sr	id	NO	
+sr	p	NO	
+sr	q	YES	
+sr	r	YES	
+SELECT * FROM cap.g;
+a
+10
+20
+SELECT my_row_id, a FROM cap.g;
+my_row_id	a
+1	10
+2	20
+SELECT id, a, b, c, d, e FROM cap.iv;
+id	a	b	c	d	e
+1	11	12	13	d1	2
+2	21	22	23	d2	3
+# MDEV-43851 mariadb-dump of a MySQL 8.0 or later server restores an INVISIBLE index as a visible one
+SELECT TABLE_NAME, INDEX_NAME, IGNORED FROM information_schema.STATISTICS
+WHERE TABLE_SCHEMA='cap' AND TABLE_NAME LIKE 'ix%' ORDER BY TABLE_NAME, INDEX_NAME;
+TABLE_NAME	INDEX_NAME	IGNORED
+ix	i1	YES
+ix	i2	YES
+ix	i3	NO
+ixf	ft	YES
+ixf	sp	YES
+SELECT * FROM cap.ix;
+a	b	k,y
+1	2	3
+4	5	6
+# MDEV-43852 mariadb-dump of a MySQL 8.0 or later server loses the SRID of a spatial column
+SELECT G_TABLE_NAME, G_GEOMETRY_COLUMN, SRID FROM information_schema.GEOMETRY_COLUMNS
+WHERE G_TABLE_SCHEMA='cap' ORDER BY G_TABLE_NAME, G_GEOMETRY_COLUMN;
+G_TABLE_NAME	G_GEOMETRY_COLUMN	SRID
+allx	p	4326
+ax	p	4269
+ax	q	3857
+gc	g	0
+gc	h	0
+ixf	p	0
+sr	p	4326
+sr	q	0
+sr	r	4326
+SELECT id, ST_SRID(p), ST_SRID(q), r FROM cap.sr;
+id	ST_SRID(p)	ST_SRID(q)	r
+1	4326	0	NULL
+# WARNING: SRID 4326 of column `p` of table `sr` is latitude first in MySQL: ST_X(), ST_Y() and WKT give its coordinates the other way round in MariaDB
+# WARNING: SRID 4326 of column `r` of table `sr` is latitude first in MySQL: ST_X(), ST_Y() and WKT give its coordinates the other way round in MariaDB
+# WARNING: SRID 4269 of column `p` of table `ax` is latitude first in MySQL: ST_X(), ST_Y() and WKT give its coordinates the other way round in MariaDB
+# WARNING: SRID 4326 of column `p` of table `allx` is latitude first in MySQL: ST_X(), ST_Y() and WKT give its coordinates the other way round in MariaDB
+SELECT ST_AsText(p), ST_AsText(q) FROM cap.ax;
+ST_AsText(p)	ST_AsText(q)
+POINT(20 10)	POINT(10 20)
+# MDEV-43850 mariadb-dump of a MySQL 8.0 or later server writes a NOT ENFORCED CHECK constraint as enforced, so the restore rejects the rows
+SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS
+WHERE CONSTRAINT_SCHEMA='cap' ORDER BY CONSTRAINT_NAME;
+CONSTRAINT_NAME	CHECK_CLAUSE
+c2	`b` > 0
+ck_chk_1	`c` <> _utf8mb4'NOT ENFORCED'
+SELECT * FROM cap.ck;
+a	b	c
+-1	200	NULL
+# MDEV-43855 mariadb-dump of a MySQL 8.0 or later server: a table with the COMPRESSION option is not restored, ERROR 1911 Unknown option 'COMPRESSION'
+SELECT * FROM cap.cm;
+a
+7
+SELECT * FROM cap.cm3;
+a
+8
+SHOW CREATE TABLE cap.allx;
+Table	Create Table
+allx	CREATE TABLE `allx` (
+  `id` int(11) NOT NULL,
+  `p` point NOT NULL DEFAULT point(0,0) INVISIBLE,
+  PRIMARY KEY (`id`),
+  KEY `id` (`id`) IGNORED
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT id, ST_AsText(p) FROM cap.allx;
+id	ST_AsText(p)
+1	POINT(1 2)
+# MDEV-43881 mariadb-dump of a MySQL 8.0 or later server: a table with a GEOMCOLLECTION column is not restored, ERROR 4161 Unknown data type
+SHOW CREATE TABLE cap.gc;
+Table	Create Table
+gc	CREATE TABLE `gc` (
+  `g` geometrycollection DEFAULT NULL,
+  `h` geometrycollection NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT ST_AsText(g), ST_AsText(h), ST_SRID(h) FROM cap.gc;
+ST_AsText(g)	ST_AsText(h)	ST_SRID(h)
+GEOMETRYCOLLECTION(POINT(1 2))	GEOMETRYCOLLECTION(POINT(3 4))	0
+# MDEV-43882 mariadb-dump of a MySQL 8.0 or later server: a table with an ngram FULLTEXT index is not restored, ERROR 1128 Function 'ngram' is not defined
+SHOW CREATE TABLE cap.ng;
+Table	Create Table
+ng	CREATE TABLE `ng` (
+  `id` int(11) NOT NULL,
+  `t` text DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  FULLTEXT KEY `ft` (`t`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT * FROM cap.ng;
+id	t
+1	abc def
+# MDEV-43890 mariadb-dump of a MySQL source: a table with a STORAGE or COLUMN_FORMAT column attribute is not restored, ERROR 1064
+SHOW CREATE TABLE cap.cf;
+Table	Create Table
+cf	CREATE TABLE `cf` (
+  `a` int(11) DEFAULT NULL,
+  `b` int(11) NOT NULL,
+  `t` text DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT * FROM cap.cf;
+a	b	t
+1	2	x
+DROP DATABASE cap;

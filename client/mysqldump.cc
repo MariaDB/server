@@ -61,6 +61,7 @@
 
 #include <welcome_copyright_notice.h> /* ORACLE_WELCOME_COPYRIGHT_NOTICE */
 #include "connection_pool.h"
+#include <unordered_map>
 #include <unordered_set>
 #include "mysql_translate.h"
 #include "mysql_roles.h"
@@ -2236,6 +2237,30 @@ static void set_source_dialect()
 }
 
 
+/* True if a MySQL source reads the coordinates of srid latitude first */
+static bool mysql_srid_lat_first(ulong srid)
+{
+  static std::unordered_map<ulong, bool> cache;
+  char query[128];
+  MYSQL_RES *res;
+  MYSQL_ROW row;
+  bool lat= false;
+
+  auto cached= cache.find(srid);
+  if (cached != cache.end())
+    return cached->second;
+  my_snprintf(query, sizeof(query), "SELECT DEFINITION FROM "
+              "INFORMATION_SCHEMA.ST_SPATIAL_REFERENCE_SYSTEMS "
+              "WHERE SRS_ID=%lu", srid);
+  if (mysql_query(mysql, query) || !(res= mysql_store_result(mysql)))
+    return false;
+  if ((row= mysql_fetch_row(res)) && row[0])
+    lat= mysql_srs_lat_first(row[0]);
+  mysql_free_result(res);
+  return cache[srid]= lat;
+}
+
+
 /* A MariaDB source of this version or later */
 static bool mariadb_at_least(ulong version)
 {
@@ -3516,6 +3541,12 @@ static int get_table_structure(const char *table, const char *db, char *table_ty
         dynstr_append_checked(&create_table_str, aria_engine_token);
         dynstr_append_checked(&create_table_str,
           s3_engine_ptr + sizeof(s3_engine_token) - 1);
+      }
+      else if (source_dialect.mysql)
+      {
+        init_dynamic_string_checked(&create_table_str, "", 1024, 1024);
+        translate_mysql_create_table(row[1], sql_file, &create_table_str,
+                                     mysql_srid_lat_first);
       }
       fprintf(sql_file,
               "%sSET @saved_cs_client     = @@character_set_client%s;\n"
