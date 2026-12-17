@@ -24,6 +24,8 @@
 
 #include <string>
 #include <vector>
+#include <my_global.h>
+#include <m_ctype.h>
 #include <pcre2posix.h>
 
 #include "import_util.h"
@@ -63,34 +65,71 @@ std::string extract_first_create_table(const std::string &script)
   not match on that text. Offsets in the copy map back to the original.
   Executable comments, with ! or M! after the opening, are code for the
   server, so they are left as code.
+
+  The quotes are read as the server reads them in the given sql_mode and
+  character set, as a quote that closes for us but not for the server
+  would hide statements from the patterns.
 */
-static std::string mask_non_code(const std::string &script)
+std::string mask_non_code(const std::string &script, const MaskOptions &opts)
 {
   std::string res(script);
   const size_t len= res.size();
+  /* Length of the character at i, a multibyte one is never split */
+  auto char_len= [&](size_t i) -> size_t
+  {
+    if (!opts.cs || !opts.cs->use_mb())
+      return 1;
+    int l= opts.cs->charlen(script.data() + i, script.data() + len);
+    return l > 1 ? l : 1;
+  };
+  /* A "--" starts a comment if a space or a control character follows */
+  auto blank= [&](unsigned char ch) -> bool
+  {
+    if (opts.cs && opts.cs->m_ctype)
+      return my_isspace(opts.cs, ch) || my_iscntrl(opts.cs, ch);
+    return ch <= ' ' || ch == 0x7F;
+  };
   for (size_t i= 0; i < len; i++)
   {
     const char c= res[i];
-    if (c == '`' || c == '"' || c == '\'')
+    const size_t cl= char_len(i);
+    if (cl > 1)
     {
+      i+= cl - 1;
+    }
+    else if (c == '`' || c == '"' || c == '\'' || (c == '[' && opts.mssql))
+    {
+      const char close= c == '[' ? ']' : c;
+      /* A backslash escapes in a string, not in an identifier */
+      const bool escapes= c != '`' && c != '[' &&
+                          !(c == '"' && (opts.ansi_quotes || opts.mssql)) &&
+                          !opts.no_backslash_escapes;
       /* Up to the closing quote; a doubled quote does not close */
       for (i++; i < len; i++)
       {
-        if (res[i] == c)
+        const size_t l= char_len(i);
+        if (l > 1)
         {
-          if (i + 1 < len && res[i + 1] == c)
+          for (size_t k= 0; k < l; k++)
+            res[i + k]= 'x';
+          i+= l - 1;
+          continue;
+        }
+        if (res[i] == close)
+        {
+          if (i + 1 < len && res[i + 1] == close)
             res[i++]= 'x';
           else
             break;
         }
-        else if (res[i] == '\\' && c == '\'' && i + 1 < len)
+        else if (res[i] == '\\' && escapes && i + 1 < len)
           res[i++]= 'x';
         res[i]= 'x';
       }
     }
     else if (c == '#' ||
              (c == '-' && i + 1 < len && res[i + 1] == '-' &&
-              (i + 2 == len || static_cast<unsigned char>(res[i + 2]) <= ' ')))
+              (i + 2 == len || blank(res[i + 2]))))
     {
       /* Up to the end of the line */
       for (; i < len && res[i] != '\n'; i++)
@@ -111,7 +150,16 @@ static std::string mask_non_code(const std::string &script)
       i--;
     }
   }
+  assert(res.size() == script.size());
   return res;
+}
+
+/* A dump made with --compatible=ansi quotes identifiers with " */
+MaskOptions dump_mask_options()
+{
+  MaskOptions opts;
+  opts.ansi_quotes= true;
+  return opts;
 }
 
 TableDDLInfo::TableDDLInfo(const std::string &create_table_stmt)
@@ -134,7 +182,8 @@ TableDDLInfo::TableDDLInfo(const std::string &create_table_stmt)
           REG_EXTENDED);
 
   /* Match on the masked copy, take the text from the original script */
-  const std::string masked= mask_non_code(create_table_stmt);
+  const std::string masked= mask_non_code(create_table_stmt,
+                                          dump_mask_options());
   const char *stmt= masked.c_str();
   const char *orig= create_table_stmt.c_str();
   const char *search_start= stmt;

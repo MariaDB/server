@@ -318,4 +318,115 @@ SHOW CREATE TABLE `khaled's`.t1;
 SELECT * FROM `khaled's`.t1;
 DROP DATABASE `khaled's`;
 
+--echo #
+--echo # MDEV-43308 mariadb-import --dir - an account puts a statement in a dump through a trigger string with a DELIMITER line, and it runs at the restore
+--echo #
+
+CREATE DATABASE db3;
+USE db3;
+CREATE TABLE t1 (a INT);
+CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @x = '
+;;
+DELIMITER ;
+CREATE DATABASE mdev43308_trig;
+';
+# A string with a backslash in double quotes
+--query CREATE TRIGGER tr2 AFTER INSERT ON t1 FOR EACH ROW SET @y= "it\"s"
+# A column name carrying the same DELIMITER lines.
+SET @c= CONCAT('c', CHAR(10), 'DELIMITER ;;', CHAR(10),
+               'CREATE DATABASE mdev43308_col;;', CHAR(10),
+               'DELIMITER ;', CHAR(10), '#');
+SET @s= CONCAT('CREATE TABLE t2 (a INT, `', @c, '` INT)');
+PREPARE s FROM @s;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+USE test;
+
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308
+--exec $MYSQL_DUMP --dir=$MYSQLTEST_VARDIR/tmp/dump_mdev43308 db3
+DROP DATABASE db3;
+--exec $MYSQL_IMPORT --dir $MYSQLTEST_VARDIR/tmp/dump_mdev43308 --silent
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308
+
+--echo # No injected database was created
+SHOW DATABASES LIKE 'mdev43308%';
+--echo # The trigger and the odd column name came back intact
+SELECT TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS
+WHERE TRIGGER_SCHEMA='db3' ORDER BY TRIGGER_NAME;
+SHOW CREATE TABLE db3.t2;
+DROP DATABASE db3;
+
+--echo # A dump made with --compatible=ansi, with a column name that ends with a backslash
+CREATE DATABASE db6;
+--query CREATE TABLE db6.t1 (`a\` INT)
+CREATE TRIGGER db6.tr1 BEFORE INSERT ON db6.t1 FOR EACH ROW SET @p= 1;
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308
+--exec $MYSQL_DUMP --compatible=ansi --dir=$MYSQLTEST_VARDIR/tmp/dump_mdev43308 db6
+DROP DATABASE db6;
+--exec $MYSQL_IMPORT --dir $MYSQLTEST_VARDIR/tmp/dump_mdev43308 --silent
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308
+SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='db6';
+SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='db6';
+DROP DATABASE db6;
+
+--echo # A comment that starts with -- and a control character, and a line
+--echo # feed in a trigger name, on the DROP TRIGGER line
+CREATE DATABASE db7;
+CREATE TABLE db7.t1 (a INT);
+SET @q= CONCAT('CREATE TRIGGER db7.tr1 BEFORE INSERT ON db7.t1 FOR EACH ROW SET @p= 1 --', CHAR(127), '\' it');
+PREPARE s FROM @q;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+CREATE TRIGGER db7.`tr
+SET sql_mode='NO_BACKSLASH_ESCAPES'
+2` BEFORE INSERT ON db7.t1 FOR EACH ROW SET @r= 'it\'s';
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308
+--exec $MYSQL_DUMP --add-drop-trigger --dir=$MYSQLTEST_VARDIR/tmp/dump_mdev43308 db7
+DROP DATABASE db7;
+--exec $MYSQL_IMPORT --dir $MYSQLTEST_VARDIR/tmp/dump_mdev43308 --silent
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308
+SELECT REPLACE(TRIGGER_NAME, CHAR(10), '|') AS name,
+       REPLACE(ACTION_STATEMENT, CHAR(127), '<DEL>') AS body
+FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='db7' ORDER BY 1;
+DROP DATABASE db7;
+
+--echo # A character set the client does not know, and a trigger without
+--echo # the line that ends it, are reported and nothing is restored
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308a
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308a/db9
+--write_file $MYSQLTEST_VARDIR/tmp/dump_mdev43308a/db9/t1.sql
+CREATE TABLE `t1` (`a` int(11) DEFAULT NULL) ENGINE=MyISAM;
+/*!40101 SET character_set_client = nosuchcs */ ;
+DELIMITER ;;
+/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @p= 1 */;;
+DELIMITER ;
+EOF
+--write_file $MYSQLTEST_VARDIR/tmp/dump_mdev43308a/db9/t1.txt
+EOF
+--replace_regex / in .*t1\.sql/ in t1.sql/
+--error 1
+--exec $MYSQL_IMPORT --dir $MYSQLTEST_VARDIR/tmp/dump_mdev43308a --silent 2>&1
+--remove_file $MYSQLTEST_VARDIR/tmp/dump_mdev43308a/db9/t1.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/dump_mdev43308a/db9/t1.txt
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308a/db9
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308a
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308b
+--mkdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308b/db9
+--write_file $MYSQLTEST_VARDIR/tmp/dump_mdev43308b/db9/t1.sql
+CREATE TABLE `t1` (`a` int(11) DEFAULT NULL) ENGINE=MyISAM;
+/*!40101 SET character_set_client = utf8mb4 */ ;
+DELIMITER ;;
+/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @p= 1 */;;
+EOF
+--write_file $MYSQLTEST_VARDIR/tmp/dump_mdev43308b/db9/t1.txt
+EOF
+--replace_regex / in .*t1\.sql/ in t1.sql/
+--error 1
+--exec $MYSQL_IMPORT --dir $MYSQLTEST_VARDIR/tmp/dump_mdev43308b --silent 2>&1
+--remove_file $MYSQLTEST_VARDIR/tmp/dump_mdev43308b/db9/t1.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/dump_mdev43308b/db9/t1.txt
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308b/db9
+--rmdir $MYSQLTEST_VARDIR/tmp/dump_mdev43308b
+SHOW DATABASES LIKE 'db9';
+
 --echo # End of 11.8 tests

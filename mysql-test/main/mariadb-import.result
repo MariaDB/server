@@ -474,4 +474,82 @@ SELECT * FROM `khaled's`.t1;
 a	b
 1	2
 DROP DATABASE `khaled's`;
+#
+# MDEV-43308 mariadb-import --dir - an account puts a statement in a dump through a trigger string with a DELIMITER line, and it runs at the restore
+#
+CREATE DATABASE db3;
+USE db3;
+CREATE TABLE t1 (a INT);
+CREATE TRIGGER tr1 BEFORE INSERT ON t1 FOR EACH ROW SET @x = '
+;;
+DELIMITER ;
+CREATE DATABASE mdev43308_trig;
+';
+CREATE TRIGGER tr2 AFTER INSERT ON t1 FOR EACH ROW SET @y= "it\"s";
+SET @c= CONCAT('c', CHAR(10), 'DELIMITER ;;', CHAR(10),
+'CREATE DATABASE mdev43308_col;;', CHAR(10),
+'DELIMITER ;', CHAR(10), '#');
+SET @s= CONCAT('CREATE TABLE t2 (a INT, `', @c, '` INT)');
+PREPARE s FROM @s;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+USE test;
+DROP DATABASE db3;
+# No injected database was created
+SHOW DATABASES LIKE 'mdev43308%';
+Database (mdev43308%)
+# The trigger and the odd column name came back intact
+SELECT TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS
+WHERE TRIGGER_SCHEMA='db3' ORDER BY TRIGGER_NAME;
+TRIGGER_NAME	ACTION_STATEMENT
+tr1	SET @x = '\n;;\nDELIMITER ;\nCREATE DATABASE mdev43308_trig;\n'
+tr2	SET @y= "it""s"
+SHOW CREATE TABLE db3.t2;
+Table	Create Table
+t2	CREATE TABLE `t2` (
+  `a` int(11) DEFAULT NULL,
+  `c
+DELIMITER ;;
+CREATE DATABASE mdev43308_col;;
+DELIMITER ;
+#` int(11) DEFAULT NULL
+) ENGINE=MyISAM DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci
+DROP DATABASE db3;
+# A dump made with --compatible=ansi, with a column name that ends with a backslash
+CREATE DATABASE db6;
+CREATE TABLE db6.t1 (`a\` INT);
+CREATE TRIGGER db6.tr1 BEFORE INSERT ON db6.t1 FOR EACH ROW SET @p= 1;
+DROP DATABASE db6;
+SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='db6';
+COLUMN_NAME
+a\
+SELECT TRIGGER_NAME FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='db6';
+TRIGGER_NAME
+tr1
+DROP DATABASE db6;
+# A comment that starts with -- and a control character, and a line
+# feed in a trigger name, on the DROP TRIGGER line
+CREATE DATABASE db7;
+CREATE TABLE db7.t1 (a INT);
+SET @q= CONCAT('CREATE TRIGGER db7.tr1 BEFORE INSERT ON db7.t1 FOR EACH ROW SET @p= 1 --', CHAR(127), '\' it');
+PREPARE s FROM @q;
+EXECUTE s;
+DEALLOCATE PREPARE s;
+CREATE TRIGGER db7.`tr
+SET sql_mode='NO_BACKSLASH_ESCAPES'
+2` BEFORE INSERT ON db7.t1 FOR EACH ROW SET @r= 'it\'s';
+DROP DATABASE db7;
+SELECT REPLACE(TRIGGER_NAME, CHAR(10), '|') AS name,
+REPLACE(ACTION_STATEMENT, CHAR(127), '<DEL>') AS body
+FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='db7' ORDER BY 1;
+name	body
+tr1	SET @p= 1 --<DEL>' it
+tr|SET sql_mode='NO_BACKSLASH_ESCAPES'|2	SET @r= 'it''s'
+DROP DATABASE db7;
+# A character set the client does not know, and a trigger without
+# the line that ends it, are reported and nothing is restored
+Error: unknown character set 'nosuchcs' in t1.sql
+Error: the end of a CREATE TRIGGER statement was not found in t1.sql
+SHOW DATABASES LIKE 'db9';
+Database (db9)
 # End of 11.8 tests
