@@ -4865,10 +4865,11 @@ static int dump_grants(const char *user_role)
 
 
 /*
-  dump create user
+  dump CREATE USER. With --replace the account is dropped and created again,
+  unless it is the importer's own: current_user is the account as
+  CURRENT_USER() prints it, user@host unquoted, as a literal.
 */
-
-static int dump_create_user(const char *user)
+static int dump_create_user(const char *user, const char *current_user)
 {
   DYNAMIC_STRING sqlbuf;
   MYSQL_ROW row;
@@ -4886,12 +4887,26 @@ static int dump_create_user(const char *user)
   {
     /* An expired account with PASSWORD EXPIRE INTERVAL has an ALTER USER row */
     if (strncmp(row[0], STRING_WITH_LEN("ALTER USER ")) == 0)
+    {
       fprintf(md_result_file, "%s;\n", row[0]);
+      continue;
+    }
+    /* The account and its clauses, from the space after CREATE USER */
+    const char *user_str= row[0] + sizeof("CREATE USER") - 1;
+    if (opt_replace_into)
+      /* User names are case-sensitive, CURRENT_USER() comparison is not */
+      fprintf(md_result_file,
+              "DELIMITER |\n"
+              "IF CAST(CURRENT_USER() AS BINARY)=%s THEN\n"
+              "  SELECT CONCAT('The current user ', CURRENT_USER(),"
+              " ' is not dropped') AS Note;\n"
+              "ELSE\n"
+              "  CREATE OR REPLACE USER%s;\n"
+              "END IF|\n"
+              "DELIMITER ;\n", current_user, user_str);
     else
-      fprintf(md_result_file, "CREATE %sUSER %s%s;\n",
-              opt_replace_into ? "/*M!100103 OR REPLACE */ ": "",
-              opt_ignore ? "IF NOT EXISTS " : "",
-              row[0] + sizeof("CREATE USER"));
+      fprintf(md_result_file, "CREATE USER%s%s;\n",
+              opt_ignore ? " IF NOT EXISTS" : "", user_str);
   }
   mysql_free_result(tableres);
   dynstr_free(&sqlbuf);
@@ -4913,7 +4928,8 @@ static int dump_all_users_roles_and_grants()
   my_bool mysql_roles_exist= (mysql_get_server_version(mysql) >= 80001) && !maria_roles_exist;
 
   if (mysql_query_with_error_report(mysql, &tableres,
-                                    "SELECT CONCAT(QUOTE(u.user), '@', QUOTE(u.Host)) AS u "
+                                    "SELECT CONCAT(QUOTE(u.user), '@', QUOTE(u.Host)) AS u,"
+                                    " QUOTE(CONCAT(u.user, '@', u.Host)) "
                                     "FROM mysql.user u "
                                     " /*!80001 LEFT JOIN mysql.role_edges e "
                                     "            ON u.user=e.from_user "
@@ -4923,20 +4939,7 @@ static int dump_all_users_roles_and_grants()
     return 1;
   while ((row= mysql_fetch_row(tableres)))
   {
-    char buf[200];
-    if (opt_replace_into)
-      /* Protection against removing the current import user */
-      /* MySQL-8.0 export capability */
-      fprintf(md_result_file,
-        "DELIMITER |\n"
-        "/*M!100101 IF current_user()=%s THEN\n"
-        "  SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=30001,"
-        " MESSAGE_TEXT=\"Don't remove current user %s'\";\n"
-        "END IF */|\n"
-        "DELIMITER ;\n"
-        "/*!50701 DROP USER IF EXISTS %s */;\n",
-        quote_for_equal(row[0],buf), row[0], row[0]);
-    if (dump_create_user(row[0]))
+    if (dump_create_user(row[0], row[1]))
       result= 1;
     /* if roles exist, defer dumping grants until after roles created */
     if (maria_roles_exist || mysql_roles_exist)

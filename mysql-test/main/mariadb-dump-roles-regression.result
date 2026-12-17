@@ -1,0 +1,22 @@
+# MDEV-25537 mysqldump --system=all self deletion protection current user wrong
+CREATE USER test_restore IDENTIFIED BY 'r';
+GRANT ALL ON *.* TO test_restore WITH GRANT OPTION;
+GRANT PROXY ON ''@'%' TO test_restore WITH GRANT OPTION;
+CREATE USER test_other@localhost IDENTIFIED BY 'old';
+CREATE USER Test_restore IDENTIFIED BY 'old';
+ALTER USER test_restore IDENTIFIED BY 'kept';
+ALTER USER test_other@localhost IDENTIFIED BY 'new';
+ALTER USER Test_restore IDENTIFIED BY 'new';
+Note
+The current user test_restore@% is not dropped
+# test_other and Test_restore are created again; the GRANT of a MariaDB
+# source sets the password of test_restore, which was not dropped:
+CURRENT_USER()
+test_other@localhost
+CURRENT_USER()
+Test_restore@%
+CURRENT_USER()
+test_restore@%
+DROP USER test_restore;
+DROP USER test_other@localhost, Test_restore;
+# End of 11.8 tests
