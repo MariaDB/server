@@ -7160,13 +7160,7 @@ void Item_func_member_of::print(String *str, enum_query_type query_type)
 
 
 /*
-  Range-optimizer hooks, following the same pattern
-  Item_func_spatial_rel::get_mm_leaf() uses to hook spatial predicates onto
-  RTREE indexes (sql/item_geofunc.cc), adapted for a JSON array
-  (HA_KEY_ALG_ARRAY / hlindex) index: args[1] (the array/field side) is
-  fixed -- MEMBER OF has no reversed "array MEMBER OF value" form -- so
-  this mirrors Item_func_between's get_mm_tree()/get_func_mm_tree() shape
-  rather than Item_bool_func2_with_rev's.
+  @brief Range optimizer hook: create an index lookup range from this item.
 */
 
 SEL_TREE *Item_func_member_of::get_mm_tree(RANGE_OPT_PARAM *param,
@@ -7178,6 +7172,12 @@ SEL_TREE *Item_func_member_of::get_mm_tree(RANGE_OPT_PARAM *param,
     /* "col NOT MEMBER OF (js_column)" is not sargable currently */
     DBUG_RETURN(NULL);
   }
+  /*
+    The sargable form is
+      const_value MEMBER OF (array_indexed_json_column)
+    args[0] is const_value.
+    args[1] is array_indexed_json_column.
+  */
   DBUG_RETURN(get_full_func_mm_tree_for_args(param, args[1], args[0]));
 }
 
