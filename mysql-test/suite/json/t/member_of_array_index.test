@@ -1236,4 +1236,20 @@ SELECT COUNT(*), SUM(id) FROM t28 IGNORE INDEX (arr_idx, cidx)
 SET optimizer_switch=DEFAULT;
 DROP TABLE t28;
 
+--echo #
+--echo # delete_handler
+--echo #
+
+--echo # delete_handler is necessary
+CREATE TABLE t29 (
+  id INT PRIMARY KEY,
+  j JSON NOT NULL,
+  INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t29 SELECT seq, '[5, 6]' FROM seq_1_to_10;
+DELETE FROM t29 FORCE INDEX (arr_idx) WHERE 5 MEMBER OF (j);
+SELECT COUNT(*) FROM t29;
+SELECT COUNT(*) FROM t29 FORCE INDEX (arr_idx) WHERE 6 MEMBER OF (j);
+DROP TABLE t29;
+
 --echo # End of 13.3 tests
