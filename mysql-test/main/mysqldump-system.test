@@ -179,3 +179,16 @@ replace into mysql.tables_priv select * from tables_priv;
 flush privileges;
 drop table backup_users, tables_priv;
 uninstall soname 'auth_test_plugin';
+
+--echo # MDEV-43848 mariadb-dump --system=users breaks on an expired account with a password expiry interval
+CREATE USER e@localhost IDENTIFIED BY 'p' PASSWORD EXPIRE INTERVAL 30 DAY;
+ALTER USER e@localhost PASSWORD EXPIRE;
+--exec $MYSQL_DUMP --skip-comments --system=users > $MYSQLTEST_VARDIR/tmp/dump_e.sql
+--exec grep -E "e.@.localhost" $MYSQLTEST_VARDIR/tmp/dump_e.sql > $MYSQLTEST_VARDIR/tmp/e.sql
+--cat_file $MYSQLTEST_VARDIR/tmp/e.sql
+DROP USER e@localhost;
+--exec $MYSQL < $MYSQLTEST_VARDIR/tmp/e.sql
+SELECT JSON_VALUE(priv, '$.password_lifetime') AS lifetime FROM mysql.global_priv WHERE user='e';
+DROP USER e@localhost;
+--remove_file $MYSQLTEST_VARDIR/tmp/dump_e.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/e.sql
