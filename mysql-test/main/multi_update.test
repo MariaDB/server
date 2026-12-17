@@ -1366,3 +1366,82 @@ DROP TABLE t1,t2,t3;
 DROP PROCEDURE restore_t1;
 
 --echo # End of 11.1 tests
+
+--echo #
+--echo # Start of 11.4 tests
+--echo #
+
+--echo #
+--echo # MDEV-43364 Failed UPDATE leaves keyread disabled on its target table
+--echo #            for later statements
+--echo #
+
+CREATE TABLE t1 (a INT, KEY(a));
+INSERT INTO t1 VALUES (1),(2);
+CREATE TABLE t2 (b INT);
+INSERT INTO t2 VALUES (1),(2);
+CREATE TABLE t3 (a INT, s DATE, e DATE, PERIOD FOR p(s,e), KEY(a));
+INSERT INTO t3 VALUES (1,'2000-01-01','2002-01-01'),
+                      (2,'2000-01-01','2002-01-01');
+
+--echo # Each case starts with a new TABLE object, so that the EXPLAIN
+--echo # shows whether this case left keyread disabled.
+
+--echo # Successful UPDATE
+FLUSH TABLES;
+UPDATE t1 SET a= a WHERE a= 1;
+EXPLAIN SELECT a FROM t1;
+
+--echo # Keyread is used on t1 when it is only read, not when it is updated
+EXPLAIN UPDATE t1, t2 SET t2.b= 1 WHERE t1.a= t2.b;
+EXPLAIN UPDATE t1, t2 SET t1.a= 1 WHERE t1.a= t2.b;
+
+--echo # Single-table UPDATE fails to lock the table
+FLUSH TABLES;
+LOCK TABLES t1 READ;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+UPDATE t1 SET a= 0;
+UNLOCK TABLES;
+EXPLAIN SELECT a FROM t1;
+
+--echo # Multi-table UPDATE fails to lock the table
+FLUSH TABLES;
+LOCK TABLES t1 READ, t2 READ;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+UPDATE t1, t2 SET t1.a= 0;
+UNLOCK TABLES;
+EXPLAIN SELECT a FROM t1;
+
+--echo # PREPARE without EXECUTE
+FLUSH TABLES;
+PREPARE stmt FROM 'UPDATE t1 SET a= 0';
+EXPLAIN SELECT a FROM t1;
+
+--echo # EXECUTE fails to lock the table
+FLUSH TABLES;
+LOCK TABLES t1 READ;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+EXECUTE stmt;
+UNLOCK TABLES;
+DEALLOCATE PREPARE stmt;
+EXPLAIN SELECT a FROM t1;
+
+--echo # EXECUTE fails after the tables are locked
+PREPARE stmt FROM 'UPDATE t1 SET a= a LIMIT ?';
+FLUSH TABLES;
+--error ER_INVALID_DEFAULT_PARAM
+EXECUTE stmt USING DEFAULT;
+DEALLOCATE PREPARE stmt;
+EXPLAIN SELECT a FROM t1;
+
+--echo # UPDATE fails in the prepare phase
+FLUSH TABLES;
+--error ER_PERIOD_COLUMNS_UPDATED
+UPDATE t3 FOR PORTION OF p FROM '2000-06-01' TO '2001-01-01' SET s= '2000-02-01';
+EXPLAIN SELECT a FROM t3;
+
+DROP TABLE t1, t2, t3;
+
+--echo #
+--echo # End of 11.4 tests
+--echo #

@@ -3171,6 +3171,42 @@ err:
 
 
 /**
+  @brief Destroy the multi_update object created by prepare_inner()
+
+  @details
+  multi_update::prepare() changes the state of the tables to update, e.g.
+  it sets TABLE::no_keyread, and ~multi_update() restores it. The object
+  is normally deleted at the end of execute_inner(), but it must also be
+  deleted when the statement is not executed after it has been prepared:
+  when the preparation fails, when locking the tables fails, or after
+  PREPARE. Otherwise the TABLE objects are returned to the table cache
+  with keyread disabled.
+*/
+
+void Sql_cmd_update::delete_result()
+{
+  delete result;
+  result= nullptr;
+}
+
+
+bool Sql_cmd_update::prepare(THD *thd)
+{
+  if (!Sql_cmd_dml::prepare(thd))
+    return false;
+  delete_result();
+  return true;
+}
+
+
+void Sql_cmd_update::unprepare(THD *thd)
+{
+  delete_result();
+  Sql_cmd_dml::unprepare(thd);
+}
+
+
+/**
   @brief Perform optimization and execution actions needed for updates
 
   @param thd  global context the processed statement
@@ -3215,7 +3251,7 @@ bool Sql_cmd_update::execute_inner(THD *thd)
     }
 
     res= false;
-    delete result;
+    delete_result();
   }
 
   status_var_add(thd->status_var.rows_sent, thd->get_sent_row_count());
