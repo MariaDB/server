@@ -56,8 +56,11 @@ static char *field_escape(char *to,const char *from,uint length);
 static char *add_load_option(char *ptr,const char *object,
 			     const char *statement);
 
+/* first: SET lines and the CREATE TRIGGER; second: SET lines restoring */
+typedef std::pair<std::string, std::string> trigger_def;
+
 static std::string parse_sql_script(const char *filepath, bool *tz_utc,
-                                    std::vector<std::string> *trigger_defs,
+                                    std::vector<trigger_def> *trigger_defs,
                                     std::string *error);
 
 static my_bool  verbose=0,lock_tables=0,ignore_errors=0,opt_delete=0,
@@ -115,7 +118,7 @@ struct table_load_params
   std::string tablename; /* name of the table */
   bool tz_utc= false;    /* true if the script sets the timezone to UTC */
   bool is_view= false;   /* true if the script is for a VIEW */
-  std::vector<std::string> triggers; /* CREATE TRIGGER statements */
+  std::vector<trigger_def> triggers; /* CREATE TRIGGER statements */
   ulonglong size= 0;     /* size of the data file */
   std::string parse_error; /* why the script cannot be restored, if so */
   std::string sql_text;  /* content of the SQL file, without triggers */
@@ -665,17 +668,31 @@ static bool trigger_mask_options(const std::string &text,
   return true;
 }
 
+/*
+  Check if the line [b, e) of a masked script is a SET line that
+  mariadb-dump writes after a trigger, restoring a variable from @saved_*.
+*/
+static bool is_trigger_restore_line(const std::string &s, size_t b, size_t e)
+{
+  const size_t i= line_code(s, b, e);
+  if (s.compare(i, 4, "SET "))
+    return false;
+  const size_t restore= s.find("= @saved_", i);
+  return restore != std::string::npos && restore < e;
+}
+
 /**
   Parse the SQL script file, and return the content of the file as a string
 
   @param filepath - path to .sql file
   @param tz_utc - true if the script sets the timezone to UTC
   @param create_trigger_Defs  - will be filled with CREATE TRIGGER statements
+                                 and the SET lines around them
   @param error - the reason, if the triggers cannot be found
 
-  @return content of the file as a string, excluding CREATE TRIGGER statements
+  @return content of the file as a string, excluding the above
 */
-static std::string parse_sql_script(const char *filepath, bool *tz_utc, std::vector<std::string> *create_trigger_Defs, std::string *error)
+static std::string parse_sql_script(const char *filepath, bool *tz_utc, std::vector<trigger_def> *create_trigger_Defs, std::string *error)
 {
   /*Read full file to string*/
   std::ifstream t(filepath);
@@ -706,10 +723,11 @@ static std::string parse_sql_script(const char *filepath, bool *tz_utc, std::vec
     auto pos= masked.find(CREATE_TRIGGER_PREFIX);
     if (pos == std::string::npos)
       break;
+    const size_t pre_begin= trigger_pre_begin(masked, pos);
     /* The trigger is read in the sql_mode and charset it was dumped with */
     MaskOptions trigger_opts;
-    if (!trigger_mask_options(sql_text, masked, trigger_pre_begin(masked, pos),
-                              pos + 1, &trigger_opts, error))
+    if (!trigger_mask_options(sql_text, masked, pre_begin, pos + 1,
+                              &trigger_opts, error))
       break;
     masked= mask_non_code(sql_text.substr(pos), trigger_opts);
     auto end_pos= masked.find(CREATE_TRIGGER_SUFFIX);
@@ -719,9 +737,27 @@ static std::string parse_sql_script(const char *filepath, bool *tz_utc, std::vec
       break;
     }
     end_pos+= pos;
-    create_trigger_Defs->push_back(sql_text.substr(pos + sizeof(CREATE_TRIGGER_PREFIX)-1,
-        end_pos - pos - sizeof(CREATE_TRIGGER_PREFIX) +1));
-    sql_text.erase(pos, end_pos - pos + sizeof(CREATE_TRIGGER_SUFFIX) - 1);
+    /*
+      Take the SET lines around the trigger with it, so it is created later
+      with the sql_mode and character set it was dumped with.
+    */
+    const size_t post_begin= end_pos + sizeof(CREATE_TRIGGER_SUFFIX) - 1;
+    masked= mask_non_code(sql_text.substr(post_begin), file_opts);
+    size_t post_len= 0;
+    while (post_len < masked.size())
+    {
+      const size_t nl= masked.find('\n', post_len);
+      const size_t e= nl == std::string::npos ? masked.size() : nl;
+      if (!is_trigger_restore_line(masked, post_len, e))
+        break;
+      post_len= nl == std::string::npos ? masked.size() : nl + 1;
+    }
+    create_trigger_Defs->emplace_back(
+        sql_text.substr(pre_begin, pos + 1 - pre_begin) +
+        sql_text.substr(pos + sizeof(CREATE_TRIGGER_PREFIX)-1,
+                        end_pos - pos - sizeof(CREATE_TRIGGER_PREFIX) +1),
+        sql_text.substr(post_begin, post_len));
+    sql_text.erase(pre_begin, post_begin + post_len - pre_begin);
   }
 
   /*
@@ -951,8 +987,15 @@ int table_load_params::load_data(MYSQL *mysql)
   /* Restore constrains and triggers */
   for (const auto &create_trigger_def : triggers)
   {
-    if (exec_sql(mysql, create_trigger_def))
-      return 1;
+    /* Restore the session even if the trigger fails (--force) */
+    int err= execute_sql_batch(mysql, create_trigger_def.first.c_str(),
+                               sql_file.c_str());
+    if (!create_trigger_def.second.empty() &&
+        execute_sql_batch(mysql, create_trigger_def.second.c_str(),
+                          sql_file.c_str()))
+      err= 1;
+    if (err)
+      DBUG_RETURN(1);
   }
 
   if (opt_innodb_optimize_keys && ddl_info.storage_engine == "InnoDB")
