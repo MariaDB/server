@@ -1524,4 +1524,22 @@ COUNT(*)	SUM(id)
 900	1350000
 SET optimizer_switch=DEFAULT;
 DROP TABLE t28;
+#
+# delete_handler
+#
+# delete_handler is necessary
+CREATE TABLE t29 (
+id INT PRIMARY KEY,
+j JSON NOT NULL,
+INDEX arr_idx (CAST(j AS UNSIGNED ARRAY))
+);
+INSERT INTO t29 SELECT seq, '[5, 6]' FROM seq_1_to_10;
+DELETE FROM t29 FORCE INDEX (arr_idx) WHERE 5 MEMBER OF (j);
+SELECT COUNT(*) FROM t29;
+COUNT(*)
+0
+SELECT COUNT(*) FROM t29 FORCE INDEX (arr_idx) WHERE 6 MEMBER OF (j);
+COUNT(*)
+0
+DROP TABLE t29;
 # End of 13.3 tests

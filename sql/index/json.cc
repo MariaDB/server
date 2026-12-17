@@ -60,8 +60,16 @@ class json_index : public hlindex
   /* true <=> only return rowids in tbl->file->ref, don't read base rows */
   bool ref_only;
   /*
-    A second handler to do deletes during the read_next scan.
-    TODO: why do we need this?
+    A second handler to do deletes during the read_next scan. This is
+    needed for single-point range access, which streams rows rather
+    than collecting them upfront, which multi-point range access does.
+    Without a delete handler, a DELETE with a single-point range
+    access (e.g. WHERE ... MEMBER OF ...) finds a row in the secondary
+    table, then finds all rows in the secondary table associated with
+    the base table json row to delete. Because it uses the same
+    handler, the cursor would be at the last secondary table row
+    matching the base table row, which could fail to find any more
+    rows in index_next_same with the previous stale prefix
   */
   handler *delete_handler;
 public:
