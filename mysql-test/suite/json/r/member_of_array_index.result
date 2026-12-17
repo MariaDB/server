@@ -1430,9 +1430,9 @@ CREATE TABLE t26o (x INT);
 INSERT INTO t26o VALUES (0), (100), (200), (300);
 SET @save_optimizer_switch= @@optimizer_switch;
 SET optimizer_switch='subquery_cache=off';
-EXPLAIN SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
-WHERE 5 MEMBER OF (j) AND t26.c > t26o.x
-ORDER BY NULL LIMIT 1) AS r
+EXPLAIN
+SELECT x, (SELECT id FROM t26 FORCE INDEX (arr_idx)
+WHERE 5 MEMBER OF (j) AND t26.c > t26o.x LIMIT 1) IS NOT NULL AS r
 FROM t26o;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	PRIMARY	t26o	ALL	NULL	NULL	NULL	NULL	#	
