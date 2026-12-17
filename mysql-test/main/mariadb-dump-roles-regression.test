@@ -12,11 +12,10 @@ ALTER USER test_restore IDENTIFIED BY 'kept';
 ALTER USER test_other@localhost IDENTIFIED BY 'new';
 ALTER USER Test_restore IDENTIFIED BY 'new';
 --exec $MYSQL --user=test_restore --password=kept < $selfdump
---echo # test_other and Test_restore are created again; the GRANT of a MariaDB
---echo # source sets the password of test_restore, which was not dropped:
+--echo # test_other and Test_restore are created again, test_restore is kept:
 --exec $MYSQL --user=test_other --password=old -e "SELECT CURRENT_USER()"
 --exec $MYSQL --user=Test_restore --password=old -e "SELECT CURRENT_USER()"
---exec $MYSQL --user=test_restore --password=r -e "SELECT CURRENT_USER()"
+--exec $MYSQL --user=test_restore --password=kept -e "SELECT CURRENT_USER()"
 --source include/drop_dump_importer.inc
 DROP USER test_other@localhost, Test_restore;
 --remove_file $selfdump

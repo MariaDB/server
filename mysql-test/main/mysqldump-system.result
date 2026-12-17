@@ -90,7 +90,7 @@ GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION;
 GRANT PROXY ON ``@`%` TO `root`@`localhost` WITH GRANT OPTION;
 GRANT `role_1` TO `foobar`@`%`;
 GRANT `role_2` TO `foobar`@`%`;
-GRANT USAGE ON *.* TO `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
+GRANT USAGE ON *.* TO `foobar`@`%`;
 GRANT `role_2` TO `role_1` WITH ADMIN OPTION;
 GRANT SHOW DATABASES ON *.* TO `role_1`;
 GRANT USAGE ON *.* TO `role_2`;
@@ -718,7 +718,7 @@ GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION;
 GRANT PROXY ON ``@`%` TO `root`@`localhost` WITH GRANT OPTION;
 GRANT `role_1` TO `foobar`@`%`;
 GRANT `role_2` TO `foobar`@`%`;
-GRANT USAGE ON *.* TO `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
+GRANT USAGE ON *.* TO `foobar`@`%`;
 GRANT `role_2` TO `role_1` WITH ADMIN OPTION;
 GRANT SHOW DATABASES ON *.* TO `role_1`;
 GRANT USAGE ON *.* TO `role_2`;
@@ -1326,7 +1326,7 @@ GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION;
 GRANT PROXY ON ``@`%` TO `root`@`localhost` WITH GRANT OPTION;
 GRANT `role_1` TO `foobar`@`%`;
 GRANT `role_2` TO `foobar`@`%`;
-GRANT USAGE ON *.* TO `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
+GRANT USAGE ON *.* TO `foobar`@`%`;
 GRANT `role_2` TO `role_1` WITH ADMIN OPTION;
 GRANT SHOW DATABASES ON *.* TO `role_1`;
 GRANT USAGE ON *.* TO `role_2`;
@@ -1975,9 +1975,32 @@ CREATE USER `e`@`localhost` IDENTIFIED BY PASSWORD '*7B9EBEED26AA52ED10C0F549FA8
 ALTER USER `e`@`localhost` PASSWORD EXPIRE INTERVAL 30 DAY;
 /*M!100005 SET DEFAULT ROLE NONE FOR 'e'@'localhost' */;
 /*!80001 ALTER USER 'e'@'localhost' DEFAULT ROLE NONE */;
-GRANT USAGE ON *.* TO `e`@`localhost` IDENTIFIED BY PASSWORD '*7B9EBEED26AA52ED10C0F549FA863F13C39E0209';
+GRANT USAGE ON *.* TO `e`@`localhost`;
 DROP USER e@localhost;
 SELECT JSON_VALUE(priv, '$.password_lifetime') AS lifetime FROM mysql.global_priv WHERE user='e';
 lifetime
 30
 DROP USER e@localhost;
+# MDEV-43561 mariadb-dump --system=users - after a reload, an expired password works again with no change
+CREATE USER x1@localhost IDENTIFIED BY 'p1' PASSWORD EXPIRE;
+CREATE USER x2@localhost IDENTIFIED VIA mysql_native_password USING PASSWORD('p2')
+OR mysql_native_password USING PASSWORD('p3') PASSWORD EXPIRE;
+CREATE USER `x1`@`localhost` IDENTIFIED BY PASSWORD '*9F75CEF7FD0C75DC40611DD8F86B6FFF569BF56D' PASSWORD EXPIRE;
+CREATE USER `x2`@`localhost` IDENTIFIED VIA mysql_native_password USING '*89063080929868A5DFEC18596EC951918DC26DB5' OR mysql_native_password USING '*BFD4D71FEB048F752D3E1662A91680E1D6BEDB95' PASSWORD EXPIRE;
+/*M!100005 SET DEFAULT ROLE NONE FOR 'x1'@'localhost' */;
+/*!80001 ALTER USER 'x1'@'localhost' DEFAULT ROLE NONE */;
+/*M!100005 SET DEFAULT ROLE NONE FOR 'x2'@'localhost' */;
+/*!80001 ALTER USER 'x2'@'localhost' DEFAULT ROLE NONE */;
+GRANT USAGE ON *.* TO `x1`@`localhost`;
+GRANT USAGE ON *.* TO `x2`@`localhost`;
+DROP USER x1@localhost, x2@localhost;
+connect  c1,localhost,x1,p1,;
+SELECT 1;
+ERROR HY000: You must SET PASSWORD before executing this statement
+disconnect c1;
+connect  c2,localhost,x2,p3,;
+SELECT 1;
+ERROR HY000: You must SET PASSWORD before executing this statement
+disconnect c2;
+connection default;
+DROP USER x1@localhost, x2@localhost;

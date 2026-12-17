@@ -4669,6 +4669,86 @@ static void emit_set_default_role(const char *role, const char *account)
 }
 
 
+/* Skip a quoted or plain identifier as SHOW GRANTS prints it */
+static const char *skip_grantee_part(const char *p)
+{
+  if (*p == '`' || *p == '"')
+  {
+    char q= *p++;
+    for (; *p; p++)
+      if (*p == q && *++p != q)
+        return p;
+    return NULL;
+  }
+  while (*p && *p != '@' && *p != ' ')
+    p++;
+  return p;
+}
+
+
+/* Skip a string literal as append_unescaped() writes it */
+static const char *skip_literal(const char *p)
+{
+  if (*p++ != '\'')
+    return NULL;
+  for (; *p; p++)
+  {
+    if (*p == '\\')
+    {
+      if (!*++p)
+        return NULL;
+    }
+    else if (*p == '\'' && *++p != '\'')
+      return p;
+  }
+  return NULL;
+}
+
+
+/*
+  Print a SHOW GRANTS row of a MariaDB account. The global row repeats the
+  authentication of CREATE USER: setting it again would clear PASSWORD EXPIRE.
+*/
+static void print_grant_without_auth(const char *row)
+{
+  static const char on_global[]= " ON *.* TO ";
+  const char *auth= strstr(row, on_global), *end;
+  if (!auth ||
+      !(auth= skip_grantee_part(auth + sizeof(on_global) - 1)) ||
+      *auth != '@' ||
+      !(auth= skip_grantee_part(auth + 1)) ||
+      strncmp(auth, STRING_WITH_LEN(" IDENTIFIED ")))
+    goto as_is;
+  end= auth + sizeof(" IDENTIFIED ") - 1;
+  if (!strncmp(end, STRING_WITH_LEN("BY PASSWORD ")))
+    end= skip_literal(end + sizeof("BY PASSWORD ") - 1);
+  else if (!strncmp(end, STRING_WITH_LEN("VIA ")))
+  {
+    end+= sizeof("VIA ") - 1;
+    for (;;)
+    {
+      while (*end && *end != ' ')
+        end++;
+      if (!strncmp(end, STRING_WITH_LEN(" USING ")) &&
+          !(end= skip_literal(end + sizeof(" USING ") - 1)))
+        break;
+      if (strncmp(end, STRING_WITH_LEN(" OR ")))
+        break;
+      end+= sizeof(" OR ") - 1;
+    }
+  }
+  else
+    end= NULL;
+  if (end)
+  {
+    fprintf(md_result_file, "%.*s%s;\n", (int) (auth - row), row, end);
+    return;
+  }
+as_is:
+  fprintf(md_result_file, "%s;\n", row);
+}
+
+
 /*
   dump user/role grants
   ARGS
@@ -4699,7 +4779,7 @@ static int dump_grants(const char *user_role,
       continue;
     if (seen && !seen->insert(row[0]).second)
       continue;
-    fprintf(md_result_file, "%s;\n", row[0]);
+    print_grant_without_auth(row[0]);
   }
   check_io(md_result_file);
   mysql_free_result(tableres);
