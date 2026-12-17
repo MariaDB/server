@@ -1,0 +1,26 @@
+--source include/not_embedded.inc
+
+--source include/backup_priv_tables.inc
+
+--echo # MDEV-25537 mysqldump --system=all self deletion protection current user wrong
+--source include/create_dump_importer.inc
+CREATE USER test_other@localhost IDENTIFIED BY 'old';
+CREATE USER Test_restore IDENTIFIED BY 'old';
+--let $selfdump= $MYSQLTEST_VARDIR/tmp/dump_self.sql
+--exec $MYSQL_DUMP --system=users --replace --skip-dump-date > $selfdump
+ALTER USER test_restore IDENTIFIED BY 'kept';
+ALTER USER test_other@localhost IDENTIFIED BY 'new';
+ALTER USER Test_restore IDENTIFIED BY 'new';
+--exec $MYSQL --user=test_restore --password=kept < $selfdump
+--echo # test_other and Test_restore are created again; the GRANT of a MariaDB
+--echo # source sets the password of test_restore, which was not dropped:
+--exec $MYSQL --user=test_other --password=old -e "SELECT CURRENT_USER()"
+--exec $MYSQL --user=Test_restore --password=old -e "SELECT CURRENT_USER()"
+--exec $MYSQL --user=test_restore --password=r -e "SELECT CURRENT_USER()"
+--source include/drop_dump_importer.inc
+DROP USER test_other@localhost, Test_restore;
+--remove_file $selfdump
+
+--source include/restore_priv_tables.inc
+
+--echo # End of 13.1 tests

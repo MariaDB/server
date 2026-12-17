@@ -665,26 +665,26 @@ INSTALL PLUGIN `test_plugin_server`  SONAME 'AUTH_TEST_PLUGIN_LIB';
 /*M!100401 UNINSTALL PLUGIN IF EXIST `cleartext_plugin_server` */;
 INSTALL PLUGIN `cleartext_plugin_server`  SONAME 'AUTH_TEST_PLUGIN_LIB';
 DELIMITER |
-/*M!100101 IF current_user()='''mariadb.sys''@''localhost''' THEN
-  SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=30001, MESSAGE_TEXT="Don't remove current user 'mariadb.sys'@'localhost''";
-END IF */|
+IF CAST(CURRENT_USER() AS BINARY)='mariadb.sys@localhost' THEN
+  SELECT CONCAT('The current user ', CURRENT_USER(), ' is not dropped') AS Note;
+ELSE
+  CREATE OR REPLACE USER `mariadb.sys`@`localhost` PASSWORD EXPIRE;
+END IF|
 DELIMITER ;
-/*!50701 DROP USER IF EXISTS 'mariadb.sys'@'localhost' */;
-CREATE /*M!100103 OR REPLACE */ USER `mariadb.sys`@`localhost` PASSWORD EXPIRE;
 DELIMITER |
-/*M!100101 IF current_user()='''root''@''localhost''' THEN
-  SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=30001, MESSAGE_TEXT="Don't remove current user 'root'@'localhost''";
-END IF */|
+IF CAST(CURRENT_USER() AS BINARY)='root@localhost' THEN
+  SELECT CONCAT('The current user ', CURRENT_USER(), ' is not dropped') AS Note;
+ELSE
+  CREATE OR REPLACE USER `root`@`localhost`;
+END IF|
 DELIMITER ;
-/*!50701 DROP USER IF EXISTS 'root'@'localhost' */;
-CREATE /*M!100103 OR REPLACE */ USER `root`@`localhost`;
 DELIMITER |
-/*M!100101 IF current_user()='''foobar''@''%''' THEN
-  SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO=30001, MESSAGE_TEXT="Don't remove current user 'foobar'@'%''";
-END IF */|
+IF CAST(CURRENT_USER() AS BINARY)='foobar@%' THEN
+  SELECT CONCAT('The current user ', CURRENT_USER(), ' is not dropped') AS Note;
+ELSE
+  CREATE OR REPLACE USER `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
+END IF|
 DELIMITER ;
-/*!50701 DROP USER IF EXISTS 'foobar'@'%' */;
-CREATE /*M!100103 OR REPLACE */ USER `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
 SELECT COALESCE(CURRENT_ROLE(),'NONE') into @current_role;
 CREATE ROLE IF NOT EXISTS mariadb_dump_import_role;
 GRANT mariadb_dump_import_role TO CURRENT_USER();
