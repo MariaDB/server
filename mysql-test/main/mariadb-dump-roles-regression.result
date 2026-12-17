@@ -236,4 +236,23 @@ GRANT `lat_d` TO `lat_b`
 GRANT `lat_d` TO `lat_c`
 GRANT `lat_e` TO `lat_a`
 DROP ROLE lat_a, lat_b, lat_c, lat_d, lat_e;
+# MDEV-24557 mariadb-dump: import MySQL 5.7+ users, grants, roles
+# A server whose version string has no "MariaDB" is still a MariaDB
+# source: roles, their grants and default roles are dumped
+# restart: --version=8.0.40
+CREATE ROLE r_ver;
+CREATE USER u_ver@localhost;
+GRANT SELECT ON *.* TO r_ver;
+GRANT r_ver TO u_ver@localhost;
+SET DEFAULT ROLE r_ver FOR u_ver@localhost;
+FOUND 2 /ROLE 'r_ver'/ in dump_version.sql
+FOUND 1 /GRANT `r_ver` TO `u_ver`@`localhost`/ in dump_version.sql
+FOUND 1 /SET DEFAULT ROLE 'r_ver' FOR 'u_ver'@'localhost'/ in dump_version.sql
+# a table named mysql.role_edges does not make it look like MySQL 8:
+# the dump is the same
+CREATE TABLE mysql.role_edges (FROM_HOST CHAR(255));
+DROP TABLE mysql.role_edges;
+DROP USER u_ver@localhost;
+DROP ROLE r_ver;
+# restart
 # End of 13.1 tests

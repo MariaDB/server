@@ -60,37 +60,32 @@ SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO';
 /*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */;
 INSTALL PLUGIN `test_plugin_server`  SONAME 'AUTH_TEST_PLUGIN_LIB';
 INSTALL PLUGIN `cleartext_plugin_server`  SONAME 'AUTH_TEST_PLUGIN_LIB';
+CREATE USER `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
 CREATE USER `mariadb.sys`@`localhost` PASSWORD EXPIRE;
 CREATE USER `root`@`localhost`;
-CREATE USER `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
 SELECT COALESCE(CURRENT_ROLE(),'NONE') into @current_role;
 CREATE ROLE IF NOT EXISTS mariadb_dump_import_role;
 GRANT mariadb_dump_import_role TO CURRENT_USER();
 SET ROLE mariadb_dump_import_role;
 /*M!100005 SET @mariadb_dump_saved_sql_mode=@@sql_mode,
   sql_mode=CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'NO_AUTO_CREATE_USER') */;
-/*!80001 CREATE ROLE 'role_1' */;
 /*M!100005 CREATE ROLE 'role_1' WITH ADMIN mariadb_dump_import_role */;
-/*!80001 CREATE ROLE 'role_2' */;
 /*M!100005 CREATE ROLE 'role_2' WITH ADMIN mariadb_dump_import_role */;
 /*M!100005 GRANT 'role_1' TO 'foobar'@'%' */;
 /*M!100005 GRANT 'role_1' TO 'root'@'localhost' WITH ADMIN OPTION */;
 /*M!100005 GRANT 'role_2' TO 'foobar'@'%' */;
 /*M!100005 GRANT 'role_2' TO 'role_1' WITH ADMIN OPTION */;
 /*M!100005 SET DEFAULT ROLE NONE FOR 'mariadb.sys'@'localhost' */;
-/*!80001 ALTER USER 'mariadb.sys'@'localhost' DEFAULT ROLE NONE */;
 /*M!100005 SET DEFAULT ROLE NONE FOR 'root'@'localhost' */;
-/*!80001 ALTER USER 'root'@'localhost' DEFAULT ROLE NONE */;
 /*M!100005 SET DEFAULT ROLE 'role_2' FOR 'foobar'@'%' */;
-/*!80001 ALTER USER 'foobar'@'%' DEFAULT ROLE 'role_2' */;
+GRANT `role_1` TO `foobar`@`%`;
+GRANT `role_2` TO `foobar`@`%`;
+GRANT USAGE ON *.* TO `foobar`@`%`;
 GRANT USAGE ON *.* TO `mariadb.sys`@`localhost`;
 GRANT SELECT, DELETE ON `mysql`.`global_priv` TO `mariadb.sys`@`localhost`;
 GRANT `role_1` TO `root`@`localhost` WITH ADMIN OPTION;
 GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION;
 GRANT PROXY ON ``@`%` TO `root`@`localhost` WITH GRANT OPTION;
-GRANT `role_1` TO `foobar`@`%`;
-GRANT `role_2` TO `foobar`@`%`;
-GRANT USAGE ON *.* TO `foobar`@`%`;
 GRANT `role_2` TO `role_1` WITH ADMIN OPTION;
 GRANT SHOW DATABASES ON *.* TO `role_1`;
 GRANT USAGE ON *.* TO `role_2`;
@@ -669,6 +664,13 @@ INSTALL PLUGIN `test_plugin_server`  SONAME 'AUTH_TEST_PLUGIN_LIB';
 /*M!100401 UNINSTALL PLUGIN IF EXIST `cleartext_plugin_server` */;
 INSTALL PLUGIN `cleartext_plugin_server`  SONAME 'AUTH_TEST_PLUGIN_LIB';
 DELIMITER |
+IF CAST(CURRENT_USER() AS BINARY)='foobar@%' THEN
+  SELECT CONCAT('The current user ', CURRENT_USER(), ' is not dropped') AS Note;
+ELSE
+  CREATE OR REPLACE USER `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
+END IF|
+DELIMITER ;
+DELIMITER |
 IF CAST(CURRENT_USER() AS BINARY)='mariadb.sys@localhost' THEN
   SELECT CONCAT('The current user ', CURRENT_USER(), ' is not dropped') AS Note;
 ELSE
@@ -682,43 +684,29 @@ ELSE
   CREATE OR REPLACE USER `root`@`localhost`;
 END IF|
 DELIMITER ;
-DELIMITER |
-IF CAST(CURRENT_USER() AS BINARY)='foobar@%' THEN
-  SELECT CONCAT('The current user ', CURRENT_USER(), ' is not dropped') AS Note;
-ELSE
-  CREATE OR REPLACE USER `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
-END IF|
-DELIMITER ;
 SELECT COALESCE(CURRENT_ROLE(),'NONE') into @current_role;
 CREATE ROLE IF NOT EXISTS mariadb_dump_import_role;
 GRANT mariadb_dump_import_role TO CURRENT_USER();
 SET ROLE mariadb_dump_import_role;
 /*M!100005 SET @mariadb_dump_saved_sql_mode=@@sql_mode,
   sql_mode=CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'NO_AUTO_CREATE_USER') */;
-/*!80001 DROP ROLE IF EXISTS 'role_1' */;
-/*!80001 CREATE ROLE 'role_1' */;
 /*M!100103 CREATE OR REPLACE ROLE 'role_1' WITH ADMIN mariadb_dump_import_role */;
-/*!80001 DROP ROLE IF EXISTS 'role_2' */;
-/*!80001 CREATE ROLE 'role_2' */;
 /*M!100103 CREATE OR REPLACE ROLE 'role_2' WITH ADMIN mariadb_dump_import_role */;
 /*M!100005 GRANT 'role_1' TO 'foobar'@'%' */;
 /*M!100005 GRANT 'role_1' TO 'root'@'localhost' WITH ADMIN OPTION */;
 /*M!100005 GRANT 'role_2' TO 'foobar'@'%' */;
 /*M!100005 GRANT 'role_2' TO 'role_1' WITH ADMIN OPTION */;
 /*M!100005 SET DEFAULT ROLE NONE FOR 'mariadb.sys'@'localhost' */;
-/*!80001 ALTER USER 'mariadb.sys'@'localhost' DEFAULT ROLE NONE */;
 /*M!100005 SET DEFAULT ROLE NONE FOR 'root'@'localhost' */;
-/*!80001 ALTER USER 'root'@'localhost' DEFAULT ROLE NONE */;
 /*M!100005 SET DEFAULT ROLE 'role_2' FOR 'foobar'@'%' */;
-/*!80001 ALTER USER 'foobar'@'%' DEFAULT ROLE 'role_2' */;
+GRANT `role_1` TO `foobar`@`%`;
+GRANT `role_2` TO `foobar`@`%`;
+GRANT USAGE ON *.* TO `foobar`@`%`;
 GRANT USAGE ON *.* TO `mariadb.sys`@`localhost`;
 GRANT SELECT, DELETE ON `mysql`.`global_priv` TO `mariadb.sys`@`localhost`;
 GRANT `role_1` TO `root`@`localhost` WITH ADMIN OPTION;
 GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION;
 GRANT PROXY ON ``@`%` TO `root`@`localhost` WITH GRANT OPTION;
-GRANT `role_1` TO `foobar`@`%`;
-GRANT `role_2` TO `foobar`@`%`;
-GRANT USAGE ON *.* TO `foobar`@`%`;
 GRANT `role_2` TO `role_1` WITH ADMIN OPTION;
 GRANT SHOW DATABASES ON *.* TO `role_1`;
 GRANT USAGE ON *.* TO `role_2`;
@@ -1296,37 +1284,32 @@ SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO';
 /*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */;
 INSTALL PLUGIN `test_plugin_server` /*M!100401 IF NOT EXISTS */ SONAME 'AUTH_TEST_PLUGIN_LIB';
 INSTALL PLUGIN `cleartext_plugin_server` /*M!100401 IF NOT EXISTS */ SONAME 'AUTH_TEST_PLUGIN_LIB';
+CREATE USER IF NOT EXISTS `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
 CREATE USER IF NOT EXISTS `mariadb.sys`@`localhost` PASSWORD EXPIRE;
 CREATE USER IF NOT EXISTS `root`@`localhost`;
-CREATE USER IF NOT EXISTS `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
 SELECT COALESCE(CURRENT_ROLE(),'NONE') into @current_role;
 CREATE ROLE IF NOT EXISTS mariadb_dump_import_role;
 GRANT mariadb_dump_import_role TO CURRENT_USER();
 SET ROLE mariadb_dump_import_role;
 /*M!100005 SET @mariadb_dump_saved_sql_mode=@@sql_mode,
   sql_mode=CONCAT_WS(',', NULLIF(@@sql_mode, ''), 'NO_AUTO_CREATE_USER') */;
-/*!80001 CREATE ROLE IF NOT EXISTS 'role_1' */;
 /*M!100005 CREATE ROLE IF NOT EXISTS 'role_1' WITH ADMIN mariadb_dump_import_role */;
-/*!80001 CREATE ROLE IF NOT EXISTS 'role_2' */;
 /*M!100005 CREATE ROLE IF NOT EXISTS 'role_2' WITH ADMIN mariadb_dump_import_role */;
 /*M!100005 GRANT 'role_1' TO 'foobar'@'%' */;
 /*M!100005 GRANT 'role_1' TO 'root'@'localhost' WITH ADMIN OPTION */;
 /*M!100005 GRANT 'role_2' TO 'foobar'@'%' */;
 /*M!100005 GRANT 'role_2' TO 'role_1' WITH ADMIN OPTION */;
 /*M!100005 SET DEFAULT ROLE NONE FOR 'mariadb.sys'@'localhost' */;
-/*!80001 ALTER USER 'mariadb.sys'@'localhost' DEFAULT ROLE NONE */;
 /*M!100005 SET DEFAULT ROLE NONE FOR 'root'@'localhost' */;
-/*!80001 ALTER USER 'root'@'localhost' DEFAULT ROLE NONE */;
 /*M!100005 SET DEFAULT ROLE 'role_2' FOR 'foobar'@'%' */;
-/*!80001 ALTER USER 'foobar'@'%' DEFAULT ROLE 'role_2' */;
+GRANT `role_1` TO `foobar`@`%`;
+GRANT `role_2` TO `foobar`@`%`;
+GRANT USAGE ON *.* TO `foobar`@`%`;
 GRANT USAGE ON *.* TO `mariadb.sys`@`localhost`;
 GRANT SELECT, DELETE ON `mysql`.`global_priv` TO `mariadb.sys`@`localhost`;
 GRANT `role_1` TO `root`@`localhost` WITH ADMIN OPTION;
 GRANT ALL PRIVILEGES ON *.* TO `root`@`localhost` WITH GRANT OPTION;
 GRANT PROXY ON ``@`%` TO `root`@`localhost` WITH GRANT OPTION;
-GRANT `role_1` TO `foobar`@`%`;
-GRANT `role_2` TO `foobar`@`%`;
-GRANT USAGE ON *.* TO `foobar`@`%`;
 GRANT `role_2` TO `role_1` WITH ADMIN OPTION;
 GRANT SHOW DATABASES ON *.* TO `role_1`;
 GRANT USAGE ON *.* TO `role_2`;
@@ -1974,7 +1957,6 @@ ALTER USER e@localhost PASSWORD EXPIRE;
 CREATE USER `e`@`localhost` IDENTIFIED BY PASSWORD '*7B9EBEED26AA52ED10C0F549FA863F13C39E0209' PASSWORD EXPIRE;
 ALTER USER `e`@`localhost` PASSWORD EXPIRE INTERVAL 30 DAY;
 /*M!100005 SET DEFAULT ROLE NONE FOR 'e'@'localhost' */;
-/*!80001 ALTER USER 'e'@'localhost' DEFAULT ROLE NONE */;
 GRANT USAGE ON *.* TO `e`@`localhost`;
 DROP USER e@localhost;
 SELECT JSON_VALUE(priv, '$.password_lifetime') AS lifetime FROM mysql.global_priv WHERE user='e';
@@ -1988,9 +1970,7 @@ OR mysql_native_password USING PASSWORD('p3') PASSWORD EXPIRE;
 CREATE USER `x1`@`localhost` IDENTIFIED BY PASSWORD '*9F75CEF7FD0C75DC40611DD8F86B6FFF569BF56D' PASSWORD EXPIRE;
 CREATE USER `x2`@`localhost` IDENTIFIED VIA mysql_native_password USING '*89063080929868A5DFEC18596EC951918DC26DB5' OR mysql_native_password USING '*BFD4D71FEB048F752D3E1662A91680E1D6BEDB95' PASSWORD EXPIRE;
 /*M!100005 SET DEFAULT ROLE NONE FOR 'x1'@'localhost' */;
-/*!80001 ALTER USER 'x1'@'localhost' DEFAULT ROLE NONE */;
 /*M!100005 SET DEFAULT ROLE NONE FOR 'x2'@'localhost' */;
-/*!80001 ALTER USER 'x2'@'localhost' DEFAULT ROLE NONE */;
 GRANT USAGE ON *.* TO `x1`@`localhost`;
 GRANT USAGE ON *.* TO `x2`@`localhost`;
 DROP USER x1@localhost, x2@localhost;

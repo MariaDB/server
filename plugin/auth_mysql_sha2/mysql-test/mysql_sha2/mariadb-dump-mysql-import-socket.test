@@ -1,0 +1,24 @@
+--echo # MDEV-24557 mariadb-dump: import MySQL 5.7+ users, grants, roles: auth_socket
+# The auth_socket accounts of mysql_users_dump.sql are unix_socket ones,
+# the OS user kept.
+--source include/not_embedded.inc
+if (`select count(*) = 0 from information_schema.plugins where plugin_name = 'unix_socket' and plugin_status = 'active'`)
+{
+  --skip Needs unix_socket plugin
+}
+
+--perl
+my $d= $ENV{MYSQLTEST_VARDIR};
+open(my $in, '<', "$d/std_data/mysql_users_dump.sql") or die $!;
+open(my $out, '>', "$d/tmp/src_socket.sql") or die $!;
+while (<$in>) { print $out $_ if /^CREATE USER `src_auth_socket/; }
+close $in;
+close $out;
+EOF
+--exec $MYSQL < $MYSQLTEST_VARDIR/tmp/src_socket.sql
+SHOW CREATE USER src_auth_socket@localhost;
+SHOW CREATE USER src_auth_socket_as@localhost;
+DROP USER src_auth_socket@localhost, src_auth_socket_as@localhost;
+--remove_file $MYSQLTEST_VARDIR/tmp/src_socket.sql
+
+--echo # End of 13.3 tests

@@ -1,0 +1,9 @@
+# MDEV-24557 mariadb-dump: import MySQL 5.7+ users, grants, roles: auth_socket
+SHOW CREATE USER src_auth_socket@localhost;
+CREATE USER for src_auth_socket@localhost
+CREATE USER `src_auth_socket`@`localhost` IDENTIFIED VIA unix_socket
+SHOW CREATE USER src_auth_socket_as@localhost;
+CREATE USER for src_auth_socket_as@localhost
+CREATE USER `src_auth_socket_as`@`localhost` IDENTIFIED VIA unix_socket USING 'src_os_user'
+DROP USER src_auth_socket@localhost, src_auth_socket_as@localhost;
+# End of 13.3 tests

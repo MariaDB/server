@@ -62,6 +62,8 @@
 #include <welcome_copyright_notice.h> /* ORACLE_WELCOME_COPYRIGHT_NOTICE */
 #include "connection_pool.h"
 #include <unordered_set>
+#include "mysql_translate.h"
+#include "mysql_roles.h"
 /* Exit codes */
 
 #define EX_USAGE 1
@@ -651,8 +653,6 @@ static const char *load_default_groups[]=
   0 };
 static void ensure_out_dir_exists(const char *db);
 static void maybe_exit(int error);
-static void die(int error, const char* reason, ...)
-  ATTRIBUTE_FORMAT(printf, 2, 3);
 static void maybe_die(int error, const char* reason, ...)
   ATTRIBUTE_FORMAT(printf, 2, 3);
 static void write_header(FILE *sql_file, const char *db_name);
@@ -1509,7 +1509,7 @@ static void DB_error(MYSQL *mysql_arg, const char *when)
     This call prints out the formatted error message to stderr and then
     terminates the process.
 */
-static void die(int error_num, const char* fmt_reason, ...)
+[[noreturn]] void die(int error_num, const char* fmt_reason, ...)
 {
   char buffer[1000];
   va_list args;
@@ -1522,6 +1522,7 @@ static void die(int error_num, const char* fmt_reason, ...)
 
   ignore_errors= 0; /* force the exit */
   maybe_exit(error_num);
+  exit(error_num); /* not reached */
 }
 
 
@@ -2184,10 +2185,16 @@ err:
 } /* connect_to_db */
 
 
-/* The dialect of the source. mysql is MySQL (5.x, 8.x, 9.x, 26.x...). */
+/*
+  The dialect of the source. mysql is MySQL (5.x, 8.x, 9.x, 26.x...): the
+  output of its SHOW GRANTS and SHOW CREATE USER goes through the translators,
+  as MariaDB rejects some of it. To import, a caching_sha2_password account
+  needs MariaDB 11.4.9 or 11.8.4, a partial revoke (DENY) 13.1.1. mysql_roles
+  (MySQL 8+) and maria_roles (MariaDB 10.0.5+): the source has roles.
+*/
 struct Source_dialect
 {
-  bool mysql;
+  bool mysql, mysql_roles, maria_roles;
 };
 
 static Source_dialect source_dialect;
@@ -2195,20 +2202,37 @@ static Source_dialect source_dialect;
 /*
   The version number cannot tell (MySQL 26.x reports 260700), nor can the
   version string (--version=8.0.40 drops "MariaDB" from it), so ask in SQL:
-  only MariaDB runs the M! comment. Call once, when no result set is pending.
+  only MariaDB runs the M! comments, and only 10.0.5+ (with roles) the second
+  one. The value is 1 for MySQL, 2 for MariaDB without roles and 3 with
+  them.
+
+  Call once, when no result set is pending.
 */
 static void set_source_dialect()
 {
   MYSQL_RES *res;
   MYSQL_ROW row;
 
-  if (mysql_query_with_error_report(mysql, &res, "SELECT 1 /*M! +1 */"))
+  if (mysql_query_with_error_report(mysql, &res,
+                                    "SELECT 1 /*M! +1 */ /*M!100005 +1 */"))
     die(EX_MYSQLERR, "Couldn't get the source server dialect");
   row= mysql_fetch_row(res);
   if (!row || !row[0])
     die(EX_MYSQLERR, "Couldn't parse the source server dialect");
-  source_dialect.mysql= atoi(row[0]) == 1;
+  uint kind= atoi(row[0]);
   mysql_free_result(res);
+
+  source_dialect.mysql= kind == 1;
+  source_dialect.maria_roles= kind == 3;
+  source_dialect.mysql_roles= source_dialect.mysql &&
+                              mysql_get_server_version(mysql) >= 80000;
+
+  /*
+    MySQL 8.0.17+ may print a hash as 0x..., which MariaDB cannot parse. An
+    older server has no such variable, and no hex.
+  */
+  if (source_dialect.mysql)
+    (void) mysql_query(mysql, "SET SESSION print_identified_with_as_hex=0");
 }
 
 
@@ -4656,41 +4680,20 @@ static char *getTableName(int reset, int want_sequences)
 } /* getTableName */
 
 
-/*
-  s as a '' literal, escaped for the connection character set, with each
-  comment end as *\/: safe inside a version comment.
-*/
-static std::string dump_literal(const char *s)
-{
-  size_t len= strlen(s);
-  std::string buf(2*len + 1, '\0');
-  my_bool overflow;
-  buf.resize(escape_string_for_mysql(charset_info, &buf[0], buf.size(), s, len,
-                                     &overflow));
-  std::string out("'");
-  for (size_t i= 0; i < buf.size(); i++)
-  {
-    out+= buf[i];
-    /* '*' and '/' are never a part of a multi-byte character */
-    if (buf[i] == '*' && i + 1 < buf.size() && buf[i + 1] == '/')
-      out+= '\\';
-  }
-  return out+= '\'';
-}
-
-
 /* A name, or user@host, as a '' literal safe in a version comment */
 static std::string quoted(const char *name, const char *host= NULL)
 {
-  return host ? dump_literal(name) + "@" + dump_literal(host) :
-                dump_literal(name);
+  return host ? dump_account(charset_info, name, host) :
+                dump_literal(charset_info, name);
 }
 
 
-/* A MySQL role: name, with its host for MySQL only */
-static std::string quoted_mysql_role(const char *name, const char *host)
+/* The accounts of MySQL's own components: they mean nothing on MariaDB */
+static bool is_mysql_internal_account(const char *user, const char *host)
 {
-  return dump_literal(name) + "/*!80001 @" + dump_literal(host) + " */";
+  return source_dialect.mysql && !strcmp(host, "localhost") &&
+         (!strcmp(user, "mysql.sys") || !strcmp(user, "mysql.session") ||
+          !strcmp(user, "mysql.infoschema"));
 }
 
 
@@ -4699,12 +4702,6 @@ static std::string quoted_mysql_role(const char *name, const char *host)
 */
 static void emit_create_role(const char *quoted_role)
 {
-  /* MySQL-8.0 export capability */
-  if (opt_replace_into)
-    fprintf(md_result_file, "/*!80001 DROP ROLE IF EXISTS %s */;\n",
-            quoted_role);
-  fprintf(md_result_file, "/*!80001 CREATE ROLE %s%s */;\n",
-          opt_ignore ? "IF NOT EXISTS " : "", quoted_role);
   fprintf(md_result_file,
     "%sCREATE %sROLE %s%s WITH ADMIN mariadb_dump_import_role */;\n",
     opt_replace_into ? "/*M!100103 " : "/*M!100005 ",
@@ -4725,8 +4722,6 @@ static void emit_set_default_role(const char *role, const char *account)
 {
   fprintf(md_result_file, "/*M!100005 SET DEFAULT ROLE %s FOR %s */;\n",
           role, account);
-  fprintf(md_result_file, "/*!80001 ALTER USER %s DEFAULT ROLE %s */;\n",
-          account, role);
 }
 
 
@@ -4811,19 +4806,18 @@ as_is:
 
 
 /*
-  dump user/role grants
-  ARGS
-  user_role: is either a user, or a role
+  Dump grants for a user or role. For a MySQL role account, role_name is the
+  quoted name of its MariaDB role, used as the grantee instead of the account.
   seen: if not NULL, the statements printed so far, to skip a repeat: SHOW
-        GRANTS of a MariaDB role also lists the grants of the roles it includes
+  GRANTS of a MariaDB role also lists the grants of the roles it includes.
 */
-
-static int dump_grants(const char *user_role,
+static int dump_grants(const char *user_role, const char *role_name,
                        std::unordered_set<std::string> *seen= NULL)
 {
   DYNAMIC_STRING sqlbuf;
   MYSQL_ROW row;
   MYSQL_RES *tableres;
+  int result= 0;
 
   init_dynamic_string_checked(&sqlbuf, "SHOW GRANTS FOR ", 256, 1024);
   dynstr_append_checked(&sqlbuf, user_role);
@@ -4833,32 +4827,63 @@ static int dump_grants(const char *user_role,
     dynstr_free(&sqlbuf);
     return 1;
   }
-  while ((row= mysql_fetch_row(tableres)))
+
+  if (source_dialect.mysql)
   {
-    DBUG_ASSERT(row[0]);
-    if (strncmp(row[0], STRING_WITH_LEN("SET DEFAULT ROLE")) == 0)
-      continue;
-    if (seen && !seen->insert(row[0]).second)
-      continue;
-    print_grant_without_auth(row[0]);
+    /* All rows first: the global grant option depends on all of them */
+    size_t n= size_t(mysql_num_rows(tableres));
+    Mysql_grant *grants= static_cast<Mysql_grant*>(
+      my_malloc(PSI_NOT_INSTRUMENTED, (n + 1) * sizeof(Mysql_grant),
+                MYF(MY_WME)));
+    if (!grants)
+      die(EX_EOM, "Couldn't allocate memory");
+    for (size_t i= 0; i < n && (row= mysql_fetch_row(tableres)); i++)
+    {
+      DBUG_ASSERT(row[0]);
+      parse_mysql_grant(row[0], &grants[i]);
+    }
+    bool drop_global_option= mysql_drop_global_option(grants, n);
+    for (size_t i= 0; i < n; i++)
+    {
+      if (!emit_mysql_grant(&grants[i], md_result_file, role_name,
+                            drop_global_option))
+      {
+        fprintf(stderr, "%s: Unexpected SHOW GRANTS output: %s\n",
+                my_progname_short, grants[i].text);
+        result= 1;
+      }
+      free_mysql_grant(&grants[i]);
+    }
+    my_free(grants);
   }
+  else
+    while ((row= mysql_fetch_row(tableres)))
+    {
+      DBUG_ASSERT(row[0]);
+      if (strncmp(row[0], STRING_WITH_LEN("SET DEFAULT ROLE")) == 0)
+        continue;
+      if (seen && !seen->insert(row[0]).second)
+        continue;
+      print_grant_without_auth(row[0]);
+    }
   check_io(md_result_file);
   mysql_free_result(tableres);
   dynstr_free(&sqlbuf);
-  return 0;
+  return result;
 }
 
 
 /*
-  dump CREATE USER. With --replace the account is dropped and created again,
-  unless it is the importer's own.
+  dump CREATE USER, translating MySQL 5.7+ syntax when needed. With --replace
+  the account is dropped and created again, unless it is the importer's own.
+  user_row: the user, the host and, for a MySQL source, the REQUIRE values.
 */
-static int dump_create_user(const char *account, const char *user,
-                            const char *host)
+static int dump_create_user(const char *account, MYSQL_ROW user_row)
 {
-  DYNAMIC_STRING sqlbuf;
+  DYNAMIC_STRING sqlbuf, stmt;
   MYSQL_ROW row;
   MYSQL_RES *tableres;
+  int result= 0;
 
   init_dynamic_string_checked(&sqlbuf, "SHOW CREATE USER ", 256, 1024);
   dynstr_append_checked(&sqlbuf, account);
@@ -4868,20 +4893,41 @@ static int dump_create_user(const char *account, const char *user,
     dynstr_free(&sqlbuf);
     return 1;
   }
+  init_dynamic_string_checked(&stmt, "", 256, 1024);
   while ((row= mysql_fetch_row(tableres)))
   {
+    DBUG_ASSERT(row[0]);
+
     /* An expired account with PASSWORD EXPIRE INTERVAL has an ALTER USER row */
     if (strncmp(row[0], STRING_WITH_LEN("ALTER USER ")) == 0)
     {
       fprintf(md_result_file, "%s;\n", row[0]);
       continue;
     }
+    if (strncmp(row[0], STRING_WITH_LEN("CREATE USER ")) != 0)
+    {
+      fprintf(stderr, "%s: Unexpected SHOW CREATE USER output: %s\n",
+              my_progname_short, row[0]);
+      result= 1;
+      continue;
+    }
     /* The account and its clauses, from the space after CREATE USER */
     const char *user_str= row[0] + sizeof("CREATE USER") - 1;
+    dynstr_set_checked(&stmt, "");
+    if (source_dialect.mysql)
+    {
+      std::string quoted_str= quote_mysql_require(charset_info, user_str,
+                                                  user_row + 2, md_result_file);
+      translate_mysql_create_user(quoted_str.c_str(), md_result_file, &stmt);
+    }
+    else
+      dynstr_append_checked(&stmt, user_str);
+
     if (opt_replace_into)
     {
       /* CURRENT_USER() is user@host, unquoted; user names are case-sensitive */
-      std::string current= quoted((std::string(user) + "@" + host).c_str());
+      std::string current= quoted((std::string(user_row[0]) + "@" +
+                                   user_row[1]).c_str());
       fprintf(md_result_file,
               "DELIMITER |\n"
               "IF CAST(CURRENT_USER() AS BINARY)=%s THEN\n"
@@ -4890,16 +4936,17 @@ static int dump_create_user(const char *account, const char *user,
               "ELSE\n"
               "  CREATE OR REPLACE USER%s;\n"
               "END IF|\n"
-              "DELIMITER ;\n", current.c_str(), user_str);
+              "DELIMITER ;\n", current.c_str(), stmt.str);
     }
     else
       fprintf(md_result_file, "CREATE USER%s%s;\n",
-              opt_ignore ? " IF NOT EXISTS" : "", user_str);
+              opt_ignore ? " IF NOT EXISTS" : "", stmt.str);
     check_io(md_result_file);
   }
   mysql_free_result(tableres);
+  dynstr_free(&stmt);
   dynstr_free(&sqlbuf);
-  return 0;
+  return result;
 }
 
 
@@ -4960,7 +5007,7 @@ static int dump_role_grants_maria(MYSQL_RES *roles)
   while ((row= mysql_fetch_row(roles)))
   {
     DBUG_ASSERT(row[0]);
-    if (dump_grants(quoted(row[0]).c_str(), &seen))
+    if (dump_grants(quoted(row[0]).c_str(), NULL, &seen))
       result= 1;
   }
   mysql_free_result(roles);
@@ -4992,80 +5039,248 @@ static int dump_default_roles_maria()
 
 
 /*
-  Roles of a MySQL 8 source: the roles, their grants and the default roles,
-  with the grants of the users.
+  Load the roles of a MySQL 8+ source (see Mysql_role): the accounts granted
+  to another (role_edges) and the mandatory ones. Returns 1 if a query failed
+  (--force).
 */
-static int dump_roles_mysql()
+static int load_mysql_roles(Mysql_roles &roles)
+{
+  MYSQL_ROW row;
+  MYSQL_RES *tableres;
+  std::vector<std::pair<std::string, std::string>> mandatory;
+
+  /* The mandatory roles apply to the dumper too, those that exist */
+  if (mysql_get_server_version(mysql) < 80019)
+    dump_warning(md_result_file, "WARNING: mandatory roles, if any, are not "
+                 "dumped: they need MySQL 8.0.19+");
+  else if (mysql_query_with_error_report(mysql, &tableres,
+             "SELECT ROLE_NAME, ROLE_HOST "
+             "FROM information_schema.APPLICABLE_ROLES "
+             "WHERE IS_MANDATORY='YES'"))
+    return 1;
+  else
+  {
+    while ((row= mysql_fetch_row(tableres)))
+      if (row[0] && row[1])
+        mandatory.emplace_back(row[0], row[1]);
+    mysql_free_result(tableres);
+  }
+
+  if (mysql_query_with_error_report(mysql, &tableres,
+      "SELECT u.User, u.Host,"
+      "       EXISTS (SELECT 1 FROM mysql.role_edges re"
+      "               WHERE re.FROM_USER=u.User AND re.FROM_HOST=u.Host),"
+      "       u.account_locked='Y' "
+      "FROM mysql.user u ORDER BY u.User, u.Host"))
+    return 1;
+
+  while ((row= mysql_fetch_row(tableres)))
+  {
+    DBUG_ASSERT(row[0] && row[1] && row[2] && row[3]);
+    if (is_mysql_internal_account(row[0], row[1]))
+      continue;
+    bool is_mandatory= false;
+    for (const auto &m : mandatory)
+      is_mandatory|= m.first == row[0] && m.second == row[1];
+    if (row[2][0] != '1' && !is_mandatory)
+      continue;
+    roles.add(row[0], row[1], is_mandatory, row[3][0] == '1');
+  }
+  mysql_free_result(tableres);
+  roles.name_roles();
+  return 0;
+}
+
+
+/*
+  CREATE ROLE for every MySQL role, then GRANT it where role_edges says. A role
+  granted to a role account is granted to that account's role, and to the
+  account unless it is locked. A mandatory role is granted to every account
+  but a locked role account: users is the mysql.user result of the dump.
+*/
+static int dump_create_and_grant_mysql(Mysql_roles &roles, MYSQL_RES *users)
 {
   MYSQL_ROW row;
   MYSQL_RES *tableres;
   int result= 0;
 
+  for (uint i= 0; i < roles.count(); i++)
+  {
+    const Mysql_role &r= roles[i];
+    emit_create_role(r.name.c_str());
+    if (r.renamed)
+      dump_warning(md_result_file, "NOTE: MySQL role %s is the MariaDB role %s",
+                   r.account.c_str(), r.name.c_str());
+  }
+  check_io(md_result_file);
+
+  if (mysql_query_with_error_report(mysql, &tableres,
+      "SELECT re.FROM_USER, re.FROM_HOST, re.TO_USER, re.TO_HOST,"
+      "       re.WITH_ADMIN_OPTION, tu.User IS NOT NULL "
+      "FROM mysql.role_edges re "
+      "LEFT JOIN mysql.user tu ON tu.User=re.TO_USER AND tu.Host=re.TO_HOST "
+      "ORDER BY re.FROM_USER, re.FROM_HOST, re.TO_USER, re.TO_HOST"))
+    result= 1;
+  else
+  {
+    while ((row= mysql_fetch_row(tableres)))
+    {
+      DBUG_ASSERT(row[0] && row[1] && row[2] && row[3] && row[4] && row[5]);
+      if (is_mysql_internal_account(row[2], row[3]))
+        continue;
+      const Mysql_role *from= roles.find(row[0], row[1]);
+      if (!from || row[5][0] != '1')
+      {
+        dump_warning(md_result_file, "WARNING: role %s is granted to %s, and "
+                     "one of them is not in mysql.user; the grant is skipped",
+                     quoted(row[0], row[1]).c_str(),
+                     quoted(row[2], row[3]).c_str());
+        continue;
+      }
+      const char *admin= (row[4][0] == 'Y') ? " WITH ADMIN OPTION" : "";
+      const Mysql_role *to= roles.find(row[2], row[3]);
+      /* The role of a role account, or else a plain user */
+      emit_role_grant(from->name.c_str(),
+                      to ? to->name.c_str() : quoted(row[2], row[3]).c_str(),
+                      admin);
+      if (to && !to->locked)
+        emit_role_grant(from->name.c_str(), to->account.c_str(), admin);
+    }
+    check_io(md_result_file);
+    mysql_free_result(tableres);
+  }
+
   /*
-     TODO Mysql - misses roles that have no admin or role members.
-     MySQL roles don't require an admin.
+    Mandatory roles have no role_edges row. Granted, not default, they are
+    inactive until enabled, as on MySQL without activate_all_roles_on_login.
   */
-  if (mysql_query_with_error_report(mysql, &tableres,
-      "WITH RECURSIVE create_role_order AS"
-      "  (SELECT 1 AS n,"
-      "          re.*"
-      "   FROM mysql.role_edges re"
-      "   JOIN mysql.user u ON re.TO_HOST=u.HOST"
-      "   AND re.TO_USER = u.USER"
-      "   LEFT JOIN mysql.role_edges re2 ON re.TO_USER=re2.FROM_USER"
-      "   AND re2.TO_HOST=re2.FROM_HOST"
-      "   WHERE re2.FROM_USER IS NULL"
-      "   UNION SELECT c.n+1,"
-      "                re.*"
-      "   FROM create_role_order c"
-      "   JOIN mysql.role_edges re ON c.FROM_USER=re.TO_USER"
-      "   AND c.FROM_HOST=re.TO_HOST) "
-      "SELECT FROM_USER, FROM_HOST, TO_USER, TO_HOST, n, WITH_ADMIN_OPTION "
-      "FROM create_role_order "
-      "ORDER BY n,"
-      "         FROM_USER,"
-      "         FROM_HOST,"
-      "         TO_USER,"
-      "         TO_HOST,"
-      "         WITH_ADMIN_OPTION"))
-    return 1;
-  while ((row= mysql_fetch_row(tableres)))
+  for (uint i= 0; i < roles.count(); i++)
   {
-    std::string role= quoted_mysql_role(row[0], row[1]);
-    /* The grantee is a user at the first level, else a role */
-    std::string grantee= strcmp(row[4], "1") ? quoted_mysql_role(row[2], row[3])
-                                             : quoted(row[2], row[3]);
+    const Mysql_role &m= roles[i];
+    if (!m.mandatory)
+      continue;
+    dump_warning(md_result_file, "NOTE: mandatory role %s is granted to every "
+                 "account; an account created later does not get it",
+                 m.account.c_str());
+    mysql_data_seek(users, 0);
+    while ((row= mysql_fetch_row(users)))
+    {
+      const Mysql_role *as_role= roles.find(row[0], row[1]);
+      if (is_mysql_internal_account(row[0], row[1]) || as_role == &m ||
+          (as_role && as_role->locked))
+        continue;
+      emit_role_grant(m.name.c_str(), quoted(row[0], row[1]).c_str());
+    }
+  }
+  check_io(md_result_file);
+  return result;
+}
+
+
+/*
+  The default roles of a MySQL account, those of default_roles. MariaDB allows
+  one default role, so several are granted to a role of their own.
+*/
+static void emit_default_roles_mysql(Mysql_roles &roles, const char *user,
+                                     const char *account,
+                                     const std::vector<const Mysql_role*> &defaults)
+{
+  if (defaults.empty())
+    return;
+
+  std::string role;
+  if (defaults.size() == 1)
+    role= defaults[0]->name;
+  else
+  {
+    role= roles.default_roles_name(user);
     emit_create_role(role.c_str());
-    /* A space between two comment ends: the client misreads them joined */
-    emit_role_grant(role.c_str(), grantee.c_str(),
-                    (row[5][0] == 'Y') ? " WITH ADMIN OPTION" : "");
+    for (const Mysql_role *d : defaults)
+      emit_role_grant(d->name.c_str(), role.c_str());
+    emit_role_grant(role.c_str(), account);
   }
-  mysql_free_result(tableres);
+  emit_set_default_role(role.c_str(), account);
+}
 
-  /* users and their default role */
-  if (mysql_query_with_error_report(mysql, &tableres,
-      "SELECT DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST, mu.USER, mu.HOST "
-      "FROM mysql.user mu LEFT JOIN mysql.default_roles using (USER, HOST)"))
-    return 1;
-  while ((row= mysql_fetch_row(tableres)))
-  {
-    std::string role= row[1] ? quoted(row[0], row[1]) : "NONE";
-    std::string account= quoted(row[2], row[3]);
-    if (dump_grants(account.c_str()))
-      result= 1;
-    emit_set_default_role(role.c_str(), account.c_str());
-  }
-  mysql_free_result(tableres);
+
+/*
+  Set the default roles of the MySQL accounts. A user with several default
+  roles has several rows, ORDER BY groups them.
+*/
+static int dump_default_roles_mysql(Mysql_roles &roles)
+{
+  MYSQL_ROW row;
+  MYSQL_RES *tableres;
+  std::vector<const Mysql_role*> defaults;
 
   if (mysql_query_with_error_report(mysql, &tableres,
-      "SELECT DISTINCT FROM_USER, FROM_HOST FROM mysql.role_edges"))
+      "SELECT mu.User, mu.Host, dr.DEFAULT_ROLE_USER, dr.DEFAULT_ROLE_HOST "
+      "FROM mysql.user mu "
+      "LEFT JOIN mysql.default_roles dr ON dr.USER=mu.User AND dr.HOST=mu.Host "
+      "ORDER BY mu.User, mu.Host, dr.DEFAULT_ROLE_USER, dr.DEFAULT_ROLE_HOST"))
     return 1;
+
+  /* The rows of a stored result stay valid, so keep the previous account's. */
+  const char *last_user= NULL, *last_host= NULL;
+  std::string account;
+  const Mysql_role *as_role= NULL;
+  /*
+    A locked role account is granted no role (see
+    dump_create_and_grant_mysql()), so it can have no default role.
+  */
+  auto flush= [&]()
+  {
+    if (!last_user)
+      return;
+    if (as_role && as_role->locked)
+    {
+      if (!defaults.empty())
+        dump_warning(md_result_file, "NOTE: the default roles of the locked "
+                     "role %s are not dumped", account.c_str());
+    }
+    else
+      emit_default_roles_mysql(roles, last_user, account.c_str(), defaults);
+  };
   while ((row= mysql_fetch_row(tableres)))
   {
-    if (dump_grants(quoted(row[0], row[1]).c_str()))
-      result= 1;
+    DBUG_ASSERT(row[0] && row[1]);
+    if (is_mysql_internal_account(row[0], row[1]))
+      continue;
+    if (!last_user || strcmp(row[0], last_user) || strcmp(row[1], last_host))
+    {
+      flush();
+      defaults.clear();
+      last_user= row[0];
+      last_host= row[1];
+      as_role= roles.find(last_user, last_host);
+      account= quoted(last_user, last_host);
+    }
+    if (row[2])
+    {
+      DBUG_ASSERT(row[3]);
+      const Mysql_role *role= roles.find(row[2], row[3]);
+      if (!role)
+        dump_warning(md_result_file, "WARNING: default role %s of %s is not "
+                     "a role (not granted, not mandatory); dropped",
+                     quoted(row[2], row[3]).c_str(), account.c_str());
+      else
+        defaults.push_back(role);
+    }
   }
+  flush();
+  check_io(md_result_file);
   mysql_free_result(tableres);
+  return 0;
+}
+
+
+/* The privileges of the MySQL role accounts, granted to their roles */
+static int dump_role_grants_mysql(Mysql_roles &roles)
+{
+  int result= 0;
+  for (uint i= 0; i < roles.count(); i++)
+    if (dump_grants(roles[i].account.c_str(), roles[i].name.c_str()))
+      result= 1;
   return result;
 }
 
@@ -5075,24 +5290,32 @@ static int dump_all_users_roles_and_grants()
 {
   MYSQL_ROW row;
   MYSQL_RES *tableres;
-  MYSQL_RES *maria_roles= NULL;
+  MYSQL_RES *maria_role_rows= NULL;
   int result= 0;
-  /* Roles added in MariaDB-10.0.5 or MySQL-8.0 */
-  my_bool maria_roles_exist= mariadb_at_least(100005);
-  my_bool mysql_roles_exist= source_dialect.mysql &&
-                              mysql_get_server_version(mysql) >= 80001;
 
-  if (mysql_query_with_error_report(mysql, &tableres,
-                                    "SELECT u.user, u.Host FROM mysql.user u "
-                                    " /*!80001 LEFT JOIN mysql.role_edges e "
-                                    "            ON u.user=e.from_user "
-                                    "              AND u.host=e.from_host "
-                                    "         WHERE e.from_user IS NULL */"
-                                    " /*M!100005 WHERE is_role='N' */"))
+  Mysql_roles roles(charset_info);
+  bool roles_exist= source_dialect.maria_roles || source_dialect.mysql_roles;
+
+  /* For the MySQL columns see quote_mysql_require() */
+  const char *query= source_dialect.mysql ?
+    "SELECT user, host, CONVERT(x509_subject USING utf8mb4),"
+    " CONVERT(x509_issuer USING utf8mb4), CONVERT(ssl_cipher USING utf8mb4)"
+    " FROM mysql.user ORDER BY user, host" :
+    "SELECT u.user, u.Host FROM mysql.user u "
+    " /*M!100005 WHERE is_role='N' */"
+    " ORDER BY u.user, u.Host";
+  if (mysql_query_with_error_report(mysql, &tableres, query))
     return 1;
   while ((row= mysql_fetch_row(tableres)))
   {
-    if (dump_create_user(quoted(row[0], row[1]).c_str(), row[0], row[1]))
+    std::string account= quoted(row[0], row[1]);
+    if (is_mysql_internal_account(row[0], row[1]))
+    {
+      dump_warning(md_result_file, "NOTE: MySQL internal account %s skipped",
+                   account.c_str());
+      continue;
+    }
+    if (dump_create_user(account.c_str(), row))
       result= 1;
   }
 
@@ -5121,7 +5344,7 @@ static int dump_all_users_roles_and_grants()
      This is significantly easier than revoking the ADMIN of each role
      from the current user.
   */
-  if (maria_roles_exist || mysql_roles_exist)
+  if (roles_exist)
     fputs("SELECT COALESCE(CURRENT_ROLE(),'NONE') into @current_role;\n"
           "CREATE ROLE IF NOT EXISTS mariadb_dump_import_role;\n"
           "GRANT mariadb_dump_import_role TO CURRENT_USER();\n"
@@ -5136,36 +5359,84 @@ static int dump_all_users_roles_and_grants()
         " 'NO_AUTO_CREATE_USER') */;\n", md_result_file);
 
   /* No show create role yet, MDEV-22311. SET DEFAULT ROLE needs the grants. */
-  if (maria_roles_exist)
+  if (source_dialect.maria_roles)
   {
-    result|= dump_roles_maria(&maria_roles);
+    result|= dump_roles_maria(&maria_role_rows);
     result|= dump_default_roles_maria();
   }
-  else if (mysql_roles_exist)
-    result|= dump_roles_mysql();
-
-  /* Grants come last: every account and role exists, and roles are granted */
-  if (!mysql_roles_exist)
+  else if (source_dialect.mysql_roles)
   {
-    mysql_data_seek(tableres, 0);
-    while ((row= mysql_fetch_row(tableres)))
+    if (load_mysql_roles(roles))
+      result= 1;
+    else
     {
-      if (dump_grants(quoted(row[0], row[1]).c_str()))
-        result= 1;
+      result|= dump_create_and_grant_mysql(roles, tableres);
+      result|= dump_default_roles_mysql(roles);
     }
   }
+
+  /* Grants come last: every account and role exists, and roles are granted */
+  mysql_data_seek(tableres, 0);
+  while ((row= mysql_fetch_row(tableres)))
+  {
+    /* A locked MySQL role account has its privileges on its role only */
+    const Mysql_role *as_role= roles.find(row[0], row[1]);
+    if (is_mysql_internal_account(row[0], row[1]) ||
+        (as_role && as_role->locked))
+      continue;
+    if (dump_grants(quoted(row[0], row[1]).c_str(), NULL))
+      result= 1;
+  }
   mysql_free_result(tableres);
-  if (maria_roles_exist)
-    result|= dump_role_grants_maria(maria_roles);
+  if (source_dialect.maria_roles)
+    result|= dump_role_grants_maria(maria_role_rows);
+  else if (source_dialect.mysql_roles)
+    result|= dump_role_grants_mysql(roles);
 
   fputs("/*M!100005 SET sql_mode=@mariadb_dump_saved_sql_mode */;\n",
         md_result_file);
-  if (maria_roles_exist || mysql_roles_exist)
+  if (roles_exist)
     fputs("SET ROLE NONE;\n"
           "DROP ROLE mariadb_dump_import_role;\n"
           "/*M!100203 EXECUTE IMMEDIATE CONCAT('SET ROLE ', @current_role) */;\n",
           md_result_file);
 
+  return result;
+}
+
+
+/*
+  Dump the accounts of a MySQL source in utf8mb4: mysql_translate.cc looks for
+  quotes byte by byte, and in sjis or gbk a character can end in ` or \.
+*/
+static int dump_accounts()
+{
+  if (!source_dialect.mysql || !strcmp(charset_info->cs_name.str, "utf8mb4"))
+    return dump_all_users_roles_and_grants();
+
+  CHARSET_INFO *saved_cs= charset_info;
+  const char *saved_name= mysql_character_set_name(mysql);
+  if (mysql_set_character_set(mysql, "utf8mb4"))
+  {
+    DB_error(mysql, "when setting the character set");
+    return 1;
+  }
+  charset_info= &my_charset_utf8mb4_general_ci;
+  fprintf(md_result_file,
+          "%sSET @saved_cs_client     = @@character_set_client%s;\n"
+          "%sSET character_set_client = utf8mb4%s;\n",
+          comment_40101, comment_end, comment_40101, comment_end);
+
+  int result= dump_all_users_roles_and_grants();
+
+  fprintf(md_result_file, "%sSET character_set_client = @saved_cs_client%s;\n",
+          comment_40101, comment_end);
+  charset_info= saved_cs;
+  if (mysql_set_character_set(mysql, saved_name))
+  {
+    DB_error(mysql, "when restoring the character set");
+    return 1;
+  }
   return result;
 }
 
@@ -7810,7 +8081,7 @@ int main(int argc, char **argv)
     first_error= EX_MYSQLERR;
 
   if ((opt_system & OPT_SYSTEM_USERS) &&
-      dump_all_users_roles_and_grants() && !first_error)
+      dump_accounts() && !first_error)
     first_error= EX_MYSQLERR;
 
   if ((opt_system & OPT_SYSTEM_UDFS) && dump_all_udfs() && !first_error)
