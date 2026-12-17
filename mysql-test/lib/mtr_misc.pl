@@ -32,7 +32,7 @@ sub mtr_script_exists(@);
 sub mtr_file_exists(@);
 sub mtr_exe_exists(@);
 sub mtr_exe_maybe_exists(@);
-sub mtr_compress_file($);
+sub mtr_compress_file($;$);
 sub mtr_milli_sleep($);
 sub start_timer($);
 sub has_expired($);
@@ -206,8 +206,8 @@ sub mtr_exe_exists (@) {
 # If zip/gzip is not available, just silently ignore.
 #
 
-sub mtr_compress_file ($) {
-  my ($filename)= @_;
+sub mtr_compress_file ($;$) {
+  my ($filename, $failure_warns)= @_;
 
   mtr_error ("File to compress not found: $filename") unless -f $filename;
 
@@ -229,7 +229,9 @@ sub mtr_compress_file ($) {
     my $gzres= system("gzip $filename");
     $did_compress= ! $gzres;
     if ($gzres && $gzres != -1) {
-      mtr_error ("Error: have gzip but it fails to compress core file");
+      mtr_error ("Error: have gzip but it fails to compress core file")
+        unless $failure_warns;
+      mtr_warning("gzip failed to compress $filename, it is kept as is");
     }
   }
   mtr_print("Compressed file $filename") if $did_compress;

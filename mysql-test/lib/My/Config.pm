@@ -419,13 +419,6 @@ sub new {
       next;
     }
 
-    # A '#' or ';' line before any group is a header/comment (e.g. "#MySQL
-    # option file") - not an option. In-group '#foo' pseudo-options (below),
-    # used in test .cnf templates, are unaffected.
-    elsif ( !$group_name && $line =~ /^\s*[#;]/ ) {
-      next;
-    }
-
     # <option>  (a leading '#' makes it a pseudo-option, e.g. #galera_port,
     # used in .cnf templates as an addressable name - not a comment)
     elsif ( $line =~ /^(#?[\w-]+)\s*$/ ) {
@@ -574,14 +567,15 @@ sub insert {
 
     # Add the option to the group
     my $opt= $group->insert($option, $value, $if_not_exist);
-    push @{$self->{entries}}, [ $group_name, $opt, $self->{path} ]
+    # The line of the option: insert() is called while the file is read
+    push @{$self->{entries}}, [ $group_name, $opt, "$self->{path}:$." ]
       if $self->{user_file};
   }
   return $group;
 }
 
 #
-# List of [ group name, My::Config::Option, file name ] of a user option file
+# List of [ group name, My::Config::Option, "file:line" ] of a user option file
 # in file order, also for the files it includes (empty for a test .cnf
 # template)
 #

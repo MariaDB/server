@@ -74,5 +74,23 @@
 --source include/grep.inc
 --exec grep -o "snip [0-9]* lines" $TAIL_OUT
 
+--echo #### failed server start ####
+
+# misc.mastersh has a <test>-master.sh that fails
+--echo # failed <test>-master.sh: the test fails at once
+--exec $CHILD mtr/misc.mastersh > $TAIL_OUT 2>&1 || true
+--replace_regex /'[^']*mastersh-master.sh'/'MASTER_SH'/
+--exec grep -E "misc.mastersh +[[]|Failed to execute|provided no output" $TAIL_OUT
+--echo # the INT that mtr sends its worker at the end is not a warning
+--exec grep -c "was killed by signal" $TAIL_OUT || true
+
+--echo # --start-and-exit with a server that cannot start
+--exec $CHILD --start-and-exit --mysqld=--no-such-option mtr.single > $TAIL_OUT 2>&1 && echo "exit status: 0" || echo "exit status: not 0"
+--exec grep -E "^mtr.single +[[]|^Failed to start" $TAIL_OUT
+
+--echo # --start-and-exit with every test skipped
+--exec $CHILD --start-and-exit --skip-test=single mtr.single > $TAIL_OUT 2>&1 && echo "exit status: 0" || echo "exit status: not 0"
+--exec grep -o "ERROR: No servers were started.*" $TAIL_OUT
+
 --remove_file $TAIL_OUT
 --exec rm -rf $CONF_DIR $MYSQLTEST_VARDIR/tmp/tail_child

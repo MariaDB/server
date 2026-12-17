@@ -660,7 +660,7 @@ sub main {
     # Wait for children to exit
     foreach my $pid (keys %children)
     {
-      reap_child(\%children, $pid, waitpid($pid, 0));
+      reap_child(\%children, $pid, waitpid($pid, 0), 1);
     }
   }
 
@@ -726,12 +726,13 @@ sub main {
 
 
 # Handle the result $ret of waitpid($pid, ...): forget the child if it is
-# gone and log how it ended. A child killed by a signal is a warning: a
-# worker ends by exit(), also on the INT that mtr sends it. Returns true if
-# the child is gone.
+# gone and log how it ended. A child killed by a signal is a warning, unless
+# it is the INT that mtr sent itself ($int_sent): a worker that has already
+# finished may have its INT handler reset by Perl's teardown, so that INT
+# kills it. Returns true if the child is gone.
 sub reap_child
 {
-  my ($children, $pid, $ret)= @_;
+  my ($children, $pid, $ret, $int_sent)= @_;
   return 0 if $ret == 0;
   if ($ret == -1) {
     # Child was automatically reaped. Probably not possible
@@ -740,8 +741,15 @@ sub reap_child
   } elsif ($ret != $pid) {
     confess("Unexpected result ${ret} of waitpid(${pid})");
   } elsif (my $signal= ($? & 127)) {
-    mtr_warning("Child ${pid} was killed by signal ${signal}");
-    ++$failed_children;
+    if ($int_sent and $signal == POSIX::SIGINT)
+    {
+      mtr_verbose2("Child ${pid} was ended by the INT signal mtr sent");
+    }
+    else
+    {
+      mtr_warning("Child ${pid} was killed by signal ${signal}");
+      ++$failed_children;
+    }
   } else {
     my $exit_status= ($? >> 8);
     mtr_verbose2("Child ${pid} exited with status ${exit_status}");
@@ -1368,6 +1376,8 @@ sub check_option_file
 
 # The option file and group each [mtr] option comes from, for error messages
 my (%config_option_file, %config_option_group);
+# Whether --parallel was given last in an option file
+my $parallel_in_config;
 
 #
 # load_defaults - read MTR's own [mtr] options from the MariaDB option files
@@ -1566,7 +1576,11 @@ sub command_line_setup {
              'vs-config=s'              => \$multiconfig,
 
 	     # Max number of parallel threads to use
-	     'parallel=s'               => \$opt_parallel,
+	     # Where the value comes from, for the error message about it
+	     'parallel=s'               => sub {
+	       $opt_parallel= $_[1];
+	       $parallel_in_config= grep { $_ eq "---end-of-config---" } @ARGV;
+	     },
 
              # Config file to use as template for all tests
 	     'defaults-file=s'          => \&collect_option,
@@ -2191,7 +2205,16 @@ sub command_line_setup {
   if ($opt_parallel ne "auto" &&
       ($opt_parallel !~ /^\d+$/ || $opt_parallel < 1))
   {
-    mtr_error("Invalid parallel value '$opt_parallel', use 'auto' or a positive number");
+    my $in= '';
+    if ($parallel_in_config)
+    {
+      # The [mtr] entry may be abbreviated
+      my ($entry)= grep { /^--p[a-z-]*=\Q$opt_parallel\E$/ }
+                   keys %config_option_file;
+      $in= " in the [$config_option_group{$entry}] group of ".
+           $config_option_file{$entry} if $entry;
+    }
+    mtr_error("Invalid parallel value '$opt_parallel'$in, use 'auto' or a positive number");
   }
 
   # --------------------------------------------------------------------------
@@ -3909,12 +3932,12 @@ sub mysql_install_db {
 	verbose       => $opt_verbose,
        ) != 0)
   {
-    # A failure while printing the core must not hide the bootstrap error
-    # below
+    # A failure while printing or compressing the core must not hide the
+    # bootstrap error below
     eval {
       My::CoreDump::find_cores($install_datadir, \$num_saved_cores,
                                $opt_max_save_core, @opt_cases == 0,
-                               $exe_mysqld_bootstrap);
+                               $exe_mysqld_bootstrap, 1);
     };
     mtr_warning("Could not print the bootstrap core: $@") if $@;
 
@@ -4611,8 +4634,9 @@ sub run_testcase ($$) {
 
     if (start_servers($tinfo))
     {
-      report_failure_and_restart($tinfo);
+      # mysqltest did not run, so the report must not say it gave no output
       unlink $path_current_testlog;
+      report_failure_and_restart($tinfo);
       return 1;
     }
   }

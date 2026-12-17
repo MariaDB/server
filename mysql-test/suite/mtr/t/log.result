@@ -105,3 +105,16 @@ mtr/misc.warn                            [ fail ]
 < snip N lines >
 [Warning] Versioned table `test`.`t1`: last HISTORY partition (`p1`) is out of LIMIT, need more HISTORY partitions
 snip 28 lines
+#### failed server start ####
+# failed <test>-master.sh: the test fails at once
+mtr/misc.mastersh                        [ fail ]
+Failed to execute 'MASTER_SH'
+# the INT that mtr sends its worker at the end is not a warning
+0
+# --start-and-exit with a server that cannot start
+exit status: not 0
+mtr.single                               [ fail ]
+Failed to start mysqld.1
+# --start-and-exit with every test skipped
+exit status: not 0
+ERROR: No servers were started: every given test is skipped

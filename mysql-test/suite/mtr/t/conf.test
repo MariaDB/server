@@ -474,6 +474,16 @@ EOF
 --replace_regex $NORM
 --source include/grep.inc
 
+--write_file $CONF_DIR/parallel.cnf
+[mtr]
+parallel=x
+EOF
+
+--echo # wrong parallel value in the config file
+--exec $CHILD_CONF --defaults-file=$CONF_DIR/parallel.cnf --do-test=no_such_test > $TAIL_OUT 2>&1 || true
+--replace_regex $NORM
+--source include/grep.inc
+
 --write_file $CONF_DIR/syntax.cnf
 [mtr]
 force
