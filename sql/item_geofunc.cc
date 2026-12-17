@@ -630,7 +630,11 @@ build_result:
   str_value->q_append(srid);
 
   if (!Geometry::create_from_opresult(&buffer, str_value, res_receiver))
-    goto mem_error;
+  {
+    /* invalid result point or out of memory: NULL, not a partial value */
+    null_value= 1;
+    str_value= 0;
+  }
 
 mem_error:
   collector.reset();
@@ -776,7 +780,11 @@ build_result:
   str_value->q_append(srid);
 
   if (!Geometry::create_from_opresult(&buffer, str_value, res_receiver))
-    goto mem_error;
+  {
+    /* invalid result point or out of memory: NULL, not a partial value */
+    null_value= 1;
+    str_value= 0;
+  }
 
 mem_error:
   collector.reset();
@@ -1622,7 +1630,11 @@ String *Item_func_spatial_operation::val_str(String *str_value)
   str_value->q_append(srid);
 
   if (!Geometry::create_from_opresult(&g1.buffer, str_value, res_receiver))
-    goto exit;
+  {
+    /* invalid result point or out of memory: NULL, not a partial value */
+    null_value= 1;
+    str_value= 0;
+  }
 
 exit:
   collector.reset();
@@ -2583,7 +2595,11 @@ double Item_func_sphere_distance::val_real()
       null_value= true;
       return 0;
     }
-    if (sphere_radius <= 0)
+    /*
+      The radius can be NaN or infinite even from WKT input, e.g. the
+      ST_Area() of a polygon with huge coordinates.
+    */
+    if (!std::isfinite(sphere_radius) || sphere_radius <= 0)
     {
       my_error(ER_GIS_UNSUPPORTED_ARGUMENT, MYF(0), func_name());
       return 1;
