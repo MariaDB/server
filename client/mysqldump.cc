@@ -1448,6 +1448,13 @@ static int get_options(int *argc, char ***argv)
       return(EX_USAGE);
     }
   }
+  if (opt_replace_into && opt_ignore)
+  {
+    /* REPLACE IGNORE and OR REPLACE ... IF NOT EXISTS are not valid SQL. */
+    fprintf(stderr, "%s: Warning: --replace is ignored, "
+            "--insert-ignore takes precedence.\n", my_progname_short);
+    opt_replace_into= 0;
+  }
   if (opt_asof_timestamp && strchr(opt_asof_timestamp, '\''))
   {
     fprintf(stderr, "%s: Incorrect DATETIME value: '%s'\n",

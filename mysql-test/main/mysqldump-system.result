@@ -1873,6 +1873,15 @@ SET CHARACTER_SET_RESULTS=@OLD_CHARACTER_SET_RESULTS;
 SET COLLATION_CONNECTION=@OLD_COLLATION_CONNECTION;
 /*M!100616 SET NOTE_VERBOSITY=@OLD_NOTE_VERBOSITY */;
 
+# MDEV-43842 mariadb-dump --replace with --insert-ignore gives invalid SQL
+FOUND 1 /--replace is ignored, --insert-ignore takes precedence/ in dump_both.err
+NOT FOUND /OR REPLACE|DROP USER IF EXISTS/ in dump_both.sql
+FOUND 3 /CREATE USER IF NOT EXISTS/ in dump_both.sql
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1);
+NOT FOUND /REPLACE INTO/ in dump_both.sql
+FOUND 1 /INSERT IGNORE INTO/ in dump_both.sql
+DROP TABLE t1;
 SELECT * FROM mysql.global_priv ORDER BY User,Host;
 Host	User	Priv
 %	foobar	{"access":0,"version_id":VERSION,"plugin":"test_plugin_server","authentication_string":"plug_dest","password_last_changed":NOW,"default_role":"role_2"}
