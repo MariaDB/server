@@ -907,6 +907,34 @@ static bool translate_definition(const char *start, const char *end,
 }
 
 
+std::string translate_mysql_sql_mode(const char *mode)
+{
+  static const LEX_CSTRING ttf= {STRING_WITH_LEN("TIME_TRUNCATE_FRACTIONAL")};
+  static const LEX_CSTRING oracle= {STRING_WITH_LEN("ORACLE")};
+  std::string res;
+  bool truncate= false;
+  for (const char *p= mode, *end; *p; p= *end ? end + 1 : end)
+  {
+    if (!(end= strchr(p, ',')))
+      end= p + strlen(p);
+    size_t len= size_t(end - p);
+    if (len == ttf.length && !memcmp(p, ttf.str, len))
+    {
+      truncate= true;
+      continue;
+    }
+    if (len == oracle.length && !memcmp(p, oracle.str, len))
+      continue;
+    if (!res.empty())
+      res+= ',';
+    res.append(p, len);
+  }
+  if (!truncate)
+    res+= res.empty() ? "TIME_ROUND_FRACTIONAL" : ",TIME_ROUND_FRACTIONAL";
+  return res;
+}
+
+
 bool mysql_srs_lat_first(const char *definition)
 {
   if (strncmp(definition, "GEOGCS[", 7))

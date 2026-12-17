@@ -116,4 +116,12 @@ void translate_mysql_create_table(const char *create, FILE *out,
 /* True if a MySQL SRS definition is geographic with latitude first */
 bool mysql_srs_lat_first(const char *definition);
 
+/*
+  The sql_mode of a MySQL trigger, event or routine for MariaDB: MySQL rounds
+  fractional seconds unless TIME_TRUNCATE_FRACTIONAL, MariaDB truncates unless
+  TIME_ROUND_FRACTIONAL. ORACLE (MySQL 5.7) is dropped: its flags are listed
+  beside it, and in MariaDB it means the PL/SQL parser.
+*/
+std::string translate_mysql_sql_mode(const char *mode);
+
 #endif

@@ -872,6 +872,17 @@ static void test_create_table()
      !mysql_srs_lat_first("GEOGCS[\"no axis\"]"),
      "SRS definitions read latitude first");
 
+  ok(translate_mysql_sql_mode("") == "TIME_ROUND_FRACTIONAL" &&
+     translate_mysql_sql_mode("STRICT_TRANS_TABLES") ==
+       "STRICT_TRANS_TABLES,TIME_ROUND_FRACTIONAL" &&
+     translate_mysql_sql_mode("A,TIME_TRUNCATE_FRACTIONAL,B") == "A,B" &&
+     translate_mysql_sql_mode("TIME_TRUNCATE_FRACTIONAL") == "",
+     "sql_mode of MySQL objects rounds unless TIME_TRUNCATE_FRACTIONAL");
+  ok(translate_mysql_sql_mode("PIPES_AS_CONCAT,ORACLE,NO_KEY_OPTIONS") ==
+     "PIPES_AS_CONCAT,NO_KEY_OPTIONS,TIME_ROUND_FRACTIONAL" &&
+     translate_mysql_sql_mode("ORACLE") == "TIME_ROUND_FRACTIONAL",
+     "ORACLE of MySQL 5.7 is dropped");
+
   check_table("NOT ENFORCED CHECK constraints",
     "CREATE TABLE `ck` (\n"
     "  `a` int DEFAULT NULL,\n"

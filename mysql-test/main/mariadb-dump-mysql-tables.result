@@ -35,6 +35,10 @@ ng	id	NO
 ng	t	YES	
 plain	a	YES	
 plain	b	YES	
+rf	d	YES	
+rf	src	YES	
+rt	d	YES	
+rt	src	YES	
 sr	id	NO	
 sr	p	NO	
 sr	q	YES	
@@ -136,6 +140,18 @@ ng	CREATE TABLE `ng` (
 SELECT * FROM cap.ng;
 id	t
 1	abc def
+# MDEV-43854 mariadb-dump of a MySQL source: restore stops at a trigger whose sql_mode has TIME_TRUNCATE_FRACTIONAL
+SELECT TRIGGER_NAME, SQL_MODE FROM information_schema.TRIGGERS
+WHERE TRIGGER_SCHEMA='cap' ORDER BY TRIGGER_NAME;
+TRIGGER_NAME	SQL_MODE
+rf_bi	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,TIME_ROUND_FRACTIONAL
+rt_bi	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION
+INSERT INTO cap.rf (src) VALUES ('2020-01-01 00:00:00.9');
+INSERT INTO cap.rt (src) VALUES ('2020-01-01 00:00:00.9');
+SELECT 'rf', d FROM cap.rf UNION ALL SELECT 'rt', d FROM cap.rt;
+rf	d
+rf	2020-01-01 00:00:01
+rt	2020-01-01 00:00:00
 # MDEV-43890 mariadb-dump of a MySQL source: a table with a STORAGE or COLUMN_FORMAT column attribute is not restored, ERROR 1064
 SHOW CREATE TABLE cap.cf;
 Table	Create Table

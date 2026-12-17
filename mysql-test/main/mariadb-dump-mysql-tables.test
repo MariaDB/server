@@ -45,6 +45,13 @@ SELECT ST_AsText(g), ST_AsText(h), ST_SRID(h) FROM cap.gc;
 SHOW CREATE TABLE cap.ng;
 SELECT * FROM cap.ng;
 
+--echo # MDEV-43854 mariadb-dump of a MySQL source: restore stops at a trigger whose sql_mode has TIME_TRUNCATE_FRACTIONAL
+SELECT TRIGGER_NAME, SQL_MODE FROM information_schema.TRIGGERS
+  WHERE TRIGGER_SCHEMA='cap' ORDER BY TRIGGER_NAME;
+INSERT INTO cap.rf (src) VALUES ('2020-01-01 00:00:00.9');
+INSERT INTO cap.rt (src) VALUES ('2020-01-01 00:00:00.9');
+SELECT 'rf', d FROM cap.rf UNION ALL SELECT 'rt', d FROM cap.rt;
+
 --echo # MDEV-43890 mariadb-dump of a MySQL source: a table with a STORAGE or COLUMN_FORMAT column attribute is not restored, ERROR 1064
 SHOW CREATE TABLE cap.cf;
 SELECT * FROM cap.cf;

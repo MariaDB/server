@@ -3,7 +3,7 @@
 --
 --   1. mysql -uroot < mysql_tables_setup.sql   (on MySQL 8.0.23+)
 --   2. ./client/mariadb-dump --plugin-dir=$BUILD/libmariadb -uroot \
---        --skip-dump-date cap g iv ix ixf sr gc ng ax ck cm cm3 cf allx plain \
+--        --skip-dump-date cap g iv ix ixf sr gc ng ax rf rt ck cm cm3 cf allx plain \
 --        > mysql_tables_dump.sql
 --   3. Set the "-- Host:" line to "localhost" and commit the dump.
 
@@ -45,6 +45,15 @@ INSERT INTO ng VALUES (1, 'abc def');
 CREATE TABLE ax (p POINT SRID 4269, q POINT SRID 3857);
 INSERT INTO ax VALUES (ST_GeomFromText('POINT(10 20)', 4269),
   ST_GeomFromText('POINT(10 20)', 3857));
+
+CREATE TABLE rf (d DATETIME, src VARCHAR(30));
+CREATE DEFINER=root@localhost TRIGGER rf_bi BEFORE INSERT ON rf
+  FOR EACH ROW SET NEW.d = NEW.src;
+CREATE TABLE rt (d DATETIME, src VARCHAR(30));
+SET sql_mode= CONCAT(@@sql_mode, ',TIME_TRUNCATE_FRACTIONAL');
+CREATE DEFINER=root@localhost TRIGGER rt_bi BEFORE INSERT ON rt
+  FOR EACH ROW SET NEW.d = NEW.src;
+SET sql_mode= DEFAULT;
 
 CREATE TABLE ck (a INT, b INT, CONSTRAINT c1 CHECK (a>0) NOT ENFORCED,
   CONSTRAINT c2 CHECK (b>0), CONSTRAINT c3 CHECK (b<100) NOT ENFORCED,

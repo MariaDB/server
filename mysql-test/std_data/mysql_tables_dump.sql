@@ -258,6 +258,88 @@ COMMIT;
 SET AUTOCOMMIT=@OLD_AUTOCOMMIT;
 
 --
+-- Table structure for table `rf`
+--
+
+DROP TABLE IF EXISTS `rf`;
+SET @saved_cs_client     = @@character_set_client;
+SET character_set_client = utf8mb4;
+CREATE TABLE `rf` (
+  `d` datetime DEFAULT NULL,
+  `src` varchar(30) DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+SET character_set_client = @saved_cs_client;
+
+--
+-- Dumping data for table `rf`
+--
+
+SET @OLD_AUTOCOMMIT=@@AUTOCOMMIT, @@AUTOCOMMIT=0;
+LOCK TABLES `rf` WRITE;
+ALTER TABLE `rf` DISABLE KEYS;
+ALTER TABLE `rf` ENABLE KEYS;
+UNLOCK TABLES;
+COMMIT;
+SET AUTOCOMMIT=@OLD_AUTOCOMMIT;
+SET @saved_cs_client      = @@character_set_client;
+SET @saved_cs_results     = @@character_set_results;
+SET @saved_col_connection = @@collation_connection;
+SET character_set_client  = utf8mb4;
+SET character_set_results = utf8mb4;
+SET collation_connection  = utf8mb4_general_ci;
+SET @saved_sql_mode       = @@sql_mode;
+SET sql_mode              = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,TIME_ROUND_FRACTIONAL';
+DELIMITER ;;
+CREATE DEFINER=`root`@`localhost` TRIGGER `rf_bi` BEFORE INSERT ON `rf` FOR EACH ROW SET NEW.d = NEW.src
+;;
+DELIMITER ;
+SET sql_mode              = @saved_sql_mode;
+SET character_set_client  = @saved_cs_client;
+SET character_set_results = @saved_cs_results;
+SET collation_connection  = @saved_col_connection;
+
+--
+-- Table structure for table `rt`
+--
+
+DROP TABLE IF EXISTS `rt`;
+SET @saved_cs_client     = @@character_set_client;
+SET character_set_client = utf8mb4;
+CREATE TABLE `rt` (
+  `d` datetime DEFAULT NULL,
+  `src` varchar(30) DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+SET character_set_client = @saved_cs_client;
+
+--
+-- Dumping data for table `rt`
+--
+
+SET @OLD_AUTOCOMMIT=@@AUTOCOMMIT, @@AUTOCOMMIT=0;
+LOCK TABLES `rt` WRITE;
+ALTER TABLE `rt` DISABLE KEYS;
+ALTER TABLE `rt` ENABLE KEYS;
+UNLOCK TABLES;
+COMMIT;
+SET AUTOCOMMIT=@OLD_AUTOCOMMIT;
+SET @saved_cs_client      = @@character_set_client;
+SET @saved_cs_results     = @@character_set_results;
+SET @saved_col_connection = @@collation_connection;
+SET character_set_client  = utf8mb4;
+SET character_set_results = utf8mb4;
+SET collation_connection  = utf8mb4_general_ci;
+SET @saved_sql_mode       = @@sql_mode;
+SET sql_mode              = 'ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION';
+DELIMITER ;;
+CREATE DEFINER=`root`@`localhost` TRIGGER `rt_bi` BEFORE INSERT ON `rt` FOR EACH ROW SET NEW.d = NEW.src
+;;
+DELIMITER ;
+SET sql_mode              = @saved_sql_mode;
+SET character_set_client  = @saved_cs_client;
+SET character_set_results = @saved_cs_results;
+SET collation_connection  = @saved_col_connection;
+
+--
 -- Table structure for table `ck`
 --
 
