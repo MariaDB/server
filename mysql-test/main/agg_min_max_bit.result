@@ -1,0 +1,54 @@
+#
+# MAX()/MIN() over a BIT column must return the packed value, not the decimal digits
+#
+CREATE TABLE t1 (b3 BIT(3), b51 BIT(51), b64 BIT(64));
+INSERT INTO t1 VALUES (b'101', 2102271860084235, 12345678901234567890),
+(b'1',   1914970715540062, 1),
+(b'0',   1903639952733219, 0);
+# payload of the plain column, the reference
+SELECT HEX(CONCAT(b3, '')), HEX(CONCAT(b51, '')), HEX(CONCAT(b64, ''))
+FROM t1 ORDER BY b64 DESC LIMIT 1;
+HEX(CONCAT(b3, ''))	HEX(CONCAT(b51, ''))	HEX(CONCAT(b64, ''))
+05	0778014F710E0B	AB54A98CEB1F0AD2
+# BIT(3): 05 and 00
+SELECT HEX(CONCAT(MAX(b3), '')), HEX(CONCAT(MIN(b3), '')) FROM t1;
+HEX(CONCAT(MAX(b3), ''))	HEX(CONCAT(MIN(b3), ''))
+05	00
+# BIT(51): the 7 packed bytes, 0778014F710E0B for the max
+SELECT HEX(CONCAT(MAX(b51), '')), HEX(CONCAT(MIN(b51), '')) FROM t1;
+HEX(CONCAT(MAX(b51), ''))	HEX(CONCAT(MIN(b51), ''))
+0778014F710E0B	06C359B729B423
+# BIT(64): a full 8 bytes, no truncation
+SELECT HEX(CONCAT(MAX(b64), '')), HEX(CONCAT(MIN(b64), '')) FROM t1;
+HEX(CONCAT(MAX(b64), ''))	HEX(CONCAT(MIN(b64), ''))
+AB54A98CEB1F0AD2	0000000000000000
+# widths agree with the plain column: 1, 7 and 8
+SELECT LENGTH(MAX(b3)), LENGTH(MIN(b3)),
+LENGTH(MAX(b51)), LENGTH(MIN(b51)),
+LENGTH(MAX(b64)), LENGTH(MIN(b64)) FROM t1;
+LENGTH(MAX(b3))	LENGTH(MIN(b3))	LENGTH(MAX(b51))	LENGTH(MIN(b51))	LENGTH(MAX(b64))	LENGTH(MIN(b64))
+1	1	7	7	8	8
+# an expression argument is LONGLONG, not BIT: numeric path, no bytes
+SELECT MAX(b51 + 0), MIN(b51 + 0), MAX(b3 + 0) FROM t1;
+MAX(b51 + 0)	MIN(b51 + 0)	MAX(b3 + 0)
+2102271860084235	1903639952733219	5
+# a view: args[0] is an Item_ref, real_item() has to unwrap it
+CREATE VIEW v1 AS SELECT b51 FROM t1;
+SELECT HEX(CONCAT(MAX(b51), '')), LENGTH(MAX(b51)) FROM v1;
+HEX(CONCAT(MAX(b51), ''))	LENGTH(MAX(b51))
+0778014F710E0B	7
+# GROUP BY: the temp table path must not regress
+SELECT HEX(b3), LENGTH(MAX(b51)) FROM t1 GROUP BY b3 ORDER BY HEX(b3);
+HEX(b3)	LENGTH(MAX(b51))
+0	7
+1	7
+5	7
+# NULL is still NULL
+DELETE FROM t1;
+INSERT INTO t1 VALUES (NULL, NULL, NULL);
+SELECT MAX(b3), MAX(b51), MAX(b64), LENGTH(MAX(b51)) FROM t1;
+MAX(b3)	MAX(b51)	MAX(b64)	LENGTH(MAX(b51))
+NULL	NULL	NULL	NULL
+DROP VIEW v1;
+DROP TABLE t1;
+# End of 10.11 tests

@@ -2472,16 +2472,25 @@ my_decimal *Item_sum_min_max::val_decimal(my_decimal *val)
 
 
 String *
+Item_sum_min_max::sum_str(String *str)
+{
+  DBUG_ENTER("Item_sum_min_max::sum_str");
+  DBUG_ASSERT(fixed());
+  String *retval= value->val_str(str);
+  if ((null_value= value->null_value))
+    DBUG_ASSERT(retval == NULL);
+  DBUG_RETURN(retval);
+}
+
+
+String *
 Item_sum_min_max::val_str(String *str)
 {
   DBUG_ENTER("Item_sum_min_max::val_str");
   DBUG_ASSERT(fixed());
   if (null_value)
     DBUG_RETURN(0);
-  String *retval= value->val_str(str);
-  if ((null_value= value->null_value))
-    DBUG_ASSERT(retval == NULL);
-  DBUG_RETURN(retval);
+  DBUG_RETURN(type_handler()->Item_sum_min_max_val_str(this, str));
 }
 
 

@@ -1186,6 +1186,8 @@ public:
   bool get_date(THD *thd, MYSQL_TIME *ltime, date_mode_t fuzzydate) override;
   void reset_field() override;
   String *val_str(String *) override;
+  String *sum_str(String *str); // for Type_handler::Item_sum_min_max_val_str
+  Item *arg(uint i) const { return args[i]; }
   bool val_native(THD *thd, Native *) override;
   const Type_handler *real_type_handler() const override
   {
