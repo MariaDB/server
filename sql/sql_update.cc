@@ -3171,16 +3171,9 @@ err:
 
 
 /**
-  @brief Destroy the multi_update object created by prepare_inner()
+  @brief Destroy the update result while its target tables are still open
 
-  @details
-  multi_update::prepare() changes the state of the tables to update, e.g.
-  it sets TABLE::no_keyread, and ~multi_update() restores it. The object
-  is normally deleted at the end of execute_inner(), but it must also be
-  deleted when the statement is not executed after it has been prepared:
-  when the preparation fails, when locking the tables fails, or after
-  PREPARE. Otherwise the TABLE objects are returned to the table cache
-  with keyread disabled.
+  The multi_update destructor clears TABLE::no_keyread on the target tables.
 */
 
 void Sql_cmd_update::delete_result()
@@ -3190,6 +3183,13 @@ void Sql_cmd_update::delete_result()
 }
 
 
+/**
+  @brief Prepare the UPDATE and release its result on failure
+
+  @param thd  Thread context of the statement
+  @returns false on success, true on error
+*/
+
 bool Sql_cmd_update::prepare(THD *thd)
 {
   if (!Sql_cmd_dml::prepare(thd))
@@ -3198,6 +3198,14 @@ bool Sql_cmd_update::prepare(THD *thd)
   return true;
 }
 
+
+/**
+  @brief Release any remaining update result before clearing the prepared state
+
+  This also handles statements that finish without reaching execute_inner().
+
+  @param thd  Thread context of the statement
+*/
 
 void Sql_cmd_update::unprepare(THD *thd)
 {
