@@ -1108,8 +1108,10 @@ SET sort_buffer_size= @save_sort_buffer_size;
 --echo # DELETE using the index with several points
 --replace_column 9 #
 EXPLAIN DELETE FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
+--disable_ps2_protocol
 DELETE FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
 SELECT ROW_COUNT();
+--enable_ps2_protocol
 SELECT COUNT(*) FROM t25 FORCE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
 SELECT COUNT(*) FROM t25 IGNORE INDEX (arr_idx) WHERE JSON_OVERLAPS(j, '[5, 6]');
 SELECT COUNT(*) FROM t25;
@@ -1145,13 +1147,15 @@ SET optimizer_switch=DEFAULT;
 SET optimizer_switch='index_merge=on,index_merge_sort_union=on';
 --echo # the array part only returns rowids, which are deduplicated by
 --echo # index_merge and each row is read once
+--disable_ps2_protocol
 FLUSH STATUS;
 SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)  WHERE JSON_OVERLAPS(j, '[2, 3, 50]') OR c < 5;
 SHOW STATUS LIKE 'Handler_read_rnd';
---echo # same with a one-point array part (no second Unique, still read twice)
+--echo # same with a one-point array part
 FLUSH STATUS;
 SELECT COUNT(*) FROM t26 FORCE INDEX (arr_idx, cidx)  WHERE JSON_OVERLAPS(j, '[50]') OR c < 5;
 SHOW STATUS LIKE 'Handler_read_rnd';
+--enable_ps2_protocol
 SET optimizer_switch=DEFAULT;
 
 --echo # The subquery is re-executed for each row of t26o, and LIMIT 1 stops
@@ -1214,19 +1218,21 @@ CREATE TABLE t28 (
   INDEX cidx (c)
 );
 INSERT INTO t28 SELECT seq, JSON_ARRAY(seq % 10, seq % 10 + 1), seq
-  FROM seq_1_to_1000;
+  FROM seq_1_to_10000;
 --replace_result "Table is already up to date" OK
 ANALYZE TABLE t28;
 SET optimizer_switch='index_merge=on,index_merge_sort_intersection=on';
 --replace_column 9 #
 EXPLAIN SELECT COUNT(*) FROM t28 FORCE INDEX (arr_idx, cidx)
-  WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+  WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 3000;
+--disable_ps2_protocol
 FLUSH STATUS;
 SELECT COUNT(*), SUM(id) FROM t28 FORCE INDEX (arr_idx, cidx)
-  WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+  WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 3000;
 SHOW STATUS LIKE 'Handler_read_rnd';
+--enable_ps2_protocol
 SELECT COUNT(*), SUM(id) FROM t28 IGNORE INDEX (arr_idx, cidx)
-  WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 100;
+  WHERE JSON_OVERLAPS(j, '[5, 6]') AND c BETWEEN 1 AND 3000;
 SET optimizer_switch=DEFAULT;
 DROP TABLE t28;
 
