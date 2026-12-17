@@ -6475,7 +6475,6 @@ static int do_show_slave_status(MYSQL *mysql_con, int have_mariadb_gtid,
             fprintf(md_result_file, "MASTER_PORT=%llu, ",
                     atoll(row[3 + multi_source]));
         }
-        
         fprintf(md_result_file, "MASTER_USE_GTID=slave_pos;\n");
       }
 
