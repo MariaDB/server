@@ -345,8 +345,14 @@ QUICK_JSON_INDEX_SELECT *get_quick_select_json_index(PARAM *param, uint idx,
   size_t n= array->points.size();
   DBUG_ASSERT(n >= 1);
 
-  /* The quick select's mem_root, set by its constructor */
-  if (!(quick->points= (uchar*) param->thd->alloc(n * len)))
+  /*
+    If parent_alloc is NULL, the constructor initialised quick->alloc
+    (and made it thd->mem_root); otherwise it left quick->alloc unused
+    and the caller's parent_alloc is to be used instead.
+  */
+  if (!(quick->points= (uchar*) alloc_root(parent_alloc ? parent_alloc
+                                                       : &quick->alloc,
+                                           n * len)))
   {
     delete quick;
     DBUG_RETURN(NULL);
@@ -433,6 +439,7 @@ int QUICK_JSON_INDEX_SELECT::collect_rowids()
   }
   else
     unique->reset();
+  DBUG_ASSERT(thd->variables.sortbuff_size == unique->get_max_in_memory_size());
 
   DBUG_ASSERT(file->ref_length == unique->get_size());
 
@@ -458,7 +465,7 @@ int QUICK_JSON_INDEX_SELECT::collect_rowids()
     DBUG_RETURN(err);
 
   if (unique->get(head))
-    DBUG_RETURN(HA_ERR_OUT_OF_MEM);
+    DBUG_RETURN(1);
   if (init_read_record(&read_record, thd, head, (SQL_SELECT*) 0,
                        &unique->sort, 1, 1, TRUE))
   {
