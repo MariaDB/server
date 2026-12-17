@@ -16,11 +16,13 @@
 --disable_query_log
 --disable_result_log
 
-let $wait_counter = 600;
+let $_galera_wait_ready_timeout = 60;
 if ($galera_wait_ready_timeout)
 {
-  let $wait_counter = $($galera_wait_ready_timeout * 10);
+  let $_galera_wait_ready_timeout = $galera_wait_ready_timeout;
 }
+let $galera_wait_ready_timeout = ;
+let $wait_counter = $($_galera_wait_ready_timeout * 10);
 
 while ($wait_counter)
 {
