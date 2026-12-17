@@ -3771,7 +3771,18 @@ public:
   static const Name & version_mysql56();
   static const Name & version_mariadb53();
 
-  void set_name(Name n) { DBUG_ASSERT(!m_name.ptr()); m_name= n; }
+  void set_name(Name n)
+  {
+    /*
+      The name is set when the data type plugin is initialized. It can be set
+      again, to the same name, when the embedded server is restarted in the
+      same process.
+    */
+    DBUG_ASSERT(!m_name.ptr() ||
+                (m_name.length() == n.length() &&
+                 !memcmp(m_name.ptr(), n.ptr(), n.length())));
+    m_name= n;
+  }
   const Name name() const { return m_name; }
   virtual const Name version() const;
   virtual const Name &default_value() const= 0;
