@@ -1,0 +1,152 @@
+#
+# MDEV-39343 System_tables_out_of_date status variable
+#
+# System_tables_out_of_date is OFF only if mysql.db, mysql.roles_mapping,
+# mysql.proxies_priv, mysql.tables_priv, mysql.columns_priv,
+# mysql.procs_priv and mysql.global_priv structurally match this
+# server's compiled-in column definitions. It is recomputed in
+# acl_reload()/grant_reload(), i.e. on every FLUSH PRIVILEGES.
+#
+# Both message shapes below are expected - they're exactly what
+# Table_check_intact logs when it finds the mismatches this test
+# deliberately introduces.
+call mtr.add_suppression("is wrong. Expected");
+call mtr.add_suppression("Incorrect definition of table");
+call mtr.add_suppression("Cannot load from mysql\\.(roles_mapping|procs_priv)");
+call mtr.add_suppression("Can't open and lock privilege tables");
+# Baseline: a freshly bootstrapped server must not report out of date.
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	OFF
+#
+# mysql.db has real historical tolerance (min_columns=9 against a
+# current 23 columns), so dropping one privilege column still lets
+# the table load - it just no longer matches exactly.
+#
+ALTER TABLE mysql.db DROP COLUMN Delete_history_priv;
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	ON
+ALTER TABLE mysql.db ADD COLUMN Delete_history_priv enum('N','Y') COLLATE utf8mb3_general_ci DEFAULT 'N' NOT NULL AFTER Trigger_priv;
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	OFF
+#
+# A type change on Host, instead, leaves the column count and key
+# structure untouched, so the table still loads and our check
+# actually gets exercised.
+#
+# mysql.roles_mapping
+ALTER TABLE mysql.roles_mapping MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	ON
+ALTER TABLE mysql.roles_mapping MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	OFF
+# mysql.proxies_priv
+ALTER TABLE mysql.proxies_priv MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	ON
+ALTER TABLE mysql.proxies_priv MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	OFF
+# mysql.tables_priv
+ALTER TABLE mysql.tables_priv MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	ON
+ALTER TABLE mysql.tables_priv MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	OFF
+# mysql.columns_priv
+ALTER TABLE mysql.columns_priv MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	ON
+ALTER TABLE mysql.columns_priv MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	OFF
+# mysql.procs_priv
+ALTER TABLE mysql.procs_priv MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	ON
+ALTER TABLE mysql.procs_priv MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	OFF
+# mysql.global_priv
+ALTER TABLE mysql.global_priv MODIFY COLUMN Host char(60) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	ON
+ALTER TABLE mysql.global_priv MODIFY COLUMN Host char(255) binary NOT NULL DEFAULT '';
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	OFF
+#
+# Missing column: the table can't even be loaded, so the reload fails
+# before the structure comparison runs. The flag must still go ON
+# instead of keeping its previous OFF.
+#
+# acl_reload() open failure: mysql.roles_mapping
+ALTER TABLE mysql.roles_mapping DROP COLUMN Admin_option;
+FLUSH PRIVILEGES;
+ERROR HY000: Cannot load from mysql.roles_mapping. The table is probably corrupted
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	ON
+ALTER TABLE mysql.roles_mapping ADD COLUMN Admin_option enum('N','Y') COLLATE utf8mb3_general_ci DEFAULT 'N' NOT NULL;
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	OFF
+# grant_reload() open failure: mysql.procs_priv
+# (acl_reload() succeeds first and sets OFF, so only the
+# grant_reload() change can make this ON)
+ALTER TABLE mysql.procs_priv DROP COLUMN Timestamp;
+FLUSH PRIVILEGES;
+ERROR HY000: Cannot load from mysql.procs_priv. The table is probably corrupted
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	ON
+ALTER TABLE mysql.procs_priv ADD COLUMN Timestamp timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP;
+FLUSH PRIVILEGES;
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	OFF
+#
+# Legacy mysql.user fallback (no mysql.global_priv) must not count as
+# matching this server's current definitions, even when every other
+# privilege table is current.
+#
+# switching from mysql.global_priv to mysql.user
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	ON
+# switching back from mysql.user to mysql.global_priv
+SHOW STATUS LIKE 'System_tables_out_of_date';
+Variable_name	Value
+System_tables_out_of_date	OFF
+# End of 10.11 tests
