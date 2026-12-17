@@ -125,6 +125,18 @@ String *Item_func_geometry_from_wkb::val_str(String *str)
 }
 
 
+/*
+  Scan the rest of the input after the geometry was read: it must be
+  valid JSON, with nothing but white space after the top level value.
+  Returns true on a JSON error, which is then in je->s.error.
+*/
+static bool json_scan_rest(json_engine_t *je)
+{
+  while (json_scan_next(je) == 0) {}
+  return je->s.error != 0;
+}
+
+
 String *Item_func_geometry_from_json::val_str(String *str)
 {
   DBUG_ASSERT(fixed());
@@ -163,9 +175,11 @@ String *Item_func_geometry_from_json::val_str(String *str)
                   (const uchar *) js->end());
   je.killed_ptr= (uint32_t *) &current_thd->killed;
 
-  if (!json_read_value(&je) &&
-      (null_value= !Geometry::create_from_json(&buffer, &je, options==1,  str)))
+  if (json_read_value(&je) ||
+      !Geometry::create_from_json(&buffer, &je, options==1,  str) ||
+      json_scan_rest(&je))
   {
+    null_value= 1;
     int code= 0;
 
     switch (je.s.error)
