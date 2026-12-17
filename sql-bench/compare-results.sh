@@ -27,9 +27,9 @@ use Getopt::Long;
 $opt_server="mysql";
 $opt_dir="output";
 $opt_machine=$opt_cmp="";
-$opt_relative=$opt_same_server=$opt_help=$opt_Information=$opt_skip_count=$opt_no_bars=$opt_verbose=0;
+$opt_adjust=$opt_relative=$opt_same_server=$opt_help=$opt_Information=$opt_skip_count=$opt_no_bars=$opt_verbose=0;
 
-GetOptions("Information","help","server=s","cmp=s","machine=s","relative","same-server","dir=s","skip-count","no-bars","html","verbose") || usage();
+GetOptions("adjust","Information","help","server=s","cmp=s","machine=s","relative","same-server","dir=s","skip-count","no-bars","html","verbose") || usage();
 
 usage() if ($opt_help || $opt_Information);
 
@@ -273,7 +273,8 @@ EOF
     foreach $server (@key_order)
     {
       $tmp= $count != $tot1{$server}{$key}->[1] ? "*" : "";
-      print_value($first,$tot1{$server}{$key}->[0],$tot1{$server}{$key}->[1],
+      print_value($first,adjusted_time($count,$tot1{$server}{$key}),
+		  $tot1{$server}{$key}->[1],
 		  $tot1{$server}{$key}->[2] . $tmp);
       $first=$tot1{$server}{$key}->[0] if (!defined($first));
     }
@@ -459,7 +460,8 @@ EOF
   {
     next if ($key =~ /TOTALS/i);
     $tmp=$key;
-    $tmp.= " (" . $tot1{$key_order[0]}{$key}->[1] . ")" if (!$skip_count);
+    $count=$tot1{$key_order[0]}{$key}->[1];
+    $tmp.= " (" . $count . ")" if (!$skip_count);
     if (!$opt_html)
     {
       printf "<tr><td>%-$namewidth.${namewidth}s</td>", $tmp;
@@ -471,7 +473,7 @@ EOF
     $first=undef();
     foreach $server (@key_order)
     {
-      print_value($first,$tot1{$server}{$key}->[0],
+      print_value($first,adjusted_time($count,$tot1{$server}{$key}),
 		  $tot1{$server}{$key}->[1],
 		  $tot1{$server}{$key}->[2]);
       $first=$tot1{$server}{$key}->[0] if (!defined($first));
@@ -496,6 +498,23 @@ sub print_sep
 {
   my ($sep)=@_;
   print $sep x ($namewidth + (($colwidth+1) * $column_count)+1),"\n";
+}
+
+
+#
+# Return the time of a test. With --adjust, a time for a test that was
+# run a different number of times than in the first column is scaled to
+# the count of the first column.
+#
+
+sub adjusted_time
+{
+  my ($first_count,$res)=@_;
+
+  return undef() if (!defined($res));
+  return $res->[0] if (!$opt_adjust || !$first_count || !$res->[1] ||
+                       $first_count == $res->[1]);
+  return $res->[0] * $first_count / $res->[1];
 }
 
 
@@ -580,6 +599,12 @@ $0 takes currently the following options:
 
 --help or --Information		
   Shows this help
+
+--adjust
+If a test was run a different number of times than in the first column
+(marked with '*'), scale its time to the count of the first column.
+This makes runs with different loop counts comparable, as long as the
+time of a test is proportional to the count.
 
 --cmp=server,server,server (Default $opt_cmp)
 Compares all runs that are done with the same --cmp options to run-all-tests.

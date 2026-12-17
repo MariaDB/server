@@ -37,8 +37,17 @@ INSERT INTO t1  VALUES (2,0);
 INSERT INTO t2  VALUES (1,0);
 INSERT INTO t2  VALUES (2,0);
 
+# remember last committed seqno, to be able to tell when the first fragment
+# below has been applied and committed on node_2
+--let $last_committed = `SELECT VARIABLE_VALUE FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_last_committed'`
+
 --connection node_2
 --let $wait_condition = SELECT COUNT(*)=2 FROM t2;
+--source include/wait_condition.inc
+
+# Wait until node_2 has committed everything above. The row count above is
+# not enough, wsrep_last_committed is updated slightly after the commit.
+--let $wait_condition = SELECT VARIABLE_VALUE >= $last_committed FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_last_committed'
 --source include/wait_condition.inc
 
 # remember status for received replication counter and certification dependency distance
@@ -51,6 +60,14 @@ START TRANSACTION;
 UPDATE t1 SET f2=1 where f1=1;
 
 --connection node_2
+# Wait until node_2 has applied and committed the first fragment. If it is
+# still in progress when the sync points below are set, it gets caught by
+# commit_monitor_slave_enter_sync instead of the update of t2 and holds up
+# both applier threads, so the SR fragment that is expected to reach
+# apply_monitor_slave_enter_sync below never gets an applier thread.
+--let $wait_condition = SELECT VARIABLE_VALUE > $last_committed FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_last_committed'
+--source include/wait_condition.inc
+
 # verify that certification dependency distance has dropped
 --disable_query_log
 --eval  SELECT  VARIABLE_VALUE < $cert_deps_distance as 'distance' FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'wsrep_cert_deps_distance'
@@ -88,16 +105,30 @@ UPDATE t2 set f2=2 where f1=2;
 --let $galera_sync_point = apply_monitor_slave_enter_sync commit_monitor_slave_enter_sync
 --source include/galera_wait_sync_point.inc
 
-# Let the first transaction to proceed
+# Pop both sync points before signalling. "dbug=" pops one level of
+# the debug stack, so after the first pop commit_monitor_slave_enter_sync
+# is active again and the released SR applier would stop there.
+--source include/galera_clear_sync_point.inc
+--source include/galera_clear_sync_point.inc
 --let $galera_sync_point = commit_monitor_slave_enter_sync
 --source include/galera_signal_sync_point.inc
---source include/galera_clear_sync_point.inc
 --let $galera_sync_point = apply_monitor_slave_enter_sync
 --source include/galera_signal_sync_point.inc
---source include/galera_clear_sync_point.inc
 
 --connection node_1
 COMMIT;
+SELECT * FROM t1 ORDER BY f1;
+SELECT * FROM t2 ORDER BY f1;
+
+# Wait until node_2 has applied all transactions, then verify
+# that both nodes have the same rows
+--connection node_2
+--let $wait_condition = SELECT COUNT(*) = 1 FROM t1 WHERE f1 = 1 AND f2 = 1
+--source include/wait_condition.inc
+--let $wait_condition = SELECT COUNT(*) = 2 FROM t2 WHERE f2 = f1
+--source include/wait_condition.inc
+SELECT * FROM t1 ORDER BY f1;
+SELECT * FROM t2 ORDER BY f1;
 
 # Teardown
 --connection node_1

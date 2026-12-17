@@ -177,6 +177,16 @@ static int append_tab(String *js, int depth, int tab_size)
   return 0;
 }
 
+/*
+  Compare the steps [a ... a_end] of a search path with the steps
+  [b ... b_end] of the path to the current value.
+
+  array_sizes[i] is the size of the array at step i of the b path. It is
+  only needed for negative indexes and 'last' in the a path, and the
+  caller only counts the sizes for such paths. So array_sizes is
+  allowed to be NULL only if the a path has no negative indexes.
+*/
+
 int json_path_parts_compare(
     const json_path_step_t *a, const json_path_step_t *a_end,
     const json_path_step_t *b, const json_path_step_t *b_end,
@@ -214,18 +224,27 @@ int json_path_parts_compare(
         int res = 0;
         if (a->type & JSON_PATH_WILD)
           res = 1;
-        else if (a->type & JSON_PATH_ARRAY_RANGE && array_sizes)
+        else if (a->type & JSON_PATH_ARRAY_RANGE)
         {
-            int start = (a->n_item >= 0) ? a->n_item
-                         : array_sizes[b - temp_b] + a->n_item;
-            int end   = (a->n_item_end >= 0) ? a->n_item_end
-                                   : array_sizes[b - temp_b] + a->n_item_end;
-            res = (b->n_item >= start && b->n_item <= end);
+          /* A negative bound counts from the end of the array */
+          int start= a->n_item, end= a->n_item_end;
+          if (start < 0 || end < 0)
+          {
+            DBUG_ASSERT(array_sizes);
+            if (start < 0)
+              start+= array_sizes[b - temp_b];
+            if (end < 0)
+              end+= array_sizes[b - temp_b];
+          }
+          res= (b->n_item >= start && b->n_item <= end);
         }
         else if (a->n_item >= 0)
           res = (a->n_item == b->n_item);
-        else if (a->n_item < 0 && array_sizes)
+        else
+        {
+          DBUG_ASSERT(array_sizes);
           res = (a->n_item == b->n_item - array_sizes[b - temp_b]);
+        }
 
         if (res)
           goto step_fits;
@@ -600,24 +619,100 @@ CHARSET_INFO *def_path_charset(CHARSET_INFO *cs, CHARSET_INFO *alt)
   return &my_charset_utf8mb4_bin;
 }
 
-bool Item_func_json_valid::val_bool()
+/*
+  Check if a string is valid JSON. Shared by JSON_VALID() and
+  CAST(expr AS JSON).
+  A non valid JSON string is reported with the given level:
+  JSON_VALID() gives a note, CAST() gives an error.
+*/
+
+static bool
+check_json_valid(const String *js, const char *func_name,
+                 Sql_condition::enum_warning_level level)
 {
-  String *js= args[0]->val_json(&tmp_value);
-  THD *thd;
+  THD *thd= current_thd;
   json_engine_t je;
 
-  if ((null_value= args[0]->null_value))
-    return 0;
-
-  thd= current_thd;
   JSON_DO_PAUSE_EXECUTION(thd, 0.0002);
   je.killed_ptr= (uint32_t *) &thd->killed;
 
   if (json_valid_engine(&je, js->ptr(), js->length(), js->charset()))
     return true;
-  /* Sql_condition::WARN_LEVEL_WARN becomes an error in check constraints */
-  report_json_error_ex(js->ptr(), &je, func_name(), 0, Sql_condition::WARN_LEVEL_NOTE);
+  report_json_error_ex(js->ptr(), &je, func_name, 0, level);
   return false;
+}
+
+
+bool Item_func_json_valid::val_bool()
+{
+  String *js= args[0]->val_json(&tmp_value);
+
+  if ((null_value= args[0]->null_value))
+    return 0;
+  /* Sql_condition::WARN_LEVEL_WARN becomes an error in check constraints */
+  return check_json_valid(js, func_name(), Sql_condition::WARN_LEVEL_NOTE);
+}
+
+
+bool Item_func_json_typecast::fix_length_and_dec(THD *thd)
+{
+  collation.set(args[0]->collation);
+  max_length= args[0]->max_length;
+  /*
+    A temporal value is not valid JSON as such. Convert it to a JSON
+    string, like MySQL does and like JSON_OBJECT() and JSON_ARRAY() do.
+  */
+  if ((quote_value= args[0]->cmp_type() == TIME_RESULT))
+    max_length+= 2;
+  set_maybe_null();
+  return FALSE;
+}
+
+
+String *Item_func_json_typecast::val_str(String *str)
+{
+  String *js;
+
+  if (quote_value)
+  {
+    /*
+      Temporal values are returned as quoted string. This matches
+      MySQL 8.0 behavior
+    */
+    String *res= args[0]->val_str(&tmp_value);
+
+    if ((null_value= args[0]->null_value))
+      return 0;
+    /* A temporal string has no characters that need escaping */
+    str->set_charset(collation.collation);
+    str->length(0);
+    if (str->reserve(res->length() + 2))
+    {
+      null_value= 1;
+      return 0;
+    }
+    str->q_append('"');
+    str->q_append(res->ptr(), res->length());
+    str->q_append('"');
+    return str;
+  }
+
+  js= args[0]->val_json(str);
+
+  if ((null_value= args[0]->null_value))
+    return 0;
+  if (check_json_valid(js, func_name(), Sql_condition::WARN_LEVEL_ERROR))
+    return js;
+  null_value= 1;
+  return 0;
+}
+
+
+void Item_func_json_typecast::print(String *str, enum_query_type query_type)
+{
+  str->append(STRING_WITH_LEN("cast("));
+  args[0]->print(str, query_type);
+  str->append(STRING_WITH_LEN(" as json)"));
 }
 
 
@@ -906,37 +1001,137 @@ bool Json_engine_scan::check_and_get_value_complex(String *res, int *error,
 }
 
 
+/*
+  JSON_QUOTE() returns its argument as a JSON value:
+  - a string is quoted and escaped,
+  - a number is a valid JSON value already, and is returned as is,
+  - any other value (e.g. temporal) is quoted like a string.
+
+  How the argument is converted depends only on its data type, so this is
+  decided once, by the type handler of the argument, rather than for every
+  row.
+*/
 bool Item_func_json_quote::fix_length_and_dec(THD *thd)
 {
   collation.set(&my_charset_utf8mb4_bin);
+  return args[0]->type_handler()->
+           Item_func_json_quote_fix_length_and_dec(this);
+}
+
+
+void Item_func_json_quote::fix_length_and_dec_string()
+{
   /*
     Odd but realistic worst case is when all characters
     of the argument turn into '\uXXXX\uXXXX', which is 12.
   */
   fix_char_length_ulonglong((ulonglong) args[0]->max_char_length() * 12 + 2);
-  return FALSE;
+  m_append_value= &Item_func_json_quote::append_value_string;
+}
+
+
+void Item_func_json_quote::fix_length_and_dec_number()
+{
+  /*
+    The argument can have a display width which is shorter than its value,
+    e.g. INT(5). Take what the data type can hold into account.
+  */
+  fix_char_length(MY_MAX(args[0]->max_char_length(),
+                         args[0]->type_handler()->max_display_length(args[0])));
+}
+
+
+void Item_func_json_quote::fix_length_and_dec_int()
+{
+  fix_length_and_dec_number();
+  m_append_value= &Item_func_json_quote::append_value_int;
+}
+
+
+void Item_func_json_quote::fix_length_and_dec_decimal()
+{
+  fix_length_and_dec_number();
+  m_append_value= &Item_func_json_quote::append_value_decimal;
+}
+
+
+void Item_func_json_quote::fix_length_and_dec_real()
+{
+  fix_length_and_dec_number();
+  m_append_value= &Item_func_json_quote::append_value_real;
+}
+
+
+void Item_func_json_quote::fix_length_and_dec_float()
+{
+  fix_length_and_dec_number();
+  m_append_value= &Item_func_json_quote::append_value_float;
+}
+
+
+bool Item_func_json_quote::append_value_string(String *str)
+{
+  String *s= args[0]->val_str(&tmp_s);
+  if (!s)
+    return true;
+  return str->append('"') ||
+         st_append_escaped(str, s) ||
+         str->append('"');
+}
+
+
+/*
+  Numbers are converted from their native value rather than with val_str(),
+  so that ZEROFILL padding, which is a matter of display and is not allowed
+  in a JSON number, does not get into the result.
+*/
+bool Item_func_json_quote::append_value_int(String *str)
+{
+  longlong nr= args[0]->val_int();
+  if (args[0]->null_value)
+    return true;
+  return args[0]->unsigned_flag ? str->append_ulonglong((ulonglong) nr) :
+                                  str->append_longlong(nr);
+}
+
+
+bool Item_func_json_quote::append_value_decimal(String *str)
+{
+  VDec dec(args[0]);
+  if (dec.is_null() || !dec.to_string_round(&tmp_s, args[0]->decimals))
+    return true;
+  return str->append(tmp_s.ptr(), tmp_s.length());
+}
+
+
+bool Item_func_json_quote::append_value_real(String *str)
+{
+  double nr= args[0]->val_real();
+  if (args[0]->null_value)
+    return true;
+  return tmp_s.set_real(nr, NOT_FIXED_DEC, &my_charset_latin1) ||
+         str->append(tmp_s.ptr(), tmp_s.length());
+}
+
+
+bool Item_func_json_quote::append_value_float(String *str)
+{
+  Float nr(args[0]->val_real());
+  if (args[0]->null_value)
+    return true;
+  return nr.to_string(&tmp_s, NOT_FIXED_DEC) ||
+         str->append(tmp_s.ptr(), tmp_s.length());
 }
 
 
 String *Item_func_json_quote::val_str(String *str)
 {
-  String *s= args[0]->val_str(&tmp_s);
-
-  if ((null_value= (args[0]->null_value ||
-                    args[0]->result_type() != STRING_RESULT)))
-    return NULL;
-
+  DBUG_ASSERT(fixed());
   str->length(0);
   str->set_charset(&my_charset_utf8mb4_bin);
 
-  if (str->append('"') ||
-      st_append_escaped(str, s) ||
-      str->append('"'))
-  {
-    /* Report an error. */
-    null_value= 1;
-    return 0;
-  }
+  if ((null_value= (this->*m_append_value)(str)))
+    return NULL;
 
   return str;
 }
@@ -1195,12 +1390,12 @@ String *Item_func_json_extract::read_json(String *str,
          goto return_null;
        }
        c_path->parsed= c_path->constant;
-       has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
       }
     }
 
     if (args[n_arg]->null_value)
       goto return_null;
+    has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
   }
 
   possible_multiple_values= arg_count > 2 ||
@@ -1223,13 +1418,22 @@ String *Item_func_json_extract::read_json(String *str,
 
   while (json_get_path_next(&je, &p) == 0)
   {
+    /*
+      json_get_path_next() returns an array before its elements, and
+      has_negative_path doesn't change during the scan. So when it is
+      set, the size of every array on the path to the current value was
+      counted when that array was returned. The current value itself
+      doesn't need its own size, only its parents.
+    */
     if (has_negative_path && je.value_type == JSON_VALUE_ARRAY &&
         json_skip_array_and_count(&je,
                                   array_size_counter + (p.last_step - p.steps)))
       goto error;
 
+    /* The array sizes are only counted for paths with negative indexes */
     if (!(count_path= path_exact(paths, arg_count-1, &p, je.value_type,
-                                 array_size_counter)))
+                                 has_negative_path ? array_size_counter :
+                                                     NULL)))
       continue;
 
     value= je.value_begin;
@@ -1851,7 +2055,6 @@ bool Item_func_json_contains_path::val_bool()
   for (n_arg=2; n_arg < arg_count; n_arg++)
   {
     json_path_with_flags *c_path= paths + n_arg - 2;
-    c_path->p.types_used= JSON_PATH_KEY_NULL;
     if (!c_path->parsed)
     {
       String *s_p= args[n_arg]->val_str(tmp_paths + (n_arg-2));
@@ -1864,11 +2067,11 @@ bool Item_func_json_contains_path::val_bool()
          goto null_return;
        }
        c_path->parsed= c_path->constant;
-       has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
       }
     }
     if (args[n_arg]->null_value)
       goto null_return;
+    has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
   }
 
   json_get_path_start(&je, js->charset(),(const uchar *) js->ptr(),
@@ -1895,7 +2098,8 @@ bool Item_func_json_contains_path::val_bool()
     json_path_with_flags *c_path= paths;
     for (; n_path > 0; n_path--, c_path++)
     {
-      if (json_path_compare(&c_path->p, &p, je.value_type, array_sizes) >= 0)
+      if (json_path_compare(&c_path->p, &p, je.value_type,
+                            has_negative_path ? array_sizes : NULL) >= 0)
       {
         if (mode_one)
         {
@@ -4179,7 +4383,6 @@ String *Item_func_json_search::val_str(String *str)
   for (n_arg=4; n_arg < arg_count; n_arg++)
   {
     json_path_with_flags *c_path= paths + n_arg - 4;
-    c_path->p.types_used= JSON_PATH_KEY_NULL;
     if (!c_path->parsed)
     {
       String *s_p= args[n_arg]->val_str(tmp_paths + (n_arg-4));
@@ -4192,11 +4395,11 @@ String *Item_func_json_search::val_str(String *str)
          goto null_return;
        }
        c_path->parsed= c_path->constant;
-       has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
       }
     }
     if (args[n_arg]->null_value)
       goto null_return;
+    has_negative_path|= c_path->p.types_used & JSON_PATH_NEGATIVE_INDEX;
   }
 
   json_get_path_start(&je, js->charset(),(const uchar *) js->ptr(),
@@ -4211,7 +4414,8 @@ String *Item_func_json_search::val_str(String *str)
     if (json_value_scalar(&je))
     {
       if ((arg_count < 5 ||
-           path_ok(paths, arg_count - 4, &p, je.value_type, array_sizes)) &&
+           path_ok(paths, arg_count - 4, &p, je.value_type,
+                   has_negative_path ? array_sizes : NULL)) &&
           compare_json_value_wild(&je, s_str) != 0)
       {
         ++n_path_found;

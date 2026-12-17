@@ -17,7 +17,7 @@ let $lib_combination= `SELECT IF(@@version_ssl_library LIKE 'WolfSSL%', 'wolfssl
 
 if ($MTR_COMBINATIONS != $lib_combination)
 {
-  skip Needs SSL library '$lib_combination';
+  skip Requires SSL library family '$MTR_COMBINATIONS' (server uses '$lib_combination');
 }
 
 let $MYSQL_CLIENT= $MYSQL --ssl-key=$MYSQL_TEST_DIR/std_data/client-slash-cn-key.pem --ssl-cert=$MYSQL_TEST_DIR/std_data/client-slash-cn-cert.pem --ssl-ca=$MYSQL_TEST_DIR/std_data/cacert.pem;

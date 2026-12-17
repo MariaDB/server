@@ -888,9 +888,14 @@ bool Item_nodeset_func_elementbyindex::val_native(THD *thd, Native *nodeset)
     nodeset_func->context_cache.length(0);
     MY_XPATH_FLT(flt->num, flt->pos, size).
       append_to(&nodeset_func->context_cache);
-    int index= (int) (args[1]->val_int()) - 1;
-    if (index >= 0 &&
-        (flt->pos == (uint) index ||
+    /*
+      Compare the whole 64-bit value: an (int) cast would take the position
+      modulo 2^32. A position of 0 or less, or a value too large for a
+      signed longlong (an unsigned one, seen as negative), never matches.
+    */
+    longlong num= args[1]->val_int();
+    if (num > 0 &&
+        ((ulonglong) num - 1 == flt->pos ||
          (args[1]->type_handler()->is_bool_type())))
       MY_XPATH_FLT(flt->num, pos++).append_to(nodeset);
   }
@@ -1288,8 +1293,9 @@ static Item *create_func_bool(MY_XPATH *xpath, Item **args, uint nargs)
 
 static Item *create_func_number(MY_XPATH *xpath, Item **args, uint nargs)
 {
-  return new (xpath->thd->mem_root)
-    Item_xpath_cast_number(xpath->thd, args[0]);
+  Item *arg= nargs ? args[0] : xpath->context;
+  return arg ? new (xpath->thd->mem_root)
+    Item_xpath_cast_number(xpath->thd, arg) : 0;
 }
 
 
@@ -2520,6 +2526,14 @@ static int my_xpath_parse_MultiplicativeExpr(MY_XPATH *xpath)
 */
 static int my_xpath_parse_UnaryExpr(MY_XPATH *xpath)
 {
+  /*
+    Check for stack overrun because each '-' recurses directly into this
+    function without going through my_xpath_parse_OrExpr(), which would
+    otherwise perform the check (MDEV-33843 follow-up).
+  */
+  if (check_stack_overrun(xpath->thd, STACK_MIN_SIZE, NULL))
+    return 0;
+
   if (!my_xpath_parse_term(xpath, MY_XPATH_LEX_MINUS))
     return my_xpath_parse_UnionExpr(xpath);
   if (!my_xpath_parse_UnaryExpr(xpath))

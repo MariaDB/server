@@ -155,6 +155,9 @@ MDL_ticket *get_mdl_ticket(TABLE *table) noexcept;
 #ifdef WITH_WSREP
 #include <mysql/service_md5.h>
 #include "wsrep_sst.h"
+static
+void
+wsrep_wait_until_initialized(handlerton* hton);
 #endif /* WITH_WSREP */
 
 #define INSIDE_HA_INNOBASE_CC
@@ -852,7 +855,9 @@ static MYSQL_THDVAR_BOOL(table_locks, PLUGIN_VAR_OPCMDARG,
   /* default */ TRUE);
 
 static MYSQL_THDVAR_BOOL(snapshot_isolation, PLUGIN_VAR_OPCMDARG,
-  "Use snapshot isolation (write-write conflict detection).",
+  "Use REPEATABLE READ and SERIALIZABLE snapshot isolation"
+  " (write-write conflict detection)"
+  " and disable 'semi-consistent read' for READ COMMITTED.",
   NULL, NULL, FALSE);
 
 static MYSQL_THDVAR_BOOL(strict_mode, PLUGIN_VAR_OPCMDARG,
@@ -4049,6 +4054,7 @@ static int innodb_init(void* p)
 	innobase_hton->set_checkpoint=innobase_wsrep_set_checkpoint;
 	innobase_hton->get_checkpoint=innobase_wsrep_get_checkpoint;
 	innobase_hton->disable_internal_writes=innodb_disable_internal_writes;
+	innobase_hton->wait_until_initialized=wsrep_wait_until_initialized;
 #endif /* WITH_WSREP */
 
 	innobase_hton->check_version = innodb_check_version;
@@ -8984,14 +8990,14 @@ ha_innobase::was_semi_consistent_read(void)
 /* See handler.h and row0mysql.h for docs on this function. */
 void ha_innobase::try_semi_consistent_read(bool yes)
 {
-	ut_ad(m_prebuilt->trx == thd_to_trx(ha_thd()));
-	/* Row read type is set to semi consistent read if this was
-	requested by the SQL layer and the transaction isolation level is
-	READ UNCOMMITTED or READ COMMITTED. */
-	m_prebuilt->row_read_type = yes
-		&& m_prebuilt->trx->isolation_level <= TRX_ISO_READ_COMMITTED
-		? ROW_READ_TRY_SEMI_CONSISTENT
-		: ROW_READ_WITH_LOCKS;
+  ut_ad(m_prebuilt->trx == thd_to_trx(ha_thd()));
+  /* Enable semi consistent read for READ COMMITTED when
+  innodb_snapshot_isolation=OFF, and for READ UNCOMMITTED. */
+  static_assert(ROW_READ_WITH_LOCKS == 0, "");
+  static_assert(ROW_READ_TRY_SEMI_CONSISTENT == 1, "");
+  m_prebuilt->row_read_type= yes &
+    (m_prebuilt->trx->isolation_level +
+     m_prebuilt->trx->snapshot_isolation <= TRX_ISO_READ_COMMITTED);
 }
 
 /******************************************************************//**
@@ -19222,6 +19228,19 @@ void lock_wait_wsrep_kill(trx_t *bf_trx, my_thread_id thd_id, trx_id_t trx_id)
           DBUG_ASSERT(!debug_sync_set_action(bf_thd, STRING_WITH_LEN(act2)));
         };);
 #endif /* ENABLED_DEBUG_SYNC*/
+}
+
+/** Block until the background rollback of transactions recovered at
+startup has completed. Called by wsrep before IST applying starts, as
+IST appliers could otherwise block on locks held by the recovered
+transactions. */
+static
+void
+wsrep_wait_until_initialized(handlerton*)
+{
+	DBUG_ENTER("wsrep_wait_until_initialized");
+	trx_rollback_wait_for_recovered();
+	DBUG_VOID_RETURN;
 }
 
 /** This function forces the victim transaction to abort. Aborting the

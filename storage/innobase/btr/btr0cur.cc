@@ -240,6 +240,7 @@ unreadable:
 		ib::error() << "Table " << index->table->name
 			    << " is missing instant ALTER metadata";
 		index->table->corrupted = true;
+		index->table->file_unreadable = true;
 		return DB_CORRUPTION;
 	}
 
@@ -249,6 +250,7 @@ incompatible:
 		ib::error() << "Table " << index->table->name
 			<< " contains unrecognizable instant ALTER metadata";
 		index->table->corrupted = true;
+		index->table->file_unreadable = true;
 		return DB_CORRUPTION;
 	}
 
@@ -5584,6 +5586,7 @@ static void btr_blob_free(buf_block_t *block, bool all, mtr_t *mtr)
   buf_pool_t::hash_chain &chain= buf_pool.page_hash.cell_get(page_id.fold());
 #endif
   mtr->commit();
+  DEBUG_SYNC_C("btr_blob_free_after_commit");
 
   mysql_mutex_lock(&buf_pool.mutex);
   block->page.unfix();

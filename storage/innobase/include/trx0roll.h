@@ -34,6 +34,9 @@ Created 3/26/1996 Heikki Tuuri
 extern bool		trx_rollback_is_active;
 extern const trx_t*	trx_roll_crash_recv_trx;
 
+/** Block until trx_rollback_all_recovered() has completed. */
+void trx_rollback_wait_for_recovered();
+
 /** Report progress when rolling back a row of a recovered transaction. */
 void trx_roll_report_progress();
 /*******************************************************************//**

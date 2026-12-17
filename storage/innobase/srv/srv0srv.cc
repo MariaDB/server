@@ -1164,6 +1164,8 @@ void purge_sys_t::stop()
     MONITOR_ATOMIC_INC(MONITOR_PURGE_STOP_COUNT);
     purge_coordinator_task.disable();
   }
+  DBUG_EXECUTE_IF("purge_stop_wait_truncation",
+                  purge_truncation_task.wait(););
 }
 
 /** Resume purge in data dictionary tables */
@@ -1288,6 +1290,7 @@ void srv_master_callback(void*)
 
   MONITOR_INC(MONITOR_MASTER_THREAD_SLEEP);
   purge_sys.wake_if_not_active();
+  buf_pool.page_cleaner_wake_if_lwm();
   ulonglong counter_time= microsecond_interval_timer();
   srv_sync_log_buffer_in_background();
   MONITOR_INC_TIME_IN_MICRO_SECS(MONITOR_SRV_LOG_FLUSH_MICROSECOND,

@@ -152,6 +152,26 @@ bool wsrep_on_update (sys_var *self, THD* thd, enum_var_type var_type)
 
   wsrep_set_wsrep_on(thd);
 
+  if (WSREP_ON)
+  {
+    bool ignored= false;
+    if (var_type == OPT_GLOBAL &&
+        global_system_variables.binlog_alter_two_phase)
+    {
+      global_system_variables.binlog_alter_two_phase= false;
+      ignored= true;
+    }
+    if (WSREP(thd) && thd->variables.binlog_alter_two_phase)
+    {
+      thd->variables.binlog_alter_two_phase= false;
+      ignored= true;
+    }
+    if (ignored)
+      push_warning(thd, Sql_condition::WARN_LEVEL_WARN,
+                   ER_WRONG_VALUE_FOR_VAR,
+                   WSREP_BINLOG_ALTER_TWO_PHASE_IGNORED);
+  }
+
   if (var_type == OPT_GLOBAL)
   {
     if (thd->variables.wsrep_on &&
@@ -769,6 +789,14 @@ void wsrep_node_address_init (const char* value)
 
 static void wsrep_slave_count_change_update ()
 {
+  /* wsrep_running_applier_threads is also written, under this same
+     lock, by a new applier thread starting (wsrep_mysqld.cc) and by
+     Wsrep_applier_service::check_exit_status() (an existing one
+     deciding to exit). The caller (wsrep_slave_threads_update()) must
+     hold LOCK_wsrep_slave_threads across this call and its own use of
+     wsrep_slave_count_change, so that no such add or remove can race
+     with reading/writing either variable here. */
+  mysql_mutex_assert_owner(&LOCK_wsrep_slave_threads);
   wsrep_slave_count_change = (wsrep_slave_threads - wsrep_running_applier_threads);
   WSREP_DEBUG("Change on slave threads: New %ld old %lu difference %d",
               wsrep_slave_threads, wsrep_running_applier_threads, wsrep_slave_count_change);

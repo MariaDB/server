@@ -716,6 +716,8 @@ sub mtr_error (@) {
     "mysql-test-run: *** ERROR: ". join(" ", @_). "\n";
   if (IS_WINDOWS)
   {
+    STDERR->flush();
+    STDOUT->flush();
     POSIX::_exit(1);
   }
   else
