@@ -348,7 +348,7 @@ public:
 };
 
 template<> inline void ssux_lock_impl<false>::rd_lock() noexcept
-{ rd_lock_nospin(); }
+{ if (!rd_lock_try()) rd_lock_nospin(); }
 template<> inline void ssux_lock_impl<true>::rd_lock() noexcept
 { if (!rd_lock_try()) rd_lock_spin(); }
 
