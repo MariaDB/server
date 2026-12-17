@@ -36,10 +36,10 @@ SET DEBUG_SYNC = 'now SIGNAL go_ahead';
 connection default;
 SELECT c FROM t;
 c
-NULL
-3
 19
 29
+3
+NULL
 SHOW CREATE TABLE t;
 Table	Create Table
 t	CREATE TABLE `t` (
@@ -90,10 +90,10 @@ t	CREATE TABLE `t` (
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci
 SELECT c FROM t;
 c
-NULL
 14
 19
 29
+NULL
 DROP TABLE t;
 SET DEBUG_SYNC = 'RESET';
 #
