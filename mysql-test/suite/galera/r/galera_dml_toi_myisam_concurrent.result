@@ -1,0 +1,57 @@
+connection node_2;
+connection node_1;
+connection node_1;
+SET GLOBAL wsrep_mode= 'REPLICATE_MYISAM,REPLICATE_ARIA';
+CREATE DATABASE d;
+CREATE TABLE d.m (id INT PRIMARY KEY, v INT) ENGINE=MyISAM;
+CREATE TABLE d.a (id INT PRIMARY KEY, v INT) ENGINE=Aria;
+CREATE PROCEDURE d.w(base INT)
+BEGIN
+DECLARE i INT DEFAULT 0;
+WHILE i < 60 DO
+INSERT INTO d.m VALUES (base + i, i);
+INSERT INTO d.a SELECT id, v FROM d.m WHERE id = base + i;
+UPDATE d.m SET v = v + 1 WHERE id = base + i;
+UPDATE d.m, d.a SET d.m.v = d.a.v WHERE d.m.id = d.a.id AND d.m.id = base + i;
+DELETE FROM d.a WHERE id = base + i - 1;
+SET i = i + 1;
+END WHILE;
+END|
+connection node_2;
+SET GLOBAL wsrep_mode= 'REPLICATE_MYISAM,REPLICATE_ARIA';
+connect  con_1a,127.0.0.1,root,,d,$NODE_MYPORT_1;
+connect  con_1b,127.0.0.1,root,,d,$NODE_MYPORT_1;
+connect  con_2a,127.0.0.1,root,,d,$NODE_MYPORT_2;
+connect  con_2b,127.0.0.1,root,,d,$NODE_MYPORT_2;
+connection con_1a;
+CALL w(0);
+connection con_1b;
+CALL w(1000);
+connection con_2a;
+CALL w(2000);
+connection con_2b;
+CALL w(3000);
+connection con_1a;
+connection con_1b;
+connection con_2a;
+connection con_2b;
+connection node_1;
+connection node_2;
+SELECT COUNT(*) FROM d.m;
+COUNT(*)
+240
+SHOW STATUS LIKE 'wsrep_cluster_size';
+Variable_name	Value
+wsrep_cluster_size	2
+connection node_1;
+SET GLOBAL wsrep_mode= DEFAULT;
+connection node_2;
+SET GLOBAL wsrep_mode= DEFAULT;
+connection node_1;
+DROP DATABASE d;
+disconnect con_1a;
+disconnect con_1b;
+disconnect con_2a;
+disconnect con_2b;
+disconnect node_2;
+disconnect node_1;

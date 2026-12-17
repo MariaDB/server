@@ -1,0 +1,90 @@
+#
+# Every kind of MyISAM DML replicates with wsrep_mode=REPLICATE_MYISAM
+#
+# STEPS:
+# 1. INSERT, REPLACE, INSERT ... SELECT, UPDATE, multi-table UPDATE, DELETE,
+#    multi-table DELETE and LOAD DATA on a MyISAM table
+# 2. The same through a prepared statement, under LOCK TABLES, on a partitioned
+#    table, and inside a function and a procedure
+# 3. After each group node_2 has the same rows
+#
+
+--source include/galera_cluster.inc
+--source include/have_innodb.inc
+--source include/have_partition.inc
+
+--connection node_1
+SET GLOBAL wsrep_mode= REPLICATE_MYISAM;
+CREATE DATABASE d;
+CREATE TABLE d.m (id INT PRIMARY KEY, v INT) ENGINE=MyISAM;
+CREATE TABLE d.n (id INT PRIMARY KEY, v INT) ENGINE=MyISAM;
+CREATE TABLE d.p (id INT PRIMARY KEY, v INT) ENGINE=MyISAM
+  PARTITION BY HASH(id) PARTITIONS 3;
+
+INSERT INTO d.m VALUES (1, 1), (2, 2), (3, 3);
+REPLACE INTO d.m VALUES (3, 30);
+INSERT INTO d.n SELECT id, v FROM d.m;
+UPDATE d.m SET v= v + 1 WHERE id = 1;
+UPDATE d.m, d.n SET d.m.v= d.n.v + 100 WHERE d.m.id = d.n.id AND d.m.id = 2;
+DELETE FROM d.n WHERE id = 3;
+DELETE d.n FROM d.n, d.m WHERE d.n.id = d.m.id AND d.m.id = 1;
+--write_file $MYSQLTEST_VARDIR/tmp/dml_paths.txt
+10	100
+11	110
+EOF
+--disable_query_log
+--eval LOAD DATA INFILE '$MYSQLTEST_VARDIR/tmp/dml_paths.txt' INTO TABLE d.m
+--enable_query_log
+--remove_file $MYSQLTEST_VARDIR/tmp/dml_paths.txt
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 5 FROM d.m
+--source include/wait_condition.inc
+SELECT * FROM d.m ORDER BY id;
+SELECT * FROM d.n ORDER BY id;
+
+--connection node_1
+PREPARE s1 FROM 'INSERT INTO d.m VALUES (?, ?)';
+SET @a= 20, @b= 200;
+EXECUTE s1 USING @a, @b;
+PREPARE s2 FROM 'UPDATE d.m SET v= v + 1 WHERE id = ?';
+EXECUTE s2 USING @a;
+PREPARE s3 FROM 'DELETE FROM d.m WHERE id = ?';
+SET @a= 10;
+EXECUTE s3 USING @a;
+LOCK TABLES d.m WRITE, d.n WRITE;
+INSERT INTO d.m VALUES (30, 300);
+UPDATE d.m SET v= 301 WHERE id = 30;
+UNLOCK TABLES;
+INSERT INTO d.m VALUES (31, 310);
+INSERT INTO d.p VALUES (1, 1), (2, 2), (3, 3), (4, 4);
+UPDATE d.p SET v= v * 10 WHERE id > 2;
+DELETE FROM d.p WHERE id = 1;
+--delimiter |
+CREATE FUNCTION d.fn(i INT) RETURNS INT
+BEGIN
+  INSERT INTO d.n VALUES (i, i);
+  RETURN i;
+END|
+CREATE PROCEDURE d.pr()
+BEGIN
+  INSERT INTO d.n VALUES (60, 60);
+  UPDATE d.n SET v= 61 WHERE id = 60;
+  DELETE FROM d.n WHERE id = 5;
+END|
+--delimiter ;
+INSERT INTO d.m VALUES (50, d.fn(50));
+CALL d.pr();
+
+--connection node_2
+--let $wait_condition= SELECT COUNT(*) = 1 FROM d.n WHERE id = 60 AND v = 61
+--source include/wait_condition.inc
+SELECT * FROM d.m ORDER BY id;
+SELECT * FROM d.n ORDER BY id;
+SELECT * FROM d.p ORDER BY id;
+
+--connection node_1
+SET GLOBAL wsrep_mode= DEFAULT;
+DROP DATABASE d;
+
+--source include/galera_end.inc

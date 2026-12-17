@@ -275,6 +275,11 @@ typedef uint32_t rpl_bug_id_t;
                                    1 + 8          /* type, (query) xid */ + \
                                    1 + 1 + 8      /* type, flags3, sa_seq_no */ \
                                    )
+/*
+  Q_WSREP_INVOKER: type, user, host, role. Kept out of
+  MAX_SIZE_LOG_EVENT_STATUS: that sets the packet limits of replication.
+*/
+#define MAX_SIZE_LOG_EVENT_STATUS_WSREP (1 + 3 * (1 + 255))
 #define MAX_LOG_EVENT_HEADER   ( /* in order of Query_log_event::write */ \
   LOG_EVENT_HEADER_LEN + /* write_header */ \
   QUERY_HEADER_LEN     + /* write_data */   \
@@ -357,6 +362,14 @@ typedef uint32_t rpl_bug_id_t;
 #define Q_XID   129
 
 #define Q_GTID_FLAGS3 130
+
+/*
+  Galera DML TOI: the sender. Three strings, each a one byte length and the
+  bytes: priv_user, priv_host and the active role (empty if none).
+  Always the last status variable, older nodes skip it. 131 is taken by
+  Q_CHARACTER_SET_COLLATIONS in later releases.
+*/
+#define Q_WSREP_INVOKER 132
 /* Intvar event post-header */
 
 /* Intvar event data */
@@ -2131,6 +2144,11 @@ class Query_log_event: public Log_event
 protected:
   Log_event::Byte* data_buf;
 public:
+  /* Galera DML TOI: the sender, from Q_WSREP_INVOKER */
+  bool wsrep_invoker= false;
+  LEX_CSTRING wsrep_user= { NULL, 0 };
+  LEX_CSTRING wsrep_host= { NULL, 0 };
+  LEX_CSTRING wsrep_role= { NULL, 0 };
   const char* query;
   const char* catalog;
   const char* db;
