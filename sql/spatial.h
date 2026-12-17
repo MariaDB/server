@@ -21,6 +21,7 @@
 #include "sql_string.h"                         /* String, LEX_STRING */
 #include <my_compiler.h>
 #include <json_lib.h>
+#include <cmath>                                 /* std::isfinite */
 
 #ifdef HAVE_SPATIAL
 
@@ -288,7 +289,10 @@ public:
                              String *res)=0;
   virtual uint init_from_opresult(String *bin,
                                   const char *opres, uint res_len)
-  { return init_from_wkb(opres + 4, UINT_MAX32, wkb_ndr, bin) + 4; }
+  {
+    uint len= init_from_wkb(opres + 4, UINT_MAX32, wkb_ndr, bin);
+    return len ? len + 4 : 0;
+  }
   virtual bool init_from_json(json_engine_t *je, bool er_on_3D, String *wkb)
   { return true; }
 
@@ -426,7 +430,7 @@ public:
       return 1;
     float8get(*x, data);
     float8get(*y, data + SIZEOF_STORED_DOUBLE);
-    return 0;
+    return !std::isfinite(*x) || !std::isfinite(*y);
   }
 
   int get_xy_radian(double *x, double *y) const
@@ -440,20 +444,17 @@ public:
     return 1;
   }
 
+  /* A point with any non-finite coordinate is invalid for every accessor */
   int get_x(double *x) const override
   {
-    if (no_data(m_data, SIZEOF_STORED_DOUBLE))
-      return 1;
-    float8get(*x, m_data);
-    return 0;
+    double y;
+    return get_xy(x, &y);
   }
 
   int get_y(double *y) const override
   {
-    const char *data= m_data;
-    if (no_data(data, SIZEOF_STORED_DOUBLE * 2)) return 1;
-    float8get(*y, data + SIZEOF_STORED_DOUBLE);
-    return 0;
+    double x;
+    return get_xy(&x, y);
   }
 
   int geom_length(double *len, const char **end) const override;
