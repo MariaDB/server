@@ -222,4 +222,3 @@ connection slave;
 --exec $MYSQL_DUMP_SLAVE --compact --dump-slave=1 --include-master-host-port --gtid test
 
 --source include/rpl_end.inc
-
