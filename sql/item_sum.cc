@@ -3031,6 +3031,13 @@ String *Item_sum_bit::val_str(String *str)
 {
   if (m_binary_mode)
   {
+    if (m_value_length != m_prev_value_length)
+    {
+      null_value= true;
+      my_error(ER_INVALID_BITWISE_OPERANDS_SIZE, MYF(0),
+               (int) m_value_length, (int) m_prev_value_length);
+      return NULL;
+    }
     null_value= false;
     str->set((const char*) m_binary_value, binary_result_length(),
              &my_charset_bin);
@@ -3106,6 +3113,7 @@ bool Item_sum_bit::check_binary_value_length(size_t length)
   {
     m_value_length_seen= true;
     m_value_length= (uint) length;
+    m_prev_value_length= m_value_length;
     return false;
   }
   if (length != m_value_length)
@@ -3120,10 +3128,10 @@ bool Item_sum_bit::check_binary_value_length(size_t length)
 
 bool Item_sum_bit::add_binary(const uchar *ptr, size_t length)
 {
+  if (m_binary_bit_counters)
+    return add_binary_as_window(ptr, length); /* does own checks */
   if (check_binary_value_length(length))
     return true;
-  if (m_binary_bit_counters)
-    return add_binary_as_window(ptr);
   binary_combine(m_binary_value, ptr, m_value_length_seen ? m_value_length : 0);
   return false;
 }
@@ -3218,11 +3226,39 @@ uchar *Item_sum_bit::prepare_binary_window_result(uint *length)
 }
 
 
-bool Item_sum_bit::add_binary_as_window(const uchar *val_ptr)
+/*
+  As a window, this can receive two additions of differing length,
+  despite the previous value being removed afterwards.
+
+  If an attempt to take val_str() before the element is remove,
+  m_prev_value_length will have the previous length. Error if that
+  is different to m_value_length.
+*/
+bool Item_sum_bit::add_binary_as_window(const uchar *val_ptr, size_t length)
 {
   DBUG_ASSERT(as_window_function);
 
-  for (uint b_idx= 0; m_value_length_seen && b_idx < m_value_length; ++b_idx)
+  if (length > MAX_BITWISE_AGGREGATE_BINARY_LENGTH)
+  {
+    my_error(ER_INVALID_BITWISE_AGGREGATE_OPERANDS_SIZE, MYF(0),
+             length);
+    return true;
+  }
+
+  if (m_value_length_seen)
+  {
+    if (length != m_value_length)
+      m_prev_value_length= m_value_length;
+  }
+  else
+  {
+    m_value_length_seen= true;
+    m_prev_value_length= length;
+  }
+
+  m_value_length= (uint) length;
+
+  for (uint b_idx= 0; b_idx < m_value_length; ++b_idx)
   {
     uchar byte_val= val_ptr[b_idx];
     for (int bit= 0; bit < 8; ++bit)
@@ -3244,12 +3280,12 @@ bool Item_sum_bit::remove_binary_as_window(const String &value)
     return 0;                                   /* Nothing to remove */
   DBUG_ASSERT(m_binary_bit_counters);
   /*
-    add_binary() does not let values of different lengths in, however non may
-    have entered yet.
+    In a window, we get two adds, perhaps of differnet length, before a remove_binary.
+    so we need to remove of the full length here.
   */
 
   const uchar *val_ptr= (const uchar*) value.ptr();
-  for (uint b_idx= 0; m_value_length_seen && b_idx < m_value_length; ++b_idx)
+  for (uint b_idx= 0; b_idx < value.length(); ++b_idx)
   {
     uchar byte_val= val_ptr[b_idx];
     for (int bit= 0; bit < 8; ++bit)
@@ -3263,6 +3299,9 @@ bool Item_sum_bit::remove_binary_as_window(const String &value)
   }
   num_values_added--;
   set_bits_from_counters();
+  /* we're removing the old length, so assume all frames are now the new length */
+  if (m_prev_value_length == value.length())
+    m_prev_value_length= m_value_length;
   return 0;
 }
 

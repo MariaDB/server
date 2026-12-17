@@ -221,6 +221,15 @@ grp	HEX(BIT_OR(val_bin))	HEX(BIT_AND(val_bin))	HEX(BIT_XOR(val_bin))
 1	FFFF00	000000	FFFF00
 2	0F	0F	0F
 3	AB	AB	AB
+SELECT grp, HEX(BIT_OR(val_bin) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW)) v FROM t6_s
+ORDER BY grp, v;
+grp	v
+1	00FF00
+1	FF00
+2	0F
+3	AB
+4	00000000
+4	FF
 SET spider_direct_aggregate= 0;
 SELECT HEX(BIT_OR(val_bin)), HEX(BIT_AND(val_bin)), HEX(BIT_XOR(val_bin))
 FROM t6_s WHERE grp = 1;
@@ -229,6 +238,15 @@ SELECT grp, HEX(BIT_OR(val_bin)), HEX(BIT_AND(val_bin)),
 HEX(BIT_XOR(val_bin))
 FROM t6_s WHERE grp < 4 GROUP BY grp;
 ERROR HY000: Mismatched length of operands for bitwise operator: 3 and 2
+SELECT grp, HEX(BIT_OR(val_bin) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW)) v FROM t6_s
+ORDER BY grp, v;
+grp	v
+1	00FF00
+1	FF00
+2	0F
+3	AB
+4	00000000
+4	FF
 SET spider_direct_aggregate= DEFAULT;
 # Known difference: a partial result that equals the neutral value of
 # the declared length is skipped (see is_binary_neutral()), so its

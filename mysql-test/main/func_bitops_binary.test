@@ -700,5 +700,33 @@ SELECT HEX(BIT_AND(a) OVER ()) FROM t;
 DROP TABLE t;
 
 --echo #
+--echo # MDEV-42958 Window BIT_OR over binary strings fails with "Mismatched length of operands" when the frame holds only one value
+--echo #
+
+CREATE TABLE t (id INT, a VARBINARY(4));
+INSERT INTO t VALUES (2,x'01'),(2,x'0203'),(2, x'03');
+
+--echo # BUG if error: each frame holds one value
+SELECT id, HEX(BIT_OR(a) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW)) FROM t;
+
+DROP TABLE t;
+
+--echo #
+--echo #  MDEV-42941 Assertion `value.length() == m_value_length' failed in Item_sum_bit::remove_binary_as_window on window BIT_OR over an empty string
+--echo #
+
+CREATE TABLE t (id INT, a VARBINARY(4));
+INSERT INTO t VALUES (1,NULL),(2,x'AA'),(3,x'BB'), (4, NULL);
+
+SELECT id, HEX(BIT_OR(a) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)) FROM t;
+
+UPDATE t SET a='' WHERE a IS NULL;
+
+--error ER_INVALID_BITWISE_OPERANDS_SIZE
+SELECT id, HEX(BIT_OR(a) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)) FROM t;
+
+DROP TABLE t;
+
+--echo #
 --echo # End of 13.3 tests
 --echo #

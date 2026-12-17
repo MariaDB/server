@@ -1384,7 +1384,8 @@ public:
   Item_sum_bit(THD *thd, Item *item_par, ulonglong reset_arg):
     Item_sum_int(thd, item_par), reset_bits(reset_arg), bits(reset_arg),
     num_values_added(0), direct_bits(0), m_binary_bit_counters(nullptr),
-    m_binary_length(0), m_value_length(0), direct_binary_length(0),
+    m_binary_length(0), m_value_length(0), m_prev_value_length(0),
+    direct_binary_length(0),
     m_value_length_seen(FALSE), as_window_function(FALSE), m_binary_mode(FALSE),
     direct_added(FALSE), direct_reseted_field(FALSE) {}
   Item_sum_bit(THD *thd, Item_sum_bit *item);
@@ -1473,6 +1474,12 @@ protected:
     aggregated yet. All values of a group must have this same length.
   */
   uint m_value_length;
+  /*
+    Previous value length. In a window function there will be temporarly
+    an additional element in the frame. This records previous length,
+    so if we attempt to take a value, this should be the same as m_value_length
+  */
+  uint m_prev_value_length;
 
   /* Byte length of the partial result set by direct_add() */
   uint direct_binary_length;
@@ -1495,7 +1502,7 @@ protected:
   bool add_as_window(ulonglong value);
   bool remove_as_window(ulonglong value);
   bool clear_as_window();
-  bool add_binary_as_window(const uchar *val_ptr);
+  bool add_binary_as_window(const uchar *val_ptr, size_t length);
   bool remove_binary_as_window(const String &value);
   virtual void set_bits_from_counters()= 0;
 
