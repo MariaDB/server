@@ -1,0 +1,24 @@
+#
+# Test EdDSA (Ed25519) certificate support via --ssl-cert-add / --ssl-key-add.
+# Ed25519 can only be used in TLS 1.3 handshakes. The server is started with
+# the EdDSA certificate as the only certificate (first --ssl-cert-add becomes
+# the primary), so a successful TLS 1.3 connection proves the EdDSA handshake.
+#
+--source include/not_embedded.inc
+--source include/have_ssl_communication.inc
+--source include/have_openssl.inc
+--source include/have_tlsv13.inc
+
+--echo #
+--echo # Verify Ssl_server_cert_types global status shows only EdDSA
+--echo #
+SHOW GLOBAL STATUS LIKE 'Ssl_server_cert_types';
+
+--echo #
+--echo # A TLS 1.3 connection must be served the EdDSA certificate
+--echo #
+connect (tls13_con,localhost,root,,,,,SSL);
+SHOW STATUS LIKE 'Ssl_version';
+SHOW STATUS LIKE 'Ssl_server_cert_type';
+disconnect tls13_con;
+connection default;
