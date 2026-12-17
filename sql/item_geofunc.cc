@@ -1370,6 +1370,11 @@ public:
   }
   int store_shapes(Gcalc_shape_transporter *trn) const
   { return geom->store_shapes(trn); }
+  bool is_malformed() const
+  {
+    Gcalc_discard_transporter trn;
+    return geom->store_shapes(&trn);
+  }
   int shape_type() const
   { return geom->get_class_info()->m_type_id; }
 };
@@ -1448,7 +1453,8 @@ static void handle_sp_crosses_func_case(Gcalc_function &func,
   Stores each part of g1 and g2 whose bounding box intersects the box of
   the other operand.  Returns false when every part of one operand lies
   outside the box of the other, because the operands are then disjoint.
-  On a malformed operand, sets null_value and returns false.
+  On a malformed operand, including one left unstored, sets null_value
+  and returns false.
 */
 
 static bool store_shapes_inside_mbrs(Gcalc_function &func,
@@ -1462,7 +1468,10 @@ static bool store_shapes_inside_mbrs(Gcalc_function &func,
   Gcalc_operation_transporter_inside_mbr trn2(&func, &collector, &g1.mbr);
 
   if (!g1.mbr.intersects(&g2.mbr))
+  {
+    null_value= g1.is_malformed() || g2.is_malformed();
     return false;
+  }
 
   /*
     A part is kept when its box comes within 1e-5 of the box of the other
@@ -1470,8 +1479,13 @@ static bool store_shapes_inside_mbrs(Gcalc_function &func,
   */
   g2_mbr.buffer(1e-5);
 
-  if ((null_value= g1.store_shapes(&trn1)) || !trn1.stored_any_shape())
+  if ((null_value= g1.store_shapes(&trn1)))
     return false;
+  if (!trn1.stored_any_shape())
+  {
+    null_value= g2.is_malformed();
+    return false;
+  }
   if ((null_value= g2.store_shapes(&trn2)))
     return false;
   return trn2.stored_any_shape();
@@ -1537,6 +1551,8 @@ bool Item_func_spatial_precise_rel::val_bool()
       }
       break;
     case SP_INTERSECTS_FUNC:
+      if (!g1.mbr.intersects(&g2.mbr))
+        goto exit;
       func.add_operation(Gcalc_function::v_find_t |
                          Gcalc_function::op_intersection, 2);
       if (!store_shapes_inside_mbrs(func, collector, g1, g2, null_value))

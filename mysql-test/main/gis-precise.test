@@ -776,3 +776,41 @@ SELECT ST_Intersects(ST_GeomFromText('GEOMETRYCOLLECTION(
 SET @sq= NULL;
 SET @tri= NULL;
 SET @two= NULL;
+
+
+--echo #
+--echo # MDEV-15066 a malformed operand left out of the scan
+--echo #
+--echo # @bad is MULTILINESTRING((0 0,10 10),()), whose second linestring has
+--echo # zero points.  ST_GeomFromText and ST_GeomFromWKB reject it, so it is
+--echo # written as bytes of the internal format.  Its bounding box is
+--echo # (0 0,10 10).  ST_Disjoint gives NULL for a malformed operand, also
+--echo # when the bounding boxes show the operands disjoint before the operand
+--echo # is stored.  ST_Intersects gives NULL when the bounding boxes overlap
+--echo # and 0 when they are apart.
+
+SET @bad= x'000000000105000000020000000102000000020000000000000000000000000000000000000000000000000024400000000000002440010200000000000000';
+
+--echo # both points of the multipoint outside the bounding box of @bad -> NULL
+SELECT ST_Disjoint(ST_GeomFromText('MULTIPOINT(-5 5,15 5)'), @bad) a;
+SELECT ST_Intersects(ST_GeomFromText('MULTIPOINT(-5 5,15 5)'), @bad) a;
+--echo # reversed operand order -> NULL
+SELECT ST_Disjoint(@bad, ST_GeomFromText('MULTIPOINT(-5 5,15 5)')) a;
+SELECT ST_Intersects(@bad, ST_GeomFromText('MULTIPOINT(-5 5,15 5)')) a;
+--echo # bounding boxes apart, ST_Disjoint -> NULL
+SELECT ST_Disjoint(ST_GeomFromText('POINT(100 100)'), @bad) a;
+SELECT ST_Disjoint(@bad, ST_GeomFromText('POINT(100 100)')) a;
+--echo # bounding boxes apart, ST_Intersects -> 0
+SELECT ST_Intersects(ST_GeomFromText('POINT(100 100)'), @bad) a;
+SELECT ST_Intersects(@bad, ST_GeomFromText('POINT(100 100)')) a;
+
+--echo # a GEOMETRY column accepts the same bytes
+CREATE TABLE t1 (g GEOMETRY NOT NULL);
+INSERT INTO t1 VALUES (@bad), (ST_GeomFromText('POINT(1 1)')),
+                      (ST_GeomFromText('POINT(20 20)'));
+--echo # both points are disjoint from the multipoint, @bad gives NULL -> 2
+SELECT COUNT(*) FROM t1
+WHERE ST_Disjoint(ST_GeomFromText('MULTIPOINT(-5 5,15 5)'), g);
+DROP TABLE t1;
+
+SET @bad= NULL;

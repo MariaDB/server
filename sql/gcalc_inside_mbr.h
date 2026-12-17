@@ -62,5 +62,29 @@ public:
   bool stored_any_shape() const { return m_stored_any; }
 };
 
+
+/*
+  Receives the points, lines and polygons of a geometry and discards
+  them.  Reading an operand through it finds a malformed part, such as a
+  linestring of zero points, in an operand left unstored because the
+  bounding boxes already show the operands disjoint.  The computation of
+  the bounding box checks that the stated number of points fits in the
+  data, and a count of zero passes that check.
+*/
+
+class Gcalc_discard_transporter : public Gcalc_shape_transporter
+{
+public:
+  Gcalc_discard_transporter() : Gcalc_shape_transporter(NULL) {}
+  int single_point(double, double) override { return 0; }
+  int start_line() override { return 0; }
+  int complete_line() override { return 0; }
+  int start_poly() override { return 0; }
+  int complete_poly() override { return 0; }
+  int start_ring() override { return 0; }
+  int complete_ring() override { return 0; }
+  int add_point(double, double) override { return 0; }
+};
+
 #endif /*HAVE_SPATIAL*/
 #endif /*GCALC_INSIDE_MBR_INCLUDED*/
