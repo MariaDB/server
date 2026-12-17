@@ -2842,6 +2842,7 @@ slave_killed_err:
 static bool wait_for_relay_log_space(Relay_log_info* rli)
 {
   bool slave_killed=0;
+  bool wait_reported= false;
   bool ignore_log_space_limit;
   Master_info* mi = rli->mi;
   PSI_stage_info old_stage;
@@ -2853,10 +2854,23 @@ static bool wait_for_relay_log_space(Relay_log_info* rli)
                   &rli->log_space_lock,
                   &stage_waiting_for_relay_log_space,
                   &old_stage);
+
   while (rli->log_space_limit < rli->log_space_total &&
          !(slave_killed=io_slave_killed(mi)) &&
          !rli->ignore_log_space_limit)
+  {
+    if (!wait_reported)
+    {
+      sql_print_information(
+          "Slave I/O thread waiting for relay log space: "
+          "limit=%llu bytes, used=%llu bytes",
+          rli->log_space_limit,
+          rli->log_space_total.load());
+      wait_reported= true;
+    }
+
     mysql_cond_wait(&rli->log_space_cond, &rli->log_space_lock);
+  }
 
   ignore_log_space_limit= rli->ignore_log_space_limit;
   rli->ignore_log_space_limit= 0;
