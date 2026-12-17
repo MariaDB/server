@@ -76,4 +76,16 @@ ERROR HY000: Column `s` used in period `p` specified in update SET list
 EXPLAIN SELECT a FROM t3;
 id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
 1	SIMPLE	t3	index	NULL	a	5	NULL	2	Using index
+# DELETE is not affected: multi_delete disables keyread in
+# initialize_tables(), after the tables are locked
+FLUSH TABLES;
+LOCK TABLES t1 READ, t2 READ;
+DELETE FROM t1;
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+DELETE t1 FROM t1, t2 WHERE t1.a= t2.b;
+ERROR HY000: Table 't1' was locked with a READ lock and can't be updated
+UNLOCK TABLES;
+EXPLAIN SELECT a FROM t1;
+id	select_type	table	type	possible_keys	key	key_len	ref	rows	Extra
+1	SIMPLE	t1	index	NULL	a	5	NULL	2	Using index
 DROP TABLE t1, t2, t3;

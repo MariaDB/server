@@ -67,4 +67,15 @@ FLUSH TABLES;
 UPDATE t3 FOR PORTION OF p FROM '2000-06-01' TO '2001-01-01' SET s= '2000-02-01';
 EXPLAIN SELECT a FROM t3;
 
+--echo # DELETE is not affected: multi_delete disables keyread in
+--echo # initialize_tables(), after the tables are locked
+FLUSH TABLES;
+LOCK TABLES t1 READ, t2 READ;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+DELETE FROM t1;
+--error ER_TABLE_NOT_LOCKED_FOR_WRITE
+DELETE t1 FROM t1, t2 WHERE t1.a= t2.b;
+UNLOCK TABLES;
+EXPLAIN SELECT a FROM t1;
+
 DROP TABLE t1, t2, t3;
