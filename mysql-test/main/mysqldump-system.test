@@ -227,3 +227,29 @@ SELECT JSON_VALUE(priv, '$.password_lifetime') AS lifetime FROM mysql.global_pri
 DROP USER e@localhost;
 --remove_file $MYSQLTEST_VARDIR/tmp/dump_e.sql
 --remove_file $MYSQLTEST_VARDIR/tmp/e.sql
+
+--echo # MDEV-43561 mariadb-dump --system=users - after a reload, an expired password works again with no change
+CREATE USER x1@localhost IDENTIFIED BY 'p1' PASSWORD EXPIRE;
+CREATE USER x2@localhost IDENTIFIED VIA mysql_native_password USING PASSWORD('p2')
+  OR mysql_native_password USING PASSWORD('p3') PASSWORD EXPIRE;
+--exec $MYSQL_DUMP --skip-comments --system=users > $MYSQLTEST_VARDIR/tmp/dump_x.sql
+--perl
+open(F, '<', "$ENV{MYSQLTEST_VARDIR}/tmp/dump_x.sql") or die $!;
+open(O, '>', "$ENV{MYSQLTEST_VARDIR}/tmp/x.sql") or die $!;
+print O grep(/x[12].@.localhost/, <F>);
+EOF
+--cat_file $MYSQLTEST_VARDIR/tmp/x.sql
+DROP USER x1@localhost, x2@localhost;
+--exec $MYSQL < $MYSQLTEST_VARDIR/tmp/x.sql
+connect (c1,localhost,x1,p1,);
+--error ER_MUST_CHANGE_PASSWORD
+SELECT 1;
+disconnect c1;
+connect (c2,localhost,x2,p3,);
+--error ER_MUST_CHANGE_PASSWORD
+SELECT 1;
+disconnect c2;
+connection default;
+DROP USER x1@localhost, x2@localhost;
+--remove_file $MYSQLTEST_VARDIR/tmp/dump_x.sql
+--remove_file $MYSQLTEST_VARDIR/tmp/x.sql

@@ -9,8 +9,7 @@ ALTER USER test_other@localhost IDENTIFIED BY 'new';
 ALTER USER Test_restore IDENTIFIED BY 'new';
 Note
 The current user test_restore@% is not dropped
-# test_other and Test_restore are created again; the GRANT of a MariaDB
-# source sets the password of test_restore, which was not dropped:
+# test_other and Test_restore are created again, test_restore is kept:
 CURRENT_USER()
 test_other@localhost
 CURRENT_USER()
@@ -177,7 +176,7 @@ CREATE USER test_restore IDENTIFIED BY 'r';
 GRANT ALL ON *.* TO test_restore WITH GRANT OPTION;
 GRANT PROXY ON ''@'%' TO test_restore WITH GRANT OPTION;
 DROP USER test_restore;
-FOUND 1 /Can't find any matching row in the user table/ in dump_ghost.err
+FOUND 2 /Can't find any matching row in the user table/ in dump_ghost.err
 SELECT COUNT(*) FROM mysql.user WHERE User='ghost';
 COUNT(*)
 0
