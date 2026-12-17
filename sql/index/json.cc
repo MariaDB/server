@@ -18,9 +18,6 @@
 #include "hlindex.h"
 #include "json.h"
 #include "create_options.h"
-#include "sql_tree.h"
-#include "sql_hset.h"
-#include "item_func.h"
 #include <json_lib.h>
 #include "key.h"
 #include <math.h>
@@ -79,7 +76,8 @@ public:
   ~json_index() { DBUG_ASSERT(!delete_handler); }
   int insert_row(TABLE *tbl, KEY *keyinfo) override;
   int read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
-                 size_t value_len, ulonglong limit, bool ref_only) override;
+                 size_t value_len, ulonglong /*limit*/,
+                 bool ref_only) override;
   int read_next(TABLE *tbl) override;
   int read_end(TABLE *tbl) override;
   int delete_row(TABLE *tbl, const uchar *rec, KEY *keyinfo) override;
@@ -550,7 +548,8 @@ int json_index::delete_all(TABLE *tbl, KEY *keyinfo, bool truncate)
   caller (see QUICK_JSON_INDEX_SELECT, which uses ref_only=true for this).
 */
 int json_index::read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
-                           size_t value_len, ulonglong limit, bool ref_only_arg)
+                           size_t value_len, ulonglong /*limit*/,
+                           bool ref_only_arg)
 {
   DBUG_ASSERT(keyinfo->algorithm == HA_KEY_ALG_ARRAY);
   DBUG_ASSERT(keyinfo->usable_key_parts == 1);
