@@ -4595,6 +4595,80 @@ static char *getTableName(int reset, int want_sequences)
 
 
 /*
+  s as a '' literal, escaped for the connection character set, with each
+  comment end as *\/: safe inside a version comment.
+*/
+static std::string dump_literal(const char *s)
+{
+  size_t len= strlen(s);
+  std::string buf(2*len + 1, '\0');
+  my_bool overflow;
+  buf.resize(escape_string_for_mysql(charset_info, &buf[0], buf.size(), s, len,
+                                     &overflow));
+  std::string out("'");
+  for (size_t i= 0; i < buf.size(); i++)
+  {
+    out+= buf[i];
+    /* '*' and '/' are never a part of a multi-byte character */
+    if (buf[i] == '*' && i + 1 < buf.size() && buf[i + 1] == '/')
+      out+= '\\';
+  }
+  return out+= '\'';
+}
+
+
+/* A name, or user@host, as a '' literal safe in a version comment */
+static std::string quoted(const char *name, const char *host= NULL)
+{
+  return host ? dump_literal(name) + "@" + dump_literal(host) :
+                dump_literal(name);
+}
+
+
+/* A MySQL role: name, with its host for MySQL only */
+static std::string quoted_mysql_role(const char *name, const char *host)
+{
+  return dump_literal(name) + "/*!80001 @" + dump_literal(host) + " */";
+}
+
+
+/*
+  CREATE a role administered by the import role, so the importer can grant it.
+*/
+static void emit_create_role(const char *quoted_role)
+{
+  /* MySQL-8.0 export capability */
+  if (opt_replace_into)
+    fprintf(md_result_file, "/*!80001 DROP ROLE IF EXISTS %s */;\n",
+            quoted_role);
+  fprintf(md_result_file, "/*!80001 CREATE ROLE %s%s */;\n",
+          opt_ignore ? "IF NOT EXISTS " : "", quoted_role);
+  fprintf(md_result_file,
+    "%sCREATE %sROLE %s%s WITH ADMIN mariadb_dump_import_role */;\n",
+    opt_replace_into ? "/*M!100103 " : "/*M!100005 ",
+    opt_replace_into ? "OR REPLACE " : "",
+    opt_ignore ? "IF NOT EXISTS " : "", quoted_role);
+}
+
+/* GRANT role TO grantee; admin is " WITH ADMIN OPTION" or empty */
+static void emit_role_grant(const char *role, const char *grantee,
+                            const char *admin= "")
+{
+  fprintf(md_result_file, "/*M!100005 GRANT %s TO %s%s */;\n",
+          role, grantee, admin);
+}
+
+/* SET DEFAULT ROLE: the role is already granted to the account */
+static void emit_set_default_role(const char *role, const char *account)
+{
+  fprintf(md_result_file, "/*M!100005 SET DEFAULT ROLE %s FOR %s */;\n",
+          role, account);
+  fprintf(md_result_file, "/*!80001 ALTER USER %s DEFAULT ROLE %s */;\n",
+          account, role);
+}
+
+
+/*
   dump user/role grants
   ARGS
   user_role: is either a user, or a role
@@ -4616,10 +4690,12 @@ static int dump_grants(const char *user_role)
   }
   while ((row= mysql_fetch_row(tableres)))
   {
-    if (strncmp(row[0], "SET DEFAULT ROLE", sizeof("SET DEFAULT ROLE") - 1) == 0)
+    DBUG_ASSERT(row[0]);
+    if (strncmp(row[0], STRING_WITH_LEN("SET DEFAULT ROLE")) == 0)
       continue;
     fprintf(md_result_file, "%s;\n", row[0]);
   }
+  check_io(md_result_file);
   mysql_free_result(tableres);
   dynstr_free(&sqlbuf);
   return 0;
@@ -4628,17 +4704,17 @@ static int dump_grants(const char *user_role)
 
 /*
   dump CREATE USER. With --replace the account is dropped and created again,
-  unless it is the importer's own: current_user is the account as
-  CURRENT_USER() prints it, user@host unquoted, as a literal.
+  unless it is the importer's own.
 */
-static int dump_create_user(const char *user, const char *current_user)
+static int dump_create_user(const char *account, const char *user,
+                            const char *host)
 {
   DYNAMIC_STRING sqlbuf;
   MYSQL_ROW row;
   MYSQL_RES *tableres;
 
   init_dynamic_string_checked(&sqlbuf, "SHOW CREATE USER ", 256, 1024);
-  dynstr_append_checked(&sqlbuf, user);
+  dynstr_append_checked(&sqlbuf, account);
 
   if (mysql_query_with_error_report(mysql, &tableres, sqlbuf.str))
   {
@@ -4656,7 +4732,9 @@ static int dump_create_user(const char *user, const char *current_user)
     /* The account and its clauses, from the space after CREATE USER */
     const char *user_str= row[0] + sizeof("CREATE USER") - 1;
     if (opt_replace_into)
-      /* User names are case-sensitive, CURRENT_USER() comparison is not */
+    {
+      /* CURRENT_USER() is user@host, unquoted; user names are case-sensitive */
+      std::string current= quoted((std::string(user) + "@" + host).c_str());
       fprintf(md_result_file,
               "DELIMITER |\n"
               "IF CAST(CURRENT_USER() AS BINARY)=%s THEN\n"
@@ -4665,10 +4743,12 @@ static int dump_create_user(const char *user, const char *current_user)
               "ELSE\n"
               "  CREATE OR REPLACE USER%s;\n"
               "END IF|\n"
-              "DELIMITER ;\n", current_user, user_str);
+              "DELIMITER ;\n", current.c_str(), user_str);
+    }
     else
       fprintf(md_result_file, "CREATE USER%s%s;\n",
               opt_ignore ? " IF NOT EXISTS" : "", user_str);
+    check_io(md_result_file);
   }
   mysql_free_result(tableres);
   dynstr_free(&sqlbuf);
@@ -4677,22 +4757,184 @@ static int dump_create_user(const char *user, const char *current_user)
 
 
 /*
-  dump all users, roles and their grants
+  Roles of a MariaDB source: every role is created, then each membership
+  granted. The roles are created WITH ADMIN mariadb_dump_import_role, so the
+  order of CREATE ROLE does not matter. PUBLIC is not created: it exists
+  already. The roles are returned in *roles, for dump_role_grants_maria().
 */
+static int dump_roles_maria(MYSQL_RES **roles)
+{
+  MYSQL_ROW row;
+  MYSQL_RES *tableres;
+  int result= 0;
 
+  if (mysql_query_with_error_report(mysql, roles,
+      "SELECT user FROM mysql.user WHERE is_role='Y' ORDER BY user"))
+    return 1;
+  while ((row= mysql_fetch_row(*roles)))
+  {
+    DBUG_ASSERT(row[0]);
+    if (strcmp(row[0], "PUBLIC"))
+      emit_create_role(quoted(row[0]).c_str());
+  }
+  check_io(md_result_file);
+
+  if (mysql_query_with_error_report(mysql, &tableres,
+      "SELECT role, user, host, Admin_option FROM mysql.roles_mapping "
+      "ORDER BY role, user, host"))
+    result= 1;
+  else
+  {
+    while ((row= mysql_fetch_row(tableres)))
+    {
+      DBUG_ASSERT(row[0] && row[1] && row[2] && row[3]);
+      /* A role grantee has no host */
+      emit_role_grant(quoted(row[0]).c_str(),
+                      quoted(row[1], row[2][0] ? row[2] : NULL).c_str(),
+                      (row[3][0] == 'Y') ? " WITH ADMIN OPTION" : "");
+    }
+    check_io(md_result_file);
+    mysql_free_result(tableres);
+  }
+  return result;
+}
+
+
+/* The grants of the roles of a MariaDB source, PUBLIC included; frees roles */
+static int dump_role_grants_maria(MYSQL_RES *roles)
+{
+  MYSQL_ROW row;
+  int result= 0;
+
+  if (!roles)
+    return 1;
+  mysql_data_seek(roles, 0);
+  while ((row= mysql_fetch_row(roles)))
+  {
+    DBUG_ASSERT(row[0]);
+    if (dump_grants(quoted(row[0]).c_str()))
+      result= 1;
+  }
+  mysql_free_result(roles);
+  return result;
+}
+
+
+/* MariaDB users: the default role */
+static int dump_default_roles_maria()
+{
+  MYSQL_ROW row;
+  MYSQL_RES *tableres;
+
+  if (mysql_query_with_error_report(mysql, &tableres,
+      "SELECT default_role, User, Host FROM mysql.user "
+      "/*M!100005 WHERE is_role='N' */"))
+    return 1;
+
+  while ((row= mysql_fetch_row(tableres)))
+  {
+    DBUG_ASSERT(row[0] && row[1] && row[2]);
+    emit_set_default_role(row[0][0] ? quoted(row[0]).c_str() : "NONE",
+                          quoted(row[1], row[2]).c_str());
+  }
+  check_io(md_result_file);
+  mysql_free_result(tableres);
+  return 0;
+}
+
+
+/*
+  Roles of a MySQL 8 source: the roles, their grants and the default roles,
+  with the grants of the users.
+*/
+static int dump_roles_mysql()
+{
+  MYSQL_ROW row;
+  MYSQL_RES *tableres;
+  int result= 0;
+
+  /*
+     TODO Mysql - misses roles that have no admin or role members.
+     MySQL roles don't require an admin.
+  */
+  if (mysql_query_with_error_report(mysql, &tableres,
+      "WITH RECURSIVE create_role_order AS"
+      "  (SELECT 1 AS n,"
+      "          re.*"
+      "   FROM mysql.role_edges re"
+      "   JOIN mysql.user u ON re.TO_HOST=u.HOST"
+      "   AND re.TO_USER = u.USER"
+      "   LEFT JOIN mysql.role_edges re2 ON re.TO_USER=re2.FROM_USER"
+      "   AND re2.TO_HOST=re2.FROM_HOST"
+      "   WHERE re2.FROM_USER IS NULL"
+      "   UNION SELECT c.n+1,"
+      "                re.*"
+      "   FROM create_role_order c"
+      "   JOIN mysql.role_edges re ON c.FROM_USER=re.TO_USER"
+      "   AND c.FROM_HOST=re.TO_HOST) "
+      "SELECT FROM_USER, FROM_HOST, TO_USER, TO_HOST, n, WITH_ADMIN_OPTION "
+      "FROM create_role_order "
+      "ORDER BY n,"
+      "         FROM_USER,"
+      "         FROM_HOST,"
+      "         TO_USER,"
+      "         TO_HOST,"
+      "         WITH_ADMIN_OPTION"))
+    return 1;
+  while ((row= mysql_fetch_row(tableres)))
+  {
+    std::string role= quoted_mysql_role(row[0], row[1]);
+    /* The grantee is a user at the first level, else a role */
+    std::string grantee= strcmp(row[4], "1") ? quoted_mysql_role(row[2], row[3])
+                                             : quoted(row[2], row[3]);
+    emit_create_role(role.c_str());
+    /* A space between two comment ends: the client misreads them joined */
+    emit_role_grant(role.c_str(), grantee.c_str(),
+                    (row[5][0] == 'Y') ? " WITH ADMIN OPTION" : "");
+  }
+  mysql_free_result(tableres);
+
+  /* users and their default role */
+  if (mysql_query_with_error_report(mysql, &tableres,
+      "SELECT DEFAULT_ROLE_USER, DEFAULT_ROLE_HOST, mu.USER, mu.HOST "
+      "FROM mysql.user mu LEFT JOIN mysql.default_roles using (USER, HOST)"))
+    return 1;
+  while ((row= mysql_fetch_row(tableres)))
+  {
+    std::string role= row[1] ? quoted(row[0], row[1]) : "NONE";
+    std::string account= quoted(row[2], row[3]);
+    if (dump_grants(account.c_str()))
+      result= 1;
+    emit_set_default_role(role.c_str(), account.c_str());
+  }
+  mysql_free_result(tableres);
+
+  if (mysql_query_with_error_report(mysql, &tableres,
+      "SELECT DISTINCT FROM_USER, FROM_HOST FROM mysql.role_edges"))
+    return 1;
+  while ((row= mysql_fetch_row(tableres)))
+  {
+    if (dump_grants(quoted(row[0], row[1]).c_str()))
+      result= 1;
+  }
+  mysql_free_result(tableres);
+  return result;
+}
+
+
+/* dump all users, roles, and their grants */
 static int dump_all_users_roles_and_grants()
 {
   MYSQL_ROW row;
   MYSQL_RES *tableres;
+  MYSQL_RES *maria_roles= NULL;
   int result= 0;
   /* Roles added in MariaDB-10.0.5 or MySQL-8.0 */
   my_bool maria_roles_exist= (mysql_get_server_version(mysql) >= 100005);
   my_bool mysql_roles_exist= (mysql_get_server_version(mysql) >= 80001) && !maria_roles_exist;
 
   if (mysql_query_with_error_report(mysql, &tableres,
-                                    "SELECT CONCAT(QUOTE(u.user), '@', QUOTE(u.Host)) AS u,"
-                                    " QUOTE(CONCAT(u.user, '@', u.Host)) "
-                                    "FROM mysql.user u "
+                                    "SELECT u.user, u.Host FROM mysql.user u "
                                     " /*!80001 LEFT JOIN mysql.role_edges e "
                                     "            ON u.user=e.from_user "
                                     "              AND u.host=e.from_host "
@@ -4701,21 +4943,12 @@ static int dump_all_users_roles_and_grants()
     return 1;
   while ((row= mysql_fetch_row(tableres)))
   {
-    if (dump_create_user(row[0], row[1]))
-      result= 1;
-    /* if roles exist, defer dumping grants until after roles created */
-    if (maria_roles_exist || mysql_roles_exist)
-      continue;
-    if (dump_grants(row[0]))
+    if (dump_create_user(quoted(row[0], row[1]).c_str(), row[0], row[1]))
       result= 1;
   }
-  mysql_free_result(tableres);
-
-  if (!(maria_roles_exist || mysql_roles_exist))
-    goto exit;
 
   /*
-     Preserve current role active role, in case this dump is imported
+     Preserve the current active role, in case this dump is imported
      in the same connection that assumes the active role at the beginning
      is the same as at the end of the connection. This is so:
 
@@ -4734,134 +4967,46 @@ static int dump_all_users_roles_and_grants()
      have the necessary privileges to grant users to a created role or to
      create new admins for the created role.
 
-     At the end of the import the mariadb_dump_import_role is be dropped,
-     which implicitly drops all its admin aspects of the dropped role.
+     At the end of the import the mariadb_dump_import_role is dropped,
+     which implicitly drops all its admin grants on the new roles.
      This is significantly easier than revoking the ADMIN of each role
      from the current user.
   */
-  fputs("SELECT COALESCE(CURRENT_ROLE(),'NONE') into @current_role;\n"
-        "CREATE ROLE IF NOT EXISTS mariadb_dump_import_role;\n"
-	"GRANT mariadb_dump_import_role TO CURRENT_USER();\n"
-        "SET ROLE mariadb_dump_import_role;\n"
-        , md_result_file);
-  /* No show create role yet, MDEV-22311 */
-  /* Roles, with user admins first, then roles they administer, and recurse on that */
-  if (maria_roles_exist && mysql_query_with_error_report(mysql, &tableres,
-      "WITH RECURSIVE create_role_order AS"
-      "  (SELECT 1 as n, roles_mapping.*"
-      "   FROM mysql.roles_mapping"
-      "   JOIN mysql.user USING (user,host)"
-      "   WHERE is_role='N'"
-      "     AND Admin_option='Y'"
-      "   UNION SELECT c.n+1, r.*"
-      "   FROM create_role_order c"
-      "   JOIN mysql.roles_mapping r ON c.role=r.user"
-      "   AND r.host=''"
-      "   AND r.Admin_option='Y') "
-      "SELECT QUOTE(ROLE) AS r,"
-      "       CONCAT(QUOTE(user),"
-      "	      IF(HOST='', '', CONCAT('@', QUOTE(HOST)))) AS c,"
-      "       Admin_option "
-      "FROM create_role_order ORDER BY n, r, user"))
-    return 1;
-  /*
-     TODO Mysql - misses roles that have no admin or role members.
-     MySQL roles don't require an admin.
-  */
-  if (mysql_roles_exist && mysql_query_with_error_report(mysql, &tableres,
-      "WITH RECURSIVE create_role_order AS"
-      "  (SELECT 1 AS n,"
-      "          re.*"
-      "   FROM mysql.role_edges re"
-      "   JOIN mysql.user u ON re.TO_HOST=u.HOST"
-      "   AND re.TO_USER = u.USER"
-      "   LEFT JOIN mysql.role_edges re2 ON re.TO_USER=re2.FROM_USER"
-      "   AND re2.TO_HOST=re2.FROM_HOST"
-      "   WHERE re2.FROM_USER IS NULL"
-      "   UNION SELECT c.n+1,"
-      "                re.*"
-      "   FROM create_role_order c"
-      "   JOIN mysql.role_edges re ON c.FROM_USER=re.TO_USER"
-      "   AND c.FROM_HOST=re.TO_HOST) "
-      "SELECT CONCAT(QUOTE(FROM_USER), '/*!80001 @', QUOTE(FROM_HOST), '*/') AS r,"
-      "       CONCAT(QUOTE(TO_USER), IF(n=1, CONCAT('@', QUOTE(TO_HOST)),"
-      "                                 CONCAT('/*!80001 @', QUOTE(TO_HOST), ' */'))) AS u,"
-      "       WITH_ADMIN_OPTION "
-      "FROM create_role_order "
-      "ORDER BY n,"
-      "         FROM_USER,"
-      "         FROM_HOST,"
-      "         TO_USER,"
-      "         TO_HOST,"
-      "         WITH_ADMIN_OPTION"))
-    return 1;
-  while ((row= mysql_fetch_row(tableres)))
+  if (maria_roles_exist || mysql_roles_exist)
+    fputs("SELECT COALESCE(CURRENT_ROLE(),'NONE') into @current_role;\n"
+          "CREATE ROLE IF NOT EXISTS mariadb_dump_import_role;\n"
+          "GRANT mariadb_dump_import_role TO CURRENT_USER();\n"
+          "SET ROLE mariadb_dump_import_role;\n"
+          , md_result_file);
+
+  /* No show create role yet, MDEV-22311. SET DEFAULT ROLE needs the grants. */
+  if (maria_roles_exist)
   {
-    /* MySQL-8.0 export capability */
-    if (opt_replace_into)
-      fprintf(md_result_file,
-        "/*!80001 DROP ROLE IF EXISTS %s */;\n", row[0]);
-    fprintf(md_result_file,
-      "/*!80001 CREATE ROLE %s%s */;\n", opt_ignore ? "IF NOT EXISTS " : "", row[0]);
-    /* By default created with current role */
-    fprintf(md_result_file,
-      "%sROLE %s%s WITH ADMIN mariadb_dump_import_role */;\n",
-      opt_replace_into ? "/*M!100103 CREATE OR REPLACE ": "/*M!100005 CREATE ",
-      opt_ignore ? "IF NOT EXISTS " : "", row[0]);
-    fprintf(md_result_file, "/*M!100005 GRANT %s TO %s%s*/;\n",
-            row[0], row[1], (row[2][0] == 'Y') ? " WITH ADMIN OPTION " : "");
+    result|= dump_roles_maria(&maria_roles);
+    result|= dump_default_roles_maria();
+  }
+  else if (mysql_roles_exist)
+    result|= dump_roles_mysql();
+
+  /* Grants come last: every account and role exists, and roles are granted */
+  if (!mysql_roles_exist)
+  {
+    mysql_data_seek(tableres, 0);
+    while ((row= mysql_fetch_row(tableres)))
+    {
+      if (dump_grants(quoted(row[0], row[1]).c_str()))
+        result= 1;
+    }
   }
   mysql_free_result(tableres);
+  if (maria_roles_exist)
+    result|= dump_role_grants_maria(maria_roles);
 
-  /* users and their default role */
-  if (maria_roles_exist && mysql_query_with_error_report(mysql, &tableres,
-      "select IF(default_role='', 'NONE', QUOTE(default_role)) as r,"
-      "concat(QUOTE(User), '@', QUOTE(Host)) as u FROM mysql.user  "
-      "/*M!100005 WHERE is_role='N' */"))
-    return 1;
-  if (mysql_roles_exist && mysql_query_with_error_report(mysql, &tableres,
-      "SELECT IF(DEFAULT_ROLE_HOST IS NULL, 'NONE', CONCAT(QUOTE(DEFAULT_ROLE_USER),"
-      "                                                    '@', QUOTE(DEFAULT_ROLE_HOST))) as r,"
-      "  CONCAT(QUOTE(mu.USER),'@',QUOTE(mu.HOST)) as u "
-      "FROM mysql.user mu LEFT JOIN mysql.default_roles using (USER, HOST)"))
-  {
-    mysql_free_result(tableres);
-    return 1;
-  }
-
-  while ((row= mysql_fetch_row(tableres)))
-  {
-    if (dump_grants(row[1]))
-      result= 1;
-    fprintf(md_result_file, "/*M!100005 SET DEFAULT ROLE %s FOR %s */;\n", row[0], row[1]);
-    fprintf(md_result_file, "/*!80001 ALTER USER %s DEFAULT ROLE %s */;\n", row[1], row[0]);
-  }
-  mysql_free_result(tableres);
-
-  if (maria_roles_exist && mysql_query_with_error_report(mysql, &tableres,
-      "SELECT DISTINCT QUOTE(m.role) AS r "
-      "   FROM mysql.roles_mapping m"
-      "   JOIN mysql.user u ON u.user = m.role"
-      "   WHERE is_role='Y'"
-      "     AND Admin_option='Y'"
-      "   ORDER BY m.role"))
-    return 1;
-  if (mysql_roles_exist && mysql_query_with_error_report(mysql, &tableres,
-      "SELECT DISTINCT CONCAT(QUOTE(FROM_USER),'@', QUOTE(FROM_HOST)) AS r "
-      "FROM mysql.role_edges"))
-    return 1;
-  while ((row= mysql_fetch_row(tableres)))
-  {
-    if (dump_grants(row[0]))
-      result= 1;
-  }
-  mysql_free_result(tableres);
-  /* switch back */
-  fputs("SET ROLE NONE;\n"
-        "DROP ROLE mariadb_dump_import_role;\n"
-        "/*M!100203 EXECUTE IMMEDIATE CONCAT('SET ROLE ', @current_role) */;\n",
-        md_result_file);
-exit:
+  if (maria_roles_exist || mysql_roles_exist)
+    fputs("SET ROLE NONE;\n"
+          "DROP ROLE mariadb_dump_import_role;\n"
+          "/*M!100203 EXECUTE IMMEDIATE CONCAT('SET ROLE ', @current_role) */;\n",
+          md_result_file);
 
   return result;
 }
