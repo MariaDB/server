@@ -7241,16 +7241,11 @@ SEL_TREE *Item_func_member_of::get_mm_tree(RANGE_OPT_PARAM *param,
                                            Item **cond_ptr)
 {
   DBUG_ENTER("Item_func_member_of::get_mm_tree");
-  /*
-    A range built from get_mm_leaf() below is a point lookup for rows whose
-    array *contains* the value -- the correct (and only) shape for MEMBER
-    OF. NOT MEMBER OF asks for rows whose array does *not* contain it,
-    which is not expressible as a range against this index at all,
-    so let it fall back to a full scan + row filter, same as before this
-    range-optimizer hookup existed.
-  */
   if (negated)
+  {
+    /* "col NOT MEMBER OF (js_column)" is not sargable currently */
     DBUG_RETURN(NULL);
+  }
   DBUG_RETURN(get_full_func_mm_tree_for_args(param, args[1], args[0]));
 }
 

@@ -2392,6 +2392,7 @@ get_addon_fields(TABLE *table, uint sortlength,
 /*
 ** functions to change a double or float to a sortable string
 ** The following should work for IEEE
+** @seealso change_sort_key_to_double() for reverse transformation
 */
 
 #define DBL_EXP_DIG (sizeof(double)*8-DBL_MANT_DIG)

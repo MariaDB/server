@@ -1473,8 +1473,10 @@ public:
 
 
 /*
-  Quick select that does a range scan on a single key. The records are
-  returned in key order.
+  Quick select that does a range scan on a single key.
+
+  The records are returned in key order unless MRR is used and
+  specifies otherwise.
 */
 class QUICK_RANGE_SELECT : public QUICK_MERGEABLE_SELECT
 {
