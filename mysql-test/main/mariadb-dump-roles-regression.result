@@ -181,4 +181,57 @@ FOUND 1 /Can't find any matching row in the user table/ in dump_ghost.err
 SELECT COUNT(*) FROM mysql.user WHERE User='ghost';
 COUNT(*)
 0
+# MDEV-43845 mariadb-dump --system=users repeats the grants of a role included by several roles
+CREATE ROLE lat_a;
+CREATE ROLE lat_b;
+CREATE ROLE lat_c;
+CREATE ROLE lat_d;
+CREATE ROLE lat_e;
+GRANT SELECT ON test.* TO lat_d;
+GRANT INSERT ON test.* TO lat_b;
+GRANT UPDATE ON test.* TO lat_c;
+GRANT SELECT ON *.* TO lat_b;
+GRANT lat_d TO lat_b;
+GRANT lat_d TO lat_c;
+GRANT lat_b TO lat_a;
+GRANT lat_c TO lat_a;
+GRANT lat_e TO lat_a;
+SHOW GRANTS FOR lat_a;
+Grants for lat_a
+GRANT INSERT ON `test`.* TO `lat_b`
+GRANT SELECT ON *.* TO `lat_b`
+GRANT SELECT ON `test`.* TO `lat_d`
+GRANT UPDATE ON `test`.* TO `lat_c`
+GRANT USAGE ON *.* TO `lat_a`
+GRANT USAGE ON *.* TO `lat_c`
+GRANT USAGE ON *.* TO `lat_d`
+GRANT USAGE ON *.* TO `lat_e`
+GRANT `lat_b` TO `lat_a`
+GRANT `lat_c` TO `lat_a`
+GRANT `lat_d` TO `lat_b`
+GRANT `lat_d` TO `lat_c`
+GRANT `lat_e` TO `lat_a`
+repeated statements: 0
+DROP ROLE lat_a, lat_b, lat_c, lat_d, lat_e;
+CREATE USER test_restore IDENTIFIED BY 'r';
+GRANT ALL ON *.* TO test_restore WITH GRANT OPTION;
+GRANT PROXY ON ''@'%' TO test_restore WITH GRANT OPTION;
+DROP USER test_restore;
+# nothing was lost: the same grants as before
+SHOW GRANTS FOR lat_a;
+Grants for lat_a
+GRANT INSERT ON `test`.* TO `lat_b`
+GRANT SELECT ON *.* TO `lat_b`
+GRANT SELECT ON `test`.* TO `lat_d`
+GRANT UPDATE ON `test`.* TO `lat_c`
+GRANT USAGE ON *.* TO `lat_a`
+GRANT USAGE ON *.* TO `lat_c`
+GRANT USAGE ON *.* TO `lat_d`
+GRANT USAGE ON *.* TO `lat_e`
+GRANT `lat_b` TO `lat_a`
+GRANT `lat_c` TO `lat_a`
+GRANT `lat_d` TO `lat_b`
+GRANT `lat_d` TO `lat_c`
+GRANT `lat_e` TO `lat_a`
+DROP ROLE lat_a, lat_b, lat_c, lat_d, lat_e;
 # End of 11.8 tests

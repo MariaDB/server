@@ -94,7 +94,6 @@ GRANT USAGE ON *.* TO `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug
 GRANT `role_2` TO `role_1` WITH ADMIN OPTION;
 GRANT SHOW DATABASES ON *.* TO `role_1`;
 GRANT USAGE ON *.* TO `role_2`;
-GRANT USAGE ON *.* TO `role_2`;
 /*M!100005 SET sql_mode=@mariadb_dump_saved_sql_mode */;
 SET ROLE NONE;
 DROP ROLE mariadb_dump_import_role;
@@ -723,7 +722,6 @@ GRANT USAGE ON *.* TO `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug
 GRANT `role_2` TO `role_1` WITH ADMIN OPTION;
 GRANT SHOW DATABASES ON *.* TO `role_1`;
 GRANT USAGE ON *.* TO `role_2`;
-GRANT USAGE ON *.* TO `role_2`;
 /*M!100005 SET sql_mode=@mariadb_dump_saved_sql_mode */;
 SET ROLE NONE;
 DROP ROLE mariadb_dump_import_role;
@@ -1331,7 +1329,6 @@ GRANT `role_2` TO `foobar`@`%`;
 GRANT USAGE ON *.* TO `foobar`@`%` IDENTIFIED VIA test_plugin_server USING 'plug_dest';
 GRANT `role_2` TO `role_1` WITH ADMIN OPTION;
 GRANT SHOW DATABASES ON *.* TO `role_1`;
-GRANT USAGE ON *.* TO `role_2`;
 GRANT USAGE ON *.* TO `role_2`;
 /*M!100005 SET sql_mode=@mariadb_dump_saved_sql_mode */;
 SET ROLE NONE;

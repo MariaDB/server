@@ -62,6 +62,7 @@
 
 #include <welcome_copyright_notice.h> /* ORACLE_WELCOME_COPYRIGHT_NOTICE */
 #include "connection_pool.h"
+#include <unordered_set>
 /* Exit codes */
 
 #define EX_USAGE 1
@@ -4910,9 +4911,12 @@ static void emit_set_default_role(const char *role, const char *account)
   dump user/role grants
   ARGS
   user_role: is either a user, or a role
+  seen: if not NULL, the statements printed so far, to skip a repeat: SHOW
+        GRANTS of a MariaDB role also lists the grants of the roles it includes
 */
 
-static int dump_grants(const char *user_role)
+static int dump_grants(const char *user_role,
+                       std::unordered_set<std::string> *seen= NULL)
 {
   DYNAMIC_STRING sqlbuf;
   MYSQL_ROW row;
@@ -4930,6 +4934,8 @@ static int dump_grants(const char *user_role)
   {
     DBUG_ASSERT(row[0]);
     if (strncmp(row[0], STRING_WITH_LEN("SET DEFAULT ROLE")) == 0)
+      continue;
+    if (seen && !seen->insert(row[0]).second)
       continue;
     fprintf(md_result_file, "%s;\n", row[0]);
   }
@@ -5046,11 +5052,12 @@ static int dump_role_grants_maria(MYSQL_RES *roles)
 
   if (!roles)
     return 1;
+  std::unordered_set<std::string> seen;
   mysql_data_seek(roles, 0);
   while ((row= mysql_fetch_row(roles)))
   {
     DBUG_ASSERT(row[0]);
-    if (dump_grants(quoted(row[0]).c_str()))
+    if (dump_grants(quoted(row[0]).c_str(), &seen))
       result= 1;
   }
   mysql_free_result(roles);
