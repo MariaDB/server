@@ -178,6 +178,36 @@ REVOKE SELECT ON test.* FROM PUBLIC;
 DROP ROLE r_pub;
 --remove_file $pubdump
 
+--echo # MDEV-43844 mariadb-dump --system=users restore creates an account with no password when its CREATE USER fails
+CREATE USER ghost@localhost IDENTIFIED BY 'pw';
+GRANT SELECT ON test.* TO ghost@localhost;
+--let $ghostdump= $MYSQLTEST_VARDIR/tmp/dump_ghost.sql
+--exec $MYSQL_DUMP --system=users --insert-ignore --skip-dump-date > $ghostdump
+DROP USER ghost@localhost;
+--let SEARCH_FILE= $ghostdump
+--let SEARCH_PATTERN= sql_mode=CONCAT_WS\(',', NULLIF\(\@\@sql_mode, ''\), 'NO_AUTO_CREATE_USER'\)
+--source include/search_pattern_in_file.inc
+--echo # the account needs a plugin that the target lacks
+--perl
+my $f= "$ENV{MYSQLTEST_VARDIR}/tmp/dump_ghost.sql";
+open(F, '<', $f) or die $!;
+my @l= <F>;
+close F;
+s/IDENTIFIED BY PASSWORD '[^']*'/IDENTIFIED VIA no_such_plugin/ for grep /`ghost`/, @l;
+open(F, '>', $f) or die $!;
+print F @l;
+close F;
+EOF
+--source include/create_dump_importer.inc
+--exec $MYSQL --user=test_restore --password=r --force < $ghostdump 2> $MYSQLTEST_VARDIR/tmp/dump_ghost.err
+--source include/drop_dump_importer.inc
+--let SEARCH_FILE= $MYSQLTEST_VARDIR/tmp/dump_ghost.err
+--let SEARCH_PATTERN= Can't find any matching row in the user table
+--source include/search_pattern_in_file.inc
+SELECT COUNT(*) FROM mysql.user WHERE User='ghost';
+--remove_file $ghostdump
+--remove_file $MYSQLTEST_VARDIR/tmp/dump_ghost.err
+
 --source include/restore_priv_tables.inc
 
 --echo # End of 13.1 tests

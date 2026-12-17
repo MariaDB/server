@@ -167,4 +167,18 @@ GRANT USAGE ON *.* TO `r_pub`
 REVOKE r_pub FROM PUBLIC;
 REVOKE SELECT ON test.* FROM PUBLIC;
 DROP ROLE r_pub;
+# MDEV-43844 mariadb-dump --system=users restore creates an account with no password when its CREATE USER fails
+CREATE USER ghost@localhost IDENTIFIED BY 'pw';
+GRANT SELECT ON test.* TO ghost@localhost;
+DROP USER ghost@localhost;
+FOUND 1 /sql_mode=CONCAT_WS\(',', NULLIF\(\@\@sql_mode, ''\), 'NO_AUTO_CREATE_USER'\)/ in dump_ghost.sql
+# the account needs a plugin that the target lacks
+CREATE USER test_restore IDENTIFIED BY 'r';
+GRANT ALL ON *.* TO test_restore WITH GRANT OPTION;
+GRANT PROXY ON ''@'%' TO test_restore WITH GRANT OPTION;
+DROP USER test_restore;
+FOUND 1 /Can't find any matching row in the user table/ in dump_ghost.err
+SELECT COUNT(*) FROM mysql.user WHERE User='ghost';
+COUNT(*)
+0
 # End of 13.1 tests

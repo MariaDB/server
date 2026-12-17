@@ -4978,6 +4978,13 @@ static int dump_all_users_roles_and_grants()
           "GRANT mariadb_dump_import_role TO CURRENT_USER();\n"
           "SET ROLE mariadb_dump_import_role;\n"
           , md_result_file);
+  /*
+    Fail a GRANT to an account that was not created (its CREATE was refused),
+    instead of creating a passwordless login.
+  */
+  fputs("/*M!100005 SET @mariadb_dump_saved_sql_mode=@@sql_mode,\n"
+        "  sql_mode=CONCAT_WS(',', NULLIF(@@sql_mode, ''),"
+        " 'NO_AUTO_CREATE_USER') */;\n", md_result_file);
 
   /* No show create role yet, MDEV-22311. SET DEFAULT ROLE needs the grants. */
   if (maria_roles_exist)
@@ -5002,6 +5009,8 @@ static int dump_all_users_roles_and_grants()
   if (maria_roles_exist)
     result|= dump_role_grants_maria(maria_roles);
 
+  fputs("/*M!100005 SET sql_mode=@mariadb_dump_saved_sql_mode */;\n",
+        md_result_file);
   if (maria_roles_exist || mysql_roles_exist)
     fputs("SET ROLE NONE;\n"
           "DROP ROLE mariadb_dump_import_role;\n"
