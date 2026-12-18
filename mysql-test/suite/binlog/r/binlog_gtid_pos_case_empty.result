@@ -1,0 +1,30 @@
+#
+# MDEV-42240 Case conversion of empty BINLOG_GTID_POS() results
+#
+RESET MASTER;
+SELECT OCTET_LENGTH(LOWER(BINLOG_GTID_POS('BINLOG_FILE', 4)))
+AS lower_empty,
+OCTET_LENGTH(UPPER(BINLOG_GTID_POS('BINLOG_FILE', 4)))
+AS upper_empty,
+COLLATION(LOWER(BINLOG_GTID_POS('BINLOG_FILE', 4))) AS gtid_coll,
+OCTET_LENGTH(LOWER(BINLOG_GTID_POS('', 4))) AS empty_name_lower;
+lower_empty	upper_empty	gtid_coll	empty_name_lower
+0	0	utf8mb3_general_ci	0
+CREATE TABLE t1 (id INT, pos INT);
+INSERT INTO t1
+VALUES (1, BINLOG_POS), (2, 4), (3, NULL), (4, BINLOG_POS);
+SELECT id,
+OCTET_LENGTH(LOWER(BINLOG_GTID_POS('BINLOG_FILE', pos))) > 0
+AS non_empty,
+QUOTE(LOWER(BINLOG_GTID_POS('BINLOG_FILE', pos))) =
+QUOTE(BINLOG_GTID_POS('BINLOG_FILE', pos)) AS matches_gtid,
+OCTET_LENGTH(UPPER(BINLOG_GTID_POS('BINLOG_FILE', pos))) = 0
+AS is_empty
+FROM t1 ORDER BY id;
+id	non_empty	matches_gtid	is_empty
+1	1	1	0
+2	0	1	1
+3	NULL	1	NULL
+4	1	1	0
+DROP TABLE t1;
+# End of 11.4 tests
