@@ -1,0 +1,65 @@
+#
+# MDEV-15854 sys.is_uuid()
+#
+SELECT sys.is_uuid(NULL);
+sys.is_uuid(NULL)
+NULL
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db');
+sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db')
+1
+SELECT sys.is_uuid('6CCD780C-BABA-1026-9564-5B8C656024DB');
+sys.is_uuid('6CCD780C-BABA-1026-9564-5B8C656024DB')
+1
+SELECT sys.is_uuid('6ccd780cbaba102695645b8c656024db');
+sys.is_uuid('6ccd780cbaba102695645b8c656024db')
+1
+SELECT sys.is_uuid('{6ccd780c-baba-1026-9564-5b8c656024db}');
+sys.is_uuid('{6ccd780c-baba-1026-9564-5b8c656024db}')
+1
+SELECT sys.is_uuid(UUID());
+sys.is_uuid(UUID())
+1
+SELECT sys.is_uuid('');
+sys.is_uuid('')
+0
+SELECT sys.is_uuid('nope');
+sys.is_uuid('nope')
+0
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024d');
+sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024d')
+0
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024dbb');
+sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024dbb')
+0
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024dg');
+sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024dg')
+0
+SELECT sys.is_uuid('6ccd780cbaba-1026-9564-5b8c656024db');
+sys.is_uuid('6ccd780cbaba-1026-9564-5b8c656024db')
+0
+SELECT sys.is_uuid('{6ccd780cbaba102695645b8c656024db}');
+sys.is_uuid('{6ccd780cbaba102695645b8c656024db}')
+0
+SELECT sys.is_uuid('{6ccd780c-baba-1026-9564-5b8c656024db');
+sys.is_uuid('{6ccd780c-baba-1026-9564-5b8c656024db')
+0
+SELECT sys.is_uuid(' 6ccd780c-baba-1026-9564-5b8c656024db');
+sys.is_uuid(' 6ccd780c-baba-1026-9564-5b8c656024db')
+0
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db\n');
+sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db\n')
+0
+SELECT sys.is_uuid(12345);
+sys.is_uuid(12345)
+0
+SET default_regex_flags= 'MULTILINE';
+SELECT sys.is_uuid('x\n6ccd780c-baba-1026-9564-5b8c656024db');
+sys.is_uuid('x\n6ccd780c-baba-1026-9564-5b8c656024db')
+0
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db\nx');
+sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db\nx')
+0
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db');
+sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db')
+1
+SET default_regex_flags= DEFAULT;

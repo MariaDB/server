@@ -1,0 +1,67 @@
+-- source include/not_embedded.inc
+# Various protocols display ER_NATIVE_FCT_NAME_COLLISION very differently.
+# Disable all of them.
+
+--disable_ps_protocol
+--disable_cursor_protocol
+--disable_view_protocol
+
+--echo #
+--echo # MDEV-15854 sys.bin_to_uuid()
+--echo #
+
+SELECT sys.bin_to_uuid(NULL);
+SELECT sys.bin_to_uuid(NULL, 1);
+
+# Example from the MySQL manual
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB'));
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB'), 0);
+SELECT sys.bin_to_uuid(UNHEX('1026BABA6CCD780C95645B8C656024DB'), 1);
+
+SELECT sys.bin_to_uuid(UNHEX('00000000000000000000000000000000'));
+SELECT sys.bin_to_uuid(UNHEX('FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF'), 1);
+
+# Round trip with a random UUID
+SET @u= UUID();
+SELECT sys.bin_to_uuid(sys.uuid_to_bin(@u)) = @u;
+SELECT sys.bin_to_uuid(sys.uuid_to_bin(@u, 1), 1) = @u;
+SELECT sys.is_uuid(sys.bin_to_uuid(sys.uuid_to_bin(@u)));
+
+# Stored in a BINARY(16) column
+CREATE TABLE t1 (b BINARY(16));
+INSERT INTO t1 VALUES (sys.uuid_to_bin('6ccd780c-baba-1026-9564-5b8c656024db', 1));
+SELECT sys.bin_to_uuid(b, 1) FROM t1;
+DROP TABLE t1;
+
+# The result has the UUID data type
+CREATE TABLE t1 AS SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB')) AS u;
+SHOW CREATE TABLE t1;
+DROP TABLE t1;
+
+--enable_metadata
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB')) AS u;
+--disable_metadata
+
+# Values the UUID data type rejects give NULL and a warning, like CAST
+SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA802615645B8C656024DB'));
+
+# Input that is not 16 bytes is an error
+--error ER_WRONG_VALUE_FOR_TYPE
+SELECT sys.bin_to_uuid(UNHEX('1234'));
+--error ER_WRONG_VALUE_FOR_TYPE
+SELECT sys.bin_to_uuid('');
+
+# One byte too short and one byte too long, strict and not strict
+let $mode= 2;
+while ($mode)
+{
+  --error ER_WRONG_VALUE_FOR_TYPE
+  SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024'));
+  --error ER_WRONG_VALUE_FOR_TYPE
+  SELECT sys.bin_to_uuid(UNHEX('6CCD780CBABA102695645B8C656024DB00'));
+  --error ER_WRONG_VALUE_FOR_TYPE
+  SELECT sys.bin_to_uuid(UNHEX('1026BABA6CCD780C95645B8C656024DB00'), 1);
+  SET sql_mode= '';
+  dec $mode;
+}
+SET sql_mode= DEFAULT;

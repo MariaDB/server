@@ -1,0 +1,40 @@
+-- source include/not_embedded.inc
+# Various protocols display ER_NATIVE_FCT_NAME_COLLISION very differently.
+# Disable all of them.
+
+--disable_ps_protocol
+--disable_cursor_protocol
+--disable_view_protocol
+
+--echo #
+--echo # MDEV-15854 sys.is_uuid()
+--echo #
+
+SELECT sys.is_uuid(NULL);
+
+# Valid forms
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db');
+SELECT sys.is_uuid('6CCD780C-BABA-1026-9564-5B8C656024DB');
+SELECT sys.is_uuid('6ccd780cbaba102695645b8c656024db');
+SELECT sys.is_uuid('{6ccd780c-baba-1026-9564-5b8c656024db}');
+SELECT sys.is_uuid(UUID());
+
+# Invalid forms
+SELECT sys.is_uuid('');
+SELECT sys.is_uuid('nope');
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024d');
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024dbb');
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024dg');
+SELECT sys.is_uuid('6ccd780cbaba-1026-9564-5b8c656024db');
+SELECT sys.is_uuid('{6ccd780cbaba102695645b8c656024db}');
+SELECT sys.is_uuid('{6ccd780c-baba-1026-9564-5b8c656024db');
+SELECT sys.is_uuid(' 6ccd780c-baba-1026-9564-5b8c656024db');
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db\n');
+SELECT sys.is_uuid(12345);
+
+# default_regex_flags must not change the result
+SET default_regex_flags= 'MULTILINE';
+SELECT sys.is_uuid('x\n6ccd780c-baba-1026-9564-5b8c656024db');
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db\nx');
+SELECT sys.is_uuid('6ccd780c-baba-1026-9564-5b8c656024db');
+SET default_regex_flags= DEFAULT;
