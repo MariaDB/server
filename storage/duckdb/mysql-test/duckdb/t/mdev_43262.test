@@ -1,0 +1,58 @@
+--source ../include/have_duckdb.inc
+
+--echo #
+--echo # MDEV-43262: DuckDB DAYNAME() and MONTHNAME() respect lc_time_names
+--echo #
+
+SET NAMES utf8mb4;
+
+CREATE TABLE t_duck (a INT PRIMARY KEY, d DATE, ts DATETIME) ENGINE=DuckDB;
+CREATE TABLE t_inno (a INT PRIMARY KEY, d DATE, ts DATETIME) ENGINE=InnoDB;
+
+INSERT INTO t_duck VALUES
+  (1, '2001-02-05', '2001-02-05 10:20:30'),
+  (2, '2001-01-06', '2001-01-06 00:00:00'),
+  (3, '2001-03-07', '2001-03-07 12:00:00'),
+  (4, '2001-04-08', '2001-04-08 12:00:00'),
+  (5, '2001-05-09', '2001-05-09 12:00:00'),
+  (6, '2001-06-10', '2001-06-10 12:00:00'),
+  (7, '2001-07-11', '2001-07-11 12:00:00'),
+  (8, '2001-08-12', '2001-08-12 12:00:00'),
+  (9, '2001-09-13', '2001-09-13 12:00:00'),
+  (10, '2001-10-14', '2001-10-14 12:00:00'),
+  (11, '2001-11-15', '2001-11-15 12:00:00'),
+  (12, '2001-12-16', '2001-12-16 12:00:00'),
+  (13, NULL, NULL);
+
+INSERT INTO t_inno SELECT * FROM t_duck;
+
+--echo # Jira testcase: de_DE
+SET lc_time_names = 'de_DE';
+--let $d= query_get_value(SELECT DAYNAME(d) AS d FROM t_duck WHERE a = 1, d, 1)
+--let $m= query_get_value(SELECT MONTHNAME(d) AS m FROM t_duck WHERE a = 1, m, 1)
+--let $ok= query_get_value(SELECT '$d' = 'Montag' AND '$m' = 'Februar' AS ok, ok, 1)
+if (!$ok)
+{
+  --die Over a DuckDB table with lc_time_names de_DE DAYNAME() and MONTHNAME() of 2001-02-05 give $d and $m, where Montag and Februar are right
+}
+
+--echo # Compare all 12 months and all 7 weekdays (DATE + DATETIME + NULL) vs InnoDB in de_DE
+SELECT a, DAYNAME(d), MONTHNAME(d), DAYNAME(ts), MONTHNAME(ts) FROM t_duck ORDER BY a;
+SELECT a, DAYNAME(d), MONTHNAME(d), DAYNAME(ts), MONTHNAME(ts) FROM t_inno ORDER BY a;
+
+--echo # WHERE pushdown with localized DAYNAME
+SELECT a, d FROM t_duck WHERE DAYNAME(d) = 'Montag' ORDER BY a;
+
+--echo # Prepared statement across lc_time_names switches (no stale bind-time locale)
+PREPARE stmt FROM 'SELECT DAYNAME(d), MONTHNAME(d) FROM t_duck WHERE a = 1';
+EXECUTE stmt;
+
+SET lc_time_names = 'fr_FR';
+EXECUTE stmt;
+SELECT a, DAYNAME(d), MONTHNAME(d) FROM t_duck WHERE a <= 2 ORDER BY a;
+
+SET lc_time_names = DEFAULT;
+EXECUTE stmt;
+DEALLOCATE PREPARE stmt;
+
+DROP TABLE t_duck, t_inno;
