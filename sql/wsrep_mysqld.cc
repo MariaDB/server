@@ -4536,7 +4536,7 @@ enum wsrep::streaming_context::fragment_unit wsrep_fragment_unit(ulong unit)
 
 void THD::wsrep_parallel_slave_mark_start_commit()
 {
-  /* Serial replica: no parallel_entry, which mark_start_commit() locks. */
+  /* Serial slave: no parallel_entry, which mark_start_commit() locks. */
   if (!rgi_slave || !rgi_slave->parallel_entry)
     return;
   /* No-op if mark_start_commit_unless_wsrep() already marked it. */
