@@ -2980,4 +2980,132 @@ CALL p();
 DROP PROCEDURE p;
 DROP TABLE t1;
 
+--echo #
+--echo # MDEV-42568 Assertion `thd->lex == sp_instr_lex' failed in
+--echo # sp_lex_instr::parse_expr, double free of sp_head on non-debug, on CALL
+--echo # after the cursor SELECT's first optimization failed
+--echo #
+CREATE TABLE t1 (a INT);
+INSERT INTO t1 VALUES (1),(2);
+
+--delimiter $
+CREATE PROCEDURE p1()
+BEGIN
+  DECLARE x, y INT;
+  DECLARE c CURSOR FOR SELECT a FROM t1 ORDER BY a;
+  OPEN c;
+  FETCH c INTO x;
+  FETCH c INTO y;
+  CLOSE c;
+  SELECT x, y;
+END
+$
+CREATE PROCEDURE p2()
+BEGIN
+  DECLARE c CURSOR FOR SELECT a FROM t1 ORDER BY a;
+  BEGIN
+    DECLARE r ROW TYPE OF c;
+    OPEN c;
+    FETCH c INTO r;
+    CLOSE c;
+    SELECT r.a;
+  END;
+END
+$
+--delimiter ;
+
+--echo # The first CALL of each procedure fails in the first optimization of
+--echo # the cursor's SELECT, so its next CALL re-parses the cursor's statement.
+--echo # p2 copies the cursor's structure (ROW TYPE OF).
+SET max_join_size= 1;
+--error ER_TOO_BIG_SELECT
+CALL p1();
+--error ER_TOO_BIG_SELECT
+CALL p2();
+SET max_join_size= DEFAULT;
+CALL p1();
+--echo # The re-parsed statement runs again
+CALL p1();
+CALL p2();
+
+DROP PROCEDURE p1;
+DROP PROCEDURE p2;
+
+--echo # The re-parsed statement does not show the warnings of the previous one
+--delimiter $
+CREATE PROCEDURE p1()
+BEGIN
+  SELECT CAST('x' AS SIGNED) INTO @v;
+  SELECT a FROM t1 ORDER BY a;
+END
+$
+--delimiter ;
+SET max_join_size= 1;
+--error ER_TOO_BIG_SELECT
+CALL p1();
+SET max_join_size= DEFAULT;
+CALL p1();
+DROP PROCEDURE p1;
+
+--echo # A trigger whose statement is re-parsed must not reset the tables of
+--echo # the outer statement
+CREATE TABLE t3 (a INT);
+INSERT INTO t3 VALUES (1),(2);
+CREATE TRIGGER tr BEFORE UPDATE ON t3 FOR EACH ROW
+  SET NEW.a= OLD.a * 10 + (SELECT MAX(a) FROM t1);
+SET max_join_size= 1;
+--error ER_TOO_BIG_SELECT
+UPDATE t3 SET a= a + 1;
+SET max_join_size= DEFAULT;
+UPDATE t3 SET a= a + 1;
+UPDATE t3 SET a= a + 1;
+SELECT a FROM t3 ORDER BY a;
+DROP TABLE t3;
+
+--echo # A statement retried after ER_NEED_REPREPARE keeps its query id
+--delimiter $
+CREATE PROCEDURE p1()
+BEGIN
+  SELECT QUERY_ID INTO @q FROM information_schema.processlist
+    WHERE id= CONNECTION_ID();
+  SELECT p.QUERY_ID - @q AS query_id_delta
+    FROM information_schema.processlist p, t1
+    WHERE p.id= CONNECTION_ID() LIMIT 1;
+END
+$
+--delimiter ;
+CALL p1();
+ALTER TABLE t1 ADD COLUMN b INT;
+CALL p1();
+ALTER TABLE t1 DROP COLUMN b;
+DROP PROCEDURE p1;
+
+--echo # A cursor in a stored function (prelocked mode)
+CREATE TABLE t2 (a INT);
+INSERT INTO t2 VALUES (1),(2);
+INSERT INTO t1 VALUES (3),(4),(5),(6),(7),(8),(9),(10);
+
+--delimiter $
+CREATE FUNCTION f1() RETURNS INT
+BEGIN
+  DECLARE c CURSOR FOR SELECT a FROM t1;
+  OPEN c;
+  RETURN 1;
+END
+$
+--delimiter ;
+
+--echo # The cursor's SELECT examines 10 rows, more than max_join_size, while
+--echo # the outer SELECT examines 2. The cursor must not reset the tables of
+--echo # the outer statement.
+SET max_join_size= 5;
+--error ER_TOO_BIG_SELECT
+SELECT f1() FROM t2;
+SET max_join_size= DEFAULT;
+SELECT f1() FROM t2;
+SELECT f1() FROM t2;
+
+DROP FUNCTION f1;
+DROP TABLE t1, t2;
+
 --enable_ps2_protocol
