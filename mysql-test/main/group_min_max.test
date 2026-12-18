@@ -2037,6 +2037,65 @@ SELECT MIN(b) FROM t1 WHERE b IS NULL GROUP BY a;
 drop table t1;
 
 --echo #
+--echo # MDEV-42810 Loose index scan loses the group for MAX(c) with c < 1.5
+--echo # when c is an INT column
+--echo #
+
+CREATE TABLE t1 (g INT, c INT, d DECIMAL(5,1), f FLOAT,
+                 KEY gc (g, c), KEY gd (g, d), KEY gf (g, f));
+INSERT INTO t1 VALUES (1, 1, 1.1, 1.1), (1, 2, 1.2, 1.2), (1, 3, 1.3, 1.3);
+INSERT INTO t1 SELECT seq + 1, c, d, f FROM t1, seq_1_to_31;
+INSERT INTO t1 VALUES (40, 2, 1.2, 1.2), (40, 3, 1.3, 1.3);
+ANALYZE TABLE t1;
+
+--echo # The constant is rounded up when it is stored into the column.
+--echo # The upper bound of the range must not include the rounded value.
+EXPLAIN SELECT g, MAX(c) FROM t1 WHERE c < 1.5 AND g > 30 GROUP BY g;
+SELECT g, MAX(c) FROM t1 WHERE c < 1.5 AND g > 30 GROUP BY g;
+SELECT g, MAX(c) FROM t1 IGNORE INDEX (gc) WHERE c < 1.5 AND g > 30 GROUP BY g;
+SELECT g, MAX(c) FROM t1 WHERE c <= 1.5 AND g > 30 GROUP BY g;
+SELECT g, MAX(c) FROM t1 WHERE c < 1.5e0 AND g > 30 GROUP BY g;
+SELECT g, MAX(c) FROM t1 WHERE c < '1.5' AND g > 30 GROUP BY g;
+SELECT g, MIN(c), MAX(c) FROM t1 WHERE c BETWEEN 0.5 AND 1.5 AND g > 30
+GROUP BY g;
+SELECT g, MAX(c) FROM t1 WHERE (c < 1.5 OR c > 2.5) AND g > 30 GROUP BY g;
+
+EXPLAIN SELECT g, MAX(d) FROM t1 WHERE d < 1.15 AND g > 30 GROUP BY g;
+SELECT g, MAX(d) FROM t1 WHERE d < 1.15 AND g > 30 GROUP BY g;
+SELECT g, MAX(d) FROM t1 IGNORE INDEX (gd) WHERE d < 1.15 AND g > 30 GROUP BY g;
+SELECT g, MAX(d) FROM t1 WHERE d <= 1.15 AND g > 30 GROUP BY g;
+
+EXPLAIN SELECT g, MAX(f) FROM t1 WHERE f < 1.2 AND g > 30 GROUP BY g;
+SELECT g, MAX(f) FROM t1 WHERE f < 1.2 AND g > 30 GROUP BY g;
+SELECT g, MAX(f) FROM t1 IGNORE INDEX (gf) WHERE f < 1.2 AND g > 30 GROUP BY g;
+SELECT g, MAX(f) FROM t1 WHERE f <= 1.2 AND g > 30 GROUP BY g;
+
+--echo # The constant is rounded down, or is stored exactly
+SELECT g, MAX(c) FROM t1 WHERE c < 2.4 AND g > 30 GROUP BY g;
+SELECT g, MAX(c) FROM t1 WHERE c <= 2.4 AND g > 30 GROUP BY g;
+SELECT g, MAX(c) FROM t1 WHERE c < 2 AND g > 30 GROUP BY g;
+SELECT g, MAX(c) FROM t1 WHERE c <= 2 AND g > 30 GROUP BY g;
+SELECT g, MAX(d) FROM t1 WHERE d < 1.2 AND g > 30 GROUP BY g;
+SELECT g, MAX(d) FROM t1 WHERE d <= 1.2 AND g > 30 GROUP BY g;
+SELECT g, MIN(c) FROM t1 WHERE c > 1.5 AND g > 30 GROUP BY g;
+SELECT g, MIN(c) FROM t1 WHERE c >= 1.5 AND g > 30 GROUP BY g;
+
+--echo # The same ranges without the loose index scan
+SELECT COUNT(*) FROM t1 WHERE c < 1.5;
+SELECT COUNT(*) FROM t1 IGNORE INDEX (gc, gd, gf) WHERE c < 1.5;
+SELECT COUNT(*) FROM t1 FORCE INDEX (gc) WHERE g = 1 AND c <= 1.5;
+SELECT COUNT(*) FROM t1 FORCE INDEX (gd) WHERE g = 1 AND d <= 1.15;
+SELECT COUNT(*) FROM t1 FORCE INDEX (gf) WHERE g = 1 AND f < 1.2;
+
+PREPARE stmt FROM
+  'SELECT g, MAX(c) FROM t1 WHERE c < ? AND g > 30 GROUP BY g';
+EXECUTE stmt USING 1.5;
+EXECUTE stmt USING 2.5;
+DEALLOCATE PREPARE stmt;
+
+DROP TABLE t1;
+
+--echo #
 --echo # MDEV-41841 OOB read on loose index scan of MIN/MAX with IS [NOT] NULL
 --echo #
 
