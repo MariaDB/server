@@ -1,0 +1,24 @@
+#
+# MDEV-28911 Add --init-command to the client programs
+#
+CREATE TABLE t1 (a INT);
+SELECT table_name FROM information_schema.tables
+WHERE table_schema='test' AND table_name LIKE 'mysql%' ORDER BY table_name;
+table_name
+mysql
+mysqladmin
+mysqlbinlog
+mysqlcheck
+mysqldump
+mysqlimport
+mysqlshow
+mysqlslap
+DROP TABLE mysql, mysqladmin, mysqlbinlog, mysqlcheck, mysqldump,
+mysqlimport, mysqlshow, mysqlslap;
+SELECT * FROM t1;
+a
+1
+# mariadb-test has no --init-command
+CLIENT: unknown variable 'init-command=SELECT 1'
+DROP TABLE t1;
+# End of 13.3 tests

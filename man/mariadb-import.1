@@ -326,6 +326,22 @@ localhost\&.
 .sp -1
 .IP \(bu 2.3
 .\}
+.\" mariadb-import: init-command option
+.\" init-command option: mariadb-import
+\fB\-\-init\-command=\fR\fB\fIstmt\fR\fR
+.sp
+SQL command to execute when connecting to MariaDB server\&.
+Will automatically be re\-executed when reconnecting\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
 .\" mariadb-import: ignore option
 .\" ignore option: mariadb-import
 \fB\-\-ignore\fR,
@@ -382,6 +398,40 @@ lines of the data file\&.
 \fB\-\-innodb\-optimize\-keys\fR
 .sp
 Create secondary indexes after data load, which speeds up loading (InnoDB only)\&. Defaults to on; use --skip-innodb-optimize-keys to disable\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
+.\" mariadb-import: ipv4 option
+.\" ipv4 option: mariadb-import
+\fB\-\-ipv4\fR,
+\fB\-4\fR
+.sp
+Resolve the host name to IPv4 addresses only\&.
+The \fB\-\-ipv4\fR and \fB\-\-ipv6\fR options are mutually exclusive\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
+.\" mariadb-import: ipv6 option
+.\" ipv6 option: mariadb-import
+\fB\-\-ipv6\fR,
+\fB\-6\fR
+.sp
+Resolve the host name to IPv6 addresses only\&.
+The \fB\-\-ipv4\fR and \fB\-\-ipv6\fR options are mutually exclusive\&.
 .RE
 .sp
 .RS 4

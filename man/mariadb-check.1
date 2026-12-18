@@ -599,6 +599,56 @@ Connect to the MariaDB server on the given host\&.
 .sp -1
 .IP \(bu 2.3
 .\}
+.\" mariadb-check: init-command option
+.\" init-command option: mariadb-check
+\fB\-\-init\-command=\fR\fB\fIstmt\fR\fR
+.sp
+SQL command to execute when connecting to MariaDB server\&.
+Will automatically be re\-executed when reconnecting\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
+.\" mariadb-check: ipv4 option
+.\" ipv4 option: mariadb-check
+\fB\-\-ipv4\fR,
+\fB\-4\fR
+.sp
+Resolve the host name to IPv4 addresses only\&.
+The \fB\-\-ipv4\fR and \fB\-\-ipv6\fR options are mutually exclusive\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
+.\" mariadb-check: ipv6 option
+.\" ipv6 option: mariadb-check
+\fB\-\-ipv6\fR,
+\fB\-6\fR
+.sp
+Resolve the host name to IPv6 addresses only\&.
+The \fB\-\-ipv4\fR and \fB\-\-ipv6\fR options are mutually exclusive\&.
+.RE
+.sp
+.RS 4
+.ie n \{\
+\h'-04'\(bu\h'+03'\c
+.\}
+.el \{\
+.sp -1
+.IP \(bu 2.3
+.\}
 .\" mariadb-check: medium-check option
 .\" medium-check option: mariadb-check
 \fB\-\-medium\-check\fR,

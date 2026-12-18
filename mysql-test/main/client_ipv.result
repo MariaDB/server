@@ -1,0 +1,41 @@
+#
+# MDEV-41422: -4 and -6 restrict the address family
+#
+CREATE TABLE t1 (a INT);
+# both flags
+CLIENT: --ipv4 and --ipv6 are mutually exclusive
+CLIENT: --ipv4 and --ipv6 are mutually exclusive
+CLIENT: --ipv4 and --ipv6 are mutually exclusive
+CLIENT: --ipv4 and --ipv6 are mutually exclusive
+CLIENT: --ipv4 and --ipv6 are mutually exclusive
+CLIENT: --ipv4 and --ipv6 are mutually exclusive
+CLIENT: --ipv4 and --ipv6 are mutually exclusive
+CLIENT: --ipv4 and --ipv6 are mutually exclusive
+CLIENT: --ipv4 and --ipv6 are mutually exclusive
+# IPv6 lookup of an IPv4 literal, also in a connect command of mariadb-test
+Unknown server host '127.0.0.1'
+Unknown server host '127.0.0.1'
+Unknown server host '127.0.0.1'
+Unknown server host '127.0.0.1'
+Unknown server host '127.0.0.1'
+Unknown server host '127.0.0.1'
+Unknown server host '127.0.0.1'
+Unknown server host '127.0.0.1'
+Unknown server host '127.0.0.1'
+Unknown server host '127.0.0.1'
+# IPv4 lookup reaches the server
+1
+1
+mysqld is alive
+test.t1                                            OK
+test.t1: Records: 1  Deleted: 0  Skipped: 0  Warnings: 0
+Database: test
++--------+
+| Tables |
++--------+
+| t1     |
++--------+
+SELECT 1 AS a;
+a
+1
+DROP TABLE t1;
