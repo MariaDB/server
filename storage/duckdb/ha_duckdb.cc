@@ -96,7 +96,7 @@ static int duckdb_prepare(handlerton *hton, THD *thd, bool all)
     if (ctx->flush_appenders(error_msg))
     {
       my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(), "DuckDB");
-      return 1;
+      return HA_ERR_GENERIC;
     }
   }
   return 0;
@@ -133,15 +133,25 @@ static int duckdb_commit(handlerton *hton, THD *thd, bool commit_trx)
     if (ctx->flush_appenders(error_msg))
     {
       my_error(ER_GET_ERRMSG, MYF(0), HA_DUCKDB_APPEND_ERROR, error_msg.c_str(), "DuckDB");
-      ctx->duckdb_trans_rollback(error_msg);
-      return 1;
+      {
+        std::string rb_msg;
+        if (ctx->duckdb_trans_rollback(rb_msg))
+          sql_print_warning("DuckDB: rollback after a failed commit failed: %s",
+                            rb_msg.c_str());
+      }
+      return HA_ERR_GENERIC;
     }
 
     if (ctx->duckdb_trans_commit(error_msg))
     {
       my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(), "DuckDB");
-      ctx->duckdb_trans_rollback(error_msg);
-      return 1;
+      {
+        std::string rb_msg;
+        if (ctx->duckdb_trans_rollback(rb_msg))
+          sql_print_warning("DuckDB: rollback after a failed commit failed: %s",
+                            rb_msg.c_str());
+      }
+      return HA_ERR_GENERIC;
     }
   }
   return 0;
@@ -163,7 +173,7 @@ static int duckdb_rollback(handlerton *hton, THD *thd, bool rollback_trx)
     if (ctx->duckdb_trans_rollback(error_msg))
     {
       my_error(ER_GET_ERRMSG, MYF(0), HA_ERR_GENERIC, error_msg.c_str(), "DuckDB");
-      return 1;
+      return HA_ERR_GENERIC;
     }
   }
   return 0;
@@ -1274,8 +1284,13 @@ int ha_duckdb::delete_table(const char *name)
   auto *ctx= get_duckdb_context(thd);
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
 
-  if (query_result == nullptr || query_result->HasError())
+  if (query_result == nullptr)
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+  if (query_result->HasError())
+  {
+    push_duckdb_query_error(query_result->GetError());
+    DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+  }
 
   /*
     Drop the AUTO_INCREMENT sequence, if any. It must go after the table:
@@ -1289,8 +1304,13 @@ int ha_duckdb::delete_table(const char *name)
                              autoinc_sequence_name(dt.table_name));
   auto seq_result= myduck::duckdb_query(ctx->get_connection(), seq_query);
 
-  if (seq_result == nullptr || seq_result->HasError())
+  if (seq_result == nullptr)
     DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+  if (seq_result->HasError())
+  {
+    push_duckdb_query_error(seq_result->GetError());
+    DBUG_RETURN(HA_DUCKDB_DROP_TABLE_ERROR);
+  }
 
   DBUG_RETURN(0);
 }
@@ -1317,14 +1337,19 @@ int ha_duckdb::rename_table(const char *from, const char *to)
 
   auto *ctx= get_duckdb_context(thd);
   std::string error_msg;
-  ret= ctx->flush_appenders(error_msg);
-  if (ret)
-    DBUG_RETURN(ret);
+  if (ctx->flush_appenders(error_msg))
+  {
+    push_duckdb_query_error(error_msg);
+    DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
+  }
 
   auto query_result= myduck::duckdb_query(ctx->get_connection(), query);
 
   if (query_result->HasError())
+  {
+    push_duckdb_query_error(query_result->GetError());
     DBUG_RETURN(HA_DUCKDB_RENAME_ERROR);
+  }
 
   DBUG_RETURN(0);
 }
