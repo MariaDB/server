@@ -100,6 +100,7 @@ C_MODE_START
 #define MY_CHECK_ERROR	1U	/* Params to my_end; Check open-close */
 #define MY_GIVE_INFO	2U	/* Give time info about process*/
 #define MY_DONT_FREE_DBUG 4U    /* Do not call DBUG_END() in my_end() */
+#define MY_KEEP_ONCE_ALLOC 8U   /* Do not free my_once_alloc() memory in my_end() */
 
 #define ME_BELL           4U    /* Ring bell then printing message */
 #define ME_ERROR_LOG      64    /**< write the error message to error log */

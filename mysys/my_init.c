@@ -290,7 +290,13 @@ void my_end(int infoflag)
   }
   free_charsets();
   my_error_unregister_all();
-  my_once_free();
+  /*
+    Static data (e.g. the state maps of the compiled character sets) keeps
+    pointers to my_once_alloc() memory: it must stay valid if the library is
+    initialized again in the same process (embedded server restart).
+  */
+  if (!(infoflag & MY_KEEP_ONCE_ALLOC))
+    my_once_free();
 
   if ((infoflag & MY_GIVE_INFO) || print_info)
   {

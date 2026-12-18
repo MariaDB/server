@@ -75,6 +75,12 @@ bool init_errmessage(void)
   DBUG_ENTER("init_errmessage");
 
   free_error_messages();
+  /*
+    If the (embedded) server was ended, cleanup_errmsgs() has already freed
+    the messages and reset DEFAULT_ERRMSGS: don't free them a second time.
+  */
+  if (original_error_messages != DEFAULT_ERRMSGS)
+    original_error_messages= 0;
   my_free(original_error_messages);
   original_error_messages= 0;
 
