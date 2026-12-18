@@ -4795,7 +4795,7 @@ void select_insert::abort_result_set()
 
 Field *Item::create_field_for_create_select(MEM_ROOT *root, TABLE *table)
 {
-  static Tmp_field_param param(false, false, false, false);
+  static Tmp_field_param param(false, false, false, false, true);
   Tmp_field_src src;
   return create_tmp_field_ex(root, table, &src, &param);
 }
@@ -4902,7 +4902,12 @@ TABLE *select_create::create_table_from_items(THD *thd, List<Item> *items,
       DBUG_RETURN(NULL);
 
     if (item->maybe_null())
+    {
       cr_field->flags &= ~NOT_NULL_FLAG;
+      /* The super-aggregate rows are NULL, make it the default too */
+      if (item->in_rollup())
+        cr_field->flags &= ~NO_DEFAULT_VALUE_FLAG;
+    }
     alter_info->create_list.push_back(cr_field, thd->mem_root);
   }
 
