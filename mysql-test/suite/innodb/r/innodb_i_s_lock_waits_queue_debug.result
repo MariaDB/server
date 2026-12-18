@@ -1,0 +1,54 @@
+#
+# MDEV-43270 Refreshing the InnoDB INFORMATION_SCHEMA lock views
+# takes time cubic in the number of locks on a page, and all row
+# locking and new connections wait for it
+#
+# The queues of the locks ahead of the waiting locks count against
+# the memory limit of the lock views. When they do not fit, the
+# views are truncated, as when their rows do not fit.
+#
+call mtr.add_suppression("(?i)InnoDB: Data in INNODB_TRX truncated due to memory limit");
+SET @save_timeout= @@GLOBAL.innodb_lock_wait_timeout;
+SET GLOBAL innodb_lock_wait_timeout= 100000000;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t VALUES (1, 0), (2, 0);
+# holder holds X on id=1 and id=2; w1 and w2 wait for it
+connect  holder,localhost,root,,;
+BEGIN;
+SELECT v FROM t WHERE id= 1 FOR UPDATE;
+v
+0
+SELECT v FROM t WHERE id= 2 FOR UPDATE;
+v
+0
+connect  w1,localhost,root,,;
+UPDATE t SET v= 1 WHERE id= 1;
+connect  w2,localhost,root,,;
+UPDATE t SET v= 2 WHERE id= 2;
+connection default;
+SELECT COUNT(*) FROM information_schema.INNODB_TRX;
+COUNT(*)
+3
+# Without memory for the queues, the refresh stops at the first
+# waiting record lock that it visits. Each refresh with the views
+# truncated writes one warning, and the wait below ends at the
+# first of them, so no other read may follow before the search.
+SET @save_dbug= @@GLOBAL.debug_dbug;
+SET GLOBAL debug_dbug= '+d,innodb_i_s_lock_queues_no_mem';
+SET GLOBAL debug_dbug= @save_dbug;
+FOUND 1 /(?i)InnoDB: Data in INNODB_TRX truncated due to memory limit/ in mysqld.1.err
+# With the memory back, the views are complete again
+SELECT COUNT(*) FROM information_schema.INNODB_TRX;
+COUNT(*)
+3
+connection holder;
+ROLLBACK;
+disconnect holder;
+connection w1;
+disconnect w1;
+connection w2;
+disconnect w2;
+connection default;
+DROP TABLE t;
+SET GLOBAL innodb_lock_wait_timeout= @save_timeout;
+# End of 10.11 tests

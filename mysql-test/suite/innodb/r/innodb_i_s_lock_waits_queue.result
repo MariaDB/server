@@ -1,0 +1,304 @@
+#
+# MDEV-43270 Refreshing the InnoDB INFORMATION_SCHEMA lock views
+# takes time cubic in the number of locks on a page, and all row
+# locking and new connections wait for it
+#
+# INNODB_LOCK_WAITS must list, for each waiting lock, every lock
+# ahead of it in its queue that it has to wait for, and no other:
+# granted and waiting blockers, several record queues on one page,
+# and a table lock queue.
+#
+SET @save_timeout= @@GLOBAL.innodb_lock_wait_timeout;
+SET GLOBAL innodb_lock_wait_timeout= 100000000;
+CREATE TABLE t (id INT PRIMARY KEY, v INT) ENGINE=InnoDB;
+INSERT INTO t SELECT seq, 0 FROM seq_1_to_10;
+CREATE TABLE t_ai (id INT AUTO_INCREMENT PRIMARY KEY, v INT) ENGINE=InnoDB;
+CREATE TABLE conn_map (id BIGINT PRIMARY KEY, name VARCHAR(8)) ENGINE=MyISAM;
+CREATE TABLE w (id INT PRIMARY KEY) ENGINE=InnoDB;
+# Every transaction writes a row of w first, so that it has a
+# transaction id of its own: a transaction that has only read
+# shows trx_id 0 in INNODB_TRX and INNODB_LOCKS.
+connect  con$i,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'con1');
+BEGIN;
+INSERT INTO w VALUES (1);
+connect  con$i,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'con2');
+BEGIN;
+INSERT INTO w VALUES (2);
+connect  con$i,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'con3');
+BEGIN;
+INSERT INTO w VALUES (3);
+connect  con$i,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'con4');
+BEGIN;
+INSERT INTO w VALUES (4);
+connect  con$i,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'con5');
+BEGIN;
+INSERT INTO w VALUES (5);
+connect  con$i,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'con6');
+BEGIN;
+INSERT INTO w VALUES (6);
+connect  con$i,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'con7');
+BEGIN;
+INSERT INTO w VALUES (7);
+connect  con$i,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'con8');
+BEGIN;
+INSERT INTO w VALUES (8);
+connect  con$i,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'con9');
+BEGIN;
+INSERT INTO w VALUES (9);
+# con1 and con2 hold S on id=5; con1 holds X on id=7 and id=9
+connection con1;
+SELECT v FROM t WHERE id= 5 LOCK IN SHARE MODE;
+v
+0
+UPDATE t SET v= v + 1 WHERE id IN (7, 9);
+connection con2;
+SELECT v FROM t WHERE id= 5 LOCK IN SHARE MODE;
+v
+0
+# id=5: X waits for both S, S waits for the waiting X,
+# X waits for all four
+connection con3;
+UPDATE t SET v= v + 1 WHERE id= 5;
+connection default;
+connection con4;
+SELECT v FROM t WHERE id= 5 LOCK IN SHARE MODE;
+connection default;
+connection con5;
+UPDATE t SET v= v + 1 WHERE id= 5;
+connection default;
+# id=7, on the same page: waits for con1 only
+connection con6;
+UPDATE t SET v= v + 1 WHERE id= 7;
+connection default;
+# con7 takes the AUTO_INC lock of t_ai for the whole INSERT...SELECT,
+# then waits for con1 on id=9
+connection con7;
+INSERT INTO t_ai (v) SELECT v FROM t WHERE id IN (8, 9) ORDER BY id;
+connection default;
+# AUTO_INC queue: con8 waits for con7, con9 waits for con7 and con8
+connection con8;
+INSERT INTO t_ai (v) VALUES (8);
+connection default;
+connection con9;
+INSERT INTO t_ai (v) VALUES (9);
+connection default;
+SELECT r.name AS requesting, rl.lock_mode AS req_mode,
+rl.lock_type AS req_type, rl.lock_table AS req_table,
+rl.lock_data AS req_data,
+b.name AS blocking, bl.lock_mode AS blk_mode,
+bl.lock_type AS blk_type, bl.lock_data AS blk_data
+FROM information_schema.INNODB_LOCK_WAITS w
+JOIN information_schema.INNODB_TRX rt ON rt.trx_id = w.requesting_trx_id
+JOIN information_schema.INNODB_TRX bt ON bt.trx_id = w.blocking_trx_id
+JOIN information_schema.INNODB_LOCKS rl ON rl.lock_id = w.requested_lock_id
+JOIN information_schema.INNODB_LOCKS bl ON bl.lock_id = w.blocking_lock_id
+JOIN conn_map r ON r.id = rt.trx_mysql_thread_id
+JOIN conn_map b ON b.id = bt.trx_mysql_thread_id
+ORDER BY requesting, blocking;
+requesting	req_mode	req_type	req_table	req_data	blocking	blk_mode	blk_type	blk_data
+con3	X	RECORD	`test`.`t`	5	con1	S	RECORD	5
+con3	X	RECORD	`test`.`t`	5	con2	S	RECORD	5
+con4	S	RECORD	`test`.`t`	5	con3	X	RECORD	5
+con5	X	RECORD	`test`.`t`	5	con1	S	RECORD	5
+con5	X	RECORD	`test`.`t`	5	con2	S	RECORD	5
+con5	X	RECORD	`test`.`t`	5	con3	X	RECORD	5
+con5	X	RECORD	`test`.`t`	5	con4	S	RECORD	5
+con6	X	RECORD	`test`.`t`	7	con1	X	RECORD	7
+con7	S	RECORD	`test`.`t`	9	con1	X	RECORD	9
+con8	AUTO_INC	TABLE	`test`.`t_ai`	NULL	con7	AUTO_INC	TABLE	NULL
+con9	AUTO_INC	TABLE	`test`.`t_ai`	NULL	con7	AUTO_INC	TABLE	NULL
+con9	AUTO_INC	TABLE	`test`.`t_ai`	NULL	con8	AUTO_INC	TABLE	NULL
+connection con1;
+ROLLBACK;
+connection default;
+disconnect con1;
+connection con2;
+ROLLBACK;
+connection default;
+disconnect con2;
+connection con3;
+ROLLBACK;
+connection default;
+disconnect con3;
+connection con4;
+v
+0
+ROLLBACK;
+connection default;
+disconnect con4;
+connection con5;
+ROLLBACK;
+connection default;
+disconnect con5;
+connection con6;
+ROLLBACK;
+connection default;
+disconnect con6;
+connection con7;
+ROLLBACK;
+connection default;
+disconnect con7;
+connection con8;
+ROLLBACK;
+connection default;
+disconnect con8;
+connection con9;
+ROLLBACK;
+connection default;
+disconnect con9;
+#
+# MDEV-43270 Refreshing the InnoDB INFORMATION_SCHEMA lock views
+# takes time cubic in the number of locks on a page, and all row
+# locking and new connections wait for it
+#
+# A transaction with two locks on one record has one INNODB_LOCKS
+# row, and it shows the mode of its newest lock ahead of the waiter:
+# the X that a transaction holding S waits for, and the X that a
+# transaction holding S has also been granted.
+#
+connect  holder,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'holder');
+BEGIN;
+INSERT INTO w VALUES (11);
+connect  upgrade,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'upgrade');
+BEGIN;
+INSERT INTO w VALUES (12);
+connect  queued,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'queued');
+BEGIN;
+INSERT INTO w VALUES (13);
+connect  xwaiter,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'xwaiter');
+BEGIN;
+INSERT INTO w VALUES (14);
+# holder holds S on id=3, and S then X on id=4
+connection holder;
+SELECT v FROM t WHERE id= 3 LOCK IN SHARE MODE;
+v
+0
+SELECT v FROM t WHERE id= 4 LOCK IN SHARE MODE;
+v
+0
+UPDATE t SET v= v + 1 WHERE id= 4;
+# id=3: upgrade holds S and waits for X; queued waits for both
+connection upgrade;
+SELECT v FROM t WHERE id= 3 LOCK IN SHARE MODE;
+v
+0
+UPDATE t SET v= v + 1 WHERE id= 3;
+connection default;
+connection queued;
+UPDATE t SET v= v + 1 WHERE id= 3;
+connection default;
+# id=4: xwaiter waits for holder
+connection xwaiter;
+UPDATE t SET v= v + 1 WHERE id= 4;
+connection default;
+SELECT r.name AS requesting, rl.lock_mode AS req_mode,
+rl.lock_data AS req_data,
+b.name AS blocking, bl.lock_mode AS blk_mode,
+bl.lock_data AS blk_data
+FROM information_schema.INNODB_LOCK_WAITS w
+JOIN information_schema.INNODB_TRX rt ON rt.trx_id = w.requesting_trx_id
+JOIN information_schema.INNODB_TRX bt ON bt.trx_id = w.blocking_trx_id
+JOIN information_schema.INNODB_LOCKS rl ON rl.lock_id = w.requested_lock_id
+JOIN information_schema.INNODB_LOCKS bl ON bl.lock_id = w.blocking_lock_id
+JOIN conn_map r ON r.id = rt.trx_mysql_thread_id
+JOIN conn_map b ON b.id = bt.trx_mysql_thread_id
+ORDER BY requesting, blocking;
+requesting	req_mode	req_data	blocking	blk_mode	blk_data
+queued	X	3	holder	S	3
+queued	X	3	upgrade	X	3
+queued	X	3	upgrade	X	3
+upgrade	X	3	holder	S	3
+xwaiter	X	4	holder	X	4
+xwaiter	X	4	holder	X	4
+SELECT m.name, l.lock_mode, l.lock_data
+FROM information_schema.INNODB_TRX x
+JOIN information_schema.INNODB_LOCKS l ON l.lock_id = x.trx_requested_lock_id
+JOIN conn_map m ON m.id = x.trx_mysql_thread_id
+ORDER BY m.name;
+name	lock_mode	lock_data
+queued	X	3
+upgrade	X	3
+xwaiter	X	4
+connection holder;
+ROLLBACK;
+connection upgrade;
+ROLLBACK;
+connection queued;
+ROLLBACK;
+connection xwaiter;
+ROLLBACK;
+connection default;
+disconnect holder;
+disconnect upgrade;
+disconnect queued;
+disconnect xwaiter;
+#
+# MDEV-43270 Refreshing the InnoDB INFORMATION_SCHEMA lock views
+# takes time cubic in the number of locks on a page, and all row
+# locking and new connections wait for it
+#
+# Predicate locks of a SPATIAL index have a lock list of their own:
+# two inserts wait for the predicate lock of a locking read.
+#
+CREATE TABLE g (id INT PRIMARY KEY, p POINT NOT NULL, SPATIAL INDEX(p))
+ENGINE=InnoDB;
+INSERT INTO g SELECT seq, POINT(seq, seq) FROM seq_1_to_200;
+connect  reader,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'reader');
+BEGIN;
+SELECT COUNT(*) FROM g FORCE INDEX (p)
+WHERE MBRWithin(p, ST_GeomFromText('POLYGON((0 0,0 10,10 10,10 0,0 0))'))
+LOCK IN SHARE MODE;
+COUNT(*)
+9
+connect  ins1,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'ins1');
+BEGIN;
+INSERT INTO g VALUES (1000, POINT(5.5, 5.5));
+connection default;
+connect  ins2,localhost,root,,;
+INSERT INTO conn_map VALUES (CONNECTION_ID(), 'ins2');
+BEGIN;
+INSERT INTO g VALUES (1001, POINT(6.5, 6.5));
+connection default;
+SELECT r.name AS requesting, rl.lock_mode AS req_mode,
+rl.lock_index AS req_index, rl.lock_data AS req_data,
+b.name AS blocking, bl.lock_mode AS blk_mode,
+bl.lock_index AS blk_index, bl.lock_data AS blk_data
+FROM information_schema.INNODB_LOCK_WAITS w
+JOIN information_schema.INNODB_TRX rt ON rt.trx_id = w.requesting_trx_id
+JOIN information_schema.INNODB_TRX bt ON bt.trx_id = w.blocking_trx_id
+JOIN information_schema.INNODB_LOCKS rl ON rl.lock_id = w.requested_lock_id
+JOIN information_schema.INNODB_LOCKS bl ON bl.lock_id = w.blocking_lock_id
+JOIN conn_map r ON r.id = rt.trx_mysql_thread_id
+JOIN conn_map b ON b.id = bt.trx_mysql_thread_id
+ORDER BY requesting, blocking;
+requesting	req_mode	req_index	req_data	blocking	blk_mode	blk_index	blk_data
+ins1	X	p	infimum pseudo-record	reader	S	p	infimum pseudo-record
+ins2	X	p	infimum pseudo-record	reader	S	p	infimum pseudo-record
+connection reader;
+ROLLBACK;
+connection ins1;
+ROLLBACK;
+connection ins2;
+ROLLBACK;
+connection default;
+disconnect reader;
+disconnect ins1;
+disconnect ins2;
+DROP TABLE t, t_ai, conn_map, w, g;
+SET GLOBAL innodb_lock_wait_timeout= @save_timeout;
+# End of 10.11 tests
