@@ -42,6 +42,7 @@ public:
   Type operator+=(const Type i) { return add(i) + i; }
   Type operator-=(const Type i) { return sub(i) - i; }
 
+  Type load() const { return m_counter.load(std::memory_order_relaxed); }
   operator Type() const { return m_counter.load(std::memory_order_relaxed); }
   Type operator=(const Type val)
   { m_counter.store(val, std::memory_order_relaxed); return val; }

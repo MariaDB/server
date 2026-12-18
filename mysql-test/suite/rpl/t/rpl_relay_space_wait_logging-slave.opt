@@ -1,0 +1,2 @@
+--relay_log_space_limit=10
+--log-warnings=2
