@@ -56,8 +56,12 @@ static char *field_escape(char *to,const char *from,uint length);
 static char *add_load_option(char *ptr,const char *object,
 			     const char *statement);
 
+/* first: SET lines and the CREATE TRIGGER; second: SET lines restoring */
+typedef std::pair<std::string, std::string> trigger_def;
+
 static std::string parse_sql_script(const char *filepath, bool *tz_utc,
-                                    std::vector<std::string> *trigger_defs);
+                                    std::vector<trigger_def> *trigger_defs,
+                                    std::string *error);
 
 static my_bool  verbose=0,lock_tables=0,ignore_errors=0,opt_delete=0,
                 replace, silent, ignore, ignore_foreign_keys,
@@ -114,8 +118,9 @@ struct table_load_params
   std::string tablename; /* name of the table */
   bool tz_utc= false;    /* true if the script sets the timezone to UTC */
   bool is_view= false;   /* true if the script is for a VIEW */
-  std::vector<std::string> triggers; /* CREATE TRIGGER statements */
+  std::vector<trigger_def> triggers; /* CREATE TRIGGER statements */
   ulonglong size= 0;     /* size of the data file */
+  std::string parse_error; /* why the script cannot be restored, if so */
   std::string sql_text;  /* content of the SQL file, without triggers */
   TableDDLInfo ddl_info; /* parsed CREATE TABLE statement */
 
@@ -124,7 +129,7 @@ struct table_load_params
       : data_file(dfile), sql_file(sqlfile),
         triggers(),
         size(data_size),
-        sql_text(parse_sql_script(sqlfile, &tz_utc, &triggers)),
+        sql_text(parse_sql_script(sqlfile, &tz_utc, &triggers, &parse_error)),
         ddl_info(sql_text)
   {
     is_view= ddl_info.table_name.empty();
@@ -561,16 +566,133 @@ static int exec_sql(MYSQL *mysql, const std::string& s)
 #define CREATE_TRIGGER_PREFIX "\nDELIMITER ;;\n"
 #define CREATE_TRIGGER_SUFFIX ";;\nDELIMITER ;\n"
 
+/*
+  Offset of the code in the line [b, e) of s, after the opening of an
+  executable comment, if the line has one.
+*/
+static size_t line_code(const std::string &s, size_t b, size_t e)
+{
+  size_t i= s.find_first_not_of(" \t", b);
+  if (i == std::string::npos || i >= e)
+    return e;
+  if (!s.compare(i, 3, "/*!") || !s.compare(i, 4, "/*M!"))
+  {
+    i= s.find_first_not_of(' ', s.find(' ', i));
+    if (i == std::string::npos || i >= e)
+      return e;
+  }
+  return i;
+}
+
+/*
+  Check if the line [b, e) of a masked script is one that mariadb-dump
+  writes before a trigger: a SET that is not a restore from @saved_*,
+  or DROP TRIGGER.
+*/
+static bool is_trigger_pre_line(const std::string &s, size_t b, size_t e)
+{
+  const size_t i= line_code(s, b, e);
+  if (!s.compare(i, 13, "DROP TRIGGER "))
+    return true;
+  if (s.compare(i, 4, "SET "))
+    return false;
+  const size_t restore= s.find("= @saved_", i);
+  return restore == std::string::npos || restore >= e;
+}
+
+/* Start of the lines before the DELIMITER line that starts at pos + 1 */
+static size_t trigger_pre_begin(const std::string &masked, size_t pos)
+{
+  size_t begin= pos + 1;
+  while (begin > 1)
+  {
+    const size_t nl= masked.rfind('\n', begin - 2);
+    const size_t b= nl == std::string::npos ? 0 : nl + 1;
+    if (!is_trigger_pre_line(masked, b, begin - 1))
+      break;
+    begin= b;
+  }
+  return begin;
+}
+
+/*
+  The sql_mode and character set that the SET lines in [from, to) of the
+  script switch to, which is how the server reads the trigger after them.
+  The lines are found on the masked copy, so a line feed inside a quoted
+  name does not start a line; the sql_mode text is taken from the script.
+  Return false, with the reason in error, if the character set is unknown.
+*/
+static bool trigger_mask_options(const std::string &text,
+                                 const std::string &masked,
+                                 size_t from, size_t to, MaskOptions *opts,
+                                 std::string *error)
+{
+  for (size_t b= from; b < to;)
+  {
+    size_t e= masked.find('\n', b);
+    if (e == std::string::npos || e > to)
+      e= to;
+    const size_t i= line_code(masked, b, e);
+    const size_t eq= masked.find('=', i);
+    if (!masked.compare(i, 4, "SET ") && eq != std::string::npos && eq < e)
+    {
+      std::string name= masked.substr(i + 4, eq - (i + 4));
+      name.erase(name.find_last_not_of(' ') + 1);
+      const size_t v= masked.find_first_not_of(' ', eq + 1);
+      const size_t q= v < e ? masked.find('\'', v + 1) : std::string::npos;
+      if (name == "sql_mode" && v < e && masked[v] == '\'' && q < e)
+      {
+        const std::string mode= text.substr(v + 1, q - v - 1);
+        opts->no_backslash_escapes= mode.find("NO_BACKSLASH_ESCAPES") !=
+                                    std::string::npos;
+        opts->ansi_quotes= mode.find("ANSI_QUOTES") != std::string::npos;
+        opts->mssql= mode.find("MSSQL") != std::string::npos;
+      }
+      else if (name == "character_set_client" && v < e)
+      {
+        size_t w= v;
+        while (w < e && (isalnum((uchar) text[w]) || text[w] == '_'))
+          w++;
+        const std::string cs_name= text.substr(v, w - v);
+        opts->cs= get_charset_by_csname(cs_name.c_str(), MY_CS_PRIMARY,
+                                        MYF(0));
+        if (!opts->cs)
+        {
+          *error= "unknown character set '" + cs_name + "'";
+          return false;
+        }
+      }
+    }
+    b= e + 1;
+  }
+  return true;
+}
+
+/*
+  Check if the line [b, e) of a masked script is a SET line that
+  mariadb-dump writes after a trigger, restoring a variable from @saved_*.
+*/
+static bool is_trigger_restore_line(const std::string &s, size_t b, size_t e)
+{
+  const size_t i= line_code(s, b, e);
+  if (s.compare(i, 4, "SET "))
+    return false;
+  const size_t restore= s.find("= @saved_", i);
+  return restore != std::string::npos && restore < e;
+}
+
 /**
   Parse the SQL script file, and return the content of the file as a string
 
   @param filepath - path to .sql file
   @param tz_utc - true if the script sets the timezone to UTC
   @param create_trigger_Defs  - will be filled with CREATE TRIGGER statements
+                                 and the SET lines around them
+  @param error - the reason, if the triggers cannot be found
 
-  @return content of the file as a string, excluding CREATE TRIGGER statements
+  @return content of the file as a string, excluding the above
 */
-static std::string parse_sql_script(const char *filepath, bool *tz_utc, std::vector<std::string> *create_trigger_Defs)
+static std::string parse_sql_script(const char *filepath, bool *tz_utc, std::vector<trigger_def> *create_trigger_Defs, std::string *error)
 {
   /*Read full file to string*/
   std::ifstream t(filepath);
@@ -590,17 +712,52 @@ static std::string parse_sql_script(const char *filepath, bool *tz_utc, std::vec
     by removing DELIMITER lines, and extra semicolon at the end of the
     CREATE TRIGGER statement.
   */
+  const MaskOptions file_opts= dump_mask_options();
   for (;;)
   {
-    auto pos= sql_text.find(CREATE_TRIGGER_PREFIX);
+    /*
+      Search a masked copy, so a DELIMITER line inside a string or a
+      quoted name does not match. Its offsets are valid in sql_text.
+    */
+    std::string masked= mask_non_code(sql_text, file_opts);
+    auto pos= masked.find(CREATE_TRIGGER_PREFIX);
     if (pos == std::string::npos)
       break;
-    auto end_pos= sql_text.find(CREATE_TRIGGER_SUFFIX, pos);
-    if (end_pos == std::string::npos)
+    const size_t pre_begin= trigger_pre_begin(masked, pos);
+    /* The trigger is read in the sql_mode and charset it was dumped with */
+    MaskOptions trigger_opts;
+    if (!trigger_mask_options(sql_text, masked, pre_begin, pos + 1,
+                              &trigger_opts, error))
       break;
-    create_trigger_Defs->push_back(sql_text.substr(pos + sizeof(CREATE_TRIGGER_PREFIX)-1,
-        end_pos - pos - sizeof(CREATE_TRIGGER_PREFIX) +1));
-    sql_text.erase(pos, end_pos - pos + sizeof(CREATE_TRIGGER_SUFFIX) - 1);
+    masked= mask_non_code(sql_text.substr(pos), trigger_opts);
+    auto end_pos= masked.find(CREATE_TRIGGER_SUFFIX);
+    if (end_pos == std::string::npos)
+    {
+      *error= "the end of a CREATE TRIGGER statement was not found";
+      break;
+    }
+    end_pos+= pos;
+    /*
+      Take the SET lines around the trigger with it, so it is created later
+      with the sql_mode and character set it was dumped with.
+    */
+    const size_t post_begin= end_pos + sizeof(CREATE_TRIGGER_SUFFIX) - 1;
+    masked= mask_non_code(sql_text.substr(post_begin), file_opts);
+    size_t post_len= 0;
+    while (post_len < masked.size())
+    {
+      const size_t nl= masked.find('\n', post_len);
+      const size_t e= nl == std::string::npos ? masked.size() : nl;
+      if (!is_trigger_restore_line(masked, post_len, e))
+        break;
+      post_len= nl == std::string::npos ? masked.size() : nl + 1;
+    }
+    create_trigger_Defs->emplace_back(
+        sql_text.substr(pre_begin, pos + 1 - pre_begin) +
+        sql_text.substr(pos + sizeof(CREATE_TRIGGER_PREFIX)-1,
+                        end_pos - pos - sizeof(CREATE_TRIGGER_PREFIX) +1),
+        sql_text.substr(post_begin, post_len));
+    sql_text.erase(pre_begin, post_begin + post_len - pre_begin);
   }
 
   /*
@@ -638,6 +795,14 @@ int table_load_params::create_table_or_view(MYSQL* mysql)
 {
   if (sql_file.empty())
     return 0;
+
+  if (!parse_error.empty())
+  {
+    fprintf(stderr, "Error: %s in %s\n", parse_error.c_str(),
+            sql_file.c_str());
+    safe_exit(1, mysql);
+    return 1;
+  }
 
   if (verbose && !sql_file.empty())
   {
@@ -684,6 +849,10 @@ int table_load_params::load_data(MYSQL *mysql)
        sql_statement[FN_REFLEN*16+256], *end;
   DBUG_ENTER("table_load_params::load");
   DBUG_PRINT("enter",("datafile: %s",data_file.c_str()));
+
+  /* The error was reported by create_table_or_view() */
+  if (!parse_error.empty())
+    DBUG_RETURN(1);
   DBUG_ASSERT(!dbname.empty());
 
   if (data_file.empty())
@@ -818,8 +987,15 @@ int table_load_params::load_data(MYSQL *mysql)
   /* Restore constrains and triggers */
   for (const auto &create_trigger_def : triggers)
   {
-    if (exec_sql(mysql, create_trigger_def))
-      return 1;
+    /* Restore the session even if the trigger fails (--force) */
+    int err= execute_sql_batch(mysql, create_trigger_def.first.c_str(),
+                               sql_file.c_str());
+    if (!create_trigger_def.second.empty() &&
+        execute_sql_batch(mysql, create_trigger_def.second.c_str(),
+                          sql_file.c_str()))
+      err= 1;
+    if (err)
+      DBUG_RETURN(1);
   }
 
   if (opt_innodb_optimize_keys && ddl_info.storage_engine == "InnoDB")

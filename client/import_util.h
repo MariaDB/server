@@ -87,3 +87,18 @@ struct TableDDLInfo
   }
 };
 std::string extract_first_create_table(const std::string &script);
+
+/* How the server reads the quotes of a script, see mask_non_code() */
+struct MaskOptions
+{
+  bool no_backslash_escapes= false; /* NO_BACKSLASH_ESCAPES */
+  bool ansi_quotes= false;          /* ANSI_QUOTES */
+  bool mssql= false;                /* MSSQL, [name] is an identifier, and
+                                       the server sets ANSI_QUOTES with it */
+  const struct charset_info_st *cs= nullptr; /* the character set, if known */
+};
+std::string mask_non_code(const std::string &script,
+                          const MaskOptions &opts);
+
+/* How a dump file is read where the sql_mode is not known */
+MaskOptions dump_mask_options();

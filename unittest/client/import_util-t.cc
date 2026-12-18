@@ -138,12 +138,141 @@ static void innodb_non_pk_clustering_key()
   ok(!ddl_info.drop_secondary_indexes_sql().empty(),
      "Some secondary indexes to drop");
 }
+
+/*
+  Text inside quoted identifiers and strings must not be taken
+  for a key, a constraint or the storage engine
+*/
+static void quoted_text_is_ignored()
+{
+  auto create_table_stmt= R"(
+CREATE TABLE `t1` (
+  `a` int(11) DEFAULT NULL COMMENT 'ENGINE=MyISAM',
+  `x
+  CONSTRAINT `` CHECK (1)` int(11) DEFAULT NULL,
+  `y
+  KEY ` int(11) DEFAULT NULL COMMENT 'z` w',
+  KEY `k
+k` (`a`),
+  CONSTRAINT `c
+c` CHECK (`a` <> 'u\nv')
+) ENGINE=InnoDB;
+)";
+  TableDDLInfo ddl_info(create_table_stmt);
+  ok(ddl_info.storage_engine == "InnoDB", "Storage engine is %s",
+     ddl_info.storage_engine.c_str());
+  ok(ddl_info.constraints.size() == 1, "Constraints size is %zu",
+     ddl_info.constraints.size());
+  ok(ddl_info.constraints.size() == 1 &&
+     ddl_info.constraints[0] ==
+     KeyDefinition{"CONSTRAINT `c\nc` CHECK (`a` <> 'u\\nv')", "`c\nc`"},
+     "Constraint with a line feed in its name is OK");
+  ok(ddl_info.secondary_indexes.size() == 1, "Secondary indexes size is %zu",
+     ddl_info.secondary_indexes.size());
+  ok(ddl_info.secondary_indexes.size() == 1 &&
+     ddl_info.secondary_indexes[0] == KeyDefinition{"KEY `k\nk` (`a`)", "`k\nk`"},
+     "Key with a line feed in its name is OK");
+}
+
+/*
+  The parser gets the whole .sql file of the dump. A quote in
+  a comment, like the one in the database name of the header, must not
+  change what is taken for quoted text.
+*/
+static void whole_dump_file()
+{
+  auto script= R"(/*M!999999\- enable the sandbox mode */
+-- MariaDB dump 10.20-11.8.11-MariaDB, for Linux (x86_64)
+--
+-- Host: localhost    Database: khaled's
+-- ------------------------------------------------------
+/*!40101 SET NAMES utf8mb4 */;
+# a ` in a comment
+/* a " in a comment */
+DROP TABLE IF EXISTS `t1`;
+CREATE TABLE `t1` (
+  `id` int(11) NOT NULL,
+  `a` int(11) DEFAULT NULL COMMENT 'it''s a\'b',
+  "q""q" int(11) DEFAULT NULL,
+  PRIMARY KEY (`id`),
+  KEY `ka` (`a`),
+  CONSTRAINT `ck` CHECK (`a` > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_uca1400_ai_ci;
+)";
+  TableDDLInfo ddl_info(script);
+  ok(ddl_info.table_name == "`t1`", "Table name is %s",
+     ddl_info.table_name.c_str());
+  ok(ddl_info.storage_engine == "InnoDB", "Storage engine is %s",
+     ddl_info.storage_engine.c_str());
+  ok(ddl_info.primary_key.definition == "PRIMARY KEY (`id`)",
+     "Primary key is %s", ddl_info.primary_key.definition.c_str());
+  ok(ddl_info.constraints.size() == 1 &&
+     ddl_info.constraints[0] ==
+     KeyDefinition{"CONSTRAINT `ck` CHECK (`a` > 0)", "`ck`"},
+     "Constraint is OK");
+  ok(ddl_info.secondary_indexes.size() == 1 &&
+     ddl_info.secondary_indexes[0] == KeyDefinition{"KEY `ka` (`a`)", "`ka`"},
+     "Key is OK");
+}
+
+/*
+  Quotes are read like the server reads them, for the sql_mode the text
+  is run in: a quote that closes for us and not for the server hides
+  text from the patterns.
+*/
+static void mask_follows_the_server()
+{
+  MaskOptions plain, nbe, ansi, mssql;
+  nbe.no_backslash_escapes= true;
+  ansi.ansi_quotes= true;
+  mssql.mssql= true;
+
+  ok(mask_non_code("a 'x\ny' b", plain) == "a 'xxx' b",
+     "A line feed in a string is masked");
+  ok(mask_non_code("/* a\nb */", plain) == "xxxx\nxxxx",
+     "A line feed in a comment is kept");
+  ok(mask_non_code(R"X('a\)X", plain) == "'xx",
+     "A backslash at the end of the text is OK");
+  ok(mask_non_code(R"X(a "x\"y;;z" b)X", plain) == R"X(a "xxxxxxx" b)X",
+     "A backslash escapes in a double quoted string");
+  ok(mask_non_code(R"X(a "x\"y;;z" b)X", ansi) == R"X(a "xx"y;;z"xx)X",
+     "A backslash does not escape in a double quoted identifier");
+  ok(mask_non_code(R"X(@a= '\', @b= ';;')X", nbe) ==
+     R"X(@a= 'x', @b= 'xx')X",
+     "A backslash does not escape with NO_BACKSLASH_ESCAPES");
+  ok(mask_non_code(R"X(@a= '\', @b= ';;')X", plain) == R"X(@a= 'xxxxxxxx';;')X",
+     "A backslash escapes without NO_BACKSLASH_ESCAPES");
+  ok(mask_non_code("a --\x7f' b\nc", plain) == "a xxxxxx\nc",
+     "A control character after -- starts a comment");
+  ok(mask_non_code("a --x' b'", plain) == "a --x'xx'",
+     "A letter after -- does not start a comment");
+  ok(mask_non_code("x [it's;;] y", mssql) == "x [xxxxxx] y",
+     "A bracket quotes an identifier in MSSQL");
+  ok(mask_non_code("[a]]'b] z", mssql) == "[xxxxx] z",
+     "A doubled closing bracket does not close");
+  ok(mask_non_code(R"X([a\] 'q')X", mssql) == "[xx] 'x'",
+     "A backslash does not escape in a bracket identifier");
+  ok(mask_non_code("x [it's] y", plain) == "x [it'xxxx",
+     "A bracket is not a quote without MSSQL");
+  ok(mask_non_code(R"X(x [a] "b\"c" y)X", mssql) == R"X(x [x] "xx"c"xx)X",
+     "MSSQL implies ANSI_QUOTES");
+  ok(mask_non_code("x [abc", mssql) == "x [xxx",
+     "A bracket that is not closed runs to the end");
+  ok(mask_non_code("a --", plain) == "a xx",
+     "A -- at the end of the text is a comment");
+  ok(mask_non_code(R"X("a\" b)X", dump_mask_options()) == R"X("xx" b)X",
+     "A dump is read with ANSI_QUOTES");
+}
+
 int main()
 {
-  plan(18);
+  plan(45);
   diag("Testing DDL parser");
 
   test_ddl_parser();
   innodb_non_pk_clustering_key();
+  quoted_text_is_ignored();
+  whole_dump_file();
+  mask_follows_the_server();
   return exit_status();
 }
