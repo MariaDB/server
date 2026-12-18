@@ -3309,6 +3309,58 @@ void Item_func_char::append_char(String *str, int32 num)
 }
 
 
+void Item_func_chr::print(String *str, enum_query_type query_type)
+{
+  if (!(query_type & QT_FOR_FRM))
+  {
+    Item_func::print(str, query_type);
+    return;
+  }
+
+  /*
+    Older servers need CHAR ... USING to retain the creation character
+    set. CHAR skips NULL, so evaluate the argument once and turn the
+    resulting empty string back into NULL.
+  */
+  if (args[0]->basic_const_item() && !args[0]->maybe_null())
+  {
+    Item_func_char::print(str, query_type);
+    return;
+  }
+  const LEX_CSTRING &cs= collation.collation->cs_name;
+  if (collation.collation->mbmaxlen == 1 || args[0]->type() == NULL_ITEM)
+  {
+    str->append(STRING_WITH_LEN("trim_oracle(char(NULL using "));
+    str->append(cs);
+    str->append(STRING_WITH_LEN(") from "));
+    Item_func_char::print(str, query_type);
+    str->append(')');
+    return;
+  }
+
+  /*
+    In non-strict mode a malformed character can also yield an empty
+    string. Surround the argument with two runs of five NULs, each
+    longer than any CHR result. A NULL argument leaves both runs, so
+    Oracle TRIM returns NULL. A malformed first byte leaves only the
+    prefix, which REPLACE removes to give the empty string. Bound the
+    result to four characters so the padding does not inflate its width.
+  */
+  str->append(STRING_WITH_LEN("left(mariadb_schema.replace(trim_oracle(both "
+                              "char(0,0,0,0,0,0,0,0,0,0 using "));
+  str->append(cs);
+  str->append(STRING_WITH_LEN(") from char(0,0,0,0,0,"));
+  args[0]->print(str, query_type);
+  str->append(STRING_WITH_LEN(",0,0,0,0,0 using "));
+  str->append(cs);
+  str->append(STRING_WITH_LEN(")),char(0,0,0,0,0 using "));
+  str->append(cs);
+  str->append(STRING_WITH_LEN("),char(NULL using "));
+  str->append(cs);
+  str->append(STRING_WITH_LEN(")),4)"));
+}
+
+
 String *Item_func_chr::val_str(String *str)
 {
   DBUG_ASSERT(fixed());
