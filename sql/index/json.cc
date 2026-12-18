@@ -39,12 +39,52 @@ st_plugin_int *json_index_plugin;
 enum Json_index_fields { FIELD_TYP, FIELD_VALUE, FIELD_TREF };
 
 /*
-  For maintaining a secondary table that stores type, encoded json
-  scalar value at any array depth and reference to the base table with
-  a json index.
+  A JSON Array Multi-value index.
+
+  It maintains a secondary table:
+
+    CREATE TABLE i (
+      typ   TINYINT UNSIGNED NOT NULL,           -- Value type, JSON_VALUE_XXX
+      value VARBINARY(JSON_INDEX_VALUE_MAX_LEN), -- The JSON value
+      tref  VARBINARY(primary_table_rowid_len)   -- Rowid of row in the primary
+                                                 --  table
+      PRIMARY KEY (typ,value,tref)
+    );
+
+  A row in the primary table may have multiple (or none) counterparts in the
+  secondary table.
+  For example, if the primary table has
+    json_column='["foo", 123, "$LONG_STRING"]',
+  it will create three rows in the secondary:
+   (JSON_VALUE_STRING, "foo",                          $rowid),
+   (JSON_VALUE_NUMBER, change_double_for_sort(123),    $rowid),
+   (JSON_VALUE_XXH3,   prefix_and_hash('$LONG_STRING', $rowid)
 */
+
 class json_index : public hlindex
 {
+public:
+  json_index(TABLE *t) :hlindex(t), match_started(false), ref_only(false),
+    delete_handler(0)
+  {}
+  ~json_index() { DBUG_ASSERT(!delete_handler); }
+  int insert_row(TABLE *tbl, KEY *keyinfo) override;
+  int read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
+                 size_t value_len, ulonglong /*limit*/,
+                 bool ref_only) override;
+  int read_next(TABLE *tbl) override;
+  int read_end(TABLE *tbl) override;
+  int delete_row(TABLE *tbl, const uchar *rec, KEY *keyinfo) override;
+  int delete_all(TABLE *tbl, KEY *keyinfo, bool truncate) override;
+  ha_rows records_in_range(TABLE *tbl, KEY *keyinfo, const uchar *value,
+                           size_t value_len, Cost_estimate *cost) override;
+  bool make_key(THD *thd, const LEX_CSTRING &value, CHARSET_INFO *cs,
+                uchar *key_buf) override;
+  void print_key(String *out, const uchar *key, size_t key_len) override;
+  bool reading() override
+  { return table->file->inited != handler::NONE; }
+
+private:
   int parse_array_first(TABLE *tbl, const uchar *rec, json_engine_t *je,
                         String *str);
   int parse_array_next(json_engine_t *je);
@@ -69,26 +109,6 @@ class json_index : public hlindex
     rows in index_next_same with the previous stale prefix
   */
   handler *delete_handler;
-public:
-  json_index(TABLE *t) :hlindex(t), match_started(false), ref_only(false),
-    delete_handler(0)
-  {}
-  ~json_index() { DBUG_ASSERT(!delete_handler); }
-  int insert_row(TABLE *tbl, KEY *keyinfo) override;
-  int read_first(TABLE *tbl, KEY *keyinfo, const uchar *value,
-                 size_t value_len, ulonglong /*limit*/,
-                 bool ref_only) override;
-  int read_next(TABLE *tbl) override;
-  int read_end(TABLE *tbl) override;
-  int delete_row(TABLE *tbl, const uchar *rec, KEY *keyinfo) override;
-  int delete_all(TABLE *tbl, KEY *keyinfo, bool truncate) override;
-  ha_rows records_in_range(TABLE *tbl, KEY *keyinfo, const uchar *value,
-                           size_t value_len, Cost_estimate *cost) override;
-  bool make_key(THD *thd, const LEX_CSTRING &value, CHARSET_INFO *cs,
-                uchar *key_buf) override;
-  void print_key(String *out, const uchar *key, size_t key_len) override;
-  bool reading() override
-  { return table->file->inited != handler::NONE; }
 };
 
 
@@ -122,15 +142,16 @@ int json_index::parse_array_first(TABLE *tbl, const uchar *rec,
 
   @details
     Encode the JSON value "je" is currently positioned on (a scalar: bool,
-    null, number or string) as a 1-byte type tag (JSON_VALUE_* constant)
-    plus a type-specific payload written to "buf"
+    null, number or string) as
+    - 1-byte type tag (JSON_VALUE_* constant) in *tag_out
+    - type-specific payload written to *buf.
 
   @note
     json_index::print_key() must be in sync with this as it tries to
     decode value back.
 */
 
-static int json_index_encode_token(json_engine_t *je, uchar *tag_out,
+static int json_index_encode_token(const json_engine_t *je, uchar *tag_out,
                                    uchar *buf, size_t buf_size, int *len_out)
 {
   int len= 0;
@@ -262,31 +283,22 @@ int json_index::parse_value(json_engine_t *je)
 }
 
 /*
-  Encode "value" the same way json_index unrolls a JSON array element into
-  the hlindex table's `typ`/`value` columns: a type tag plus a
-  type-specific payload (see parse_array_next() for the array-element side
-  of this same encoding), and store them into "typ_field"/"value_field"
-  (the hlindex table's table->field[FIELD_TYP]/[FIELD_VALUE]).
+  @brief
+    Encode @value into @typ_field and @value_field.
 
-  "value" is the JSON text, in charset "cs", of one scalar element of the
-  lookup value, as split up by json_get_range_elements() -- e.g. of
-  Item_func_member_of's json_quote_item, which renders a plain SQL scalar
-  the same way val_bool()'s JSON_CONTAINS(array, JSON_QUOTE(value)) does,
-  so an indexed lookup matches the same rows the non-indexed evaluation
-  would. Turning an arbitrary SQL Item into JSON text is the caller's job,
-  not this function's -- it only knows how to canonicalize JSON text into
-  a lookup value.
+  @param value            A value in JSON format.
+  @param typ_field   OUT  Save JSON type here
+  @param value_field OUT  Save encoded value here
 
-  Used by json_index::make_key() to prepare a lookup for
-  "value MEMBER OF (json_array_column)" -- it then key_copy()'s
-  typ_field/value_field into an actual lookup key.
-
-  Returns true if "value" cannot be a member of any JSON array (e.g. it is
-  a JSON object/array, or not valid JSON) -- the caller must not build a
-  key from typ_field/value_field in that case.
+  @return
+    false -  OK
+    true   - @value is not a valid JSON scalar: it is an invalid JSON or
+             or a JSON object/array. Those cannot be stored or found in JSON
+             array index.
 */
+
 static bool json_index_encode_value(THD *thd, const LEX_CSTRING &value,
-                                    CHARSET_INFO *cs, Field *typ_field,
+                                    CHARSET_INFO *value_cs, Field *typ_field,
                                     Field *value_field)
 {
   json_engine_t je;
@@ -294,7 +306,7 @@ static bool json_index_encode_value(THD *thd, const LEX_CSTRING &value,
                               sizeof(int), NULL, JSON_DEPTH_DEFAULT,
                               JSON_DEPTH_INC, MYF(0));
 
-  if (json_scan_start(&je, cs, (const uchar*) value.str,
+  if (json_scan_start(&je, value_cs, (const uchar*) value.str,
                       (const uchar*) value.str + value.length) ||
       json_read_value(&je))
     return true;
