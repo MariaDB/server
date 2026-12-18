@@ -1,0 +1,42 @@
+# MDEV-40759: mariadb-binlog --force-read crashes on events it cannot decode
+#
+# --force-read makes mariadb-binlog keep going past an event that fails its
+# sanity checks.  Two kinds of event are handled badly there:
+#
+# 1) A Format_description event that only failed its checksum is reported as an
+#    Unknown event, so the description of how the rest of the log is encoded is
+#    lost.  mariadb-binlog falls back to a default Format_description event and
+#    decodes everything after --start-position with the wrong format: the
+#    trailing checksum bytes are printed as part of the statements, and
+#    check_header()'s --start-position prelude can abort on the misdecoded GTID
+#    event.  Such an event must be kept as a Format_description event.
+#
+# 2) An event whose type MariaDB cannot parse (for example MySQL 8.0's
+#    TRANSACTION_PAYLOAD_EVENT) is returned as an Unknown event together with
+#    an error string.  Reading it hit DBUG_ASSERT(!res) even though --force-read
+#    means "skip it and continue".
+#
+# mdev40759-binlog-corrupt-fde.bin is a binlog in which only one byte of the
+# Format_description event's CRC32 checksum is corrupted; all the other events
+# are intact.  Its layout is:
+#   4   Format_description (end_log_pos 256), checksum corrupted
+#   256 Gtid list [], 285 Binlog checkpoint, 329 GTID 0-1-1 (DDL),
+#   371 Query CREATE TABLE, 470 GTID 0-1-2, 512 Query INSERT,
+#   604 Query COMMIT, 677 Rotate to master-bin.000002
+#
+# mdev40759-binlog-unparseable-event.bin is the same log with the GTID event at
+# offset 470 relabelled as TRANSACTION_PAYLOAD_EVENT.
+
+--let $binlog= suite/binlog/std_data/mdev40759-binlog-corrupt-fde.bin
+
+--echo #
+--echo # The corrupt Format_description event must still be printed as one.
+--exec $MYSQL_BINLOG --verify-binlog-checksum --force-read $binlog
+
+--echo #
+--echo # The events after --start-position must be decoded with its format.
+--exec $MYSQL_BINLOG --verify-binlog-checksum --force-read --start-position=470 --base64-output=NEVER $binlog
+
+--echo #
+--echo # An event that cannot be decoded at all must be skipped, not abort.
+--exec $MYSQL_BINLOG --force-read --start-position=470 --stop-position=512 --base64-output=NEVER suite/binlog/std_data/mdev40759-binlog-unparseable-event.bin

@@ -1,0 +1,115 @@
+#
+# The corrupt Format_description event must still be printed as one.
+/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=1*/;
+/*!40019 SET @@session.max_delayed_threads=0*/;
+/*!50003 SET @OLD_COMPLETION_TYPE=@@COMPLETION_TYPE,COMPLETION_TYPE=0*/;
+DELIMITER /*!*/;
+# at 4
+#261209 18:49:51 server id 1  end_log_pos 256 CRC32 0x45b18310 	Start: binlog v 4, server v 10.11.21-MariaDB-debug-log created 261209 18:49:51 at startup
+ROLLBACK/*!*/;
+BINLOG '
+z6IZaw8BAAAA/AAAAAABAAAAAAQAMTAuMTEuMjEtTWFyaWFEQi1kZWJ1Zy1sb2cAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAADPohlrEzgNAAgAEgAEBAQEEgAA5AAEGggAAAAICAgCAAAACgoeAAAAAAAA
+CgoKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAEEwQADQgICAoKCgEQg7FF
+'/*!*/;
+# at 256
+#261209 18:49:51 server id 1  end_log_pos 285 CRC32 0x28c357f4 	Gtid list []
+# at 285
+#261209 18:49:51 server id 1  end_log_pos 329 CRC32 0xb2082358 	Binlog checkpoint master-bin.000001
+# at 329
+#261209 18:49:51 server id 1  end_log_pos 371 CRC32 0x9b5bd9c1 	GTID 0-1-1 ddl
+/*M!100101 SET @@session.skip_parallel_replication=0*//*!*/;
+/*M!100001 SET @@session.gtid_domain_id=0*//*!*/;
+/*M!100001 SET @@session.server_id=1*//*!*/;
+/*M!100001 SET @@session.gtid_seq_no=1*//*!*/;
+# at 371
+#261209 18:49:51 server id 1  end_log_pos 470 CRC32 0xd7a13ec6 	Query	thread_id=5	exec_time=0	error_code=0	xid=25
+use `test`/*!*/;
+SET TIMESTAMP=1796842191/*!*/;
+SET @@session.pseudo_thread_id=5/*!*/;
+SET @@session.foreign_key_checks=1, @@session.sql_auto_is_null=0, @@session.unique_checks=1, @@session.autocommit=1, @@session.check_constraint_checks=1, @@session.sql_if_exists=0, @@session.explicit_defaults_for_timestamp=1, @@session.system_versioning_insert_history=0/*!*/;
+SET @@session.sql_mode=1411383296/*!*/;
+SET @@session.auto_increment_increment=1, @@session.auto_increment_offset=1/*!*/;
+/*!\C latin1 *//*!*/;
+SET @@session.character_set_client=latin1,@@session.collation_connection=8,@@session.collation_server=8/*!*/;
+SET @@session.lc_time_names=0/*!*/;
+SET @@session.collation_database=DEFAULT/*!*/;
+CREATE TABLE t1 (a INT)
+/*!*/;
+# at 470
+#261209 18:49:51 server id 1  end_log_pos 512 CRC32 0x6f208070 	GTID 0-1-2
+/*M!100001 SET @@session.gtid_seq_no=2*//*!*/;
+START TRANSACTION
+/*!*/;
+# at 512
+#261209 18:49:51 server id 1  end_log_pos 604 CRC32 0x11485c91 	Query	thread_id=5	exec_time=0	error_code=0	xid=0
+SET TIMESTAMP=1796842191/*!*/;
+INSERT INTO t1 VALUES (1)
+/*!*/;
+# at 604
+#261209 18:49:51 server id 1  end_log_pos 677 CRC32 0x3eef78fd 	Query	thread_id=5	exec_time=0	error_code=0	xid=0
+SET TIMESTAMP=1796842191/*!*/;
+COMMIT
+/*!*/;
+# at 677
+#261209 18:49:51 server id 1  end_log_pos 725 CRC32 0x208d7573 	Rotate to master-bin.000002  pos: 4
+DELIMITER ;
+# End of log file
+ROLLBACK /* added by mysqlbinlog */;
+/*!50003 SET COMPLETION_TYPE=@OLD_COMPLETION_TYPE*/;
+/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=0*/;
+#
+# The events after --start-position must be decoded with its format.
+/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=1*/;
+/*!40019 SET @@session.max_delayed_threads=0*/;
+/*!50003 SET @OLD_COMPLETION_TYPE=@@COMPLETION_TYPE,COMPLETION_TYPE=0*/;
+DELIMITER /*!*/;
+# at 470
+#261209 18:49:51 server id 1  end_log_pos 512 CRC32 0x6f208070 	GTID 0-1-2
+/*M!100101 SET @@session.skip_parallel_replication=0*//*!*/;
+/*M!100001 SET @@session.gtid_domain_id=0*//*!*/;
+/*M!100001 SET @@session.server_id=1*//*!*/;
+/*M!100001 SET @@session.gtid_seq_no=2*//*!*/;
+START TRANSACTION
+/*!*/;
+# at 512
+#261209 18:49:51 server id 1  end_log_pos 604 CRC32 0x11485c91 	Query	thread_id=5	exec_time=0	error_code=0	xid=0
+use `test`/*!*/;
+SET TIMESTAMP=1796842191/*!*/;
+SET @@session.pseudo_thread_id=5/*!*/;
+SET @@session.foreign_key_checks=1, @@session.sql_auto_is_null=0, @@session.unique_checks=1, @@session.autocommit=1, @@session.check_constraint_checks=1, @@session.sql_if_exists=0, @@session.explicit_defaults_for_timestamp=1, @@session.system_versioning_insert_history=0/*!*/;
+SET @@session.sql_mode=1411383296/*!*/;
+SET @@session.auto_increment_increment=1, @@session.auto_increment_offset=1/*!*/;
+/*!\C latin1 *//*!*/;
+SET @@session.character_set_client=latin1,@@session.collation_connection=8,@@session.collation_server=8/*!*/;
+SET @@session.lc_time_names=0/*!*/;
+SET @@session.collation_database=DEFAULT/*!*/;
+INSERT INTO t1 VALUES (1)
+/*!*/;
+# at 604
+#261209 18:49:51 server id 1  end_log_pos 677 CRC32 0x3eef78fd 	Query	thread_id=5	exec_time=0	error_code=0	xid=0
+SET TIMESTAMP=1796842191/*!*/;
+COMMIT
+/*!*/;
+# at 677
+#261209 18:49:51 server id 1  end_log_pos 725 CRC32 0x208d7573 	Rotate to master-bin.000002  pos: 4
+DELIMITER ;
+# End of log file
+ROLLBACK /* added by mysqlbinlog */;
+/*!50003 SET COMPLETION_TYPE=@OLD_COMPLETION_TYPE*/;
+/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=0*/;
+#
+# An event that cannot be decoded at all must be skipped, not abort.
+/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=1*/;
+/*!40019 SET @@session.max_delayed_threads=0*/;
+/*!50003 SET @OLD_COMPLETION_TYPE=@@COMPLETION_TYPE,COMPLETION_TYPE=0*/;
+DELIMITER /*!*/;
+# at 470
+# Encrypted event
+DELIMITER ;
+# End of log file
+ROLLBACK /* added by mysqlbinlog */;
+/*!50003 SET COMPLETION_TYPE=@OLD_COMPLETION_TYPE*/;
+/*!50530 SET @@SESSION.PSEUDO_SLAVE_MODE=0*/;
