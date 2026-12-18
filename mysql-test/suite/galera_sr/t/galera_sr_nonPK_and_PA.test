@@ -26,7 +26,9 @@ SET SESSION wsrep_sync_wait = 0;
 # Ensure that we have enough applier threads to process transactions in parallel
 SET GLOBAL wsrep_slave_threads = 2;
 
-flush status;
+# Reset wsrep_cert_deps_distance, so that it is the average over the
+# write sets of this test only. FLUSH STATUS resets only session status.
+FLUSH GLOBAL STATUS;
 
 --connection node_1
 CREATE TABLE t1 (f1 int, f2 int) ENGINE=InnoDB;
@@ -138,3 +140,5 @@ DROP TABLE t1;
 DROP TABLE t2;
 --connection node_2
 SET GLOBAL wsrep_slave_threads = DEFAULT;
+
+--source include/galera_end.inc
